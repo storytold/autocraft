@@ -418,6 +418,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // Who last flipped the repo's switch (tracked_repos.pipeline), and when.
   ["tracked_repos", "switched_by", "TEXT"],
   ["tracked_repos", "switched_at", "TEXT"],
+  // A regression pass whose base result does not show the regression. Earlier rows keep 0.
+  ["verifications", "inconclusive", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.

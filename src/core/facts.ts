@@ -152,7 +152,7 @@ const madeByUs = (pushes: PushEdge[], head: string): boolean =>
  * The verification a head takes over from the nearest earlier head when only our merges of the base branch that left the PR's own diff the
  * same lie between: the merge brought in nothing of the PR's to verify again, and CI at the head runs on the merged code anyway.
  */
-function verifyCarryOf(pushes: readonly PushEdge[], at: (head: string) => { state: string; kind: string | null; summary: string | null } | undefined, head: string): PrFacts["verifyCarry"] {
+function verifyCarryOf(pushes: readonly PushEdge[], at: (head: string) => { state: string; kind: string | null; summary: string | null; inconclusive: boolean } | undefined, head: string): PrFacts["verifyCarry"] {
   const seen = new Set<string>([head]);
   for (let h = head; ; ) {
     const m = pushes.find((e) => e.kind === "conflict" && e.to === h && e.state === "merged" && e.ownDiff === "same");
@@ -160,7 +160,7 @@ function verifyCarryOf(pushes: readonly PushEdge[], at: (head: string) => { stat
     seen.add((h = m.from));
     const v = at(h);
     if (!v) continue;
-    return v.state === "passed" || v.state === "ci-enough" ? { from: h, state: v.state, kind: v.kind, summary: v.summary } : null;
+    return v.state === "passed" || v.state === "ci-enough" ? { from: h, state: v.state, kind: v.kind, summary: v.summary, inconclusive: v.inconclusive } : null;
   }
 }
 
@@ -576,7 +576,7 @@ async function buildPr(db: Db, d: PrPassData, ref: string, m: Mirrored, c: Ctx):
   base.verifyOverride = !!handed && !!v?.finishedAt && (v.state === "failed" || v.state === "error") && v.finishedAt <= handed.updated_at;
   // An error the person's approval went past is not run again: the approval merges it.
   const verifyAgainAt = v && !base.verifyOverride ? verifyRetryAt(v) : null;
-  base.verification = v ? { state: v.state, kind: v.kind, summary: v.summary, note: v.note, ...(verifyAgainAt !== null ? { retryAt: verifyAgainAt } : {}) } : null;
+  base.verification = v ? { state: v.state, kind: v.kind, summary: v.summary, note: v.note, inconclusive: v.inconclusive, ...(verifyAgainAt !== null ? { retryAt: verifyAgainAt } : {}) } : null;
   if (!v && qh) base.verifyCarry = verifyCarryOf(patch.pushes, (h) => d.merge.verifications.get(`${ref}@${h}`), qh);
   const shots = state === "OPEN" ? d.merge.regressions.get(`${ref}@${qh}`) : undefined;
   if (shots && (!wfFact || shots.at > wfFact.since)) base.screenshots = { summary: shots.summary };

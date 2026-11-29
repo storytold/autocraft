@@ -75,7 +75,7 @@ export type AttemptInput = {
 export type WaitingRun = { id: number; name: string; event: string };
 export type RunApproval = { head: string; runs: WaitingRun[]; approved: number[]; reread: boolean; failed: Record<string, number>; crossRepo: boolean; checkedAt: string; approvedAt: string | null };
 /** `errors`: the runs at the head made over an errored verification (src/core/rules.ts verifyRetryAt). */
-export type VerificationFact = { head: string; state: VerificationState; kind: string; summary: string | null; note: string | null; finishedAt: string | null; errors: number };
+export type VerificationFact = { head: string; state: VerificationState; kind: string; summary: string | null; note: string | null; inconclusive: boolean; finishedAt: string | null; errors: number };
 export type UnknownState = { head: string; since: string; reads: number; rereads: number; stuck: boolean };
 /** `membersReviewed`: every member has a final take or take-fix review at its batched head, the head of its newest verdict review, or is approved for merge and handed over at that head with a clean pre-merge review. */
 export type BatchOfPr = { id: number; repo: string; branch: string; state: BatchState; commitSha: string; prNumber: number | null; members: BatchMember[]; membersReviewed: boolean };
@@ -125,9 +125,9 @@ export type VerificationView = {
 export type PendingVerification = VerificationView & { itemState: "OPEN" | "CLOSED"; currentHead: string | null; inScope: boolean; headTask: number | null; baseTask: number | null };
 export type SavedVerification = {
   repo: string; number: number; headSha: string; baseSha: string | null; kind: string; reason: string; plan: unknown; model: string | null;
-  headTaskId: number | null; baseTaskId: number | null; state: VerificationState; summary: string | null; note: string | null; at: string; finishedAt: string | null; stage?: StageRow;
+  headTaskId: number | null; baseTaskId: number | null; state: VerificationState; summary: string | null; note: string | null; inconclusive?: boolean; at: string; finishedAt: string | null; stage?: StageRow;
 };
-export type VerificationSettle = { key: HeadRef; from: VerificationState[]; set: { state: VerificationState; summary?: string | null; note?: string | null; finishedAt?: string | null }; stage?: StageRow };
+export type VerificationSettle = { key: HeadRef; from: VerificationState[]; set: { state: VerificationState; summary?: string | null; note?: string | null; inconclusive?: boolean; finishedAt?: string | null }; stage?: StageRow };
 /** `screenshots` is true when a run in flight moved or its tasks ended; `shotRepos` are the repos with a run in flight, for the caller to check their switches. */
 export type VerifyDue = { verifications: boolean; screenshots: boolean; shotRepos: string[] };
 

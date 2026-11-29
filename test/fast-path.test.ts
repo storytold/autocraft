@@ -31,7 +31,7 @@ test("our clean merge of the base that only moves the PR's lines keeps its own d
   assert.ok(!sameAfterCleanMerge(before, after.replace("+## two", "+## three")), "a changed line of the PR's");
   assert.ok(!sameAfterCleanMerge(before, `${after}diff --git a/src/x.rs b/src/x.rs\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n`), "a file the PR did not change before");
 
-  const carried = decidePr(prFacts({ verification: null, verifyCarry: { from: "h0", state: "passed", kind: "build", summary: null } }));
+  const carried = decidePr(prFacts({ verification: null, verifyCarry: { from: "h0", state: "passed", kind: "build", summary: null, inconclusive: false } }));
   const v = carried.actions.find((a) => a.kind === "verify");
   assert.equal(v?.head, HEAD);
   assert.equal(v?.params?.bucket, "carry");

@@ -15,10 +15,10 @@ const LABELS: TypeLabel[] = ["bugfix", "infra", "missing feature", "performance"
 function verifyFor(state: QueueState, i: number): QueueRow["verify"] {
   switch (state) {
     case "ready": case "waiting-premerge": case "decision-answered-merge": case "refused": case "needs-decision":
-      return i % 2 ? { state: "ci-enough", kind: "ci-enough", summary: "Docs and comments only; CI covers the checks.", note: null } : { state: "passed", kind: i % 3 ? "tests" : "regression", summary: null, note: i === 2 ? "regression test did not fail on the base commit" : null };
-    case "waiting-verify": return i % 2 ? { state: "running", kind: "tests", summary: null, note: null } : { state: "planned", kind: "regression", summary: null, note: null };
-    case "verify-failed": return { state: "failed", kind: "regression", summary: "The regression test panics at png.rs:91: the decoded stride is 4096 where 8192 is expected.", note: null };
-    case "verify-error": return { state: "error", kind: "tests", summary: "fetch deps failed (exit 101)", note: null };
+      return i % 2 ? { state: "ci-enough", kind: "ci-enough", summary: "Docs and comments only; CI covers the checks.", note: null, inconclusive: false } : { state: "passed", kind: i === 2 || i % 3 === 0 ? "regression" : "tests", summary: null, note: i === 2 ? "the regression test timed out on the base commit" : null, inconclusive: i === 2 };
+    case "waiting-verify": return i % 2 ? { state: "running", kind: "tests", summary: null, note: null, inconclusive: false } : { state: "planned", kind: "regression", summary: null, note: null, inconclusive: false };
+    case "verify-failed": return { state: "failed", kind: "regression", summary: "The regression test panics at png.rs:91: the decoded stride is 4096 where 8192 is expected.", note: null, inconclusive: false };
+    case "verify-error": return { state: "error", kind: "tests", summary: "fetch deps failed (exit 101)", note: null, inconclusive: false };
     default: return null;
   }
 }

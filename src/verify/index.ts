@@ -85,14 +85,14 @@ export type VerifySummary = {
 const now = () => new Date().toISOString();
 const refOf = (c: { repo: string; number: number }) => `${c.repo}#${c.number}`;
 
-type Saved = { kind: string; reason: string; plan: unknown; model: string | null; headTask: number | null; baseTask: number | null; baseSha: string | null; state: VerificationState; summary: string | null; /** Taken over from an earlier head. */ carried?: true };
+type Saved = { kind: string; reason: string; plan: unknown; model: string | null; headTask: number | null; baseTask: number | null; baseSha: string | null; state: VerificationState; summary: string | null; inconclusive?: boolean; /** Taken over from an earlier head. */ carried?: true };
 
 /** The verification row of a PR head and its stage event, as the module stores them. Every column is written: a new verification of a head clears the note of the earlier one. */
 function savedRow(c: { repo: string; number: number; head_oid: string }, v: Saved, at: string): SavedVerification {
   const stage = v.carried ? "verify-carried" : v.state === "planned" ? "verify-planned" : v.state === "ci-enough" ? "verify-ci-enough" : v.state === "unavailable" ? "verify-unavailable" : "verify-error";
   return {
     repo: c.repo, number: c.number, headSha: c.head_oid, baseSha: v.baseSha, kind: v.kind, reason: v.reason, plan: v.plan, model: v.model,
-    headTaskId: v.headTask, baseTaskId: v.baseTask, state: v.state, summary: v.summary, note: null, at,
+    headTaskId: v.headTask, baseTaskId: v.baseTask, state: v.state, summary: v.summary, note: null, inconclusive: v.inconclusive, at,
     finishedAt: v.state === "planned" ? null : at,
     stage: { repo: c.repo, number: c.number, stage, at, actor: "verify", note: `${v.kind} at ${c.head_oid.slice(0, 7)}: ${v.summary ?? v.reason}`.slice(0, 300) },
   };
@@ -143,7 +143,7 @@ export async function verifyRowsWithoutJob(db: Db, due: readonly VerifyDue[], at
     let v: Saved | null = null;
     if (d.bucket === "carry" && d.carry) {
       const reason = `carried from ${d.carry.from.slice(0, 7)}: only our merges of the base branch, which left the PR's own diff unchanged, came since`;
-      v = { kind: d.carry.kind ?? d.carry.state, reason, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: d.carry.state, summary: d.carry.summary ?? reason, carried: true };
+      v = { kind: d.carry.kind ?? d.carry.state, reason, plan: null, model: null, headTask: null, baseTask: null, baseSha: null, state: d.carry.state, summary: d.carry.summary ?? reason, inconclusive: d.carry.inconclusive, carried: true };
     } else {
       const r = repoOf(d.repo);
       if (!r.known) continue;

@@ -56,8 +56,18 @@ export function statusFor<S extends Pick<ItemStatus, "waiting" | "next">>(r: Rea
 
 /** The text fields of a queue row as the reader may see them; the item API gives viewers the same (no review reason, verification text or notes). */
 export function queueTextFor(r: Reader, row: QueueRow): QueueRow {
-  const verify = row.verify && { ...row.verify, summary: null, note: null };
-  if (veiledFor(r, row.repo, row.number)) return { ...row, reason: "", refusedReason: null, note: null, outsideRule: [], verify };
+  const veiled = veiledFor(r, row.repo, row.number);
+  const result = row.verify;
+  // The inconclusive flag is no staff text: viewers see it, except on a pull request veiled from them. It belongs to a pass only:
+  // a verification marked stale keeps its stored flag until the head is planned again.
+  const verify = result && {
+    ...result,
+    inconclusive: !veiled && result.state === "passed" && result.inconclusive === true,
+    ...(!r.staff || veiled
+      ? { summary: null, note: null }
+      : { summary: blankIfHidden(result.summary, r.hidden, true) || null, note: blankIfHidden(result.note, r.hidden, true) || null }),
+  };
+  if (veiled) return { ...row, reason: "", refusedReason: null, note: null, outsideRule: [], verify };
   if (!r.staff) return { ...row, reason: "", refusedReason: null, note: null, outsideRule: row.outsideRule.map(plainReason), verify };
-  return { ...row, outsideRule: reasonsFor(r, row.outsideRule), note: blankIfHidden(row.note, r.hidden) || null, refusedReason: blankIfHidden(row.refusedReason, r.hidden) || null };
+  return { ...row, outsideRule: reasonsFor(r, row.outsideRule), note: blankIfHidden(row.note, r.hidden) || null, refusedReason: blankIfHidden(row.refusedReason, r.hidden) || null, verify };
 }
