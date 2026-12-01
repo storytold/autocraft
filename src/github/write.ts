@@ -139,7 +139,7 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // identities) are exempt.
 export const PACE_PER_MINUTE = 60;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
+const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update", "car-branch-delete"]);
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -666,14 +666,14 @@ const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
  * Deletes one of the pipeline's own branches (`autocraft/…`, or a merge train car's integration branch) of `remote`: the base
  * repository on the app identity, else the pipeline account's fork. A branch that is gone already counts as deleted.
  */
-export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}): Promise<ExecResult> {
+export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o: { repo: string; remote: string; branch: string }, details: Details = {}, action = "branch-delete"): Promise<ExecResult> {
   // An ended car's branch is cleanup of AutoCraft's own, as closing the car's PR is: a close-own grant covers it.
   covers(g, o.repo, undefined, INTEGRATION_BRANCH.test(o.branch) ? { closeOwn: true } : {});
   if (!(/^autocraft\/[A-Za-z0-9._/-]+$/.test(o.branch) || INTEGRATION_BRANCH.test(o.branch)) || o.branch.includes("..")) throw new Error("not one of the pipeline's own branches");
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote)) throw new Error("the branch's repository is not owner/name");
   exec = await laneExec(w, g, exec);
   const gone: ExecResult = { code: 0, stdout: "gone", stderr: "" };
-  return recorded(w, idOf(w, g), "branch-delete", `${o.repo}:${o.branch}`, { ...details, branch: o.branch, remote: o.remote },
+  return recorded(w, idOf(w, g), action, `${o.repo}:${o.branch}`, { ...details, branch: o.branch, remote: o.remote },
     async () => {
       const r = await exec("gh", ["api", "-X", "DELETE", `repos/${o.remote}/git/refs/heads/${o.branch}`]);
       return r.code !== 0 && /HTTP 404|HTTP 422|Reference does not exist/i.test(`${r.stderr} ${r.stdout}`) ? gone : r;
@@ -681,6 +681,13 @@ export async function ghDeleteOwnBranch(w: Writer, g: GuardedRepo, exec: Exec, o
     (r) => (r.stdout === "gone" ? { gone: true } : {}),
     (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
 }
+
+/** GitHub refused the request for good: a 403 that is not a rate limit, a 404 or a 422. Retrying the same request cannot succeed. */
+export const refusedForGood = (r: ExecResult): boolean => {
+  const status = httpStatus(r);
+  if (status === 403) return !/rate limit|abuse|secondary|retry-after/i.test(`${r.stderr} ${r.stdout}`);
+  return status === 404 || status === 422;
+};
 
 /** Creates the pipeline account's fork of `repo` when it has none. */
 export async function ghFork(w: Writer, g: GuardedRepo, exec: Exec, repo: string, details: Details = {}): Promise<ExecResult> {
