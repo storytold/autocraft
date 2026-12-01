@@ -5260,6 +5260,8 @@ export const CLI_COMMANDS = [
   { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI" },
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read" },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved" },
+  { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words" },
+  { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older" },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
   { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch automatic work on or off for a repository: off, only what people start runs there", why: repoWhy },

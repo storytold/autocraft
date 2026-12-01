@@ -119,10 +119,11 @@ export async function removeSyncRequests(db: Db, rows: { repo: string; number: n
   });
 }
 
-/** Whether any request is queued. */
-export async function hasSyncRequests(db: Db): Promise<boolean> {
+/** Whether any request is queued, or with `of` one for that item. */
+export async function hasSyncRequests(db: Db, of?: { repo: string; number: number }): Promise<boolean> {
   const q = queryDb(db);
-  return (await q.get(q.k.selectFrom("main.sync_requests").select((eb) => eb.lit(1).as("one")).limit(1))) !== undefined;
+  return (await q.get(q.k.selectFrom("main.sync_requests").select((eb) => eb.lit(1).as("one"))
+    .$if(!!of, (b) => b.where("repo", "=", of!.repo).where("number", "=", of!.number)).limit(1))) !== undefined;
 }
 
 /**

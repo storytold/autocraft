@@ -18,6 +18,13 @@ import { mergeSettingsOf } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
+import { AUTOCRAFT_STATES, PRESETS, STEPS, withTerm, type StepValue } from "../../core/item-query.ts";
+import * as v2Items from "../api/v2/items.ts";
+import type { ItemsRow } from "../api/v2/shapes.ts";
+import { loadItemRows } from "../../data/item/index.ts";
+import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
+import { reader, veiled } from "../api/v2/common.ts";
+import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
 import * as aw from "../../build/agent-workspaces.ts";
@@ -74,7 +81,7 @@ export type McpEnv = {
   mayUseWorkspaces?: boolean;
   /** The calling token's id and expiry: a token it makes ends no later, and is revoked with it. */
   token?: { id: number; expiresAt: string };
-  /** Spends one of the token's expensive calls (list_repos, list_merge_queue); the number of seconds to wait when it has none left, else 0. */
+  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
@@ -94,7 +101,7 @@ const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft runs a maintainer wor
 
 How to help:
 1. Find work: my_items lists your user's items and the ones waiting for an answer, list_repos gives an overview, stats the counts and the work of the last days, list_merge_queue shows the merge queue.
-2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation.
+2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (with refresh or max_age_minutes read from GitHub again first), search_items lists issues and PRs as the Items page does, by its views, state, step, label, author or words in the title.
 3. Work it with your user on their machine: check out the code, build, run, compare with the reference app, read the discussion. Explain what you find and let the user decide.
 4. Report back: the result of a fix-up belongs on GitHub (a suggestion or commit on the pull request), made by your user.
 
@@ -193,6 +200,15 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 
 // ---- tools ------------------------------------------------------------------
 
+const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
+/** The longest read_item waits for a read from GitHub it asked for. */
+const REFRESH_WAIT_MAX = 30;
+/** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
+const SEARCH_VIEWS = PRESETS.map((p) => p.id);
+const GITHUB_STATES = ["open", "closed", "merged"];
+const AUTOCRAFT_SEARCH_STATES: string[] = AUTOCRAFT_STATES.filter((s) => s !== "none");
+const STEP_VALUES = Object.keys(STEPS) as StepValue[];
+
 export const TOOLS = [
   {
     name: "list_repos",
@@ -219,9 +235,42 @@ export const TOOLS = [
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
+  {
+    name: "read_item",
+    description: "One issue or pull request as GitHub shows it, from AutoCraft's copy of GitHub: title, body, state, author, labels, dates and the latest comments and reviews, and for a PR its head commit, branches, draft state, mergeability, review decision, CI and size. `readAt` is when AutoCraft last read the item from GitHub. With refresh, or max_age_minutes when the copy is older, AutoCraft reads it from GitHub again and waits up to wait_seconds for that read; `fresh` says whether the copy is as new as asked. get_item gives the item's workflow.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["item"],
+      properties: {
+        item: { type: "string", description: ITEM_HELP },
+        refresh: { type: "boolean", description: "Read the item from GitHub now, whatever the age of the copy." },
+        max_age_minutes: { type: "integer", minimum: 0, maximum: 10080, description: "Read it from GitHub again when the copy is older than this many minutes." },
+        wait_seconds: { type: "integer", minimum: 0, maximum: REFRESH_WAIT_MAX, description: `How long to wait for that read (default 20); with 0 the read is only queued.` },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "search_items",
+    description: "The Items page's list: its search over the tracked issues and pull requests you may see, with the same results (latest state change first unless the view sorts otherwise). The arguments make the page's search text, returned as `q`. Each row gives the item, kind, title, AutoCraft state (as get_item names it) and state line, the step its live work is at, what it waits on (answer, author, runner, ci or another wait), when GitHub last updated it and its GitHub link. Use read_item for one in full, get_item for its workflow.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        query: { type: "string", maxLength: 200, description: "The Items search text: words a title contains, item references (repo#12) for exactly those items, and the page's qualifiers such as is:draft or sort:created." },
+        view: { type: "string", enum: SEARCH_VIEWS, description: "Start from one of the Items page's views: needs (open, asks you), mine, all (open), new, hot, discord, bugs, ready, running, waiting, duplicates." },
+        repo: { type: "string", description: "Only this repository, e.g. photocraft." },
+        kind: { type: "string", enum: ["issue", "pr"] },
+        state: { type: "string", enum: [...GITHUB_STATES, ...AUTOCRAFT_SEARCH_STATES], description: "A GitHub state (open, closed, merged) or an AutoCraft state: running, waiting (for anything but the author), author (waiting for the author), stopped (needs an answer), held, backlog, done. Replaces the view's state of the same kind. Default: every state." },
+        step: { type: "string", enum: STEP_VALUES, description: "Only items whose live work is at this step, e.g. review, fix-up, merge; recommend is an item back with its recommendation." },
+        label: { type: "string", maxLength: 100, description: "Only items with this GitHub label; a comma list matches any of them." },
+        author: { type: "string", description: "Only items opened by this GitHub login (exact, case aside)." },
+        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD. It filters each page, so a page can hold fewer rows than limit while `next` leads on." },
+        limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
+        cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
 ] as const;
-
-const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
 
 /** The item tools of the workflow model, offered to every token. */
 export const WORKFLOW_READ_TOOLS = [
@@ -1025,7 +1074,7 @@ async function myItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
 function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
-    "The other tools do what the dashboard's pages do: get_item, item_history and mark_notes_read for an item; my_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1336,6 +1385,168 @@ async function myWork(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(`${rows.length} call${rows.length === 1 ? "" : "s"} run for your user today (UTC); ${runners.length} Task Runner${runners.length === 1 ? "" : "s"}.`, "my work", { calls: rows, runners });
 }
 
+// ---- AutoCraft's copy of GitHub -------------------------------------------------
+
+const BODY_MAX = 20_000;
+const COMMENT_MAX = 2_000;
+const cut = (s: string | null | undefined, n: number): string | null => (s == null ? null : s.length > n ? `${s.slice(0, n)}\n[cut: ${s.length - n} more characters]` : s);
+const jsonList = (s: string | null | undefined): unknown[] => {
+  try {
+    const v: unknown = JSON.parse(s ?? "[]");
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+};
+
+/**
+ * Queues a read of the item from GitHub that starts after `after` unless one is queued (the runner's webhook drain reads it), and waits
+ * up to `waitMs` for it. A request that was there before may be a read under way at the call, which started too early: once it is
+ * gone, another is queued. A call queues at most one: the drain also drops a read that gave no copy, so once that one is gone the
+ * wait ends. The item's last read, whether it is that new, and `queued`: a read is still asked for.
+ */
+async function readAfter(db: Db, r: { repo: string; number: number }, after: Date, waitMs: number): Promise<{ readAt: string | null; fresh: boolean; queued: boolean }> {
+  const ref = refText(r);
+  const ask = () => db.fresh(() => requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString()));
+  const lastRead = async (): Promise<string | null> => (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
+  // Freshness is by requestReadsAfter's rule: a read that started after `after`.
+  const isFresh = (at: string | null): boolean => at !== null && Date.parse(at) > after.getTime();
+  const until = Date.now() + waitMs;
+  const first = await ask();
+  let queued = first.stale.length > 0, own = first.asked.length > 0;
+  while (queued && Date.now() < until) {
+    await sleep(Math.min(500, until - Date.now()));
+    if (own) {
+      queued = (await db.fresh(() => hasSyncRequests(db, r))) && !isFresh(await lastRead());
+    } else {
+      const next = await ask();
+      queued = next.stale.length > 0;
+      own = next.asked.length > 0;
+    }
+  }
+  const readAt = await lastRead();
+  const fresh = isFresh(readAt);
+  return { readAt, fresh, queued: !fresh && queued };
+}
+
+/**
+ * read_item: the item as GitHub shows it, from the mirror. With refresh (a read that started in this second or later) or max_age_minutes
+ * (a read newer than that), it first asks for a read from GitHub and waits for it. A quiet item shows a viewer its state only, as the
+ * GitHub tab does.
+ */
+async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  spend(env);
+  const a = args(raw, { item: "item", refresh: "flag", max_age_minutes: "count", wait_seconds: "count" }, ["item"]);
+  const r = itemArg(a.item);
+  const ref = refText(r);
+  const maxAge = a.max_age_minutes as number | undefined, wait = (a.wait_seconds as number | undefined) ?? 20;
+  if (maxAge !== undefined && maxAge > 10_080) throw new BadArgs(`"max_age_minutes" must be a whole number from 0 to 10080`);
+  if (wait > REFRESH_WAIT_MAX) throw new BadArgs(`"wait_seconds" must be a whole number from 0 to ${REFRESH_WAIT_MAX}`);
+  if (a.refresh && maxAge !== undefined) throw new BadArgs("give refresh or max_age_minutes, not both");
+  const user = await needWorkflowItem(env, r);
+  const now = Date.now();
+  // synced_at is cut to the second, so a read that started in the cutoff's second counts as one after it.
+  const cutoff = a.refresh ? now : maxAge !== undefined ? now - maxAge * 60_000 : null;
+  const after = cutoff === null ? null : new Date(Math.floor(cutoff / 1000) * 1000 - 1);
+  const read = after ? await readAfter(env.db, r, after, wait * 1000) : { readAt: (await loadItemReads(env.db, [r])).get(ref) ?? null, fresh: null, queued: false };
+  const row = (await loadItems(env.db, [r], "text")).get(ref);
+  if (!row) {
+    const why = after === null ? "Call again with refresh to read it from GitHub."
+      : read.queued ? "A read from GitHub is asked for; if a later call still finds no copy, GitHub has no such issue or pull request, or AutoCraft could not read it."
+      : "The read from GitHub finished without a copy: GitHub has no such issue or pull request, or AutoCraft could not read it.";
+    throw new HttpError(404, `AutoCraft has no copy of ${ref}. ${why}`);
+  }
+  const freshness = { readAt: read.readAt, fresh: read.fresh, refreshQueued: read.queued && !read.fresh };
+  const asked = after === null ? "" : read.fresh ? " It is as new as asked."
+    : read.queued ? ` It is older than asked: a read from GitHub is queued but did not finish in ${wait} seconds; call again for it.`
+    : " It is older than asked: the read from GitHub finished without a newer copy.";
+  const header = `${ref} from AutoCraft's copy of GitHub, last read from GitHub ${read.readAt ?? "at an unknown time"}.${asked}`;
+  if (veiled(await reader(env.db, reqOf(user)), r)) return show(header, `item ${ref}`, { item: ref, kind: row.kind, state: row.state, ...freshness });
+  const pr = row.kind === "pr" ? (await loadPrMirror(env.db, [r])).get(ref) : undefined;
+  const comments = (await loadComments(env.db, [r], { order: "created", body: true })).get(ref) ?? [];
+  const data = {
+    item: ref, kind: row.kind, state: row.state, stateReason: row.state_reason, title: row.title, author: row.author, github: row.url, link: link(env, itemPath(r.repo, r.number)),
+    labels: jsonList(row.labels), assignees: jsonList(row.assignees), createdAt: row.created_at, updatedAt: row.updated_at, closedAt: row.closed_at,
+    body: cut(row.body, BODY_MAX),
+    ...(pr && {
+      mergedAt: row.merged_at, mergedBy: row.merged_by, draft: pr.item.is_draft === 1, head: pr.item.head_oid, headRef: pr.item.head_ref, headRepo: pr.item.head_repo, baseRef: pr.item.base_ref,
+      mergeable: pr.item.mergeable, reviewDecision: pr.item.review_decision, ci: pr.checks?.overall ?? pr.item.ci_state, ciHead: pr.checks?.head_oid ?? null,
+      additions: pr.item.additions, deletions: pr.item.deletions, changedFiles: pr.item.changed_files,
+      closes: jsonList(pr.item.closing_issues).filter((n): n is number => typeof n === "number").map((n) => `${r.repo}#${n}`),
+    }),
+    comments: row.comments_count ?? comments.length,
+    latestComments: comments.slice(-30).map((c) => ({ author: c.author, at: c.created_at, kind: c.kind, reviewState: c.review_state, text: cut(c.body, COMMENT_MAX) })),
+    ...freshness,
+  };
+  return show(header, `item ${ref}`, data);
+}
+
+/** A GitHub login, a bot's with its `[bot]`: an author: value that stays one term of the search. */
+const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
+
+/** The step of the row's live work, as `step:` names it (src/data/views/core-query.ts stepExpr); null for none. */
+function stepOfRow(row: ItemsRow): StepValue | null {
+  const t = row.task;
+  if (t) {
+    switch (t.kind) {
+      case "implement": return "implement";
+      case "review": return t.scope === "full" || t.scope === "issue" ? "review" : t.scope === "delta" || t.scope === "final" ? "review-again" : null;
+      case "fix": case "do": return "fix-up";
+      case "update": return "update";
+      case "ci-fix": case "conflict": return "fix-ci";
+    }
+  }
+  if (row.queue) return "batch";
+  return row.state === "asking" ? "recommend" : null;
+}
+
+/**
+ * search_items: GET /api/v2/items with the arguments as the Items page's search text `q`, so it lists what the page lists to the
+ * user, veiled as the page veils it. `since` filters the page's rows by GitHub's last update.
+ */
+async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const a = args(raw, { query: "id", view: "id", repo: "repo", kind: "id", state: "id", step: "id", label: "id", author: "id", since: "id", limit: "limit", cursor: "cursor" });
+  const query = a.query as string | undefined, view = a.view as string | undefined, kind = a.kind as string | undefined, state = a.state as string | undefined;
+  const step = a.step as string | undefined, label = a.label as string | undefined, author = a.author as string | undefined, since = a.since as string | undefined;
+  if (query !== undefined && query.length > 200) throw new BadArgs(`"query" is longer than 200 characters`);
+  if (view !== undefined && !SEARCH_VIEWS.includes(view)) throw new BadArgs(`"view" must be one of ${SEARCH_VIEWS.join(", ")}`);
+  if (kind !== undefined && kind !== "issue" && kind !== "pr") throw new BadArgs(`"kind" must be issue or pr`);
+  if (state !== undefined && !GITHUB_STATES.includes(state) && !AUTOCRAFT_SEARCH_STATES.includes(state)) throw new BadArgs(`"state" must be one of ${[...GITHUB_STATES, ...AUTOCRAFT_SEARCH_STATES].join(", ")}`);
+  if (step !== undefined && !(STEP_VALUES as string[]).includes(step)) throw new BadArgs(`"step" must be one of ${STEP_VALUES.join(", ")}`);
+  if (label !== undefined && (label.length > 100 || label.includes('"') || !label.trim())) throw new BadArgs(`"label" must be a label name of at most 100 characters, without quotes`);
+  if (author !== undefined && !LOGIN.test(author)) throw new BadArgs(`"author" must be a GitHub login`);
+  if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) throw new BadArgs(`"since" must be a day, YYYY-MM-DD`);
+  let q = [PRESETS.find((p) => p.id === view)?.query ?? "", query ?? ""].join(" ").trim();
+  // Each argument replaces the term of its key the view or the query gave.
+  if (a.repo !== undefined) q = withTerm(q, "repo", [a.repo as string]);
+  if (kind !== undefined) q = withTerm(q, "type", [kind]);
+  if (state !== undefined) q = GITHUB_STATES.includes(state) ? withTerm(q, "state", [state]) : withTerm(q, "autocraft", [state]);
+  if (step !== undefined) q = withTerm(q, "step", [step]);
+  if (label !== undefined) q = withTerm(q, "label", [label.trim()]);
+  if (author !== undefined) q = withTerm(q, "author", [author]);
+  spend(env);
+  const user = await env.user(false);
+  const req = reqOf(user, { query: { q, limit: String((a.limit as number | undefined) ?? 10), cursor: a.cursor as string | undefined } });
+  if (a.repo !== undefined) await needVisible(env.db, req, a.repo as string);
+  const page = await v2Items.list(env.db, req);
+  const r = await reader(env.db, req);
+  const shown = page.rows.filter((x) => since === undefined || (x.updatedAt !== null && x.updatedAt >= since));
+  const states = await loadItemRows(env.db, shown.filter((x) => !veiled(r, x.item)).map((x) => x.item));
+  const items = shown.map((x) => {
+    const ref = refText(x.item);
+    const hide = veiled(r, x.item);
+    const wait = states.get(ref)?.wait?.kind ?? null;
+    return {
+      item: ref, kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hide ? null : stepOfRow(x),
+      waitsOn: hide ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? wait : null, updatedAt: x.updatedAt, url: x.url,
+    };
+  });
+  const more = page.next ? ` More: call search_items again with the same arguments and cursor from next.` : "";
+  const skipped = page.unknown.length ? ` ${page.unknown.length} term${page.unknown.length === 1 ? " was" : "s were"} not applied (notApplied).` : "";
+  const header = `${items.length} item${items.length === 1 ? "" : "s"} from the Items page's search q.${skipped}${more} read_item reads one as GitHub shows it.`;
+  return show(header, "items", { q, items, notApplied: page.unknown, next: page.next });
+}
+
 // ---- item history, notes and stats ----------------------------------------------
 
 /** item_history: GET /api/v2/items/:repo/:n/events, or .../github with github. */
@@ -1601,6 +1812,8 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
     if (WORKSPACE_TOOL_NAMES.has(String(name))) requireWorkspaces(env);
     switch (name) {
       case "list_repos": args(raw, {}); return await listRepos(env);
+      case "read_item": return await readItem(env, raw);
+      case "search_items": return await searchItems(env, raw);
       case "get_item": return await getWorkflowItem(env, raw);
       case "my_items": return await myItems(env, raw);
       case "help": args(raw, {}); return helpText();
@@ -1702,11 +1915,17 @@ export const writes = (msg: Msg): boolean => msg.method === "tools/call" && WRIT
 /** Whether the tool queues a workspace call, or reads one, and waits for the runner to settle its row. */
 const waitsOnWorkspace = (name: string): boolean => name === "workspace_result" || name === "workspace_diff" || name === "workspace_build" || aw.toolOf(name) !== null;
 
+/** Whether read_item waits for a read from GitHub: with refresh or max_age_minutes. */
+const waitsOnRead = (msg: Msg): boolean => {
+  const a = msg.params?.arguments as Record<string, unknown> | null | undefined;
+  return msg.params?.name === "read_item" && (a?.refresh === true || a?.max_age_minutes != null);
+};
+
 /**
  * Whether a tools/call may not share its reads: one that writes nothing for its user ends expired leases and asks GitHub, and
- * one that waits for a workspace call reads until a row changes.
+ * one that waits for a workspace call or for a read from GitHub reads until a row changes.
  */
-export const external = (msg: Msg): boolean => msg.method === "tools/call" && (msg.params?.name === "next_task" || waitsOnWorkspace(String(msg.params?.name)));
+export const external = (msg: Msg): boolean => msg.method === "tools/call" && (msg.params?.name === "next_task" || waitsOnWorkspace(String(msg.params?.name)) || waitsOnRead(msg));
 
 /** One MCP server over JSON-RPC: what initialize reports, the tools it lists and how a tool call runs. */
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
