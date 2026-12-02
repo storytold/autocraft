@@ -151,3 +151,32 @@ test("a shell call made while the seed's fetch runs waits for it and returns its
   assert.match(r.text, /^not run: .*dependencies failed/);
   assert.match(r.text, /fetching the crates .* failed at seed.*no room on any node/s);
 });
+
+test("a sibling call is told at once that the seed's fetch still runs while the workspace's own call waits; a fetch past its deadline holds no call", async () => {
+  const id = await workspace("mirrored");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = Object.create(api) as KubeApi;
+  slow.createPod = async () => {
+    await gate;
+    throw new Error("no room on any node");
+  };
+  await startSeedFetch(db, slow, (await getWorkspace(db, id))!, "/work/src");
+  const queue = async () => Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: id, tool: "shell", args: JSON.stringify({ command: "cargo test" }), state: "running", created_at: new Date().toISOString() }).returning("id")))!.id);
+  const session = new WorkspaceSession(db, slow, id);
+  let ownDone = false;
+  const own = session.call("shell", { command: "cargo test" }, await queue()).finally(() => { ownDone = true; });
+  const sibling = await session.call("shell", { command: "cargo test" }, await queue(), { sibling: true });
+  assert.ok(sibling.isError, sibling.text);
+  assert.match(sibling.text, /^not run: the workspace's dependency install is still running/);
+  assert.equal(ownDone, false, "the workspace's own call still waits for the fetch");
+
+  // Past the fetch's deadline the calls that waited are told so, and later calls run as the workspace is.
+  const later = () => Date.now() + 60 * 60_000;
+  assert.match((await seedFetchWait(db, id, { now: later })) ?? "", /^not run: .*did not finish within \d+ min/);
+  assert.equal(await seedFetchWait(db, id, { now: later }), null, "once told, a call no longer waits for a fetch past its deadline");
+
+  release();
+  assert.match((await own).text, /^not run: .*dependencies failed/);
+});

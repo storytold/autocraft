@@ -21,7 +21,7 @@ import {
 import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
-import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
+import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
@@ -582,6 +582,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       for (const x of placedCalls.values()) if (states.get(Number(x.call))?.state === "queued") n.set(x.login, (n.get(x.login) ?? 0) + 1);
       return n;
     };
+    // Passes withdrawn at the passes' time bound, with the reason: a call one of them queues later is withdrawn at once.
+    const cut = new Map<string, string>();
     const own = run.runner?.login ?? null;
     let router: ReturnType<typeof loadPassRouter> | null = null;
     const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
@@ -596,6 +598,26 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         await w.placeInputs(db, at, input, more);
       },
       treeChanged: () => book.record.treeChanged === true,
+      stalled: async (key) => {
+        const noted = book.record.calls[key];
+        if (!noted) return null;
+        const id = Number(noted.call);
+        const call = (await loadCalls(db, [id])).get(id);
+        if (!call) return `its call ${id} is gone`;
+        const now = Date.now(), on = noted.login ? `${noted.login}'s Task Runner` : "its Task Runner";
+        if (call.state === "queued") return `its call ${id} waited ${minutesOf(now - (call.queuedSince ?? call.since))} in the queue for ${on}`;
+        if (call.state !== "leased") return `its call ${id} had ended (${call.state}${call.error ? `: ${call.error.slice(0, 120)}` : ""}) but its turn had not returned`;
+        const last = await loadLastCallOf(db, Number(at.id), id);
+        if (!last) return `its call ${id} on ${on} made no workspace tool call in ${minutesOf(now - (call.leasedAt ?? call.since))}`;
+        const from = (iso: string | null): number => (iso ? Date.parse(iso) : now);
+        if (last.state === "queued" || last.state === "running") return `its last workspace tool call (${last.tool}) was ${last.state} for ${minutesOf(now - from(last.startedAt ?? last.createdAt))}`;
+        return `its call ${id} on ${on} made no workspace tool call for ${minutesOf(now - from(last.finishedAt))} after its last one (${last.tool}, ${last.state})`;
+      },
+      withdraw: async (keys, reason) => {
+        for (const k of keys) cut.set(k, reason);
+        const ids = keys.flatMap((k) => [book.record.calls[k]?.call, placedCalls.get(k)?.call]).filter((x): x is string => x !== undefined);
+        await withdrawCalls(db, [...new Set(ids)].map((id) => ({ id: Number(id), reason })));
+      },
       // Once per try whose passes ran (here, or before a restart): the record says when it was done.
       restoreTree: async () => {
         if (book.record.restored || (passTurns === 0 && !Object.keys(book.record.calls).length)) return false;
@@ -632,10 +654,16 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         let r: TurnReply;
         for (let reroutes = 0; ; reroutes++) {
           const where = to;
+          // A pass cut at the passes' time bound while it was being routed queues nothing.
+          const cutWhy = key === undefined ? undefined : cut.get(key);
+          if (cutWhy !== undefined) throw new InfraError("call", cutWhy);
           if (key !== undefined && where && adopt !== undefined) placedCalls.set(key, { call: adopt, login: where.login });
           const queued = key === undefined ? undefined : async (id: string): Promise<void> => {
             await book.note(key, id, where?.login, where?.as.model);
             if (where) placedCalls.set(key, { call: id, login: where.login });
+            // Queued after the pass was cut: its turn ends at the call's first poll.
+            const why = cut.get(key);
+            if (why !== undefined) await withdrawCalls(db, [{ id: Number(id), reason: why }]);
           };
           try {
             r = await deps.turn({
@@ -759,6 +787,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
   }
 }
+
+/** A span in whole minutes, at least 1, for the reason a pass is cut. */
+const minutesOf = (ms: number): string => `${Math.max(1, Math.round(ms / 60_000))} min`;
 
 /** The times a sibling pass whose runner went away is routed again before its review fails as infra. */
 const PASS_REROUTES = 3;
