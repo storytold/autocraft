@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
-import { readMessage, request, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
+import { commandsOf, readMessage, request, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
+import { parse } from "../src/commands/parse.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
 import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
@@ -149,6 +150,21 @@ test("close on several items makes one effect per item", () => {
   const keys = [12, 13].map((number) =>
     applyCommands(rowOf({ item: { repo: "photocraft", number } }), [{ word: "close" }, { word: "ask-author" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] }, author: "dev" }).effects.map((e) => e.key));
   assert.equal(new Set(keys.flat()).size, 4);
+});
+
+test("close: <words> closes the item with the person's words as its closing comment", () => {
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const closeEffect = (text: string) => {
+    const p = parse(text, { repo: "photocraft" });
+    assert.notEqual(p.kind, "ambiguous", text);
+    if (p.kind === "ambiguous") return undefined;
+    const commands = commandsOf(p, { repo: "photocraft", parts: null });
+    return applyCommands(rowOf({ kind: "issue" }), commands, by, { question: null, head: null, live: { pushing: null, readOnly: [] } }).effects.find((e) => e.kind === "close");
+  };
+  const said = closeEffect("close: fixed by #121 (the loader rewrite)");
+  assert.ok(said?.kind === "close" && said.comment === "mira: fixed by #121 (the loader rewrite)");
+  const bare = closeEffect("close");
+  assert.ok(bare?.kind === "close" && bare.comment === undefined);
 });
 
 test("a question from the dashboard with no Task Runner of the sender's own is refused at once; commands still run", async () => {

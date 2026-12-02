@@ -19,6 +19,8 @@
 //                                     (doubt.ts colonEnd): one that puts the merge off ("keep it open") is don't merge, any other
 //                                     runs nothing; after a merge, words that doubt or take it back anywhere in the tail
 //                                     ("merge: cancel that") are the router's, and a tail of only yes or thanks adds nothing
+//   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; words that
+//                                     doubt or take it back, a condition or a clause about the process are the router's
 //   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
 //   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
 //                                     "for now" only beside a hold ("no, wait", "hold for now")
@@ -232,6 +234,22 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   // An update's instructions run as a change: words that take it back ("merge main: cancel that") leave it to the router too.
   if (r.parts.some((p) => p.word === "update") && TAKES_BACK.test(plainTail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
+  // clause about the process.
+  const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
+  if (closes && !r.items.length && !r.yes) {
+    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
+    const bare = r.parts.some((p) => p.word === "close" && !p.reason);
+    const whole = bare ? readClose(`close ${tail}`) : null;
+    const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
+    const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
+    const said = whole ? "" : named ? split![2]!.trim() : tail;
+    if (said ? instructionTail(said, { plans: false, final: true }) && colonEnd(said) === null : named !== null) {
+      const comment = said.slice(0, COMMAND_TEXT_MAX);
+      const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
+      return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
+    }
+  }
   const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review");
   if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
