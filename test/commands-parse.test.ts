@@ -103,6 +103,27 @@ test("after a merge's colon, words that doubt or take it back leave the message 
   assert.deepEqual(words(parse("fix-up and merge: rename `dont_wait` to `eager`")), ["fix-up", "merge", "fix"]);
 });
 
+test("after a close's colon, the words are its closing comment; words that doubt it, take it back or set a condition are the router's", () => {
+  const closeOf = (text: string) => {
+    const p = parse(text, { repo: "photocraft" });
+    return p.kind === "commands" && p.items.length === 0 && p.parts.length === 1 && p.parts[0]!.word === "close" ? p.parts[0]! : null;
+  };
+  const fixed = closeOf("close: fixed by #121 (the loader rewrite)");
+  assert.deepEqual(fixed, { word: "close", comment: "fixed by #121 (the loader rewrite)" });
+  const scoped = closeOf("close as not planned: out of scope for 1.0");
+  assert.deepEqual(scoped, { word: "close", reason: { as: "not-planned" }, comment: "out of scope for 1.0" });
+  // A reason after the colon is the reason, as without the colon; words after it are the comment.
+  assert.deepEqual(closeOf("close: duplicate of #12"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } } });
+  assert.deepEqual(closeOf("close: duplicate of #12: same loader bug"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } }, comment: "same loader bug" });
+  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged"]) {
+    assert.equal(parse(`close: ${unclear}`).kind, "ambiguous", unclear);
+  }
+  assert.deepEqual(closeOf("close: thanks"), { word: "close" }, "a tail of only thanks adds no comment");
+  // A list after the colon is still the items to close.
+  const listed = parse("close: photocraft#12 #15");
+  assert.deepEqual(listed.kind === "commands" && listed.items.map((i) => i.number), [12, 15]);
+});
+
 test("a first sentence that is only an entry command opens its instructions; yes but, and a command on it, stay plain commands", () => {
   const fixUp = parse("Fix-up please. The loader should resume from the last chunk instead of restarting.");
   assert.deepEqual(words(fixUp), ["fix-up", "fix"]);
