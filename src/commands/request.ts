@@ -235,9 +235,11 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "drop": out.push({ word: "drop", part: x.part }); break;
       case "ask-author": out.push({ word: "ask-author", ...(x.args ? { words: x.args } : {}) }); break;
       case "close":
-        out.push(x.reason
-          ? { word: "close", reason: x.reason.as === "duplicate" ? { as: "duplicate", of: { repo: x.reason.of.repo?.split("/").pop() ?? o.repo, number: x.reason.of.number } } : { as: x.reason.as } }
-          : { word: "close" });
+        out.push({
+          word: "close",
+          ...(x.reason ? { reason: x.reason.as === "duplicate" ? { as: "duplicate" as const, of: { repo: x.reason.of.repo?.split("/").pop() ?? o.repo, number: x.reason.of.number } } : { as: x.reason.as } } : {}),
+          ...(x.comment ? { comment: x.comment } : {}),
+        });
         break;
       case "weight": out.push({ word: "weight", weight: x.weight }); break;
       case "autorepin": {

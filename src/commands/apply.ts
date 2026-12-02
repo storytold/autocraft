@@ -593,6 +593,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         effects.push({
           item: row.item, as: by.login, key: `close:${itemId(row.item)}:${by.login}:${by.at}`, kind: "close", reason,
           ...(c.reason?.as === "duplicate" ? { duplicateOf: c.reason.of } : {}),
+          ...(c.comment ? { comment: `${by.login}: ${c.comment}` } : {}),
         });
         clearWork();
         lines.push(c.reason?.as === "duplicate"
