@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dropsWords } from "../src/commands/plan.ts";
-import { parse } from "../src/commands/parse.ts";
-import type { Parsed } from "../src/commands/parsed.ts";
+import { parse, statedWeight } from "../src/commands/parse.ts";
+import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
 
 const words = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.map((x) => x.word) : [p.kind]);
 const fixText = (p: Parsed): string | undefined => {
@@ -127,4 +127,32 @@ test("a plan of work that carries none of a long message's words is never run as
   assert.equal(dropsWords(bare, long), true);
   assert.equal(dropsWords(kept, long), false);
   assert.equal(dropsWords(bare, "fix-up and merge please"), false);
+});
+
+test("a weight word after a command word sets the weight with the command; the router finds only the exact match's weight forms", () => {
+  const weightOf = (p: Parsed): number | undefined => (p.kind === "commands" ? p.parts.flatMap((x) => (x.word === "weight" ? [x.weight] : []))[0] : undefined);
+  for (const [text, commands, weight] of [
+    ["review and implement low", ["review", "implement"], WEIGHT_WORDS.low], ["merge urgent", ["merge"], WEIGHT_WORDS.urgent], ["implement weight 3", ["implement"], 3],
+    ["review photocraft#12 urgent", ["review"], WEIGHT_WORDS.urgent],
+  ] as const) {
+    const p = parse(text);
+    assert.deepEqual(words(p).filter((w) => w !== "weight"), commands, text);
+    assert.equal(weightOf(p), weight, text);
+  }
+  // Two different weights, a weight out of range, and a weight word in prose leave the message to the router.
+  for (const unread of ["merge urgent, low", "merge weight 11", "fix the low contrast"]) assert.equal(parse(unread).kind, "ambiguous", unread);
+
+  assert.equal(statedWeight("please review and implement this, low"), WEIGHT_WORDS.low);
+  // A yes word with a weight after it keeps the weight, as `yes, urgent` does.
+  for (const [yes, weight] of [["yes urgent", WEIGHT_WORDS.urgent], ["go high", WEIGHT_WORDS.high], ["yes, urgent", WEIGHT_WORDS.urgent]] as const) {
+    const p = parse(yes);
+    assert.equal(p.kind, "yes", yes);
+    assert.equal(p.kind === "yes" ? p.weight : undefined, weight, yes);
+  }
+  assert.equal(statedWeight("yes urgent"), WEIGHT_WORDS.urgent);
+  assert.equal(statedWeight("go high"), WEIGHT_WORDS.high);
+  assert.equal(statedWeight("could you merge this one urgent"), null, "a weight word inside a sentence is prose");
+  assert.equal(statedWeight("fix the low contrast"), null);
+  assert.equal(statedWeight("please implement this, low, then urgent"), null, "two different weights state none");
+  assert.equal(statedWeight("support three levels: high, medium, low"), null, "a list after a colon is the message's own words");
 });
