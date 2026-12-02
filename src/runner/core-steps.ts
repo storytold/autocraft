@@ -35,7 +35,7 @@ import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, loadLiveJobs, loadSweepMark, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -66,6 +66,8 @@ export type StepOptions = {
   /** A task job's task; without it the task step claims and runs every task it may (the simulator's one lane). */
   taskId?: number;
   log?: (line: string) => void;
+  /** The job's time slice is used (StepContext.timeUp): a step that works in slices starts no new unit. */
+  timeUp?: () => Promise<boolean>;
 };
 
 const OFF: StepReport = { did: 0, note: "the core is off" };
@@ -569,17 +571,22 @@ export async function effectsWork(db: Db, now: string, check: { queues: boolean;
 
 /**
  * The 10-minute sweep (src/item/sweep.ts): a state it changes is a missed event, logged with its wait kind and stored with its
- * broken invariants for the `core` health check.
+ * broken invariants for the `core` health check. Its re-runs stop at the job's time slice (`o.timeUp`) and the next sweep goes
+ * on after the last item re-run (the mark's `resumeAfter`); the mark and the passes after the re-runs run either way.
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
-  const r = await sweep(db, now);
+  const prev = await loadSweepMark(db);
+  const r = await sweep(db, now, undefined, { timeUp: o.timeUp, after: prev?.resumeAfter ?? null });
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
     violations: r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })),
+    resumeAfter: r.resumeAfter,
   });
   const log = o.log ?? (() => {});
+  const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
+  if (left) log(`sweep: ${left}`);
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
   const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
@@ -593,7 +600,7 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
 }
 
 /** A message's reading has this long to reply before the sweep looks at it (src/commands/request.ts readMessage). */
