@@ -82,21 +82,24 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
 }
 
 /**
- * `fetch` with git in its place when GitHub does not serve the diff (`tooLarge`): a diff neither gives is a plain read failure
- * (`tooLarge` false), since no size makes a diff unreadable.
+ * `fetch` with git in its place when GitHub read the pull request at the wanted head but did not serve its diff (`at`: over its size
+ * limit or a failed compare). A diff neither gives is a plain read failure (`tooLarge` false), since no size makes a diff unreadable.
  */
 export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
   const r = await fetch(repo, number, head);
-  if (r.ok || !r.tooLarge) return r;
+  if (r.ok) return r;
   if (!r.at) return { ok: false, tooLarge: false, error: r.error };
   const g = await fromGit(repo, number, r.at);
   return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
 };
 
-/** The PR's diff at `head`, GitHub's or git's (orGit), each cached by head in its own file. */
+/**
+ * The PR's diff at `head`, GitHub's or git's (orGit) when GitHub read the pull request but did not serve its diff, each cached by
+ * head in its own file.
+ */
 export async function cachedOrGit(repo: string, number: number, head: string, fetch: DiffFetcher = ghDiff, fromGit: typeof gitPrDiff = gitPrDiff): Promise<DiffResult> {
   const r = await cachedDiff(repo, number, head, fetch);
-  if (r.ok || !r.tooLarge) return r;
+  if (r.ok || (!r.tooLarge && !r.at)) return r;
   return await cachedDiff(repo, number, head, orGit(async () => r, fromGit), "git");
 }
 
