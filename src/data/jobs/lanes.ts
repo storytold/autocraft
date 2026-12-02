@@ -120,16 +120,32 @@ export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Ma
 /** The lane_state mark of the item core's last sweep (src/runner/core-steps.ts sweepStep): what it corrected and the invariants it found broken. */
 export const CORE_SWEEP_MARK = "core_sweep";
 
-/** The last sweep: when it ran, the items it checked, each correction (a missed event) with the wait kind the item had, and each broken invariant. */
-export type SweepMark = { at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[] };
+/**
+ * The last sweep: when it ran, the items it re-ran, each correction (a missed event) with the wait kind the item had, and each
+ * broken invariant. `resumeAfter` is the item after which the next sweep's re-runs start, when this one stopped at its time
+ * slice; null or absent (a mark written before the slices) when they start at the first item.
+ */
+export type SweepMark = {
+  at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[];
+  resumeAfter?: { repo: string; number: number } | null;
+};
 
 /** Parses the stored mark; an empty or unreadable one is none. */
 export function sweepMarkOf(value: string | null | undefined): SweepMark | null {
   if (!value) return null;
   try {
     const v = JSON.parse(value) as SweepMark;
-    return v && typeof v.at === "string" && Array.isArray(v.corrected) && Array.isArray(v.violations) ? v : null;
+    if (!(v && typeof v.at === "string" && Array.isArray(v.corrected) && Array.isArray(v.violations))) return null;
+    const r: unknown = v.resumeAfter;
+    const resume = r && typeof r === "object" && typeof (r as { repo?: unknown }).repo === "string" && Number.isInteger((r as { number?: unknown }).number)
+      ? { repo: (r as { repo: string }).repo, number: (r as { number: number }).number } : null;
+    return { ...v, resumeAfter: resume };
   } catch { return null; }
+}
+
+/** The last sweep's mark, or null. */
+export async function loadSweepMark(db: Db): Promise<SweepMark | null> {
+  return sweepMarkOf((await loadLaneState(db, ["mark"])).get(`mark|${CORE_SWEEP_MARK}|`)?.value);
 }
 
 export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
