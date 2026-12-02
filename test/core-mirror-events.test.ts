@@ -13,6 +13,8 @@ import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
 import { sweep } from "../src/item/sweep.ts";
+import { sweepStep } from "../src/runner/core-steps.ts";
+import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
@@ -114,6 +116,71 @@ test("the sweep finds the broken invariants of resting rows from their live work
     assert.deepEqual(found, ["1 I5", "2 I4", "5 I1"], "an idle row's live task, a parked row's open question, a missing row; the plain idle row is fine");
     assert.equal((await loadItemRow(db, key(5)))?.state, "idle", "the missing row is created idle");
     assert.deepEqual((await sweep(db, at(20))).violations.filter((v) => v.invariant === "I1"), [], "once created, it is not reported again");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a sweep stops at its time slice after the item it is on, and the next one re-runs the items after it", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const waiting = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
+    const db = await world(t, { 1: waiting, 2: waiting, 3: waiting, 4: waiting, 5: waiting });
+    const run = async (after: ItemKey | null, slice: number) => {
+      const rechecked: number[] = [];
+      const r = await sweep(db, at(10), {
+        recheckItem: async (_db, item) => {
+          rechecked.push(item.number);
+          return { item, before: "working", after: "working", next: { type: "done", state: "working", why: "test" }, changed: false, line: null };
+        },
+      }, { after, timeUp: async () => rechecked.length >= slice });
+      return { r, rechecked };
+    };
+
+    const first = await run(null, 2);
+    assert.deepEqual(first.rechecked, [1, 2], "stops once its slice is used");
+    assert.deepEqual(first.r.resumeAfter, key(2), "and says where it stopped");
+    const faulty = (r: { violations: { invariant: string; item: ItemKey }[] }) => [...new Set(r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort();
+    assert.deepEqual(faulty(first.r), [1, 2], "the invariants are checked on the rows it re-ran, not reported on the ones it did not reach");
+
+    const next = await run(first.r.resumeAfter, 99);
+    assert.deepEqual(next.rechecked, [3, 4, 5], "the next sweep goes on after it");
+    assert.deepEqual(faulty(next.r), [3, 4, 5], "and checks the rows it re-ran");
+    assert.equal(next.r.resumeAfter, null, "and the one after starts at the first item again");
+
+    const past = await run(key(5), 99);
+    assert.deepEqual(past.rechecked, [1, 2, 3, 4, 5], "a resume point with no item after it starts again at the first item");
+
+    const late = await run(null, 0);
+    assert.deepEqual(late.rechecked, [1], "a slice used from the start still re-runs one item");
+  } finally {
+    await t.close();
+  }
+});
+
+test("the sweep step saves where its re-runs stopped and runs its later passes; the next sweep step goes on from there", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, {
+      1: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      2: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+      3: { github: "OPEN", row: { state: "working", goal: "review", started: by } },
+    });
+    let calls = 0;
+    const lines: string[] = [];
+    const stopped = await sweepStep(db, at(10), undefined, { log: (l) => lines.push(l), timeUp: async () => ++calls > 0 });
+    const mark = await loadSweepMark(db);
+    assert.equal(mark?.at, at(10), "the mark is saved though the re-runs stopped early");
+    assert.ok(mark && mark.checked < 3, "only part of the items were re-run");
+    assert.ok(mark?.resumeAfter, "with where they stopped");
+    assert.match(stopped.note ?? "", /next sweep/);
+    assert.ok(stopped.note?.includes("lost readings answered"), "the passes after the re-runs ran");
+
+    const rest = await sweepStep(db, at(20));
+    const after = await loadSweepMark(db);
+    assert.equal(after?.resumeAfter, null, "the next sweep reached the last item");
+    assert.equal((mark?.checked ?? 0) + (after?.checked ?? 0), 3, "and re-ran only the items the first one left");
+    assert.doesNotMatch(rest.note ?? "", /next sweep/);
   } finally {
     await t.close();
   }
