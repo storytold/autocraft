@@ -281,7 +281,8 @@ export const NEEDS_DEPENDENCIES: ReadonlySet<string> = new Set(["shell", "app_st
 const SEED_POLL_MS = 3000;
 
 /** One seed fetch this process runs: `done` never rejects. `told`: a tool call has returned its failure. */
-type SeedFetch = { row: number; node: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean };
+/** `startedMs`: when this process started it; `overdue`: a call was told it ran past its deadline. */
+type SeedFetch = { row: number; node: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean; startedMs: number; overdue: boolean };
 /** By workspace id: the seed fetch this process runs, or the one that failed until a tool call has returned its failure. */
 const seedFetches = new Map<number, SeedFetch>();
 
@@ -311,7 +312,7 @@ function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolch
   const now = o.now ?? Date.now;
   // A fetch of an earlier seed of the workspace still running finishes first: two fetches never write the same tree and store.
   const prior = seedFetches.get(w.id)?.done;
-  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), settled: false, told: false, done: Promise.resolve({ text: "" }) };
+  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), settled: false, told: false, startedMs: now(), overdue: false, done: Promise.resolve({ text: "" }) };
   f.done = (async (): Promise<FetchResult> => {
     await prior;
     let r: FetchResult;
@@ -374,16 +375,33 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
   runSeedFetch(db, api, w, take.id, seedFetchDir(take.args)!, o);
 }
 
+/** How long a seed fetch may run before the calls that wait for it go on without it: the deadline its row is given. */
+const SEED_FETCH_LIMIT_MS = DEPENDENCIES_CALL_MS + CALL_GRACE_MS;
+
 /**
  * Waits for the workspace's seed fetch, for a tool call that needs the dependencies (NEEDS_DEPENDENCIES). Returns what the call
  * returns in place of running when the fetch failed: to every call that waited for it, and to the first call after it ended. Null:
- * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed.
+ * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed; one this process
+ * runs is waited for until the same deadline, past which the calls that waited are told and later calls run as the workspace is.
+ * `noWait` (a read-only sibling call, src/build/workspace-relay.ts WorkspaceServer): while the fetch runs, the call is not run and
+ * is told so at once, with how long the fetch has run, instead of waiting for it.
  */
-export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number } = {}): Promise<string | null> {
+export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number; noWait?: boolean; now?: () => number } = {}): Promise<string | null> {
+  const now = o.now ?? Date.now;
   const f = seedFetches.get(workspaceId);
   if (f) {
     const waited = !f.settled;
-    const r = await f.done;
+    const left = f.startedMs + SEED_FETCH_LIMIT_MS - now();
+    // Past the deadline a read-only sibling call runs as the workspace is; the workspace's own call is told once (below).
+    if (waited && left <= 0 && (f.overdue || o.noWait)) return null;
+    if (waited && o.noWait) return stillFetching(now() - f.startedMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); timer.unref?.(); })]);
+    clearTimeout(timer);
+    if (r === null) {
+      f.overdue = true;
+      return overdueResult(now() - f.startedMs);
+    }
     if (seedFetches.get(workspaceId) === f && (!r.isError || f.told)) seedFetches.delete(workspaceId);
     if (!r.isError || (!waited && f.told)) return null;
     f.told = true;
@@ -392,7 +410,8 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   let waited = false;
   for (;;) {
     const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
-    if (!row || (row.deadline_at !== null && row.deadline_at < new Date().toISOString())) break;
+    if (!row || (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString())) break;
+    if (o.noWait) return stillFetching(row.deadline_at === null ? 0 : now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
     waited = true;
     await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
   }
@@ -415,3 +434,8 @@ async function lastSeedFetch(db: Db, workspaceId: number): Promise<{ state: stri
 }
 
 const failureResult = (note: string): string => `not run: AutoCraft's fetch of the workspace's dependencies failed; call it again to run it as the workspace is.\n\n${note}`;
+const minutes = (ms: number): string => `${Math.max(0, Math.round(ms / 60_000))} min`;
+const stillFetching = (ms: number): string =>
+  `not run: the workspace's dependency install is still running (${minutes(ms)} so far), and this session shares the workspace with others, so it does not wait for it. Read the code with the other tools meanwhile, or call this again later.`;
+const overdueResult = (ms: number): string =>
+  `not run: AutoCraft's fetch of the workspace's dependencies did not finish within ${minutes(ms)}; call it again to run it as the workspace is, without waiting for the fetch.`;

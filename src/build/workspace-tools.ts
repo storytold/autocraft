@@ -160,8 +160,11 @@ export class WorkspaceSession {
     this.workspaceId = workspaceId;
   }
 
-  /** Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error. */
-  async call(name: string, args: unknown, row: number): Promise<WorkspaceToolResult> {
+  /**
+   * Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error.
+   * `sibling`: the row is a read-only sibling call's (a review's specialist pass), which does not wait for the seed's fetch.
+   */
+  async call(name: string, args: unknown, row: number, o: { sibling?: boolean } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
@@ -183,8 +186,9 @@ export class WorkspaceSession {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
         await this.whenReady();
-        // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call.
-        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId) : null;
+        // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call; a sibling's is told
+        // at once that the fetch still runs, so a review's passes never sit on it.
+        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true }) : null;
         out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };

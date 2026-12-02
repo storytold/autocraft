@@ -173,9 +173,10 @@ export type FollowUp = { title: string; body: string };
 
 /**
  * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
- * none reported), candidates it gave, and why it gave none.
+ * none reported), candidates it gave, and why it gave none. `late`: a parallel pass that had not ended when the passes' time
+ * bound ran out; its call was withdrawn and `error` says what it was waiting on.
  */
-export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string; late?: true };
 /** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
 export type ReviewPasses = {
   variant: string; config: unknown; calls: PassCall[];
@@ -600,6 +601,17 @@ export type PassContext = {
    * inputs again (the try's and those `place` added), once per try whose passes ran; the record keeps what it found.
    */
   treeChanged(): boolean;
+  /**
+   * What the keyed pass `key` is stuck on, in words, for a pass cut at the passes' time bound: how long its call has waited in
+   * the queue for its Task Runner, or its last workspace tool call and how long that has been open, or how long it has made
+   * no tool call. Null when the key has no call.
+   */
+  stalled(key: string): Promise<string | null>;
+  /**
+   * Withdraws the open calls of the keyed passes `keys` with `reason`, so their turns end (the call fails) and their
+   * workspace calls are refused or killed.
+   */
+  withdraw(keys: readonly string[], reason: string): Promise<void>;
 };
 /** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
 export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };

@@ -32,6 +32,8 @@ export type NewCall = {
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;
   runId: number | null; since: number; consumedAt: number | null; jobId: number | null;
+  /** When the call was last leased, and when it last started to wait in the queue (null while not queued). */
+  leasedAt: number | null; queuedSince: number | null;
 };
 /** A queued call as claims read it: items parsed, the repos it names, plus the fields the queue view shows. */
 export type QueuedCall = {
