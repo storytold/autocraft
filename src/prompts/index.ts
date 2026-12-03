@@ -29,6 +29,7 @@ import { RESULT_LINE_CHARS, RESULT_PARTS_MAX, RESULT_SUMMARY_LINES, RESULT_TITLE
 import { SAMPLE_SIGNAL, SIGNAL_JEV_YES, SIGNAL_QUESTION, SIGNAL_TEXT_CHARS, signalState, type SignalAsk } from "../discord/signal-ask.ts";
 import { SAMPLE_PUSH_CHECK, SAMPLE_SESSION_SYSTEM, SAMPLE_TASK_TURNS, TASK_PROMPTS, TOOLCHAIN_RULES, pushCheckValue, type PushCheckInput, type SessionSystemInput, type TaskPromptId, type TaskTurnInput } from "./tasks.ts";
 import { EVAL_FIELDS, EVAL_OUTPUT, EVAL_TEMPLATE, EVAL_VALIDATION, SAMPLE_EVAL, type EvalInput } from "../eval/prompt.ts";
+import { GROOM_FIELDS, GROOM_OUTPUT, GROOM_TEMPLATE, GROOM_VALIDATION, SAMPLE_GROOM, type GroomInput } from "../eval/groom-prompt.ts";
 import { CULPRIT_DIFF_CAP, CULPRIT_DIFFS_CAP, CULPRIT_FILES_CAP, CULPRIT_MAX_SUSPECTS, CULPRIT_SURE, SAMPLE_CULPRIT, culpritState, type CulpritAsk } from "../merge/train/culprit-ask.ts";
 import { BLOCKING_JEV_SURE, BLOCKING_LABELS, BLOCKING_MEANINGS, BLOCKING_QUESTION, BLOCKING_TEXT_CHARS, NONE_LABEL, SAMPLE_BLOCKING, blockingState, type BlockingAsk } from "../task/review/blocking-ask.ts";
 import { FINDING_CLASSES } from "../task/contract.ts";
@@ -790,6 +791,27 @@ const EVAL_INVESTIGATE: ClaudePrompt = {
   limits: { perCall: 1, attempts: 2, timeoutSeconds: 1200 },
 };
 
+const EVAL_GROOM: ClaudePrompt = {
+  id: "eval.groom",
+  stage: "Post-merge review (self-evaluation)",
+  runner: "claude",
+  purpose: "Grooms the self-evaluation's open issues at the end of each run: a new cause that belongs to an open issue becomes a comment there instead of an issue, open issues with one root cause are consolidated into one, issues whose causes stopped after a deploy (with a merged pull request, or quiet for days) close as fixed, and stale titles and texts are updated. The harness checks every action before it posts.",
+  models: ["opus"],
+  effort: "high",
+  taskBudget: OPUS_REVIEW_TASK_BUDGET,
+  placeholders: {
+    list: `The list as a JSON object indented by one space: ${GROOM_FIELDS}.`,
+    repo_access: REPO_ACCESS_DOC,
+  },
+  sandbox: { docs: true, tools: ["Read", "Grep", "Glob"], maxTurns: 40, taskBudget: OPUS_REVIEW_TOOL_TASK_BUDGET },
+  lint: true,
+  locks: [["public", "title, cause, fix and every reason are posted"], ["safety", "The issues, causes and records are data from the running system"], ["output", "Reply with ONLY one JSON object:"]],
+  template: GROOM_TEMPLATE,
+  output: GROOM_OUTPUT,
+  validation: `${CLAUDE_RESULT} ${GROOM_VALIDATION} ${FIX_TURN}`,
+  limits: { perCall: 1, attempts: 2, timeoutSeconds: 1200 },
+};
+
 const DISCORD_JUNK_JEV: JevPrompt = {
   id: "discord.junk.jev",
   stage: "Discord",
@@ -910,7 +932,7 @@ const COMMAND_READ_JEV: JevPrompt = {
   extra: [{ label: "Run", value: "Outside the pipeline, once per command read from a message" }],
 };
 
-export const CLAUDE_PROMPTS = { "classify.haiku": HAIKU, "referee.sonnet": REFEREE, "priority.haiku": PRIORITY_HAIKU, "dupes.haiku": DUPES_HAIKU, "dupes.compare-prs.opus": DUPES_COMPARE_PRS, "dupes.compare-issues.sonnet": DUPES_COMPARE_ISSUES, "areas.haiku": AREAS_HAIKU, "areas.propose": AREAS_PROPOSE, "areas.suggest": AREAS_SUGGEST, "discord.issue-questions": DISCORD_ISSUE_QUESTIONS, "discord.issue-draft": DISCORD_ISSUE_DRAFT, "discord.signal.haiku": DISCORD_SIGNAL_HAIKU, "discord.junk.haiku": DISCORD_JUNK_HAIKU, "discord.result.haiku": DISCORD_RESULT_HAIKU, "command.read": COMMAND_READ, "interactive.command-read": COMMAND_READ_INTERACTIVE, "interactive.ask": ASK_INTERACTIVE, "lint.reference.haiku": REFERENCE_HAIKU, "postmerge.blocking.haiku": POSTMERGE_BLOCKING_HAIKU, "merge.culprit": MERGE_CULPRIT, "eval.investigate": EVAL_INVESTIGATE, ...TASK_PROMPTS } as const;
+export const CLAUDE_PROMPTS = { "classify.haiku": HAIKU, "referee.sonnet": REFEREE, "priority.haiku": PRIORITY_HAIKU, "dupes.haiku": DUPES_HAIKU, "dupes.compare-prs.opus": DUPES_COMPARE_PRS, "dupes.compare-issues.sonnet": DUPES_COMPARE_ISSUES, "areas.haiku": AREAS_HAIKU, "areas.propose": AREAS_PROPOSE, "areas.suggest": AREAS_SUGGEST, "discord.issue-questions": DISCORD_ISSUE_QUESTIONS, "discord.issue-draft": DISCORD_ISSUE_DRAFT, "discord.signal.haiku": DISCORD_SIGNAL_HAIKU, "discord.junk.haiku": DISCORD_JUNK_HAIKU, "discord.result.haiku": DISCORD_RESULT_HAIKU, "command.read": COMMAND_READ, "interactive.command-read": COMMAND_READ_INTERACTIVE, "interactive.ask": ASK_INTERACTIVE, "lint.reference.haiku": REFERENCE_HAIKU, "postmerge.blocking.haiku": POSTMERGE_BLOCKING_HAIKU, "merge.culprit": MERGE_CULPRIT, "eval.investigate": EVAL_INVESTIGATE, "eval.groom": EVAL_GROOM, ...TASK_PROMPTS } as const;
 /** TypeSafe's published price per input token for jev-1.13.0, jev-1.14.0 and jev-latest ($0.042 per million); output tokens are free. */
 /** Models of the operator sessions that write text AutoCraft posts on their behalf (not a registered prompt's model): the security scan's questions. */
 export const OPERATOR_MODELS = { security: "claude-opus-5-5" } as const;
@@ -928,10 +950,10 @@ export function codeBody(id: ClaudePromptId): string {
   return b;
 }
 export type JevPromptId = keyof typeof JEV_PROMPTS;
-export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, ASK_INTERACTIVE, COMMAND_READ_JEV, REFERENCE_JEV, REFERENCE_HAIKU, EVAL_INVESTIGATE, ...Object.values(TASK_PROMPTS)];
+export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, ASK_INTERACTIVE, COMMAND_READ_JEV, REFERENCE_JEV, REFERENCE_HAIKU, EVAL_INVESTIGATE, EVAL_GROOM, ...Object.values(TASK_PROMPTS)];
 
 /** What each Claude prompt is rendered from. */
-export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "interactive.ask": TaskTurnInput[]; "lint.reference.haiku": ReferenceLintInput[]; "postmerge.blocking.haiku": BlockingAsk[]; "merge.culprit": CulpritAsk[]; "eval.investigate": EvalInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
+export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "interactive.ask": TaskTurnInput[]; "lint.reference.haiku": ReferenceLintInput[]; "postmerge.blocking.haiku": BlockingAsk[]; "merge.culprit": CulpritAsk[]; "eval.investigate": EvalInput[]; "eval.groom": GroomInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
 
 /** Pretty JSON for text a stranger wrote, safe inside a tagged frame: JSON leaves "<" alone, so "</pr>" in a body would close the tag. */
 export const untrustedJson = (v: unknown): string => JSON.stringify(v, null, 1).replace(/</g, "\\u003c");
@@ -1217,6 +1239,10 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
     const { repo_dir, repo_docs: _d, ...rest } = c!;
     return { cause: untrustedJson(rest), repo_access: repoAccess(repo_dir, "the AutoCraft source at the default branch head", "Judge from the records; say in cause that the code could not be read.") };
   },
+  "eval.groom": ([g]) => {
+    const { repo_dir, repo_docs: _d, ...rest } = g!;
+    return { list: untrustedJson(rest), repo_access: repoAccess(repo_dir, "the AutoCraft source at the default branch head", "Judge from the list; leave an issue as it is where the code would decide.") };
+  },
 };
 
 const withRepo = <T extends object>(xs: T[]): T[] => xs.map((x) => ({ ...x, repo_dir: REPO_PATH }));
@@ -1243,6 +1269,7 @@ export const EXAMPLES: { [K in ClaudePromptId]: { input: ClaudeInput[K]; refs: s
   "postmerge.blocking.haiku": { input: SAMPLE_BLOCKING, refs: SAMPLE_BLOCKING.map((a) => `${a.repo}#${a.number}`) },
   "merge.culprit": { input: SAMPLE_CULPRIT, refs: SAMPLE_CULPRIT[0]!.prs.map((p) => `demo-app#${p.number}`) },
   "eval.investigate": { input: withRepo(SAMPLE_EVAL), refs: [] },
+  "eval.groom": { input: withRepo(SAMPLE_GROOM), refs: [] },
   "item.session": { input: SAMPLE_SESSION_SYSTEM, refs: [] },
   ...(Object.fromEntries(Object.entries(SAMPLE_TASK_TURNS).map(([id, input]) => [id, { input, refs: input.map((t) => t.ref) }])) as { [K in TaskPromptId]: { input: TaskTurnInput[]; refs: string[] } }),
   "task.push-check": { input: SAMPLE_PUSH_CHECK, refs: SAMPLE_PUSH_CHECK.map((c) => c.ref) },

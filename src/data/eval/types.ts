@@ -60,3 +60,12 @@ export type EvalLoginRole = "operator" | "maintainer" | "runner" | "user" | "own
 
 /** Names AutoCraft knows that public text must not carry: logins with their role, Task Runner machines' host names and the labels people gave them. */
 export type EvalNames = { logins: { login: string; role: EvalLoginRole }[]; hosts: string[]; labels: string[] };
+
+/** The eval repo's open labelled issues as the mirror holds them (loadEvalIssues). */
+export type EvalIssueRows = {
+  issues: { number: number; title: string; author: string | null; createdAt: string | null }[];
+  /** The author of each mirrored comment and review on them. */
+  comments: { number: number; author: string | null }[];
+  /** PRs of the repo merged since the oldest issue was opened; title and body only where text_refs is null. */
+  merged: { number: number; mergedAt: string; author: string | null; closing_issues: string | null; text_refs: string | null; title: string | null; body: string | null }[];
+};

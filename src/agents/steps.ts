@@ -11,6 +11,7 @@ import type { ReferenceLintInput } from "../replylint.ts";
 import type { ClaudeStep, JevStep, TieredStep } from "./step.ts";
 import { parseRefereeReply, type Referee } from "../classify/parse.ts";
 import { lintEvalReply, parseEvalReply, type EvalFinding, type EvalInput } from "../eval/prompt.ts";
+import { lintGroomReply, parseGroomReply, type GroomAction, type GroomInput } from "../eval/groom-prompt.ts";
 import { referenceProblems, type SemanticDeps } from "../reference-lint.ts";
 import { dropTexts } from "../replylint.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -178,6 +179,14 @@ export const EVAL_INVESTIGATE: ClaudeStep<EvalInput, EvalFinding> = {
   toPrompt: (x) => [x], size: () => 1,
   lint: { fields: ["evidence"], make: () => (text) => lintEvalReply(text) },
   parse: async (text) => { const r = parseEvalReply(text); return r === null ? null : { value: r }; },
+};
+
+/** The self-evaluation's grooming of its open issues: actions naming an issue or cause not in the input go back as one fix turn. */
+export const EVAL_GROOM: ClaudeStep<GroomInput, GroomAction[]> = {
+  provider: "claude", id: "eval.groom",
+  toPrompt: (x) => [x], size: () => 1,
+  lint: { fields: ["actions"], make: (x) => lintGroomReply(x) },
+  parse: async (text) => { const r = parseGroomReply(text); return r === null ? null : { value: r }; },
 };
 
 /** The Sonnet referee between Jev and Haiku: a batch per call; items without a verdict are asked again. */

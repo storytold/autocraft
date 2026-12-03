@@ -60,6 +60,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "postmerge-file": "Opened issue",
   "eval-issue": "Opened issue",
   "eval-comment": "Commented",
+  "eval-edit": "Edited issue",
   "act-open-issue": "Opened issue",
   "premerge-followup": "Filed follow-ups",
   "discord-issue-open": "Opened issue",

@@ -3,7 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadPodPhases } from "../build/pod-phases.ts";
-import type { EvalCause, EvalCauseState, EvalEvidence, EvalFacts, EvalLoginRole, EvalNames, EvalVerdict } from "./types.ts";
+import type { EvalCause, EvalCauseState, EvalEvidence, EvalFacts, EvalIssueRows, EvalLoginRole, EvalNames, EvalVerdict } from "./types.ts";
 
 export type * from "./types.ts";
 
@@ -129,6 +129,37 @@ export async function loadEvalNames(db: Db): Promise<EvalNames> {
   for (const r of [...tokens, ...helpers, ...logins]) { const h = hostOf(r.machine); if (h) hosts.add(h); }
   for (const r of [...tokens, ...logins]) { const l = r.label?.trim(); if (l) labels.add(l); }
   return { logins: [...roles.values()], hosts: [...hosts], labels: [...labels] };
+}
+
+// ---- the eval repo's open issues (grooming) ---------------------------------------------------------------------------
+
+/**
+ * The open issues of `repo` labelled `label` in the mirror, the authors of their mirrored comments, and the PRs of the repo
+ * merged since the oldest of them was opened, with what their closing links and text name (title and body only where
+ * `text_refs` is not stored).
+ */
+export async function loadEvalIssues(db: Db, repo: string, label: string): Promise<EvalIssueRows> {
+  const q = queryDb(db);
+  const open = (await q.all(q.k.selectFrom("items").select(["number", "title", "author", "created_at", "labels"])
+    .where("repo", "=", repo).where("kind", "=", "issue").where("state", "=", "OPEN").where("labels", "like", `%${JSON.stringify(label)}%`), { label: "eval.loadEvalIssues" }))
+    .filter((r) => { try { const v = JSON.parse(r.labels ?? "[]") as unknown; return Array.isArray(v) && v.includes(label); } catch { return false; } });
+  if (!open.length) return { issues: [], comments: [], merged: [] };
+  const numbers = open.map((r) => Number(r.number));
+  const since = open.reduce((m, r) => (r.created_at && r.created_at < m ? r.created_at : m), open[0]!.created_at ?? "");
+  const comments: EvalIssueRows["comments"] = [];
+  for (const part of kx.chunks(numbers)) {
+    for (const c of await q.all(q.k.selectFrom("comments").select(["number", "author"]).where("repo", "=", repo).where(kx.inList(db, "number", part, "bigint")))) comments.push({ number: Number(c.number), author: c.author });
+  }
+  const merged = await q.all(q.k.selectFrom("items")
+    .select((eb) => ["number", "merged_at", "author", "closing_issues", "text_refs",
+      eb.case().when("text_refs", "is", null).then(eb.ref("title")).end().as("title"),
+      eb.case().when("text_refs", "is", null).then(eb.ref("body")).end().as("body")])
+    .where("repo", "=", repo).where("kind", "=", "pr").where("state", "=", "MERGED").where("merged_at", ">=", since), { label: "eval.loadEvalIssues.merged" });
+  return {
+    issues: open.map((r) => ({ number: Number(r.number), title: r.title ?? "", author: r.author, createdAt: r.created_at })),
+    comments,
+    merged: merged.filter((p) => p.merged_at).map((p) => ({ number: Number(p.number), mergedAt: p.merged_at!, author: p.author, closing_issues: p.closing_issues, text_refs: p.text_refs, title: p.title, body: p.body })),
+  };
 }
 
 // ---- causes ----------------------------------------------------------------------------------------------------------
