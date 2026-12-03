@@ -124,6 +124,9 @@ type JobProc = { pid: number | undefined; pooled: boolean; term(): void; kill():
 
 type Running = { proc: JobProc; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
 
+/** One cursor across a job's runs. Each final copy has its own mark, so an older attempt cannot clear a newer one. */
+type OwnedLog = { copy: JobLogCopy; pending: object | null };
+
 /** The error of a job the runner stopped for running past its step's limit. */
 export const deadlineError = (min: number): string => `stopped: ran past ${min} min`;
 export const noProgressError = (min: number): string => `stopped: no progress for ${min} min`;
@@ -181,6 +184,8 @@ export class Runner {
   readonly running = new Map<number, Running>();
   /** Ended jobs whose end could not be recorded: every tick records them again, so their rows reach a final state. */
   private readonly unrecorded = new Map<number, PoolEnd>();
+  /** Final copies survive their job; queued and parked jobs keep the same cursor when they resume. */
+  private readonly logOwners = new Map<number, OwnedLog>();
   /** The worker pool, once a job ran in it. */
   private pool: WorkerPool | null = null;
   private stopping = false;
@@ -646,9 +651,24 @@ export class Runner {
     await this.copyRunningLogs();
   }
 
-  /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
+  /** Running logs in one write, plus each ended job's pending final copy. Pending copies hold no process slot. */
   private async copyRunningLogs(): Promise<void> {
-    await section("logs", () => copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
+    await section("logs", () => Promise.all([
+      copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy)).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`)),
+      ...[...this.logOwners].filter(([id, owner]) => owner.pending && !this.running.has(id)).map(([id, owner]) => this.copyFinalLog(id, owner)),
+    ]));
+  }
+
+  /** One job at a time: a batched copy may resolve after storing only some of its jobs. */
+  private async copyFinalLog(id: number, owner: OwnedLog): Promise<void> {
+    const pending = owner.pending;
+    if (!pending) return;
+    try {
+      await copyLogs(this.db, [owner.copy], true);
+      if (owner.pending === pending) owner.pending = null;
+    } catch (e) {
+      this.o.log(`job ${id}: log not stored: ${(e as Error).message}`);
+    }
   }
 
   private async checkRunning(states: RunningState[]): Promise<void> {
@@ -711,6 +731,12 @@ export class Runner {
     this.admissionIdle = null;
     const steps = await loadSteps();
     const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps, admit: admitCfg } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
+    // Keep a live job's cursor even after its final copy succeeds: this pass may have read its database cursor before
+    // that copy. A successful live snapshot also drops owners of terminal jobs (including cancelled queued resumes).
+    const liveIds = new Set(live.map((j) => j.id));
+    for (const [id, owner] of this.logOwners) {
+      if (!owner.pending && !liveIds.has(id) && !this.running.has(id) && !this.unrecorded.has(id)) this.logOwners.delete(id);
+    }
     // With workspace tool calls served by the jobs (`workspace_tool_host` job), a resumed task job whose call a Task Runner holds
     // (a job woken by `runner unpark`) serves that call's tools once it runs: it starts first, past the job ceiling and the task
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
@@ -846,15 +872,19 @@ export class Runner {
   /** `limits`: the settings the job's deadlines follow, as the tick read them; `pooled`: it runs in the worker pool. */
   private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
+    // endJob can queue a resume before the previous run's final copy and cleanup have finished.
+    if (this.running.has(id)) return null;
     const pool = pooled ? this.workerPool() : null;
     if (pool && pool.room() <= 0) return null;
     const logPath = join(this.o.logs, `job-${id}.log`);
-    const logCopy = JobLogCopy.open(id, logPath, cursor);
+    const owner = this.logOwners.get(id) ?? { copy: JobLogCopy.open(id, logPath, cursor), pending: null };
+    const logCopy = owner.copy;
     const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, limits);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
     const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
     if (!claimed) return null;
+    this.logOwners.set(id, owner);
     let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {
       ended = (e) => {
@@ -864,9 +894,12 @@ export class Runner {
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
-          .then(() => copyLogs(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
+          .then(() => {
+            owner.pending = {};
+            return this.copyFinalLog(id, owner);
+          })
           .finally(() => {
-            this.running.delete(id);
+            if (this.running.get(id)?.exited === exited) this.running.delete(id);
             resolve();
           });
       };
@@ -937,6 +970,9 @@ export class Runner {
       try {
         await this.finish(id, e);
         this.unrecorded.delete(id);
+        // Recording an end can append a resume note after the close callback already copied the log.
+        const owner = this.logOwners.get(id);
+        if (owner) owner.pending = {};
         some = true;
       } catch (err) {
         this.o.log(`job ${id}: end still not recorded: ${(err as Error).message}`);
@@ -975,6 +1011,8 @@ export class Runner {
     clearInterval(timer);
     await this.pool?.close();
     await this.recordEnds();
+    // One best-effort final pass; an unavailable store must not keep shutdown waiting for a successful write.
+    await this.copyRunningLogs();
     if (await noted && !this.unrecorded.size) await noteStopped(this.db).catch((e: unknown) => this.o.log(`runner: the stop's mark is not removed: ${(e as Error).message}`));
     await this.planThread.close();
   }
