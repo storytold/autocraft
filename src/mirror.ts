@@ -980,6 +980,17 @@ export async function writeItemNode(db: Db, repo: string, n: Node | null | undef
   return true;
 }
 
+/**
+ * Reads one item of a tracked repo from GitHub now and stores it like the sync does (writeItemNode), stamped with the time
+ * the request was sent. False when GitHub has no such item in the repo (deleted, transferred, never made); a failed read
+ * (rate limit, transport, token) throws.
+ */
+export async function readItemNow(db: Db, client: Querier, item: { repo: string; number: number }): Promise<boolean> {
+  const sentAt = new Date();
+  const data = await client.query(ONE_QUERY, { owner: ownerOf(item.repo), name: item.repo, number: item.number });
+  return await writeItemNode(db, item.repo, data.repository?.issueOrPullRequest, sentAt);
+}
+
 // Lists a repo's open issues and PRs and reconciles the mirror with them. Mirror rows that are
 // open here but not listed as open on GitHub are read one by one: closed or merged ones are
 // updated, deleted or transferred ones (not found, or found in another repo) are marked CLOSED

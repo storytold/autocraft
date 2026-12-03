@@ -11,7 +11,8 @@ import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } fr
 import { drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
 import { loadSyncState, saveSyncState } from "../src/data/mirror/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { pollReason, writeItemNode } from "../src/mirror.ts";
+import { ONE_QUERY, pollReason, readItemNow, writeItemNode } from "../src/mirror.ts";
+import { loadFacts } from "../src/item/facts.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -105,6 +106,31 @@ test("a read that started before the stored one does not replace it: the item an
   assert.deepEqual({ ...await row() }, { title: "new", synced_at: "2026-11-20T12:00:10Z" });
   await writeItemNode(db, "a", node("newer"), new Date("2026-11-20T12:00:20Z"));
   assert.deepEqual({ ...await row() }, { title: "newer", synced_at: "2026-11-20T12:00:20Z" });
+});
+
+test("reading one item now stores an open item the mirror had not seen and starts its core; a missing or transferred one stores nothing", async () => {
+  const db = await scratch();
+  await writeSetting(db, "core_v2", "1");
+  const node = (number: number, repo = "a") => ({
+    __typename: "Issue", repository: { name: repo, owner: { login: "storytold" } }, number, title: "new", body: "", url: "u", author: { login: "x" },
+    authorAssociation: "NONE", createdAt: "2026-12-02T10:00:00Z", updatedAt: "2026-12-02T10:00:00Z", closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
+  });
+  const answers: Record<number, unknown> = { 5: node(5), 6: null, 7: node(7, "b") };
+  const calls: { query: string; v: Record<string, unknown> }[] = [];
+  const c = validating({ spent: 0, remaining: 4000 as number | null, async query(query: string, v: Record<string, unknown>) { calls.push({ query, v }); return { repository: { issueOrPullRequest: answers[v.number as number] } }; } });
+  const stored = async (number: number) => (await db.get(db.k.selectFrom("items").select("title").where("repo", "=", "a").where("number", "=", number))) ?? null;
+  const now = new Date().toISOString();
+  assert.equal(await loadFacts(db, { repo: "a", number: 5 }, now), null);
+  assert.equal(await readItemNow(db, c, { repo: "a", number: 5 }), true);
+  assert.equal(calls[0]!.query, ONE_QUERY);
+  assert.deepEqual(calls[0]!.v, { owner: "storytold", name: "a", number: 5 });
+  assert.equal((await stored(5))?.title, "new");
+  assert.notEqual(await loadFacts(db, { repo: "a", number: 5 }, now), null, "a command finds the item right after the read");
+  for (const n of [6, 7]) {
+    assert.equal(await readItemNow(db, c, { repo: "a", number: n }), false);
+    assert.equal(await stored(n), null);
+  }
 });
 
 test("a request that fails for a reason other than a transient one is dropped so the queue moves on", async () => {

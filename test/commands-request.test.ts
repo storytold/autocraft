@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
-import { readMessage, request, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
+import { MAX_READS_PER_REQUEST, readMessage, request, type FetchOutcome, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
 import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
@@ -31,9 +31,15 @@ function recommendation(): Question {
 const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = null): Facts =>
   ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
 
-/** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
-function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task } = {}) {
+/**
+ * A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event.
+ * `unread`: the store holds no facts of the item until `fetch` has read it from GitHub, which answers this; "stored" makes them known.
+ */
+function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task; unread?: FetchOutcome } = {}) {
   const events: ItemEvent[] = [];
+  const fetched: string[] = [];
+  let known = o.unread === undefined;
+  let stored = known;
   const tasks: TaskSpec[] = [];
   const notes: string[][] = [];
   const queued: { item: { repo: string; number: number }; key: string }[] = [];
@@ -41,7 +47,13 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
-    facts: async () => factsOf(state.row, state.question, o.asker),
+    facts: async () => (known ? factsOf(state.row, state.question, o.asker) : null),
+    fetch: async (_db, item) => {
+      fetched.push(`${item.repo}#${item.number}`);
+      if (o.unread === "stored") known = stored = true;
+      return o.unread ?? "stored";
+    },
+    stored: async () => stored,
     question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
     questions: async () => (o.asked ? [o.asked] : []),
     quiet: async () => new Set(),
@@ -68,7 +80,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
-  return { store, events, notes, queued, tasks, now: () => state };
+  return { store, events, notes, queued, tasks, fetched, now: () => state };
 }
 
 /** The dashboard's options (src/dash/api/v2/request.ts). */
@@ -311,6 +323,77 @@ test("a note goes only to the people who may read the item, and the reply names 
   assert.equal(alone.kind, "refused");
   assert.ok(alone.kind === "refused" && alone.line.includes("@stranger"));
   assert.equal(w.events.length, 1);
+});
+
+test("a command on an item the mirror has not read yet reads it from GitHub once and runs on the first send", async () => {
+  const w = world(rowOf(), null, { unread: "stored" });
+  const r = await send("review", w);
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(w.fetched, ["photocraft#12"]);
+  assert.equal(w.now().row.goal, "review");
+  await send("merge", w);
+  assert.equal(w.fetched.length, 1, "a known item is not read again");
+});
+
+test("an unread item GitHub has no record of, one closed before AutoCraft tracked it, and a failed read are refused apart, with nothing applied", async () => {
+  const lines: string[] = [];
+  for (const unread of ["gone", "unreadable"] as const) {
+    const w = world(rowOf(), null, { unread });
+    const r = await send("review", w);
+    assert.equal(r.kind === "refused" && r.code, "not-found");
+    lines.push(r.kind === "refused" ? r.line : "");
+    assert.equal(w.events.length, 0);
+  }
+  // Stored, yet no item core: GitHub had it closed when AutoCraft first read it.
+  const closed = world(rowOf(), null, { unread: "gone" });
+  closed.store.fetch = async () => { closed.fetched.push("read"); return "stored"; };
+  const c = await send("review", closed);
+  assert.equal(c.kind === "refused" && c.code, "not-found");
+  lines.push(c.kind === "refused" ? c.line : "");
+  assert.equal(new Set(lines).size, 3, "each case says what happened");
+  assert.ok(lines.every((l) => l.includes("photocraft#12")));
+});
+
+test("an item the mirror stores without facts is refused as closed on every command, with no GitHub read", async () => {
+  const w = world(rowOf(), null, { unread: "gone" });
+  w.store.stored = async () => true;
+  const lines = new Set<string>();
+  for (const text of ["review", "merge"]) {
+    const r = await send(text, w);
+    assert.equal(r.kind === "refused" && r.code, "not-found");
+    lines.add(r.kind === "refused" ? r.line : "");
+  }
+  assert.deepEqual(w.fetched, []);
+  assert.equal(lines.size, 1);
+});
+
+test("one request reads only a few unread items from GitHub and refuses the rest as not found", async () => {
+  const w = world(rowOf(), null, { unread: "gone" });
+  const numbers = Array.from({ length: MAX_READS_PER_REQUEST + 3 }, (_, i) => 100 + i);
+  const r = await send(`merge: ${numbers.map((n) => `photocraft#${n}`).join(" ")}`, w);
+  assert.equal(r.kind, "refused");
+  assert.equal(w.fetched.length, MAX_READS_PER_REQUEST, "the reads stop at the cap");
+  assert.ok(r.kind === "refused" && r.line.includes(`photocraft#${numbers.at(-1)}`));
+});
+
+test("an untracked repo and a sender who may not act are refused before any GitHub read", async () => {
+  const w = world(rowOf(), null, { unread: "stored" });
+  const other = await send("review", w, { on: { repo: "elsewhere", number: 3 } });
+  assert.equal(other.kind === "refused" && other.code, "not-tracked");
+  w.store.refusal = async () => ({ code: "no-write-access", line: "no" });
+  const denied = await send("review", w);
+  assert.equal(denied.kind === "refused" && denied.code, "no-write-access");
+  const note = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "@lee look at this", via: "dashboard" }, { ...DASHBOARD, store: w.store, readers: false, now: () => AT });
+  assert.equal(note.kind === "refused" && note.code, "no-write-access");
+  assert.deepEqual(w.fetched, []);
+});
+
+test("a note on an item the mirror has not read yet reads it, then reaches the people it names", async () => {
+  const w = world(rowOf(), null, { unread: "stored" });
+  const r = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "@lee look at this", via: "dashboard" }, { ...DASHBOARD, store: w.store, readers: false, now: () => AT });
+  assert.equal(r.kind, "noted");
+  assert.deepEqual(w.fetched, ["photocraft#12"]);
+  assert.deepEqual(w.notes, [["lee"]]);
 });
 
 test("ignore drops a link to a pull request the item waits on, and is refused for one it does not", async () => {
