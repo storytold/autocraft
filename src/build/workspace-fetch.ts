@@ -14,7 +14,8 @@
 // The seed's fetch runs beside the session's model call (startSeedFetch): the call is made once the tree and the inputs are in
 // place, and the tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). Its running
 // `seed` row is the record that a fetch is in flight; a job that restarts takes the row over and fetches again on it
-// (adoptSeedFetches), which finds its fetch pod again when that still runs.
+// (adoptSeedFetches), which finds its fetch pod again when that still runs. A reseed of the workspace for the next task waits
+// for a running seed fetch first (seedFetchSettled), so the tree is never swapped under a fetch pod or `pnpm install --offline`.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { holderId, mayTakeOver } from "./holder.ts";
@@ -415,6 +416,27 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   const w = await getWorkspace(db, workspaceId);
   const last = await lastSeedFetch(db, workspaceId);
   return last?.state === "failed" ? failureResult(seedFetchFailure(last.output, !!w && isNodeToolchain(w.toolchain))) : null;
+}
+
+/**
+ * Waits until no seed fetch of the workspace runs, for a reseed that would otherwise swap the tree under a fetch pod or the
+ * offline install. Reads the running `seed` rows only, so it follows a fetch of this process (its row ends once the install's exec
+ * has returned) and one another process runs or took over alike; a row whose deadline has passed (left by a process that died)
+ * no longer holds it. Each poll first calls `stop`, which throws to give up; `onWait` is called once when it has to wait.
+ * Returns whether it waited.
+ */
+export async function seedFetchSettled(db: Db, workspaceId: number, o: { pollMs?: number; now?: () => number; stop?: () => Promise<void>; onWait?: () => void } = {}): Promise<boolean> {
+  const now = o.now ?? Date.now;
+  let waited = false;
+  for (;;) {
+    await o.stop?.();
+    const at = new Date(now()).toISOString();
+    const running = (await loadRunningSeeds(db, [workspaceId])).some((r) => seedFetchDir(r.args) !== null && (r.deadline_at === null || r.deadline_at >= at));
+    if (!running) return waited;
+    if (!waited) o.onWait?.();
+    waited = true;
+    await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
+  }
 }
 
 /** The workspace's latest seed fetch row: its state and output. */

@@ -13,7 +13,8 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { seedFetchWait, startSeedFetch } from "../src/build/workspace-fetch.ts";
+import { seedFetchSettled, seedFetchWait, startSeedFetch } from "../src/build/workspace-fetch.ts";
+import { markCalls } from "../src/data/build/index.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -176,4 +177,51 @@ test("a shell call made while the seed's fetch runs waits for it and returns its
   assert.ok(r.isError, r.text);
   assert.match(r.text, /^not run: .*dependencies failed/);
   assert.match(r.text, /fetching the crates .* failed at seed.*no room on any node/s);
+});
+
+test("a reseed waits for the workspace's running seed fetch, in this process or another, until it ends or passes its deadline", async () => {
+  const polls = () => new Promise((r) => setTimeout(r, 40));
+  // This process's fetch: the wait holds until the fetch has ended and marked its row.
+  const id = await workspace("mirrored");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = Object.create(api) as KubeApi;
+  slow.createPod = async () => {
+    await gate;
+    throw new Error("no room on any node");
+  };
+  await startSeedFetch(db, slow, (await getWorkspace(db, id))!, "/work/src");
+  let told = 0;
+  let settled = false;
+  const wait = seedFetchSettled(db, id, { pollMs: 5, onWait: () => { told++; } }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "the wait holds while the fetch runs");
+  release();
+  assert.equal(await wait, true, "it says it waited");
+  assert.equal(told, 1, "the wait is told once");
+
+  // Another process's fetch, seen only through its running row.
+  const other = await workspace("mirrored");
+  const seed = async (deadline: number) => Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: other, tool: "seed", args: JSON.stringify({ fetch: "/work/src" }), state: "running", created_at: new Date().toISOString(), deadline_at: new Date(Date.now() + deadline).toISOString() }).returning("id")))!.id);
+  const row = await seed(60_000);
+  settled = false;
+  const held = seedFetchSettled(db, other, { pollMs: 5 }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "the wait holds while another process's fetch row runs");
+  await markCalls(db, [{ id: row, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  assert.equal(await held, true);
+
+  // A row left by a process that died stops holding at its deadline.
+  const dead = await seed(-1000);
+  assert.equal(await seedFetchSettled(db, other, { pollMs: 5 }), false, "a row past its deadline does not hold the reseed");
+  await markCalls(db, [{ id: dead, set: { state: "failed", finished_at: new Date().toISOString() } }]);
+
+  // A stopped task gives up the wait while the fetch still runs.
+  const live = await seed(60_000);
+  let calls = 0;
+  const stop = async () => { if (++calls > 1) throw new Error("the task was cancelled"); };
+  await assert.rejects(seedFetchSettled(db, other, { pollMs: 5, stop }), /cancelled/);
+  assert.ok(calls > 1, "the stop is checked again on a later poll");
+  await markCalls(db, [{ id: live, set: { state: "done", finished_at: new Date().toISOString() } }]);
 });
