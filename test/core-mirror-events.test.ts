@@ -12,7 +12,9 @@ import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { CURSOR_EVERY, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { SWEPT_STATES } from "../src/item/contract.ts";
+import { itemsInStates } from "../src/data/item/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
@@ -255,6 +257,145 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.deepEqual([...new Set([...Array.from({ length: from.after.number }, (_, i) => i + 1), ...rerun])].length, items.length, "every item is re-run");
   assert.equal(r.checked, items.length, "the report counts the earlier run's re-runs");
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
+});
+
+/** Fake sweep seams over `n` asking rows with no question (each an I4 fault once checked); `rerun` collects the items re-run in order. */
+function fakeSweep(n: number) {
+  const items = Array.from({ length: n }, (_, i) => key(i + 1));
+  const row = (item: ItemKey) => ({ item, state: "asking", wait: null, version: 1 }) as unknown as ItemRow;
+  const rerun: number[] = [];
+  const preloads: number[][] = [];
+  const given: (number | null)[] = [];
+  const deps: Partial<SweepDeps> = {
+    liftMergeBreakers: async () => [], rowsOffMirror: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    loadItemRow: async (_db, item) => row(item),
+    loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
+    liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
+    preloadFacts: async (_db, batch) => {
+      preloads.push(batch.map((k) => k.number));
+      return new Map(batch.map((k) => [`${k.repo}#${k.number}`, { item: k, row: row(k) } as never]));
+    },
+    recheckItem: async (_db, item, _at, o) => {
+      rerun.push(item.number);
+      given.push((o?.facts as { item?: ItemKey } | undefined)?.item?.number ?? null);
+      return { after: "asking", next: { type: "ask" } } as never;
+    },
+  };
+  const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
+  return { items, rerun, preloads, given, deps, db };
+}
+
+test("a sweep that used its time slice stops after a batch, and the next sweep job goes on after it, then from the first item up to where it began", async () => {
+  const f = fakeSweep(60);
+  const saves: (SweepCursor | null)[] = [];
+  const save = async (c: SweepCursor | null) => { saves.push(structuredClone(c)); };
+  const first = await sweep(f.db, at(10), f.deps, { timeUp: async () => true, save });
+  assert.ok(f.rerun.length > 0 && f.rerun.length < f.items.length, "at least one batch, not every item");
+  assert.equal(first.checked, f.rerun.length);
+  assert.equal(first.full, undefined, "no pass ended");
+  const cursor = saves.at(-1);
+  assert.ok(cursor && first.resumeAfter, "it leaves a cursor");
+  assert.equal(cursor.after.number, Math.max(...f.rerun));
+  assert.deepEqual(f.preloads.flat(), f.rerun, "each batch's facts are preloaded once, before its re-runs");
+  assert.deepEqual(f.given, f.rerun, "and each re-run gets its preloaded facts");
+  assert.deepEqual([...new Set(first.violations.map((v) => v.item.number))].sort((a, b) => a - b), f.rerun, "only the rows it re-ran are checked");
+
+  // A new job: its own counts, after the cursor; the faults the last sweep found on rows it does not re-run are kept.
+  const done = new Set(f.rerun);
+  f.rerun.length = 0;
+  const next = cursor.after.number + 1;
+  const earlier = [{ item: key(f.items.length), invariant: "I2" as const, detail: "earlier" }, { item: key(next), invariant: "I2" as const, detail: "earlier" }];
+  const from = { after: cursor.after, checked: 0, corrected: [], since: cursor.since, began: cursor.after };
+  const second = await sweep(f.db, at(20), f.deps, { from, timeUp: async () => true, earlier, save });
+  assert.ok(f.rerun[0]! > cursor.after.number, "it starts after the cursor, not at the first item");
+  assert.ok(f.rerun.every((x) => !done.has(x)), "nothing the first job re-ran");
+  assert.ok(second.violations.some((v) => v.detail === "earlier" && v.item.number === f.items.length), "an earlier fault of a row it did not reach is kept");
+  assert.ok(!second.violations.some((v) => v.detail === "earlier" && v.item.number === next), "one of a row it re-ran is checked afresh");
+
+  // Its time left, a job goes past the last item to the first, once, and stops where it began.
+  f.rerun.length = 0;
+  const third = await sweep(f.db, at(30), f.deps, { from, save });
+  assert.deepEqual([...f.rerun].sort((a, b) => a - b), f.items.map((k) => k.number), "every item once");
+  assert.ok(f.rerun[0]! > cursor.after.number && f.rerun.at(-1) === cursor.after.number, "from after the cursor round to it");
+  assert.equal(third.full?.since, cursor.since, "the pass the first job began ended");
+  assert.equal(third.resumeAfter?.number, cursor.after.number, "the next job goes on where this one began");
+
+  // A job from the first item that ends at the last leaves no cursor.
+  const whole = await sweep(f.db, at(40), f.deps, { save });
+  assert.ok(whole.full && whole.resumeAfter === null);
+  assert.equal(saves.at(-1), null, "the cursor is dropped");
+});
+
+test("a re-check with preloaded facts uses them while the row has their version, and loads its own once the row changed", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by } } });
+    const { recheckItem, REDUCE_DEPS } = await import("../src/item/reduce.ts");
+    const { loadFactsMany } = await import("../src/item/facts.ts");
+    // Settled first: a re-check that changes nothing ends on its read snapshot.
+    for (let i = 0; i < 5 && (await recheckItem(db, key(1), at(1 + i), "sweep")).changed; i++);
+    const pre = (await loadFactsMany(db, [key(1)], at(10))).get("app#1");
+    assert.ok(pre);
+    let loads = 0;
+    const deps = { loadFacts: async (...a: Parameters<typeof REDUCE_DEPS.loadFacts>) => { loads++; return await REDUCE_DEPS.loadFacts(...a); } };
+    await recheckItem(db, key(1), at(10), "sweep", { facts: pre, deps });
+    assert.equal(loads, 0, "the preloaded facts hold");
+    const row = (await loadItemRow(db, key(1)))!;
+    assert.ok(await writeItemRow(db, { ...row, updatedAt: at(11) }, row.version));
+    await recheckItem(db, key(1), at(12), "sweep", { facts: pre, deps });
+    assert.ok(loads > 0, "a row changed since the preload: the step reads its facts afresh");
+  } finally {
+    await t.close();
+  }
+});
+
+test("on the database, a sweep job stopped by its time slice leaves its cursor and the next job re-runs the items after it first", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const rows: Parameters<typeof world>[1] = {};
+    for (let i = 1; i <= CURSOR_EVERY + 5; i++) rows[i] = { github: "OPEN", row: { state: "working", goal: "review", started: by } };
+    const db = await world(t, rows);
+    const { sweepStep } = await import("../src/runner/core-steps.ts");
+    const { loadSweepCursor, loadSweepMark } = await import("../src/data/jobs/index.ts");
+    // Settle the rows first: a sweep outside a job runs every item.
+    await sweepStep(db, at(1));
+    const swept = await itemsInStates(db, SWEPT_STATES);
+    assert.ok(swept.length > CURSOR_EVERY, "more swept items than one batch");
+
+    const timeUp = async () => true;
+    await sweepStep(db, at(10), undefined, { job: { id: 101, resumes: 0 }, timeUp });
+    const a = await loadSweepMark(db);
+    const cursor = await loadSweepCursor(db);
+    assert.ok(a?.resumeAfter && cursor?.jobId === 101, "job A leaves its cursor");
+    assert.ok(a.checked < swept.length);
+
+    await sweepStep(db, at(20), undefined, { job: { id: 102, resumes: 0 }, timeUp });
+    const b = await loadSweepMark(db);
+    assert.equal(b?.checked, swept.length - a.checked, "job B re-runs the rest, not job A's items again");
+    assert.ok(b?.full, "and so ends the pass job A began");
+    assert.equal(b.resumeAfter, undefined, "the next job starts at the first item");
+    assert.equal(await loadSweepCursor(db), null, "the cursor is dropped");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a sweep batch's preloaded facts save the statements each re-run would read itself", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const rows: Parameters<typeof world>[1] = {};
+    for (let i = 1; i <= CURSOR_EVERY; i++) rows[i] = { github: "OPEN", row: { state: "working", goal: "review", started: by } };
+    const db = await world(t, rows);
+    await sweep(db, at(1));
+    const unbatched = await db.meter(() => sweep(db, at(2), { preloadFacts: async () => new Map() }));
+    const batched = await db.meter(() => sweep(db, at(3)));
+    assert.equal(batched.value.rerun, unbatched.value.rerun, "the same items re-run");
+    assert.ok(batched.stats.statements < unbatched.stats.statements, `${batched.stats.statements} statements with the preload, ${unbatched.stats.statements} without`);
+  } finally {
+    await t.close();
+  }
 });
 
 test("a PR the mirror sees for the first time links the open PRs whose text already named it, by number and link, and not a longer number", async () => {

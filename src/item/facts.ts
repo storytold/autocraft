@@ -164,9 +164,21 @@ const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.go
  */
 export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string } = {}): Promise<void> {
   const [rows, prs] = await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
-  const row = rows.get(keyOf(item));
+  await sensitiveInto(item, rows.get(keyOf(item)), prs.get(keyOf(item))?.item, o);
+}
+
+/**
+ * `prefetchSensitive` for many items (the sweep's batches): their rows and mirror PRs in one wave, then GitHub for each
+ * rule-approved open PR head the cache does not hold yet, under the same cache and backoff.
+ */
+export async function prefetchSensitiveMany(db: Db, items: readonly ItemKey[], o: { deps?: Partial<FactsDeps>; now?: string } = {}): Promise<void> {
+  if (!items.length) return;
+  const [rows, prs] = await db.together(() => Promise.all([loadItemRows(db, [...items]), loadPrMirror(db, [...items])]));
+  for (const item of items) await sensitiveInto(item, rows.get(keyOf(item)), prs.get(keyOf(item))?.item, o);
+}
+
+async function sensitiveInto(item: ItemKey, row: ItemRow | undefined, pr: { head_oid: string | null; state: string } | undefined, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string }): Promise<void> {
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
-  const pr = prs.get(keyOf(item))?.item;
   const head = pr?.head_oid;
   const key = head ? sensitiveKey(item, head) : null;
   if (!head || !key || pr.state !== "OPEN" || sensitiveCache.has(key)) return;

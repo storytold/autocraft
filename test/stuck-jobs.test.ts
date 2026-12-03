@@ -93,3 +93,18 @@ test("draining keeps a running job's writes and starts nothing; off blocks the w
   assert.ok(await isEnabled(pipe) && !await isDraining(pipe));
   assert.equal(await refused(), undefined);
 });
+
+test("the sweep's deadline follows its recent run times: never under its floor, raised by slow runs, inside the core check's staleness window", async () => {
+  const { SWEEP_EVERY_MS } = await import("../src/item/sweep.ts");
+  const floor = stepDeadlineMin("sweep");
+  const limits = (sweepMs: number[]) => ({ sessionCapMinutes: 60, sweepMs });
+  const runs = (n: number, min: number) => Array.from({ length: n }, () => min * 60_000);
+  assert.equal(stepDeadlineMin("sweep", undefined, limits(runs(2, 10 * floor))), floor, "too few runs to go by");
+  assert.equal(stepDeadlineMin("sweep", undefined, limits(runs(20, floor / 4))), floor, "quick runs keep the floor");
+  assert.equal(stepDeadlineMin("sweep", undefined, limits([...runs(1, 10 * floor), ...runs(23, floor / 4)])), floor, "one slow run among quick ones is no reason");
+  const slow = stepDeadlineMin("sweep", undefined, limits(runs(20, floor)));
+  assert.ok(slow > floor, "runs as long as the floor raise it");
+  const slower = stepDeadlineMin("sweep", undefined, limits(runs(20, 10 * floor)));
+  assert.ok(slower >= slow && slower * 60_000 < 3 * SWEEP_EVERY_MS, "up to a ceiling inside the staleness window");
+  assert.equal(stepDeadlineMin("effects", undefined, limits(runs(20, 10 * floor))), stepDeadlineMin("effects"), "other steps do not follow the sweep's runs");
+});

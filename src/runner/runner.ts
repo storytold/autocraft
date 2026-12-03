@@ -50,7 +50,7 @@ const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, loadStepDurations, markDeadlineStops, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -452,7 +452,10 @@ export class Runner {
       loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name, SETTINGS.runnerPoolSteps.name, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name]), this.jobsWaited ? roomState(db, at) : undefined,
     ]));
     this.admitCfg = { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit };
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg };
+    // The sweep's deadline follows its recent run times (src/runner/deadlines.ts): read only when a sweep waits to start.
+    const sweepMs = jobs.queued.some((j) => j.step === "sweep") ? (await loadStepDurations(db, ["sweep"])).get("sweep") ?? [] : undefined;
+    const limits: DeadlineLimits = { sessionCapMinutes: cfg.sessionCapMinutes, ...(sweepMs ? { sweepMs } : {}) };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg };
   }
 
   /**

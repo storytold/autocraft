@@ -92,6 +92,7 @@ const ALLOWED: Record<string, string> = {
   "db/live.ts:registered": SETUP,
   "db/lock-stats.ts:retriesAt": PROCESS,
   "db/lock-stats.ts:window": PROCESS,
+  "db/lock-stats.ts:watching": ALS,
   "db/open.ts:kysely": SETUP,
   "db/open.ts:bySync": KEYED,
   "db/open.ts:proc": SETUP,

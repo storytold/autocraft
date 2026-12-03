@@ -120,16 +120,36 @@ export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Ma
 /** The lane_state mark of the item core's last sweep (src/runner/core-steps.ts sweepStep): what it corrected and the invariants it found broken. */
 export const CORE_SWEEP_MARK = "core_sweep";
 
-/** The last sweep: when it ran, the items it checked, each correction (a missed event) with the wait kind the item had, and each broken invariant. */
-export type SweepMark = { at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[] };
+/**
+ * The last sweep: when it ran, the items it checked, each correction (a missed event) with the wait kind the item had, and each
+ * broken invariant. `full`: the last pass over every swept item that ended, from its first item to its last (absent in marks of
+ * code before it, and until a pass ends). `resumeAfter`: the item after which the next sweep goes on (absent: the first item).
+ */
+export type SweepMark = {
+  at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[];
+  full?: { since: string; at: string }; resumeAfter?: string;
+};
 
-/** Parses the stored mark; an empty or unreadable one is none. */
+/** Parses the stored mark; an empty or unreadable one is none, and an unreadable optional field is absent. */
 export function sweepMarkOf(value: string | null | undefined): SweepMark | null {
   if (!value) return null;
   try {
     const v = JSON.parse(value) as SweepMark;
-    return v && typeof v.at === "string" && Array.isArray(v.corrected) && Array.isArray(v.violations) ? v : null;
+    if (!(v && typeof v.at === "string" && Array.isArray(v.corrected) && Array.isArray(v.violations))) return null;
+    const { full, resumeAfter, ...rest } = v;
+    return {
+      ...rest,
+      ...(full && typeof full.since === "string" && typeof full.at === "string" ? { full: { since: full.since, at: full.at } } : {}),
+      ...(typeof resumeAfter === "string" ? { resumeAfter } : {}),
+    };
   } catch { return null; }
+}
+
+/** The stored mark of the last sweep, or null. */
+export async function loadSweepMark(db: Db): Promise<SweepMark | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("lane_state").select("value").where("kind", "=", "mark").where("step", "=", CORE_SWEEP_MARK).where("repo", "=", ""));
+  return sweepMarkOf(r?.value);
 }
 
 export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
@@ -137,15 +157,21 @@ export async function saveSweepMark(db: Db, mark: SweepMark): Promise<void> {
 }
 
 /**
- * How far a sweep job got (src/item/sweep.ts SweepCursor, as JSON): one lane_state cursor row that names its job, so a sweep a
- * runner restart interrupted goes on where it stopped and a new sweep job starts from the first item.
+ * How far the sweep got (src/item/sweep.ts SweepCursor, as JSON): one lane_state cursor row that names the job that saved it.
+ * A sweep a runner restart interrupted goes on where it stopped with its job's counts; a new sweep job goes on after it with
+ * counts of its own. No row: the next sweep starts at the first item.
  */
-export async function loadSweepCursor(db: Db, jobId: number): Promise<string | null> {
+export async function loadSweepCursor(db: Db): Promise<{ value: string; jobId: number | null } | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("lane_state").select(["value", "job_id"]).where("kind", "=", "cursor").where("step", "=", CORE_SWEEP_MARK).where("repo", "=", ""));
-  return r && Number(r.job_id) === jobId ? r.value : null;
+  return r ? { value: r.value, jobId: r.job_id === null ? null : Number(r.job_id) } : null;
 }
 
 export async function saveSweepCursor(db: Db, jobId: number, value: string): Promise<void> {
   await saveLaneState(db, [{ kind: "cursor", step: CORE_SWEEP_MARK, value, job_id: jobId }]);
+}
+
+/** Drops the sweep's cursor: its pass ended, and the next sweep starts at the first item. */
+export async function removeSweepCursor(db: Db): Promise<void> {
+  await removeLaneState(db, [{ kind: "cursor", step: CORE_SWEEP_MARK }]);
 }

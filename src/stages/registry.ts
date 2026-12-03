@@ -107,6 +107,7 @@ export const STAGES: StageDef[] = [
   {
     id: "core", title: "Item work", order: 6, runStage: 6, docSection: "Item work", mode: "steps",
     description: "Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.",
+    // The sweep's `maxMin` is the floor of a deadline that follows its recent run times (src/runner/deadlines.ts).
     steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "effects", maxMin: 15 }, { name: "sweep", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }],
     lanes: [],
     models: [

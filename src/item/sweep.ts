@@ -1,30 +1,56 @@
 // The sweep (design 2.6): every 10 minutes re-run the reducer for every item that is not idle, parked or terminal, apply the
 // end or reopening the mirror shows for a row in any state, and check invariants I1–I5. A sweep that changes an item's state
-// counts in health as a missed event. T1.3.
+// counts in health as a missed event. T1.3. The re-runs go on from a cursor across sweep jobs: a job whose time slice is used
+// stops after a batch, and the next job starts after the last item it re-ran, so every item is re-run whatever one job's time.
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
-import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
+import type { Facts, ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
 import type { Task } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { recheckItem, reduceItem, stateOf } from "./reduce.ts";
+import { REDUCE_DEPS, recheckItem, reduceItem, stateOf, type ReduceDeps } from "./reduce.ts";
 import { liftMergeBreakers } from "./merge-breaker.ts";
+import { loadFactsMany, prefetchSensitiveMany } from "./facts.ts";
+import { watchWriteLocks } from "../db/lock-stats.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10"; detail: string };
-export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
-/** How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. */
-export type SweepCursor = { after: ItemKey; checked: number; corrected: SweepReport["corrected"] };
 /**
- * `from`: the cursor an interrupted run of the same sweep saved; its re-runs go on after it. `save` is called with the cursor every
- * CURSOR_EVERY re-runs, so a runner restart costs at most that many again.
+ * Milliseconds of this run's re-runs by phase, summed: the batches' fact preloads, each item's row read, the facts its step
+ * loaded itself, next(), the wait for write locks, and the rest of the step (its read snapshot and writes).
  */
-export type SweepOptions = { from?: SweepCursor | null; save?: (c: SweepCursor) => Promise<void> };
+export type SweepPhases = { preload: number; row: number; facts: number; plan: number; lockWait: number; rest: number };
+export type SweepReport = {
+  checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[];
+  /** Where the next sweep job goes on (the cursor this run left), or null when the next one starts at the first item. */
+  resumeAfter?: ItemKey | null;
+  /** The pass this run ended at the last item: when the pass began at the first item and when it ended. */
+  full?: { since: string; at: string };
+  /** Items re-run in this run (`checked` also counts a resumed job's earlier runs), and their time by phase. */
+  rerun?: number; phases?: SweepPhases;
+};
+/**
+ * How far the re-runs got: the last item re-run (in repo, number order), when its pass began at the first item (`since`), and the
+ * job's report until then. `began`: the item after which the job began (absent: the first item); a job that began there goes on
+ * from the first item once it passed the last, up to that item. `wrapped`: it did.
+ */
+export type SweepCursor = { after: ItemKey; checked: number; corrected: SweepReport["corrected"]; since?: string; began?: ItemKey | null; wrapped?: boolean };
+/**
+ * `from`: where the re-runs go on (src/runner/core-steps.ts sweepStep: an interrupted run of the same job with its counts, or the
+ * cursor an earlier job left with none). `save` is called with the cursor after each batch of CURSOR_EVERY re-runs, so a runner
+ * restart costs at most that many again, and once at the end with the cursor the next job goes on from (null: the first item).
+ * `timeUp`: the job's time slice is used; asked before each batch after the first, so every job re-runs at least one. `earlier`:
+ * the violations the last sweep stored; those of swept rows this run did not re-run are kept, since a re-run comes before their
+ * check. `log`: one line per batch.
+ */
+export type SweepOptions = {
+  from?: SweepCursor | null; save?: (c: SweepCursor | null) => Promise<void>; timeUp?: () => Promise<boolean>; earlier?: readonly Violation[]; log?: (line: string) => void;
+};
 
-/** Re-runs between two saves of the cursor: about half a minute of a sweep on a large instance. */
+/** Re-runs per batch: one preload of their facts, one time check and one save of the cursor each; about half a minute of a sweep on a large instance. */
 export const CURSOR_EVERY = 25;
 
 const PAGE = 200;
@@ -38,7 +64,10 @@ export type SweepDeps = {
   openQuestionsOf: typeof itemData.openQuestionsOf;
   liveTasksMany: typeof taskData.liveTasksMany;
   liveRuns: typeof taskData.liveRuns;
-  recheckItem: (db: Db, item: ItemKey, at: string) => ReturnType<typeof recheckItem>;
+  /** One item's re-run; `facts`: those its batch preloaded (recheckItem), `deps`: the reducer's seams the sweep times. */
+  recheckItem: (db: Db, item: ItemKey, at: string, o?: { facts?: Facts; deps?: Partial<ReduceDeps> }) => ReturnType<typeof recheckItem>;
+  /** A batch's facts in one wave of reads, outside any transaction, after the sensitive-content reads its steps would prefetch. */
+  preloadFacts: (db: Db, items: ItemKey[], at: string) => Promise<Map<string, Facts>>;
   mergeCallLive: typeof mergeCallLive;
   /** Lifts the merge breakers whose causes ended (src/item/merge-breaker.ts): a fix or revert the reducer did not see. */
   liftMergeBreakers: (db: Db) => Promise<string[]>;
@@ -54,20 +83,26 @@ export const SWEEP_DEPS: SweepDeps = {
   itemsInStates: itemData.itemsInStates, loadItemRow: itemData.loadItemRow, loadItemRows: itemData.loadItemRows,
   ensureItemRows: itemData.ensureItemRows, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
-  recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
+  recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
+  preloadFacts: async (db, items, at) => {
+    await prefetchSensitiveMany(db, items, { now: at });
+    return await loadFactsMany(db, items, at);
+  },
   mergeCallLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftMergeBreakers: (db) => liftMergeBreakers(db), rowsOffMirror: itemData.rowsOffMirror,
   reduceItem: (db, event) => reduceItem(db, event),
 };
 
 /**
- * Applies the end or reopening the mirror shows for a row it contradicts, in any state, then re-runs every working, waiting
- * and asking item (a state or wait either changes is a missed event, `corrected`), then checks
- * I1–I5 and I10 on every open row that can break one (every working, waiting and asking row; an idle or parked one with a live
- * task or an open question). An open mirror item with no row gets one (state idle) and is reported under I1.
+ * Applies the end or reopening the mirror shows for a row it contradicts, in any state, then re-runs the working, waiting and
+ * asking items from the cursor on, in batches, until the job's time slice is used (a state or wait either changes is a missed
+ * event, `corrected`), then checks I1–I5 and I10 on every open row that can break one: the working, waiting and asking rows it
+ * re-ran (the others keep the violations `earlier` gave them) and the idle or parked ones with a live task or an open question.
+ * An open mirror item with no row gets one (state idle) and is reported under I1.
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [] };
+  const phases: SweepPhases = { preload: 0, row: 0, facts: 0, plan: 0, lockWait: 0, rest: 0 };
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], rerun: 0, phases };
   // First, so the items a lift resumes are re-run in this pass.
   await d.liftMergeBreakers(db);
 
@@ -80,33 +115,27 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
     if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
   }
 
-  // The re-runs take most of a sweep's time: a runner restart (a deploy) between two saves repeats only the re-runs since the last.
-  let unsaved = 0;
-  for await (const page of pages(db, d, SWEPT_STATES, o.from?.after)) {
-    for (const item of page) {
-      const before = await d.loadItemRow(db, item);
-      if (before) {
-        const r = await d.recheckItem(db, item, now);
-        report.checked++;
-        const wait = stateOf(r.next, before).wait;
-        if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
-          report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
-        }
-      }
-      if (o.save && ++unsaved >= CURSOR_EVERY) {
-        unsaved = 0;
-        await o.save({ after: item, checked: report.checked, corrected: report.corrected });
-      }
-    }
-  }
+  const reached = await rerunFromCursor(db, d, now, o, report);
 
   const runsByTask = new Map<number, number>();
   for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
-  // Working, waiting and asking rows in pages; of the idle and parked rows only those with a live task or an open question: the
-  // schema's checks hold every other invariant of a resting row (no wait, no goal when idle, its parked fields), so the
-  // others cannot break one.
+  // A swept row this run did not re-run keeps the violations the last sweep found: checked now, it would show what its re-run
+  // may correct first. I1 is reported once, when its row is created.
+  const earlier = new Map<string, Violation[]>();
+  for (const v of o.earlier ?? []) {
+    if (v.invariant === "I1") continue;
+    const k = itemId(v.item);
+    earlier.set(k, [...earlier.get(k) ?? [], v]);
+  }
+  // The working, waiting and asking rows re-run, in pages; of the idle and parked rows only those with a live task or an open
+  // question: the schema's checks hold every other invariant of a resting row (no wait, no goal when idle, its parked fields),
+  // so the others cannot break one.
   const checks = async function* (): AsyncGenerator<ItemKey[]> {
-    yield* pages(db, d, SWEPT_STATES);
+    for await (const page of pages(db, d, SWEPT_STATES)) {
+      for (const k of page) if (!reached.has(itemId(k))) report.violations.push(...earlier.get(itemId(k)) ?? []);
+      const mine = page.filter((k) => reached.has(itemId(k)));
+      if (mine.length) yield mine;
+    }
     const resting = await d.restingRowsWithWork(db);
     for (let i = 0; i < resting.length; i += PAGE) yield resting.slice(i, i + PAGE);
   };
@@ -138,12 +167,99 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   return report;
 }
 
+/**
+ * The re-runs, from `o.from` on in batches of CURSOR_EVERY: each batch's facts in one preload, then each item's step. Past the
+ * last item the pass is whole (`report.full`); a job that began after the first item then goes on from the first, up to where
+ * it began. The time check comes before each batch after the first. Returns the items re-run, by itemId.
+ */
+async function rerunFromCursor(db: Db, d: SweepDeps, now: string, o: SweepOptions, report: SweepReport): Promise<Set<string>> {
+  const phases = report.phases!;
+  const reached = new Set<string>();
+  // The reducer's seams the phases time; the step's other seams are the real ones.
+  const timing: Partial<ReduceDeps> = {
+    loadFacts: async (...a) => { const s = performance.now(); try { return await REDUCE_DEPS.loadFacts(...a); } finally { phases.facts += performance.now() - s; } },
+    next: (f) => { const s = performance.now(); try { return REDUCE_DEPS.next(f); } finally { phases.plan += performance.now() - s; } },
+  };
+  const began = o.from?.began ?? null;
+  let wrapped = o.from?.wrapped ?? false;
+  let after: ItemKey | undefined = o.from?.after;
+  let since = o.from?.since ?? now;
+  // The first item after where the job began: its run from the first item ends before it (null: at the last item).
+  let home: string | null | undefined;
+  const cursor = (last: ItemKey): SweepCursor => ({ after: last, checked: report.checked, corrected: report.corrected, since, began, wrapped });
+  let batches = 0;
+  // The re-runs take most of a sweep's time: a runner restart (a deploy) between two saves repeats only the re-runs since the last.
+  for (;;) {
+    if (batches > 0 && o.timeUp && (await o.timeUp())) break;
+    if (wrapped && home === undefined) home = began ? (await d.itemsInStates(db, SWEPT_STATES, { after: began, limit: 1 })).map(itemId)[0] ?? null : null;
+    const fetched = await d.itemsInStates(db, SWEPT_STATES, { after, limit: CURSOR_EVERY });
+    const end = wrapped && home ? fetched.findIndex((k) => itemId(k) === home) : -1;
+    const batch = end >= 0 ? fetched.slice(0, end) : fetched;
+    if (batch.length) {
+      await rerunBatch(db, d, now, batch, { timing, report, reached, log: o.log });
+      batches++;
+      after = batch[batch.length - 1]!;
+      await o.save?.(cursor(after));
+    }
+    if (end >= 0) break;
+    if (fetched.length < CURSOR_EVERY) {
+      // Past the last item: the pass is whole. A job that began after the first item goes on from the first, once.
+      report.full = { since, at: now };
+      after = undefined;
+      if (began === null || wrapped) break;
+      wrapped = true;
+      since = now;
+    }
+  }
+  report.resumeAfter = after ?? null;
+  await o.save?.(after ? cursor(after) : null);
+  return reached;
+}
+
+async function rerunBatch(db: Db, d: SweepDeps, now: string, batch: ItemKey[], c: { timing: Partial<ReduceDeps>; report: SweepReport; reached: Set<string>; log?: (line: string) => void }): Promise<void> {
+  const { report } = c;
+  const phases = report.phases!;
+  const s = performance.now();
+  // A failed preload costs only time: each step then loads its own facts.
+  const pre = await d.preloadFacts(db, batch, now).catch((e: unknown) => {
+    c.log?.(`sweep: facts not preloaded for ${batch.length} items: ${e instanceof Error ? e.message : String(e)}`);
+    return new Map<string, Facts>();
+  });
+  phases.preload += performance.now() - s;
+  for (const item of batch) {
+    const t0 = performance.now();
+    const before = await d.loadItemRow(db, item);
+    const t1 = performance.now();
+    phases.row += t1 - t0;
+    if (!before) continue;
+    const facts0 = phases.facts, plan0 = phases.plan;
+    const { value: r, locks } = await watchWriteLocks(() => d.recheckItem(db, item, now, { facts: pre.get(itemId(item)), deps: c.timing }));
+    phases.lockWait += locks.waitMs;
+    phases.rest += Math.max(0, performance.now() - t1 - (phases.facts - facts0) - (phases.plan - plan0) - locks.waitMs);
+    c.reached.add(itemId(item));
+    report.checked++;
+    report.rerun = (report.rerun ?? 0) + 1;
+    const wait = stateOf(r.next, before).wait;
+    if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
+      report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
+    }
+  }
+  c.log?.(`sweep: re-ran ${batch.length} items to ${itemId(batch[batch.length - 1]!)} in ${Math.round(performance.now() - s)} ms (${report.rerun} in this job, ${report.corrected.length} corrected)`);
+}
+
+/** The phases' average per item re-run, in ms, for the job's note ("preload 40, row 1, …"); empty when none was re-run. */
+export function phasesText(r: SweepReport): string {
+  const n = r.rerun ?? 0;
+  if (!n || !r.phases) return "";
+  return Object.entries(r.phases).map(([k, ms]) => `${k} ${Math.round(ms / n)}`).join(", ");
+}
+
 /** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */
 const I1_CHUNK = 500;
 const I1_ROUNDS = 20;
 
-async function* pages(db: Db, d: SweepDeps, states: readonly State[], from?: ItemKey): AsyncGenerator<ItemKey[]> {
-  let after: ItemKey | undefined = from;
+async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGenerator<ItemKey[]> {
+  let after: ItemKey | undefined;
   for (;;) {
     const page = await d.itemsInStates(db, states, { after, limit: PAGE });
     if (!page.length) return;
