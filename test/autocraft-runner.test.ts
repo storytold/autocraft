@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -191,9 +192,96 @@ test("a Claude run that started without one of the call's MCP servers is stopped
   const servers = ["items", "work"];
   assert.equal(helper.claudeMcpProblem(init([{ name: "items", status: "connected" }, { name: "work", status: "pending" }]), servers), null);
   // Claude Code leaves a server it will not load (a reserved name) out of the list, and marks one it could not reach failed.
-  assert.match(helper.claudeMcpProblem(init([{ name: "items", status: "connected" }]), servers) ?? "", /no work tools/);
-  assert.match(helper.claudeMcpProblem(init([{ name: "items", status: "failed" }, { name: "work", status: "connected" }]), servers) ?? "", /no items tools/);
+  const missing = helper.claudeMcpProblem(init([{ name: "items", status: "connected" }]), servers);
+  assert.deepEqual(missing?.servers, ["work"]);
+  assert.match(missing?.problem ?? "", /no work tools/);
+  const both = helper.claudeMcpProblem(init([{ name: "items", status: "failed" }]), servers);
+  assert.deepEqual(both?.servers, ["items", "work"], "every server that is down is named, for the check");
+  assert.match(both?.problem ?? "", /MCP server items failed/);
   assert.equal(helper.claudeMcpProblem(init([]), []), null);
+});
+
+test("the check of an MCP server that did not start says what the server answered, or that it did not", async () => {
+  const answers: Record<string, { status: number, body: string, headers?: Record<string, string> }> = {
+    down: { status: 503, body: "upstream restarting" },
+    gone: { status: 410, body: '{"error":{"message":"the lease is gone"}}' },
+    busy: { status: 429, body: "too many requests", headers: { "retry-after": "17" } },
+    refused: { status: 403, body: '{"error":{"message":"this call has no refused tools"}}' },
+    items: { status: 200, body: '{"jsonrpc":"2.0","id":0,"result":{}}' },
+    login: { status: 200, body: "<html>sign in</html>" },
+  };
+  const seen: { auth?: string, method?: string }[] = [];
+  const srv = createServer((req, res) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      seen.push({ auth: req.headers.authorization, method: (JSON.parse(body) as { method?: string }).method });
+      const a = answers[req.url!.split("/").at(-1)!]!;
+      res.writeHead(a.status, { "content-type": "application/json", ...a.headers });
+      res.end(a.body);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  try {
+    const down = await helper.probeMcp(base, "down", "aclease_probe_secret");
+    assert.match(down.text, /503 upstream restarting/);
+    assert.ok(!down.final && !down.gone);
+    assert.deepEqual(seen[0], { auth: "Bearer aclease_probe_secret", method: "initialize" }, "the request Claude Code starts the server with");
+    assert.ok((await helper.probeMcp(base, "gone", "s")).gone);
+    const busy = await helper.probeMcp(base, "busy", "s");
+    assert.ok(!busy.final && (busy.waitMs ?? 0) > 0, "a rate refusal passes, after the wait it asks for");
+    assert.ok((await helper.probeMcp(base, "refused", "s")).final);
+    const fine = await helper.probeMcp(base, "items", "s");
+    assert.match(fine.text, /^answered/);
+    assert.ok(!fine.final);
+    const login = await helper.probeMcp(base, "login", "s");
+    assert.match(login.text, /proxy/, "a 2xx HTML page is a proxy's, not the server's answer");
+    const stop = new AbortController();
+    stop.abort();
+    assert.equal((await helper.probeMcp(base, "items", "s", 30_000, stop.signal)).status, null, "a stopped check does not wait for an answer");
+  } finally {
+    srv.closeAllConnections();
+    await new Promise((r) => srv.close(r));
+  }
+  const closed = await helper.probeMcp(base, "items", "s");
+  assert.match(closed.text, /^network error: \S/);
+  assert.equal(closed.status, null);
+});
+
+test("a run whose MCP server did not start runs once more, unless the check says that cannot help", async () => {
+  type Run = { unexpected?: string, mcpDown?: string[], stderr: string, gone: boolean, stopped: boolean, n?: number };
+  const down: Run = { unexpected: "the harness has no items tools: MCP server items failed", mcpDown: ["items"], stderr: "MCP error -32000", gone: false, stopped: false };
+  const up: Run = { stderr: "", gone: false, stopped: false };
+  const check = (c: Partial<H.McpCheck>): H.McpCheck => ({ text: "HTTP 503 upstream restarting", status: 503, gone: false, final: false, waitMs: null, ...c });
+  const attempt = async (runs: Run[], checks: H.McpCheck[], o: { again?: boolean, before?: () => string | null } = {}) => {
+    let started = 0, checked = 0;
+    const waits: number[] = [];
+    const out = await helper.runWithMcpRetry(async () => ({ ...runs[started++]!, n: started }), async () => checks[checked++] ?? checks.at(-1)!, { again: o.again ?? true, ...(o.before && { before: o.before }), wait: async (ms) => { waits.push(ms); } });
+    return { out, started, waits };
+  };
+  const recovered = await attempt([down, up], [check({})]);
+  assert.equal(recovered.started, 2);
+  assert.ok("r" in recovered.out && recovered.out.r.n === 2, "the second run's result goes on");
+  const twice = await attempt([down, down], [check({}), check({ text: "answered in 40 ms", status: 200 })]);
+  assert.equal(twice.started, 2);
+  assert.ok("fail" in twice.out);
+  assert.match("fail" in twice.out ? twice.out.fail : "", /no items tools.*failed twice.*answered in 40 ms.*MCP error -32000.*first .*HTTP 503 upstream restarting/);
+  const forbidden = await attempt([{ ...up, unexpected: "unexpected tool: Bash" }, up], [check({})]);
+  assert.equal(forbidden.started, 1, "a forbidden tool never starts the harness again");
+  const gone = await attempt([down, up], [check({ status: 410, gone: true })]);
+  assert.equal(gone.started, 1);
+  assert.ok("gone" in gone.out);
+  const refused = await attempt([down, up], [check({ text: "HTTP 403 this call has no items tools", status: 403, final: true })]);
+  assert.equal(refused.started, 1);
+  assert.match("fail" in refused.out ? refused.out.fail : "", /HTTP 403/);
+  const resumed = await attempt([down, up], [check({})], { again: false });
+  assert.equal(resumed.started, 1, "a resumed session is not started again");
+  assert.match("fail" in resumed.out ? resumed.out.fail : "", /HTTP 503/);
+  const held = await attempt([down, up], [check({})], { before: () => "the login expires" });
+  assert.deepEqual([held.started, "held" in held.out && held.out.held], [1, "the login expires"]);
+  const busy = await attempt([down, up], [check({ status: 429, waitMs: 20_000 })]);
+  assert.ok(busy.waits[0]! >= 20_000 && busy.started === 2, "a rate refusal's wait is kept before the second start");
 });
 
 test("only audited Codex versions run, and a tool outside the call's MCP servers and view_image fails the call", () => {

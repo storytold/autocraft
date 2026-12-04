@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.14.0";
+export const HELPER_VERSION = "1.14.1";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -241,7 +241,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {boolean} [exclusive]  one call at a time per helper (the harness refreshes a shared login)
  * @property {boolean} [fileTools]  the run gets the helper's read-only file tools (its own read tool can't be confined)
  * @property {(version: string) => string | null} [unaudited]  why this harness version must not run calls, or null
- * @property {(line: string, servers: string[]) => string | null} [guard]  an output line showing a tool the call may not use, or that one of its MCP servers is missing: the run is stopped at once
+ * @property {(line: string, servers: string[]) => string | null} [guard]  an output line showing a tool the call may not use: the run is stopped at once
+ * @property {(line: string, servers: string[]) => { problem: string, servers: string[] } | null} [mcpStart]  an output line showing that some of the call's MCP servers did not start, and which: the run is stopped at once, and may start again (runWithMcpRetry)
  * @property {(o: { token: string, sessionId: string | undefined, servers: string[], keep: boolean }) => { problem: string | null, tools?: SubmitTool[] }} [verify]  after the run, from the harness's own record: a tool the call may not use (or null), and the tool uses
  * @property {(stdout: string, stamps: string[]) => SubmitTool[]} [tools]  the tool uses from the output; `stamps` holds the arrival time of each complete output line
  * @property {(line: string) => string | null} compact  the part of one output line that `parse` and `tools` read, or null: the run keeps only these
@@ -717,6 +718,126 @@ export function mcpConfig(/** @type {string} */ server, /** @type {string[]} */ 
   return { mcpServers: Object.fromEntries(names.map((n) => [n, { type: "http", url: `${server}${ROUTES.mcp}/${n}`, headers: { Authorization: `Bearer ${secret}` } }])) };
 }
 
+/**
+ * What one check of a lease's MCP server found (probeMcp). `text`: the answer in short; `status`: the HTTP status, null
+ * when none came; `gone`: the lease is gone (410); `final`: a refusal that will not change (401, 403 and the other 4xx
+ * except 408 and 429, not a proxy's); `waitMs`: the answer's Retry-After, or null.
+ * @typedef {{ text: string, status: number | null, gone: boolean, final: boolean, waitMs: number | null }} McpCheck
+ */
+
+/** How long the check of an MCP server that did not start waits for its answer: Claude Code's own default start timeout. */
+const MCP_CHECK_MS = 30_000;
+
+/**
+ * Sends the lease's MCP server `name` the request Claude Code starts it with (one JSON-RPC `initialize`, the lease secret
+ * as bearer), to say why the harness reported it as not started: the server's refusal, a network error, no answer in
+ * time, or an answer, which puts the fault in the harness's own start (its timeout) rather than the server.
+ * @param {string} server @param {string} name @param {string} secret @param {number} [timeoutMs] @param {AbortSignal} [stop] ends the check at once (the helper stops, or the lease is gone)
+ * @returns {Promise<McpCheck>}
+ */
+export async function probeMcp(server, name, secret, timeoutMs = MCP_CHECK_MS, stop) {
+  const started = Date.now();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = stop ? AbortSignal.any([stop, timeout]) : timeout;
+  /** @param {string} s */
+  const shown = (s) => redactWith(redact(s), secret.length >= 8 ? [secret] : []).replace(/\s+/g, " ").trim().slice(0, 300);
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: MCP_PROTOCOL, capabilities: {}, clientInfo: { name: "autocraft-runner", version: HELPER_VERSION } } });
+  /** @type {Response} */
+  let res;
+  try {
+    res = await fetch(`${server}${ROUTES.mcp}/${name}`, { method: "POST", body, signal, headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" } });
+  } catch (e) {
+    if (timeout.aborted) return { text: `no answer within ${Math.round(timeoutMs / 1000)} s`, status: null, gone: false, final: false, waitMs: null };
+    if (stop?.aborted) return { text: "the check was stopped", status: null, gone: false, final: false, waitMs: null };
+    const cause = e instanceof Error && e.cause instanceof Error ? e.cause : e;
+    return { text: `network error: ${shown(msg(cause))}`, status: null, gone: false, final: false, waitMs: null };
+  }
+  const answered = Date.now() - started;
+  // The status is known: a body that stalls or is cut off does not change what it says.
+  if (res.status === 410) { await res.body?.cancel().catch(() => {}); return { text: `HTTP 410 ${res.statusText}`.trim(), status: 410, gone: true, final: false, waitMs: null }; }
+  const text = await res.text().catch(() => "");
+  // An HTML reply is a proxy's (the server answers JSON): a login page on a 2xx, a refusal on a 4xx (retried like a network error elsewhere too, ProxyBlocked).
+  const html = /html/i.test(res.headers.get("content-type") ?? "") || /^\s*</.test(text);
+  if (res.ok) {
+    if (html) return { text: `HTTP ${res.status} from a proxy in front of the server (HTML reply)`, status: res.status, gone: false, final: false, waitMs: null };
+    return { text: `answered in ${answered} ms`, status: res.status, gone: false, final: false, waitMs: null };
+  }
+  const proxy = res.status >= 400 && res.status < 500 && res.status !== 404 && html;
+  return {
+    text: proxy ? `HTTP ${res.status} from a proxy in front of the server (HTML reply)` : `HTTP ${res.status} ${shown(text)}`.trim(),
+    status: res.status,
+    gone: false,
+    final: !proxy && res.status >= 400 && res.status < 500 && ![408, 429].includes(res.status),
+    waitMs: retryAfterMs(res.headers.get("retry-after")),
+  };
+}
+
+/**
+ * The room (characters) of an MCP-start failure's parts, for the server's cut of a call's error to 400 characters
+ * (ERROR_MAX, src/data/inference/types.ts): the problem, one check of all down servers, the end of the harness's stderr.
+ */
+const MCP_PROBLEM_TEXT = 90;
+const MCP_CHECK_TEXT = 150;
+const MCP_STDERR_TEXT = 80;
+
+/** @param {string} s @param {number} n */
+const clipText = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/** The end of the harness's stderr as the last part of an MCP-start failure, or "". @param {string} stderr */
+const harnessStderr = (stderr) => { const t = stderr.trim().slice(-MCP_STDERR_TEXT); return t ? `; harness stderr: ${t}` : ""; };
+
+/** The wait before the harness starts again after an MCP server did not start, unless the server asks for a longer one, and the most it may ask. */
+const MCP_RESTART_WAIT_MS = 2000;
+const MCP_RESTART_WAIT_MAX_MS = 60_000;
+/** The least of the call's cap that must be left for a second start. */
+const MCP_RESTART_MIN_MS = 60_000;
+
+/**
+ * Runs the harness (`run`), and once more when an MCP server did not start in it (`mcpDown`) and a check of those servers
+ * (`probe`) allows it. A forbidden tool never starts it again. After a failed start: a lease that is gone ends the call
+ * as lost (`gone`); a refusal that will not change, or a call that may not start again (`again` false: a resumed session,
+ * which may already hold the new message), fails it with the check's answer. Otherwise it waits (MCP_RESTART_WAIT_MS, or
+ * the server's Retry-After up to MCP_RESTART_WAIT_MAX_MS), asks `before` whether the run may still start (a value to end
+ * with, `held`, or null) and starts it again; a second failed start fails the call with both checks and the harness's stderr.
+ * Otherwise the run's result (`r`) goes on as usual.
+ * @template {{ unexpected?: string, mcpDown?: string[], stderr: string, gone: boolean, stopped: boolean }} R
+ * @template H
+ * @param {() => Promise<R>} run @param {(name: string) => Promise<McpCheck>} probe
+ * @param {{ again: boolean, before?: (check: string) => H | null, wait?: (ms: number) => Promise<unknown> }} o
+ * @returns {Promise<{ r: R } | { gone: true } | { fail: string } | { held: H }>}
+ */
+export async function runWithMcpRetry(run, probe, o) {
+  /** @param {R} r */
+  const startFailed = (r) => !!r.mcpDown?.length && !r.gone && !r.stopped;
+  /** @param {R} r */
+  const check = async (r) => {
+    const down = r.mcpDown ?? [];
+    const checks = await Promise.all(down.map((n) => probe(n).catch((e) => /** @type {McpCheck} */ ({ text: `the check failed: ${msg(e)}`, status: null, gone: false, final: false, waitMs: null }))));
+    // The server keeps a call's error to 400 characters: each server's answer gets its share of one check's room.
+    const room = Math.max(40, Math.floor(MCP_CHECK_TEXT / Math.max(1, down.length)));
+    return { checks, text: `check of ${down.map((n, i) => `${n}: ${clipText(checks[i]?.text ?? "", room)}`).join("; ")}` };
+  };
+  /** @param {R} r */
+  const stderrOf = (r) => harnessStderr(r.stderr);
+  /** @param {R} r */
+  const problemOf = (r) => clipText(String(r.unexpected), MCP_PROBLEM_TEXT);
+  const first = await run();
+  if (!startFailed(first)) return { r: first };
+  const one = await check(first);
+  if (one.checks.some((c) => c.gone)) return { gone: true };
+  if (!o.again || one.checks.some((c) => c.final)) return { fail: `${problemOf(first)}; ${one.text}${stderrOf(first)}` };
+  const asked = Math.max(0, ...one.checks.map((c) => c.waitMs ?? 0));
+  await (o.wait ?? sleep)(Math.min(MCP_RESTART_WAIT_MAX_MS, Math.max(MCP_RESTART_WAIT_MS, asked)));
+  const held = o.before?.(one.text) ?? null;
+  if (held !== null) return { held };
+  const second = await run();
+  if (!startFailed(second)) return { r: second };
+  const two = await check(second);
+  if (two.checks.some((c) => c.gone)) return { gone: true };
+  // The server cuts the error to 400 characters: what the second start found and the stderr come before the first check.
+  return { fail: `${problemOf(second)}; failed twice; then ${two.text}${stderrOf(second)}; first ${one.text}` };
+}
+
 /** Negative when version `a` is older than `b` (dotted numbers). */
 export function compareVersions(/** @type {string} */ a, /** @type {string} */ b) {
   const pa = a.split(".").map((x) => Number.parseInt(x, 10) || 0), pb = b.split(".").map((x) => Number.parseInt(x, 10) || 0);
@@ -746,21 +867,25 @@ function resolveClaudeBin(cfg) {
 const CLAUDE_MCP_UP = new Set(["connected", "pending"]);
 
 /**
- * A `claude` stream-json init event that lacks one of the call's MCP servers: the reason, or null. Claude Code drops a
- * server it cannot load (a reserved name, a failed connection) and runs on without its tools, so the run is stopped here
- * rather than left to answer without them.
- * @param {string} raw @param {string[]} servers
+ * A `claude` stream-json init event that lacks some of the call's MCP servers: the reason and those servers, or null.
+ * Claude Code drops a server it cannot load (a reserved name, a failed connection) and runs on without its tools, so the
+ * run is stopped here rather than left to answer without them.
+ * @param {string} raw @param {string[]} servers @returns {{ problem: string, servers: string[] } | null}
  */
 export function claudeMcpProblem(raw, servers) {
   if (!servers.length || !raw.startsWith('{"type":"system"')) return null;
   let e;
   try { e = JSON.parse(raw); } catch { return null; }
   if (e?.type !== "system" || e.subtype !== "init" || !Array.isArray(e.mcp_servers)) return null;
+  /** @type {string[]} */
+  const down = [], why = [];
   for (const n of servers) {
     const status = e.mcp_servers.find((/** @type {any} */ m) => m?.name === n)?.status;
-    if (!CLAUDE_MCP_UP.has(status)) return `the harness has no ${n} tools: MCP server ${n} ${typeof status === "string" ? clean(status, 30) : "was not loaded"}`;
+    if (CLAUDE_MCP_UP.has(status)) continue;
+    down.push(n);
+    why.push(`MCP server ${n} ${typeof status === "string" ? clean(status, 30) : "was not loaded"}`);
   }
-  return null;
+  return down.length ? { problem: `the harness has no ${down.join(", ")} tools: ${why.join(", ")}`, servers: down } : null;
 }
 
 /** @param {string[]} args @param {string} sessionId */
@@ -805,7 +930,7 @@ export const claudeAdapter = {
     return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir, mcpToolTimeoutMs });
   },
   parse: parseClaudeOutput,
-  guard: claudeMcpProblem,
+  mcpStart: claudeMcpProblem,
   tools: claudeTools,
   compact: claudeCompact,
   resume: (args, sessionId) => claudeResume(args, sessionId),
@@ -3303,9 +3428,10 @@ async function runLease(cfg, id, opt = {}) {
     tokens.push(runToken); secretsInUse.add(runToken);
     privateDir(join(cacheDir(), "tasks"));
     taskDir = mkdtempSync(join(cacheDir(), "tasks", `${b.callId}-`));
-    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, capOf(b)); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
+    const late = adapter.tokenFor && ((seconds = capOf(b)) => { const t = adapter.tokenFor?.(cfg, seconds); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
     const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
-    if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
+    // Once the harness has started, the preparation cap no longer applies: the give-back keeps its own reason.
+    if ("giveBack" in out) { const stopped = beat.runStart === null || opt.signal?.aborted ? prepStopped() : null; return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
     const { r, reply, tools } = out;
     if (r.gone) return lost();
@@ -3365,7 +3491,7 @@ async function runLease(cfg, id, opt = {}) {
  * and `beat` carries its heartbeats; nothing spawns once either ended or `signal` aborted.
  * @param {TaskBundle} b
  * `late`: why the call may no longer start once its files are ready (its login no longer outlasts it), or null.
- * @param {{ adapter: Adapter, bin: string, token: string, model: string, taskDir: string, lease: LeaseRecord | null, root: string, slot?: number, signal?: AbortSignal, prep?: AbortSignal, beat?: ReturnType<typeof heartbeats>, late?: () => string | null }} x
+ * @param {{ adapter: Adapter, bin: string, token: string, model: string, taskDir: string, lease: LeaseRecord | null, root: string, slot?: number, signal?: AbortSignal, prep?: AbortSignal, beat?: ReturnType<typeof heartbeats>, late?: (seconds?: number) => string | null }} x
  * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
  */
 async function execute(b, x) {
@@ -3379,7 +3505,10 @@ async function execute(b, x) {
   for (const n of b.mcpServers) if (!NAME.test(n)) return { fail: `bad MCP server name ${n}` };
   const mcp = b.mcpServers.length ? JSON.stringify(mcpConfig(server, b.mcpServers, secret)) : "";
   // Session store: a follow-up continues its parent's; a call whose arguments keep the session gets a new one.
-  let sessionDir, resumeId;
+  /** @type {string | undefined} */
+  let sessionDir;
+  /** @type {string | undefined} */
+  let resumeId;
   if (b.resume) {
     const parent = readSession(b.resume.parentCallId);
     if (!parent || parent.slot !== x.slot) return { fail: `the session of call ${b.resume.parentCallId} is no longer held by this helper${parent ? " in this slot" : ""}` };
@@ -3419,8 +3548,52 @@ async function execute(b, x) {
       return { giveBack: late, noStrike: true };
     }
     const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
-    const live = b.liveEvents && x.lease ? liveSender(x.lease) : null;
-    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root, live);
+    const capMs = capOf(b) * 1000;
+    // The cap counts from the first start (the first `running` heartbeat, here and on the server); a second start gets what is left.
+    let firstStart = 0;
+    const capLeft = () => capMs - (Date.now() - (x.beat?.runStart ?? firstStart));
+    const start = () => {
+      if (!firstStart) firstStart = Date.now();
+      const live = b.liveEvents && x.lease ? liveSender(x.lease) : null;
+      return harness(c, b, x.beat ?? null, x.signal, adapter, x.root, live, capLeft());
+    };
+    const stops = [x.signal, x.beat?.gone].filter((s) => s !== undefined);
+    /** @param {number} ms */
+    const wait = (ms) => sleep(ms, undefined, stops.length ? { signal: AbortSignal.any(stops) } : undefined).catch(() => {});
+    /** @type {Awaited<ReturnType<typeof harness>> | undefined} */
+    let firstRun;
+    const run = async () => {
+      const r = await start();
+      if (!firstRun) firstRun = r;
+      return r;
+    };
+    const dropNewSession = () => { if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true }); };
+    // Before a second start: the same conditions as before the first, and an empty session store when the call made it new.
+    /** @param {string} check @returns {{ giveBack: string, noStrike?: boolean } | { fail: string } | { stopped: true } | { gone: true } | null} */
+    const before = (check) => {
+      if (x.beat?.gone.aborted) return { gone: true };
+      if (x.signal?.aborted) return { stopped: true };
+      const left = capLeft();
+      if (left < MCP_RESTART_MIN_MS) return { fail: `${clipText(String(firstRun?.unexpected), MCP_PROBLEM_TEXT)}; no time left to start the harness again; ${check}${harnessStderr(firstRun?.stderr ?? "")}` };
+      // The second start runs only for what is left of the time limit, which the login has to outlast.
+      const late = x.late?.(Math.ceil(left / 1000));
+      if (late) return { giveBack: late, noStrike: true };
+      if (sessionDir && !resumeId) { rmSync(sessionDir, { recursive: true, force: true }); mkdirSync(sessionDir, { mode: 0o700 }); }
+      return null;
+    };
+    const tried = adapter.mcpStart && x.lease
+      ? await runWithMcpRetry(run, (n) => probeMcp(server, n, secret, undefined, stops.length ? AbortSignal.any(stops) : undefined), { again: !resumeId, before, wait })
+      : { r: await run() };
+    if (!("r" in tried)) dropNewSession();
+    if ("gone" in tried) throw new Gone("the lease is gone");
+    if ("fail" in tried) return { fail: tried.fail };
+    if ("held" in tried) {
+      const h = tried.held;
+      if ("gone" in h) throw new Gone("the lease is gone");
+      if ("stopped" in h) { const r = /** @type {NonNullable<typeof firstRun>} */ (firstRun); return { r: { ...r, stopped: true }, reply: adapter.parse(r.stdout, x.model), tools: [] }; }
+      return h;
+    }
+    const r = tried.r;
     const reply = adapter.parse(r.stdout, x.model);
     if (r.gone) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
@@ -3595,10 +3768,12 @@ function liveSender(lease) {
  * what the adapter reads (`compact`), and the tail of plain-text lines, which goes with stderr.
  * On macOS the harness runs in its own process group, recorded beside the slot, so a helper that crashed leaves a group
  * the next taker of the slot can stop (stopOrphan).
- * With `live`, each event line also goes to the live transcript.
- * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live]
+ * With `live`, each event line also goes to the live transcript. `capMs` replaces the bundle's cap (a second start gets
+ * what is left of it). A forbidden tool (`guard`) or an MCP server that did not start (`mcpStart`, which also sets
+ * `mcpDown`) sets `unexpected` and stops the run.
+ * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live] @param {number} [capMs]
  */
-export function harness(c, b, beat, signal, adapter, root, live = null) {
+export function harness(c, b, beat, signal, adapter, root, live = null, capMs = capOf(b) * 1000) {
   return new Promise((resolve) => {
     const group = process.platform === "darwin" && !!root;
     const p = spawn(c.cmd, c.args, { env: c.env, stdio: ["pipe", "pipe", "pipe"], ...(c.cwd && { cwd: c.cwd }), ...(group && { detached: true }) });
@@ -3632,6 +3807,8 @@ export function harness(c, b, beat, signal, adapter, root, live = null) {
     };
     /** @type {string | undefined} */
     let unexpected;
+    /** @type {string[] | undefined} the call's MCP servers that did not start */
+    let mcpDown;
     /** @param {NodeJS.Signals} sig */
     const signalRun = (sig) => { try { if (group && p.pid) process.kill(-p.pid, sig); else p.kill(sig); } catch { /* gone */ } };
     const kill = () => { signalRun("SIGTERM"); setTimeout(() => signalRun("SIGKILL"), 5000).unref(); };
@@ -3662,14 +3839,17 @@ export function harness(c, b, beat, signal, adapter, root, live = null) {
         }
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
-        const bad = !unexpected && adapter.guard?.(l, b.mcpServers);
-        if (bad) { unexpected = bad; kill(); }
+        if (unexpected) continue;
+        const bad = adapter.guard?.(l, b.mcpServers);
+        if (bad) { unexpected = bad; kill(); continue; }
+        const down = adapter.mcpStart?.(l, b.mcpServers);
+        if (down) { unexpected = down.problem; mcpDown = down.servers; kill(); }
       }
     });
     p.stderr.on("data", (d) => { if (stderr.length < 16_000) stderr += d; });
     p.stdin.on("error", () => {});
     p.stdin.end(b.stdin);
-    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, capOf(b) * 1000);
+    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, Math.max(1, capMs));
     const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
     const idleTimer = idleMs ? setInterval(() => {
       if (!limit && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
@@ -3687,7 +3867,7 @@ export function harness(c, b, beat, signal, adapter, root, live = null) {
       if (partial) keep(partial, new Date().toISOString());
       live?.end();
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
-      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, limit, lastText });
+      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, mcpDown, limit, lastText });
     };
     p.on("error", (e) => { stderr += String(e); done(-1); });
     p.on("close", done);
