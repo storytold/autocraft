@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -518,4 +519,63 @@ test("the slots run up to Max calls at once, and a lowered limit lets running ca
   stop.abort();
   ends.shift()!();
   await slots.done;
+});
+
+test("on macOS the runner keeps the Mac awake from the first running call to the end of the last, and never on other platforms", () => {
+  type Fake = EventEmitter & { pid?: number, killed?: NodeJS.Signals, args: string[], kill: (sig?: NodeJS.Signals) => boolean };
+  const started: Fake[] = [];
+  let nextPid = 500;
+  const start = (_bin: string, args: string[]) => {
+    const c: Fake = Object.assign(new EventEmitter(), { pid: nextPid++, args, kill(this: Fake, sig?: NodeJS.Signals) { this.killed = sig ?? "SIGTERM"; return true; } });
+    started.push(c);
+    return c;
+  };
+  const notes: unknown[] = [];
+  const mac = helper.stayAwake({ platform: "darwin", pid: 4242, start, log: () => {}, note: (h) => notes.push(h) });
+  mac.acquire();
+  mac.acquire();
+  assert.equal(started.length, 1, "two running calls share one caffeinate");
+  const args = started[0]!.args;
+  for (const f of ["-i", "-s", "-w"]) assert.ok(args.includes(f), `caffeinate gets ${f}`);
+  assert.equal(args[args.indexOf("-w") + 1], "4242", "caffeinate ends with the runner");
+  assert.ok(!args.includes("-d"), "the display may still sleep");
+  assert.ok(mac.held());
+  mac.release();
+  assert.ok(mac.held() && started[0]!.killed === undefined, "one call still runs");
+  mac.release();
+  assert.ok(!mac.held() && started[0]!.killed !== undefined, "the last call's end lets the Mac sleep");
+  assert.equal(notes.at(-1), null);
+  mac.acquire();
+  assert.equal(started.length, 2, "the next call holds it again");
+  // caffeinate exiting on its own: the hold is gone, and the next call to start, even while another still runs, starts another.
+  started[1]!.emit("exit", 1, null);
+  assert.ok(!mac.held());
+  mac.acquire();
+  assert.equal(started.length, 3, "a busy runner holds again at its next call");
+  assert.ok(mac.held());
+  mac.release();
+  assert.ok(mac.held(), "one call still runs");
+  mac.release();
+  assert.ok(!mac.held());
+  mac.acquire();
+  assert.equal(started.length, 4);
+  mac.stop();
+  assert.ok(!mac.held() && started[3]!.killed !== undefined, "stopping the runner ends the hold");
+
+  const linux = helper.stayAwake({ platform: "linux", start, log: () => {} });
+  linux.acquire();
+  assert.equal(started.length, 4, "other platforms start nothing");
+  assert.ok(!linux.held());
+
+  // A caffeinate that cannot start: calls run on without the hold, and it is logged.
+  const said: string[] = [];
+  const throws = helper.stayAwake({ platform: "darwin", start: () => { throw new Error("EAGAIN"); }, log: (l) => said.push(l) });
+  assert.doesNotThrow(() => throws.acquire());
+  assert.ok(!throws.held() && said.length > 0);
+  const noPid = helper.stayAwake({ platform: "darwin", start: (_b, a) => { const c = start(_b, a); delete c.pid; return c; }, log: (l) => said.push(l) });
+  noPid.acquire();
+  const failed = started.at(-1)!;
+  const before = said.length;
+  failed.emit("error", new Error("spawn /usr/bin/caffeinate ENOENT"));
+  assert.ok(!noPid.held() && said.length > before, "a spawn error is logged and nothing is held");
 });
