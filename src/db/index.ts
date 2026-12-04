@@ -101,6 +101,13 @@ export interface WriteOptions {
    */
   lone?: boolean;
   /**
+   * When the outermost write's `afterCommit` callbacks run. "await" (the default): in order, before `db.write` returns.
+   * "background": `db.write` returns once committed, and the callbacks run in order after it, tracked by the handle
+   * (`settled`, and `close` waits for them). For a person's command, whose answer must not wait on the re-checks and other
+   * work its commit started. A nested write keeps the outer transaction's mode.
+   */
+  afterCommit?: "await" | "background";
+  /**
    * Postgres: a truly global write, which no other write may run beside (the leader takeover): READ COMMITTED under the
    * writer lock exclusive in either `pg_write_mode` (src/db/write-mode.ts), with the gate taken EXCLUSIVE, so it waits for
    * every serializable and lock-mode write under way and they wait for it. Row writes and named-lock writes still run
@@ -229,11 +236,14 @@ export interface Db {
   meter<T>(fn: () => Promise<T>): Promise<{ value: T; stats: DbStats }>;
   /**
    * Inside a write transaction (a joined nested write included): queues `fn` to run once that transaction has committed,
-   * in the order queued, before `db.write` returns; a rollback drops the queue, also that of a serializable try that runs
-   * again (src/db/write-mode.ts), whose next try queues its own. Anywhere else it runs `fn` at once,
+   * in the order queued, before `db.write` returns (after it, with WriteOptions.afterCommit "background"); a rollback drops
+   * the queue, also that of a serializable try that runs again (src/db/write-mode.ts), whose next try queues its own.
+   * Anywhere else it runs `fn` at once,
    * synchronously. An error from `fn`, thrown or rejected, is logged and never reaches the caller.
    */
   afterCommit(fn: () => void | Promise<void>): void;
+  /** Resolves once every `afterCommit` callback left running after its write returned (WriteOptions.afterCommit "background") has ended. */
+  settled(): Promise<void>;
   /** Whether a transaction is open in the current async context; with `mode`, one of that kind (a read snapshot or a write). */
   inTransaction(mode?: "read" | "write"): boolean;
   /** The open transaction of the current async context, as a key for what belongs to it alone; undefined outside one. */
@@ -265,5 +275,6 @@ export interface Db {
   listen(channel: string, fn: (payload: string | null) => void, o?: ListenOptions): Subscription | null;
   /** Calls `fn` for every round trip and write-lock release; returns the function that stops it. */
   observe(fn: (e: DbEvent) => void, o?: ObserveOpts): () => void;
+  /** Waits for the `afterCommit` callbacks still running in the background (`settled`), then closes the connections. */
   close(): Promise<void>;
 }

@@ -180,6 +180,9 @@ export async function execJob(id: number): Promise<number> {
   const code = await job.done;
   // Stopping: the handler exits once the outcome is stored. Otherwise the process exits with the code, which ends the job.
   if (stopping) await new Promise<never>(() => {});
+  // The runner exits this process now: the after-commit work of the writes the step left running in the background
+  // (re-checks, a gate build cancel, the re-step of an item) would be lost, so it ends first.
+  await db.settled();
   return code;
 }
 

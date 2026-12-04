@@ -821,6 +821,60 @@ test("a fix-up or a review and implement on an item whose review has ended acts 
   assert.deepEqual([other.goal, other.afterReview], ["review", null], "any other recommendation comes back to the person");
 });
 
+test("a hold sent as a command answers once the hold is stored, before the work its commit started ends", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const runs = new Map<number, TaskRun>();
+    const by = { login: "mira", at: T0, via: "github" as const };
+    // Each stop queues after-commit work that waits until the test lets it go, as the re-checks of a freed workspace may.
+    const gates: (() => void)[] = [];
+    const started: number[][] = [];
+    const finished: number[][] = [];
+    const deps: Partial<ReduceDeps> = {
+      ...realDeps({ optedIn: true, runs }),
+      stopTasks: async (d, ids) => {
+        const gate = new Promise<void>((r) => gates.push(r));
+        d.afterCommit(async () => {
+          started.push([...ids]);
+          await gate;
+          finished.push([...ids]);
+        });
+      },
+    };
+    const hold = (n: number, o?: { afterCommit: "background" }) =>
+      reduceItem(db, { item: key(n), at: at(1), key: `comment:h${n}`, kind: "command", by: { ...by, at: at(1) }, commands: [{ word: "hold" }], text: "hold" }, deps, o);
+    for (const n of [1, 2]) await reduceItem(db, { item: key(n), at: T0, key: `comment:r${n}`, kind: "command", by, commands: [{ word: "review" }], text: "review" }, deps);
+    const live = async (n: number) => (await tasksOf(db, key(n))).filter((t) => t.state === "queued" || t.state === "running");
+    const [review] = await live(1);
+    assert.ok(review, "the review is queued");
+
+    const turn = () => new Promise((r) => setImmediate(r));
+    let held: Awaited<ReturnType<typeof hold>> | undefined;
+    void hold(1, { afterCommit: "background" }).then((r) => (held = r));
+    while (started.length < 1) await turn();
+    await turn();
+    assert.equal(held?.after, "parked", "the step answered while its after-commit work waits");
+    assert.equal((await loadItemRow(db, key(1)))?.parked?.kind, "hold", "the hold is stored");
+    assert.deepEqual(await live(1), [], "and its task cancelled");
+    assert.deepEqual(finished, [], "while the work its commit started still runs");
+    gates.shift()!();
+    await db.settled();
+    assert.deepEqual(finished, [[review.id]]);
+
+    // Without the option the step waits for that work.
+    let answered = false;
+    const awaited = hold(2).then(() => (answered = true));
+    while (started.length < 2) await turn();
+    await turn();
+    assert.equal(answered, false, "an awaited step answers only after its after-commit work");
+    gates.shift()!();
+    await awaited;
+    assert.equal(finished.length, 2);
+  } finally {
+    await db.close();
+  }
+});
+
 test("a merge car's CI fix that cannot go on ends failed and asks nobody: the car goes on with no fix", () => {
   const trigger: Task["trigger"] = { failingChecks: ["docs"], carFix: { car: 3, tip: "t1", base: "b1" } };
   const task: Task = {

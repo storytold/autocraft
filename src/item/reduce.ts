@@ -171,9 +171,13 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   return out;
 }
 
-/** Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. */
-export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>): Promise<Reduced> {
-  return await step(db, event.item, event.at, event, event.kind, depsOf(deps));
+/**
+ * Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. With
+ * `afterCommit: "background"` (a person's command, who waits for the answer) it returns once the transaction committed, and what
+ * the commit queued (re-checks of other items, the step's late reads) runs after it (Db.settled).
+ */
+export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background" }): Promise<Reduced> {
+  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), undefined, true, o?.afterCommit);
 }
 
 /** Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. */
@@ -1146,12 +1150,15 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  *
  * A re-check (no event) or a READ_FIRST event first runs on a read snapshot, without the write lock: most of them (the sweep,
  * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
+ *
+ * With `afterCommit` "background" (a command) the step returns once its transaction committed: what the commit queued (the
+ * late reads and the step they start, the re-checks its emits apply, a stopped task's gate build cancel) may run after it.
  */
 function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background"): Promise<Reduced> {
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.
@@ -1478,7 +1485,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
-  }, { locks: [itemDomain(item)] });
+  }, { locks: [itemDomain(item)], ...(afterCommit ? { afterCommit } : {}) });
   noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
   return out;
 }

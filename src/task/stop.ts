@@ -1,8 +1,10 @@
 // The end of a task's work when the task ends other than by its own run (design 2.5: a hold, backlog, close, merge, reopen,
 // a head move or a person's request that replaces it cancels the task). The reducer moves the task row; these end what the
-// run holds outside it, at once and in the reducer's transaction: its model calls are withdrawn (a leased one stops on its
-// Task Runner, which frees the slot), its read-only session and workspace end, and its gate's build tasks are cancelled. The
-// run itself sees its calls fail or its task no longer running and stops (src/task/session.ts TaskStoppedError).
+// run holds outside it, in the reducer's transaction: its model calls are withdrawn (a leased one stops on its Task Runner,
+// which frees the slot) and its read-only session and workspace end. After the commit, its gate's build tasks are cancelled
+// and the items waiting for the freed workspace are re-checked; for a person's command that may be after the command has
+// answered (src/commands/request.ts). The run itself sees its calls fail or its task no longer running and stops
+// (src/task/session.ts TaskStoppedError).
 import type { Db } from "../db/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import type { ItemSession, Task } from "./contract.ts";

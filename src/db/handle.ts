@@ -614,6 +614,26 @@ export class Handle implements QueryDb {
 
   #exclusive = new Map<string, Promise<void>>();
 
+  /** The `afterCommit` queues of committed writes that run in the background (WriteOptions.afterCommit), until they end. */
+  readonly #pending = new Set<Promise<void>>();
+
+  /**
+   * Runs a committed write's queue in order without its caller waiting, outside the caller's meter, `together` and shareReads
+   * scopes (the work is not the caller's). Never rejects: runAfterCommit logs each callback's error.
+   */
+  #background(hooks: readonly (() => void | Promise<void>)[]): void {
+    const run = this.#meters.exit(() => this.#together.exit(() => this.#shared.exit(async () => {
+      for (const fn of hooks) await runAfterCommit(fn);
+    })));
+    this.#pending.add(run);
+    void run.finally(() => this.#pending.delete(run));
+  }
+
+  async settled(): Promise<void> {
+    // A callback may commit a background write of its own, which adds to the set.
+    while (this.#pending.size) await Promise.all([...this.#pending]);
+  }
+
   async exclusive<T>(name: string, fn: (held: () => boolean) => Promise<T>, waitMs = 30_000): Promise<T> {
     if (this.#current()) throw new Error(`db.exclusive("${name}") inside a transaction`);
     // One holder per name in this process, then (Postgres) one across processes: a session-level lock alone would let this
@@ -952,8 +972,13 @@ export class Handle implements QueryDb {
       // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
       if (site && lockedAt !== undefined) this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, performance.now() - lockedAt);
     }
-    // Committed: outside the transaction and its lock now.
-    for (const fn of tx.afterCommit ?? []) await runAfterCommit(fn);
+    // Committed: outside the transaction and its lock now. Only the outermost write gets here, so its mode is the transaction's.
+    const hooks = tx.afterCommit ?? [];
+    if (opts.afterCommit === "background") {
+      if (hooks.length) this.#background(hooks);
+      return value;
+    }
+    for (const fn of hooks) await runAfterCommit(fn);
     return value;
   }
 
@@ -1069,6 +1094,7 @@ export class Handle implements QueryDb {
   }
 
   async close(): Promise<void> {
+    await this.settled();
     const l = this.#listener;
     this.#listener = undefined;
     await l?.close();
