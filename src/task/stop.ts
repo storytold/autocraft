@@ -37,12 +37,19 @@ export async function cancelGateBuildTasks(db: Db, task: Pick<Task, "item" | "he
   return (await cancelTasks(db, { ids }, BY, () => "Cancelled: the AutoCraft task it checked ended.")).filter((o) => o.result === "cancelled").length;
 }
 
-/** Ends a live session and its workspace, withdrawing the call bound to the workspace first. */
-async function endSessionWork(db: Db, s: ItemSession, at: string, reason: string): Promise<boolean> {
+/**
+ * Ends a live session and its workspace, withdrawing the calls bound to the workspace first. `s` may be stale: a workspace
+ * request (src/task/workspace.ts make) that committed after it was read moved the session to a new workspace, which the
+ * ended row names; that one ends too, with its bound calls, so no live workspace stays on an ended session.
+ */
+export async function endSessionWork(db: Db, s: ItemSession, at: string, reason: string): Promise<boolean> {
   const ws = s.workspaceId === null ? [] : [Number(s.workspaceId)];
   await withdrawWorkCalls(db, { ids: await boundCalls(db, ws), reason });
-  if (!(await endSessionRow(db, s.id, at))) return false;
-  for (const w of ws) await endWorkspace(db, w, Date.parse(at));
+  const ended = await endSessionRow(db, s.id, at);
+  if (!ended) return false;
+  const moved = ended.workspaceId === null || ws.includes(Number(ended.workspaceId)) ? [] : [Number(ended.workspaceId)];
+  if (moved.length) await withdrawWorkCalls(db, { ids: await boundCalls(db, moved), reason });
+  for (const w of [...ws, ...moved]) await endWorkspace(db, w, Date.parse(at));
   return true;
 }
 

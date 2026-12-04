@@ -25,7 +25,7 @@ import { endRun, insertRun, insertTask, moveTask, tasksOf, triesAt, runsOf } fro
 import { claim as claimTask } from "../src/runner/core-steps.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { claimRun, claimTasks, createTasks } from "../src/data/build/tasks-write.ts";
-import { beginWrite } from "../src/data/control/audit.ts";
+import { beginWrite, paceRoom } from "../src/data/control/audit.ts";
 import { loadCoreHealth } from "../src/runner/core-health.ts";
 import type { Facts, ItemEvent, ItemKey } from "../src/item/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -920,8 +920,9 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
     const at = new Date().toISOString();
     const pace = { identity: "app", owner: "org", bulk: false };
     const write = (db: Db, p = pace) => beginWrite(db, { at, login: "autocraft", action: "comment", target: `${p.owner}/app#1`, details: { identity: p.identity }, pace: p });
-    // The minute's budget is 80: 72 writes leave room for 8.
-    for (let i = 0; i < 72; i++) assert.ok("id" in await write(check));
+    // Writes up to 8 short of the key's minute budget, as the budget is now, leave room for 8.
+    const budget = paceRoom([], false, Date.parse(at)).room;
+    for (let i = 0; i < budget - 8; i++) assert.ok("id" in await write(check));
     const results = await Promise.all(Array.from({ length: 20 }, (_, i) => write(workers[i % workers.length]!)));
     assert.equal(results.filter((r) => "id" in r).length, 8, "the writers booked the room left and no more");
     assert.ok(results.filter((r) => "wait" in r).every((r) => "wait" in r && r.wait > 0));

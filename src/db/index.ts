@@ -234,6 +234,14 @@ export interface Db {
    * synchronously. An error from `fn`, thrown or rejected, is logged and never reaches the caller.
    */
   afterCommit(fn: () => void | Promise<void>): void;
+  /**
+   * Inside a write transaction (a joined nested write included): queues `fn`, an undo of something done in this process's
+   * memory alongside the transaction, to run if it rolls back, synchronously before `db.write` throws, so also before a try
+   * that runs it again; on Postgres also when an `attempt` it was queued in rolls back to its savepoint. Undos run the last
+   * queued first; a commit drops them. Anywhere else it does nothing: there is no transaction to roll back. An error from
+   * `fn` is logged and never reaches the caller.
+   */
+  afterRollback(fn: () => void): void;
   /** Whether a transaction is open in the current async context; with `mode`, one of that kind (a read snapshot or a write). */
   inTransaction(mode?: "read" | "write"): boolean;
   /** The open transaction of the current async context, as a key for what belongs to it alone; undefined outside one. */

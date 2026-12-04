@@ -54,12 +54,15 @@ export async function updateSession(db: Db, id: number, patch: { workspaceId?: s
   return !!r;
 }
 
-/** Ends a live session once; false when it had ended. 1 statement. */
-export async function endSessionRow(db: Db, id: number, at: string): Promise<boolean> {
+/**
+ * Ends a live session once: the workspace the ended row held (which a workspace request may have set after the caller read
+ * the session), or null when it had ended. 1 statement.
+ */
+export async function endSessionRow(db: Db, id: number, at: string): Promise<{ workspaceId: string | null } | null> {
   const q = queryDb(db);
   const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set({ state: "ended", ended_at: at })
-    .where("id", "=", id).where("state", "=", "live").returning("id"))));
-  return !!r;
+    .where("id", "=", id).where("state", "=", "live").returning(["id", "workspace_id"]))));
+  return r ? { workspaceId: str(r.workspace_id) } : null;
 }
 
 /** The item's sessions, oldest first. 1 statement. */
