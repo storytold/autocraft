@@ -73,14 +73,20 @@ async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQ
   return { place: at + 1, of: queue.entries.length, batch: d?.batch ?? null, ...(d?.car ? { car: d.car } : {}) };
 }
 
-/** One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. */
-async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; held: HeldCall | null }> {
+/** Whether an item's view reads its repo's CI median (a wait on CI shows as delayed past it). */
+const waitsOnCi = (row: ItemRow): boolean => row.state === "waiting" && row.wait?.kind === "ci";
+
+/**
+ * One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. `medians`: the CI
+ * median of each repo with an item waiting on CI, read once for the batch.
+ */
+async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>, medians: ReadonlyMap<string, number | null>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; held: HeldCall | null }> {
   const [question, tasks, history, queue, planned] = await Promise.all([
     openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues),
     row.kind === "issue" ? planTasksOf(db, row.item) : Promise.resolve([] as Task[]),
   ]);
   const task = shownTask(tasks);
-  const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : row.state === "waiting" && row.wait?.kind === "ci" ? await ciMedianMsOf(db, row.item.repo) : null;
+  const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : waitsOnCi(row) ? (medians.has(row.item.repo) ? medians.get(row.item.repo) ?? null : await ciMedianMsOf(db, row.item.repo)) : null;
   return {
     input: {
       row,
@@ -113,11 +119,18 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
   // Each repo's merge queue is read once for all its queued items, not once per item.
   const queues = new Map<string, MergeQueue>();
   for (const repo of new Set([...rows.values()].filter((r) => r.mergeQueued).map((r) => r.item.repo))) queues.set(repo, await queueOf(db, repo));
+  // So is the CI median of each repo with an item waiting on CI.
+  const medians = new Map<string, number | null>();
+  if (o.ciMedianMs === undefined) {
+    const repos = [...new Set([...rows.values()].filter(waitsOnCi).map((r) => r.item.repo))];
+    const read = await db.together(() => Promise.all(repos.map(async (repo) => [repo, await ciMedianMsOf(db, repo)] as const)));
+    for (const [repo, ms] of read) medians.set(repo, ms);
+  }
   // A chunk's items gather side by side in one `together` scope: each read of gather is one fused round trip for the chunk.
   const list = [...rows];
   for (let i = 0; i < list.length; i += VIEW_CHUNK) {
     const part = list.slice(i, i + VIEW_CHUNK);
-    const gathered = await db.together(() => Promise.all(part.map(([, row]) => gather(db, row, o, queues))));
+    const gathered = await db.together(() => Promise.all(part.map(([, row]) => gather(db, row, o, queues, medians))));
     part.forEach(([id], j) => got.set(id, gathered[j]!));
   }
   const held = new Map<string, { item: ItemKey; call: HeldCall }>();

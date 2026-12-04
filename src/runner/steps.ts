@@ -543,7 +543,7 @@ export const STEPS: StepDef[] = [
   {
     name: "effects",
     title: "Send item writes and run merge passes",
-    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items.",
+    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. A job stops starting writes and merge passes at half its deadline and leaves the rest to the next one.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
@@ -551,7 +551,7 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { effectsStep } = await import("./core-steps.ts");
-      const r = await effectsStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const r = await effectsStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
       return r.note ?? `${r.did} writes and merge events`;
     },
