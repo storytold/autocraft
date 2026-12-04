@@ -626,8 +626,11 @@ const settledTimes = (nodes: readonly { updatedAt: string }[], before: string): 
 // (`updated:A..B` is inclusive, in whole seconds) until every slice fits. A one-second slice with
 // more matches than the cap cannot be read by search; the tracked repos are listed for that
 // second instead.
-/** `mark`: how far pages without items settled the window past the last mark recorded; the caller records it. */
-export type SearchResult = { count: number; newest: string | null; slices: number; fallbacks: number; mark: string | null };
+/**
+ * `mark`: how far pages without items settled the window past the last mark recorded; the caller records it. `stopped`: the
+ * run stopped at its time budget (`pastBudget`) before it read everything; `newest` then covers only what it read.
+ */
+export type SearchResult = { count: number; newest: string | null; slices: number; fallbacks: number; mark: string | null; stopped: boolean };
 
 /**
  * Writes the items in one transaction. When it fails for another reason than the fence, they are written one by one, so every item that
@@ -655,8 +658,10 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
 // Everything updated from `since` to `until`, oldest slice first, each slice in updatedAt order. `newest` is the largest
 // updatedAt returned (tracked repos or not), the next sync's starting point; null when nothing matched.
 // `progress(t)` runs in the write transaction of a page once every item updated before `t` is stored (see pageMark), so
-// a stopped run keeps what it finished.
-export async function syncBySearch(db: Db, client: Querier, tracked: string[], since: string, until: string, closing: (() => Promise<void>)[], progress?: (t: string) => Promise<void>): Promise<SearchResult> {
+// a stopped run keeps what it finished. Once `pastBudget()` is true, no further request is sent (the first one always is):
+// the run returns `stopped` and leaves the repos' high water alone.
+export async function syncBySearch(db: Db, client: Querier, tracked: string[], since: string, until: string, closing: (() => Promise<void>)[], o: { progress?: (t: string) => Promise<void>; pastBudget?: () => boolean } = {}): Promise<SearchResult> {
+  const { progress, pastBudget } = o;
   const trackedSet = new Set(tracked);
   // Before the first request: the read start every page of this run is stored with (see writePage).
   const startedAt = iso(new Date());
@@ -667,9 +672,17 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
   const repoNewest = new Map<string, string>();
   let size = SEARCH_PAGE;
   let failures = 0;
-  const out: SearchResult = { count: 0, newest: null, slices: 0, fallbacks: 0, mark: null };
+  const out: SearchResult = { count: 0, newest: null, slices: 0, fallbacks: 0, mark: null, stopped: false };
+  // Whether a request was sent; the first one of the run is never held back.
+  let sent = false;
+  /** True once the run is past its budget: nothing more is read. */
+  const over = (): boolean => {
+    if (!out.stopped && sent && pastBudget?.()) out.stopped = true;
+    return out.stopped;
+  };
 
   async function page(q: string, cursor: string | null): Promise<Node> {
+    sent = true;
     for (;;) {
       try {
         return (await client.query(SEARCH_QUERY, { q, first: size, after: cursor })).search;
@@ -704,6 +717,7 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
   }
 
   async function window(from: Date, to: Date): Promise<void> {
+    if (over()) return;
     const q = `${scope} updated:${iso(from)}..${iso(to)} sort:updated-asc`;
     let askedAt = Date.now();
     let conn = await page(q, null);
@@ -718,6 +732,8 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       console.warn(`  warning: ${conn.issueCount} items updated in ${iso(from)}, more than search returns: listing the tracked repos for it`);
       out.fallbacks++;
       for (const name of tracked) {
+        if (over()) return;
+        sent = true;
         try {
           const r = await readRepoSince(db, client, name, iso(from));
           await clearRepoFailure(db, name);
@@ -742,6 +758,7 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       await write(conn.nodes, pageMark(nodes, { to: iso(to), done, sliceNewest, settledBefore, prev }));
       if (done) return;
       for (const t of settledTimes(nodes, settledBefore)) if (t > (prev ?? "")) prev = t;
+      if (over()) return;
       askedAt = Date.now();
       conn = await page(q, conn.pageInfo.endCursor);
     }
@@ -751,20 +768,27 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
   if (home) await window(from, new Date(Math.max(from.getTime(), new Date(until).getTime())));
   const others = tracked.filter((n) => !home || ownerOf(n).toLowerCase() !== home.toLowerCase());
   const rows = await loadRepos(db, { names: others });
+  const readInFull = new Set<string>();
   for (const name of others) {
+    if (over()) break;
+    sent = true;
     try {
       // A repo that failed for a while has its own high water behind the window: read from there.
       const hw = rows.get(name)?.high_water;
       const own = hw ? new Date(new Date(hw).getTime() - OVERLAP_MS) : null;
       const r = await readRepoSince(db, client, name, iso(own && own < from ? own : from));
       await clearRepoFailure(db, name);
+      readInFull.add(name);
       out.count += r.count;
       if (r.newest > (repoNewest.get(name) ?? "")) repoNewest.set(name, r.newest);
     } catch (e) {
       await failRepo(db, client, name, e);
     }
   }
-  if (repoNewest.size) closing.push(() => advanceRepoHighWater(db, [...repoNewest].map(([name, t]) => ({ name, t }))));
+  // A stopped run read the home org's repos only in part: their high water stays, so the next run reads them from there. A
+  // repo of another owner read in full still moves.
+  const moved = out.stopped ? [...repoNewest].filter(([name]) => readInFull.has(name)) : [...repoNewest];
+  if (moved.length) closing.push(() => advanceRepoHighWater(db, moved.map(([name, t]) => ({ name, t }))));
   return out;
 }
 
@@ -852,7 +876,18 @@ export function lowPriority(inner: Client, o: LowPriorityOpts): Querier {
   };
 }
 
-type SyncOpts = { only: string[]; all: boolean; full: boolean; perRepo: boolean };
+/**
+ * `pastBudget`: true once the poll has used its time. It is asked before every GitHub request of the poll but the first of
+ * the run, so each run moves the cursor; a poll past its budget stops there, keeps what it stored and leaves the rest to the
+ * next run (see runSync).
+ */
+type SyncOpts = { only: string[]; all: boolean; full: boolean; perRepo: boolean; pastBudget?: () => boolean };
+
+/**
+ * How long a poll that runs the chores after it may read before it stops: well under the process limit of
+ * deploy/periodic.sh (15 minutes), so the chores still run when a poll is slow.
+ */
+export const POLL_BUDGET_MS = 10 * 60_000;
 
 export const REPO_QUERY = `
 query($owner: String!, $name: String!) {
@@ -913,7 +948,8 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
 /** Repos the last per-repo pass skipped; the org high water waits for them. */
 let syncFailures = 0;
 
-async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: string[], plan: SyncPlan): Promise<number> {
+/** Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos: `stopped`, the rest unread. */
+async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: string[], plan: SyncPlan): Promise<{ total: number; stopped: boolean }> {
   const listed = await refreshRepoList(db, client, tracked, plan.failing);
   const names = selectSyncRepos(listed, tracked, opts);
   const gone = opts.only.length || opts.all ? [] : tracked.filter((n) => !listed.includes(n));
@@ -930,7 +966,13 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
   let failed = 0;
   let lastError: unknown;
   let transientRun = 0;
-  for (const name of todo) {
+  let stopped = false;
+  for (const [i, name] of todo.entries()) {
+    // The first repo is always read, so every run moves on.
+    if (i > 0 && opts.pastBudget?.()) {
+      stopped = true;
+      break;
+    }
     const before = client.spent;
     let count: number;
     try {
@@ -952,11 +994,11 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
     total += count;
     console.log(`${name}: ${count} items, ${client.spent - before} points used, ${client.remaining} left`);
   }
-  if (resumable && !failed) await saveSyncState(db, { full_sync_cursor: null });
+  if (resumable && !failed && !stopped) await saveSyncState(db, { full_sync_cursor: null });
   // One broken repo does not fail the run; all of them failing does.
   if (failed > 0 && failed === todo.length) throw lastError;
   syncFailures = failed;
-  return total;
+  return { total, stopped };
 }
 
 // One item by number, any state, for the daily reconcile. A deleted or transferred item comes back null.
@@ -1063,8 +1105,10 @@ export async function reconcileNext(db: Db, client: Querier, now: Date = new Dat
 
 // Runs one sync. `org_high_water` is the newest updatedAt stored, so the next search starts ten
 // minutes before it; a search run moves it page by page as it stores them (syncBySearch). It does not move for --repo
-// runs, and a full re-sync leaves an existing one alone.
-export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date = new Date()): Promise<{ mode: string; items: number }> {
+// runs, and a full re-sync leaves an existing one alone. A poll that stops at its time budget (`opts.pastBudget`) is
+// `stopped`: it keeps the high water its stored pages reached, and records nothing that means the poll finished (the repos'
+// high water and synced_at, polled_at, the catch-up, the repo list), so the next run polls on from there.
+export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date = new Date()): Promise<SyncResult> {
   await reloadRepoOwners(db);
   const [all, plan, settings] = await db.together(() => Promise.all([trackedNames(db), loadSyncPlan(db), readSettingsSnapshot(db)]));
   const tracked = await withoutUnknownOwners(db, client, all);
@@ -1072,7 +1116,9 @@ export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date
   return await withSettingsSnapshot(db, () => syncWith(db, client, opts, now, tracked, plan), Promise.resolve(settings));
 }
 
-async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, tracked: string[], plan: SyncPlan): Promise<{ mode: string; items: number }> {
+export type SyncResult = { mode: string; items: number; stopped: boolean; catchupStopped: boolean };
+
+async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, tracked: string[], plan: SyncPlan): Promise<SyncResult> {
   const started = iso(now);
   const orgHigh = plan.state.org_high_water;
   // A repo that cannot be read has no synced_at and would keep every run per-repo.
@@ -1083,6 +1129,9 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
   const spent0 = client.spent;
   let mode = "per-repo";
   let items: number;
+  let stopped = false;
+  // The poll finished and only the hourly catch-up after it was cut short; its unread part waits for the next hourly catch-up.
+  let catchupStopped = false;
   // What the run records once it has read everything, in one write.
   let closing: (() => Promise<void>)[] = [];
   const state: Partial<SyncState> = {};
@@ -1102,53 +1151,67 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
     if (wantsSearch) {
       // Runs inside each page's transaction; a compare-and-set, so a rolled-back page leaves nothing to remember.
       const progress = async (t: string) => { await advanceOrgHighWater(db, t); };
-      const r = await syncBySearch(db, client, tracked, searchSince(orgHigh as string), started, closing, progress);
+      const r = await syncBySearch(db, client, tracked, searchSince(orgHigh as string), started, closing, { progress, pastBudget: opts.pastBudget });
       mode = "search";
       items = r.count;
-      const high = r.newest && r.newest > (orgHigh as string) ? r.newest : (orgHigh as string);
-      const reached = r.mark && r.mark > high ? r.mark : high;
-      if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
-      const last = plan.state.search_catchup_at;
-      if (!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) {
-        // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
-        // following run, which would keep each of them from reaching the chores after the poll.
-        await saveSyncState(db, { search_catchup_at: started });
-        const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing);
-        items += c.count;
-      }
-      // One org-wide search covers every tracked repo, so each counts as synced now.
-      // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
-      const home = homeOwner();
-      if (plan.failing.size && home) closing.push(() => clearRepoFailures(db, tracked.filter((x) => ownerOf(x).toLowerCase() === home.toLowerCase()), { kinds: ["transient", "error"], before: started }));
-      // Not the repos that were never read in full (no high water) or that cannot be read.
-      closing.push(() => markReposSyncedByError(db, tracked, started));
-      console.log(`search: ${r.slices} slice${r.slices === 1 ? "" : "s"}${r.fallbacks ? `, ${r.fallbacks} listed per repo` : ""}`);
-      if (polls && pollSeen) {
-        state.polled_at = started;
-        if (pollSeen.count) {
-          state.poll_missed_at = started;
-          state.poll_missed = `${pollSeen.count} ${pollSeen.refs.join(" ")}`;
-          console.log(`poll: ${pollSeen.count} change${pollSeen.count === 1 ? "" : "s"} no webhook brought: ${pollSeen.refs.join(" ")}`);
+      stopped = r.stopped;
+      const slices = `search: ${r.slices} slice${r.slices === 1 ? "" : "s"}${r.fallbacks ? `, ${r.fallbacks} listed per repo` : ""}`;
+      if (r.stopped) {
+        // Only as far as the stored pages settled: the newest item read may be newer than items left unread.
+        if (r.mark && r.mark > (orgHigh as string)) { const mark = r.mark; closing.push(async () => void await advanceOrgHighWater(db, mark)); }
+        console.log(`${slices}; stopped at the time budget`);
+      } else {
+        const high = r.newest && r.newest > (orgHigh as string) ? r.newest : (orgHigh as string);
+        const reached = r.mark && r.mark > high ? r.mark : high;
+        if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
+        const last = plan.state.search_catchup_at;
+        // A poll already past its budget leaves the catch-up unrecorded, for the next run.
+        if ((!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) && !opts.pastBudget?.()) {
+          // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
+          // following run, which would keep each of them from reaching the chores after the poll.
+          await saveSyncState(db, { search_catchup_at: started });
+          const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing, { pastBudget: opts.pastBudget });
+          items += c.count;
+          catchupStopped = c.stopped;
         }
-      }
-      const at = plan.state.repos_refreshed_at;
-      if (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS) {
-        // First: a repo the listing finds gone was synced until now.
-        await close();
-        // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
-        // run goes on to the chores after the poll.
-        try {
-          await refreshRepoList(db, client, tracked, plan.failing);
-        } catch (e) {
-          if (isFenced(e)) throw e;
-          console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        // One org-wide search covers every tracked repo, so each counts as synced now.
+        // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
+        const home = homeOwner();
+        if (plan.failing.size && home) closing.push(() => clearRepoFailures(db, tracked.filter((x) => ownerOf(x).toLowerCase() === home.toLowerCase()), { kinds: ["transient", "error"], before: started }));
+        // Not the repos that were never read in full (no high water) or that cannot be read.
+        closing.push(() => markReposSyncedByError(db, tracked, started));
+        console.log(`${slices}${catchupStopped ? "; the catch-up stopped at the time budget" : ""}`);
+        if (polls && pollSeen) {
+          state.polled_at = started;
+          if (pollSeen.count) {
+            state.poll_missed_at = started;
+            state.poll_missed = `${pollSeen.count} ${pollSeen.refs.join(" ")}`;
+            console.log(`poll: ${pollSeen.count} change${pollSeen.count === 1 ? "" : "s"} no webhook brought: ${pollSeen.refs.join(" ")}`);
+          }
+        }
+        const at = plan.state.repos_refreshed_at;
+        if (!catchupStopped && (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS)) {
+          // First: a repo the listing finds gone was synced until now.
+          await close();
+          // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
+          // run goes on to the chores after the poll.
+          try {
+            await refreshRepoList(db, client, tracked, plan.failing);
+          } catch (e) {
+            if (isFenced(e)) throw e;
+            console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+          }
         }
       }
     } else {
       syncFailures = 0;
-      items = await syncPerRepo(db, client, opts, tracked, plan);
-      if (!opts.only.length && !syncFailures && (orgHigh === null || !opts.full)) state.org_high_water = started;
-      if (polls && !syncFailures) state.polled_at = started;
+      const p = await syncPerRepo(db, client, opts, tracked, plan);
+      items = p.total;
+      stopped = p.stopped;
+      // A stopped pass left repos unread: the org high water and the poll time wait for one that reads them all.
+      if (!stopped && !opts.only.length && !syncFailures && (orgHigh === null || !opts.full)) state.org_high_water = started;
+      if (!stopped && polls && !syncFailures) state.polled_at = started;
+      if (stopped) console.log("per-repo: stopped at the time budget");
     }
   } finally {
     pollSeen = null;
@@ -1158,8 +1221,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
     if (client.resetAt) state.rate_reset_at = client.resetAt.toISOString();
     await close();
   }
-  // History written before ids were bound: one batched pass, nothing when every login is bound.
-  if (opts.full || (!opts.only.length && plan.state.author_ids_backfilled_at === null)) {
+  // History written before ids were bound: one batched pass, nothing when every login is bound. Not after a poll past its budget.
+  if (!stopped && !catchupStopped && (opts.full || (!opts.only.length && plan.state.author_ids_backfilled_at === null))) {
     try {
       const { backfillAuthorIds } = await import("./author-ids.ts");
       const bound = await backfillAuthorIds(db, client);
@@ -1171,7 +1234,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       await saveSyncState(db, { author_ids_error: `${iso(new Date())} ${(e as { type?: string })?.type ?? ""} ${msg}` });
     }
   }
-  return { mode, items };
+  return { mode, items, stopped, catchupStopped };
 }
 
 /**
@@ -1219,6 +1282,11 @@ async function sync(args: string[]): Promise<void> {
     else if (args[i] === "--keep") keep = Number(args[++i]);
     else throw new Error(`unknown argument ${args[i]}\nusage: sync [--repo NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart]`);
   }
+  // A run that also runs the chores gives its poll a time budget from its start, so the chores run within the process limit.
+  if (!opts.full && !opts.only.length) {
+    const deadline = Date.now() + POLL_BUDGET_MS;
+    opts.pastBudget = () => Date.now() >= deadline;
+  }
   const release = acquireLock(opts.full ? fullLockPath() : lockPath());
   if (!release) return;
   // Chores still running past their limit; the process cannot wait for them to end on their own.
@@ -1230,8 +1298,6 @@ async function sync(args: string[]): Promise<void> {
     const client = new Client(reserve);
     if (restart) await saveSyncState(db, { full_sync_cursor: null });
     const querier = opts.full ? lowPriority(client, { busy: () => lockHeld(lockPath()), minRemaining: keep }) : client;
-    // Each run leaves a row for the Pipeline page; rows older than two days go.
-    const row = await startSyncRun(db, iso(new Date()));
     // The default-branch poll, and the warm builds it queues, keep their own cadence while a long pass runs. Its own client:
     // a client's rate figures follow one request at a time.
     const mainCi = exclusive(async () => {
@@ -1245,46 +1311,63 @@ async function sync(args: string[]): Promise<void> {
     const pollsMainCi = !opts.full && !opts.only.length;
     const mainCiTimer = pollsMainCi ? setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS) : undefined;
     mainCiTimer?.unref();
-    try {
-      const asked = poll || opts.full || opts.all || opts.perRepo || opts.only.length > 0;
-      const reason = asked ? "asked" : await whyPoll(db);
-      if (reason) {
-        const { mode, items } = await runSync(db, querier, opts).finally(() => clearInterval(mainCiTimer));
-        await finishSyncRun(db, row, { endedAt: iso(new Date()), mode, items });
-        console.log(`sync: mode=${mode} items=${items} points=${client.spent} left=${client.remaining} (${reason})`);
-      } else {
-        // The webhooks' re-reads keep the mirror current; the chores below still run on their own schedules.
-        await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: "webhooks", items: 0 });
-        console.log("sync: mode=webhooks, no poll due");
-      }
-      const chores = !opts.full && !opts.only.length;
+    const asked = poll || opts.full || opts.all || opts.perRepo || opts.only.length > 0;
+    const chores: Chore[] = [];
+    if (!opts.full && !opts.only.length) {
       // Files, commits and label events of the items that changed; a failed read leaves them for the next run.
-      if (chores) {
-        await chore("activity", async () => {
-          const n = await syncActivity(db, querier);
-          if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
-        }, stuck);
-      }
+      chores.push({ name: "activity", run: async () => {
+        const n = await syncActivity(db, querier);
+        if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
+      } });
       // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts).
-      if (chores) {
-        await chore("deps", async () => {
-          const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
-          if (n) console.log(`deps: ${n} PR heads read, ${client.remaining} points left`);
-        }, stuck);
-      }
-      if (pollsMainCi) await chore("main-ci", () => mainCi.run(), stuck);
-      // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
-      if (chores) await chore("releases", async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)), stuck);
-      // GitHub App installations on accounts that are not allowed owners.
-      if (chores) await chore("github app: sweep", async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db), stuck);
-    } catch (e) {
-      await finishSyncRun(db, row, { endedAt: iso(new Date()), error: String((e as Error)?.message ?? e).slice(0, 300) });
-      throw e;
+      chores.push({ name: "deps", run: async () => {
+        const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
+        if (n) console.log(`deps: ${n} PR heads read, ${client.remaining} points left`);
+      } });
     }
+    if (pollsMainCi) chores.push({ name: "main-ci", run: () => mainCi.run() });
+    if (!opts.full && !opts.only.length) {
+      // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
+      chores.push({ name: "releases", run: async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)) });
+      // GitHub App installations on accounts that are not allowed owners.
+      chores.push({ name: "github app: sweep", run: async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db) });
+    }
+    await syncPass(db, querier, opts, { reason: async () => asked ? "asked" : await whyPoll(db), chores, afterPoll: () => clearInterval(mainCiTimer), stuck });
   } finally {
     release();
   }
   await endRun(stuck.length ? 1 : 0);
+}
+
+/** A chore after the poll: its name in the log, and its work. */
+export type Chore = { name: string; run: () => Promise<void> };
+
+/**
+ * One sync run: its row for the Pipeline page (rows older than two days go), the poll when `reason()` gives one, then the
+ * chores, each on its own (chore). `afterPoll` runs when the poll ends, whichever way. A poll stopped at its time budget is
+ * no error: its row says so in the mode, and the chores still run. Chores still running past their limit go to `stuck`.
+ */
+export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { reason: () => Promise<string | null>; chores: readonly Chore[]; afterPoll?: () => void; stuck: string[] }): Promise<void> {
+  const row = await startSyncRun(db, iso(new Date()));
+  try {
+    const reason = await o.reason();
+    if (reason) {
+      const { mode, items, stopped, catchupStopped } = await runSync(db, client, opts).finally(() => o.afterPoll?.());
+      const cut = stopped ? `${mode}, stopped at the time budget` : catchupStopped ? `${mode}, catch-up stopped at the time budget` : mode;
+      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: cut, items });
+      const stop = stopped ? "; stopped at the time budget, the next run polls on from the saved high water"
+        : catchupStopped ? "; the poll finished, the catch-up was cut short at the time budget and waits for the next hourly one" : "";
+      console.log(`sync: mode=${mode} items=${items} points=${client.spent} left=${client.remaining} (${reason})${stop}`);
+    } else {
+      // The webhooks' re-reads keep the mirror current; the chores below still run on their own schedules.
+      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: "webhooks", items: 0 });
+      console.log("sync: mode=webhooks, no poll due");
+    }
+    for (const c of o.chores) await chore(c.name, c.run, o.stuck);
+  } catch (e) {
+    await finishSyncRun(db, row, { endedAt: iso(new Date()), error: String((e as Error)?.message ?? e).slice(0, 300) });
+    throw e;
+  }
 }
 
 /** How long the end of a sync run waits for the database handle to close. */
