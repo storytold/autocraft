@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { loadEvalCauses, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
-import { detect } from "../src/eval/detect.ts";
+import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import type { EvalFinding } from "../src/eval/prompt.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
@@ -142,4 +142,39 @@ test("a build is slow only when it is both long and well over its own repo and s
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
   const slow = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow").flatMap((g) => g.evidence.map((e) => e.id));
   assert.deepEqual(slow, [`build:${builds[4]!.id}`]);
+});
+
+test("a task waiting 5 minutes for a Task Runner that may take it and reports free slots makes one group with that runner's answer; a later run adds nothing for it", async () => {
+  const w = current = await (await world()).repo();
+  await setEvalRepo(w.db, "app", OPERATOR);
+  const free = [{ slots: 21, busy: 7, skip: null }];
+  const answer = (login: string, why: string | null, o: { userLeased?: number; runners?: typeof free } = {}) => ({
+    login, takes: why === null, why, text: `${login} (shared Task Runner): ${why ?? "takes it now"}`, numbers: { maxCalls: 20, userLeased: o.userLeased ?? 10 }, runners: o.runners ?? free,
+  });
+  const waiting = (taskId: number, minutes: number, reasons: RunnerWaitFact["reasons"]): RunnerWaitFact => ({ taskId, kind: "fix", item: { repo: "app", number: taskId }, since: iso(NOW - minutes * 60_000), reasons });
+  const waits = [
+    waiting(1, 6, [answer("dylan", "reserved"), answer("ben", "task-kind")]),
+    // Not yet 5 minutes.
+    waiting(2, 4, [answer("dylan", "reserved")]),
+    // Its only runner with free slots skips the task kind; the one that would take it reports none free.
+    waiting(3, 6, [answer("ben", "task-kind"), answer("cy", "busy", { runners: [{ slots: 4, busy: 4, skip: null }] })]),
+    // Max calls at once reached by leases alone is the user's own limit.
+    waiting(4, 6, [answer("ana", "at-limit", { userLeased: 20 })]),
+    // A full multi-slot runner: 3 of 4 slots busy leaves only the fast lane, which routing does not count as room.
+    waiting(5, 6, [answer("cy", "busy", { runners: [{ slots: 4, busy: 3, skip: null }] })]),
+  ];
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0, runnerWaits: waits }).filter((g) => g.detector === "task-waits-free-runner");
+  assert.deepEqual(groups.map((g) => [g.key, g.evidence.map((e) => e.id)]), [["runner-wait:reserved", ["task:1:0"]]]);
+  assert.ok(groups.every((g) => g.evidence.every((e) => !e.id.includes("dylan"))));
+  assert.match(groups[0]!.evidence[0]!.note, /dylan \(shared Task Runner\): reserved/);
+
+  const deps = (now: number): EvalDeps => ({
+    now: () => now, runnerFreshMs: 10 * 60_000, checks: async () => [], checkout: async () => null, runnerWaits: async () => waits,
+    ask: async () => ({ value: { real_defect: false, severity: "low", title: "Held slots", cause: "Runs bound without a call hold them.", evidence: [], fix: "" }, model: "opus" }),
+  });
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW));
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW + 30_000));
+  const cause = (await loadEvalCauses(w.db)).get("runner-wait:reserved");
+  assert.deepEqual([cause?.seen, cause?.evidence.map((e) => e.id)], [1, ["task:1:0"]]);
 });

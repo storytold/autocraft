@@ -27,13 +27,24 @@ export const EVAL_LIMITS = {
   ciSlowMinBuilds: 3,
   podStartMs: 3 * MIN,
   taskStartGapMs: 2 * MIN,
+  taskRunnerWaitMs: 5 * MIN,
 };
 
 export { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "./rules.ts";
 
 export type Group = { key: string; detector: Detector; summary: string; evidence: EvalEvidence[] };
 export type HealthCheck = { id: string; state: "ok" | "warn" | "fail"; brief: string; since: string | null };
-export type DetectInput = { facts: EvalFacts; checks: HealthCheck[]; nowMs: number; runnerFreshMs: number };
+/**
+ * A queued item task whose item waits for a Task Runner for it, since `since`, with each login's answer for it (src/runner/why-queued.ts
+ * runnerWaitsNow): whether routing takes it now, else `why` not (src/runner/core-route.ts RunnerReasonWhy), `text` that answer in
+ * one line, the user's Max calls at once and leases when the room was counted, and each of its runners as it reported, `skip` null
+ * for one that passes every check but room.
+ */
+export type RunnerWaitFact = {
+  taskId: number; kind: string; item: { repo: string; number: number }; since: string;
+  reasons: { login: string; takes: boolean; why: string | null; text: string; numbers: { maxCalls: number; userLeased: number } | null; runners: { slots: number | null; busy: number | null; skip: string | null }[] }[];
+};
+export type DetectInput = { facts: EvalFacts; checks: HealthCheck[]; nowMs: number; runnerFreshMs: number; runnerWaits?: readonly RunnerWaitFact[] };
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 const mins = (ms: number): number => Math.floor(ms / MIN);
@@ -143,6 +154,7 @@ export function detect(x: DetectInput): Group[] {
   ciSlow(out, f, now);
   podStartSlow(out, f);
   taskStartGap(out, f, now);
+  runnerWaits(out, x.runnerWaits ?? [], now);
 
   for (const g of out.values()) g.summary = `${plural(g.evidence.length, "piece")} of evidence: ${DETECTOR_RULES[g.detector]}`;
   return [...out.values()].sort((a, b) => a.key.localeCompare(b.key));
@@ -305,5 +317,31 @@ function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
     else parts.push(`still queued after ${dur(now - call.since)}`);
     if (call.leasedAt !== null && call.startedAt !== null) parts.push(`taken → running ${dur(call.startedAt - call.leasedAt)}`);
     collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"} ${dur(start - ready)} after ${ready === claimed ? "the claim" : "the workspace was ready"}: ${parts.join("; ")}`, ref: runRef(r) });
+  }
+}
+
+// ---- tasks waiting for a Task Runner ------------------------------------------------------------------------------------------
+
+/**
+ * Tasks that have waited for a Task Runner 5 minutes or more while a login that may take them reports free slots on a runner that
+ * passes every check but room: the login takes the task now (it should have been bound), or holds it for no free slot (`busy`), for
+ * slots held by runs bound to it without a call (`reserved`), or for Max calls at once while its leases are under that limit (the
+ * runs about to make a call fill it). Max calls at once reached by leases alone is the user's own limit, not a defect.
+ */
+function runnerWaits(out: Map<string, Group>, waits: readonly RunnerWaitFact[], now: number): void {
+  for (const w of waits) {
+    const age = now - Date.parse(w.since);
+    if (!(age >= EVAL_LIMITS.taskRunnerWaitMs)) continue;
+    for (const [place, r] of w.reasons.entries()) {
+      const room = r.takes || r.why === "busy" || r.why === "reserved" || (r.why === "at-limit" && r.numbers !== null && r.numbers.userLeased < r.numbers.maxCalls);
+      if (!room) continue;
+      // A runner's slots as routing counts them (freeSlotsOf): the fast lane is no room when it has two or more slots.
+      const free = r.runners.reduce((n, x) => n + (x.skip === null ? Math.max(0, (x.slots ?? 1) - ((x.slots ?? 1) >= 2 ? 1 : 0) - (x.busy ?? 0)) : 0), 0);
+      if (free <= 0) continue;
+      collect(out, `runner-wait:${r.takes ? "unbound" : r.why}`, "task-waits-free-runner", {
+        id: `task:${w.taskId}:${place}`, at: w.since, ref: w.item,
+        note: `${w.kind} task ${w.taskId} waited ${mins(age)} min for a Task Runner while ${r.login}'s reported ${plural(free, "free slot")}: ${r.text}`.slice(0, 600),
+      });
+    }
   }
 }

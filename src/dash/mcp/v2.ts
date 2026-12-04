@@ -16,6 +16,7 @@ import type { Db } from "../../db/index.ts";
 import { t } from "../../i18n/index.ts";
 import { historyFor } from "../api/v2/common.ts";
 import { visibleTo } from "../api/visible.ts";
+import { itemRunnerReasons } from "../api/v2/runners.ts";
 import type { User } from "../types.ts";
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
@@ -52,7 +53,8 @@ async function triesOf(db: Db, taskId: number, link: (path: string) => string): 
 /**
  * `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a viewer its state only. Operators and
  * maintainers, who may read transcripts, also get the shown task's tries with their transcript links (`link` makes a dashboard
- * path a URL), and the running try's link in the header.
+ * path a URL), and the running try's link in the header. Staff also get `runners`: for each queued model task, whether each Task
+ * Runner login its route considers takes it now and why not.
  */
 export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (path: string) => string }): Promise<{ header: string; data: Record<string, unknown> } | null> {
   const v = await view(db, item, { waits: true });
@@ -61,7 +63,8 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
   const staff = user.role === "operator" || user.role === "maintainer";
   if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
-  const data = viewData(v, staff);
+  const runners = staff ? await itemRunnerReasons(db, item) : [];
+  const data = { ...viewData(v, staff), ...(runners.length && { runners }) };
   const wait = v.wait ? ` ${v.wait.text}${staff ? ` ${v.wait.order}` : ""}` : "";
   if (!staff || !v.task) return { header: `${ref}: ${v.line}${wait}${ask}`, data };
   const tries = await triesOf(db, v.task.id, o.link);

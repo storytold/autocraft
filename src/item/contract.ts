@@ -199,16 +199,18 @@ export type CiWait = WaitBase<"ci", {
   main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
- * Why a runner wait waits: `busy` means every slot of a ready runner is in use; `at-limit` that its runners have free slots but its
- * own Max calls at once are used up (by calls, and by claimed runs that will make one); `no-model` that the runner offers no
- * accepted model of a tier the task needs. No `why`: a runner that may take the task has room, and the task waits for its claim.
+ * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
+ * own Max calls at once are used up (by calls, and by claimed runs that will make one); `reserved` that its runners report free
+ * slots, but runs already bound to them that have no call yet will take them; `no-model` that the runner offers no accepted model
+ * of a tier the task needs; `version` that its claude runners are too old for workspace sessions. No `why`: a runner that may take
+ * the task has room, and the task waits for its claim.
  */
-export type RunnerWhy = "offline" | "busy" | "at-limit" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
+export type RunnerWhy = "offline" | "busy" | "at-limit" | "reserved" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "version" | "not-opted-in" | "manual-only";
 /**
- * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: each of them is held by
- * their own Max calls at once, not by their slots.
+ * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: one of them is held by
+ * its own Max calls at once, not by its slots; `sharedHeld`: none is, but one has free slots that runs bound to it will take.
  */
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true }>;
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true; sharedHeld?: true }>;
 /** `volumes`: the session environment's volume provisioner creates no volumes (src/build/volumes.ts), which `unhealthy` names. */
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string; volumes?: string }>;
 /**
@@ -664,8 +666,10 @@ export type RunnerFacts = {
   first: string | null;
   /** Some shared runner would take it but is full (its slots or its own Max calls at once): it goes to whichever runner frees first. */
   shared?: true;
-  /** With `shared`: every such runner is held by its own Max calls at once, not by its slots. */
+  /** With `shared`: some such runner is held by its own Max calls at once, not by its slots. */
   sharedAtLimit?: true;
+  /** With `shared` and no `sharedAtLimit`: some such runner has free slots that runs already bound to it will take. */
+  sharedHeld?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;

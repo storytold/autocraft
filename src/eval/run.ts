@@ -14,7 +14,7 @@ import type { Db } from "../db/index.ts";
 import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause } from "../data/eval/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { investigationsDue, mergeGroup, wantsInvestigation } from "./causes.ts";
-import { DETECTOR_RULES, detect, HOUR, type Detector, type HealthCheck } from "./detect.ts";
+import { DETECTOR_RULES, detect, HOUR, type Detector, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
 import { evalRepo } from "./schedule.ts";
 import { commentDraft, draftCtx, filedIssues, filingPlan, issueDraft, runEvalFiling, type FileDeps, type FileSummary } from "./file.ts";
 import { loadScrubber, type Scrub } from "./public.ts";
@@ -26,6 +26,8 @@ export type EvalParams = { repo: string; by: By; onHandled?: (n: number) => void
 export type EvalDeps = {
   now: () => number;
   checks: (db: Db, nowMs: number) => Promise<HealthCheck[]>;
+  /** The queued item tasks that wait for a Task Runner, with each login's answer (src/runner/why-queued.ts runnerWaitsNow); absent: none read. */
+  runnerWaits?: (db: Db, nowMs: number) => Promise<RunnerWaitFact[]>;
   runnerFreshMs: number;
   /** A read-only checkout of the repo's default branch head, or null. */
   checkout: (db: Db, repo: string) => Promise<string | null>;
@@ -42,6 +44,11 @@ export async function defaultEvalDeps(): Promise<EvalDeps> {
     checks: async (db, nowMs) => {
       const { computeChecks } = await import("../health-checks.ts");
       return (await computeChecks(db, nowMs, true)).map((c) => ({ id: c.group ?? c.id, state: c.state, brief: c.text, since: c.since }));
+    },
+    runnerWaits: async (db, nowMs) => {
+      const [{ runnerWaitsNow }, { reasonText }] = await Promise.all([import("../runner/why-queued.ts"), import("../runner/core-route.ts")]);
+      // The note goes into a filed issue: the answer without the runners' own labels.
+      return (await runnerWaitsNow(db, nowMs)).map((w) => ({ ...w, reasons: w.reasons.map((r) => ({ ...r, text: reasonText(r, { runners: false }) })) }));
     },
     checkout: async (db, repo) => {
       const branch = (await loadRepos(db, { names: [repo], all: true })).get(repo)?.default_branch ?? "main";
@@ -73,11 +80,12 @@ function inputOf(c: EvalCause, mask: ReturnType<typeof masker>, scrub: Scrub, re
 /** The candidate groups the records show at `nowMs`, merged into the stored causes (not saved). */
 async function detectCauses(db: Db, d: EvalDeps, nowMs: number, log: (l: string) => void): Promise<{ groups: number; added: number; merged: EvalCause[] }> {
   const nowIso = new Date(nowMs).toISOString();
-  const [facts, checks] = await Promise.all([
+  const [facts, checks, runnerWaits] = await Promise.all([
     loadEvalFacts(db, { sinceMs: nowMs - 24 * HOUR, mergedSinceMs: nowMs - 7 * 24 * HOUR, buildsSinceMs: nowMs - 7 * 24 * HOUR }),
     d.checks(db, nowMs).catch((e: unknown) => { log(`eval: health checks not read: ${String((e as Error).message ?? e).slice(0, 200)}`); return [] as HealthCheck[]; }),
+    (d.runnerWaits?.(db, nowMs) ?? Promise.resolve([])).catch((e: unknown) => { log(`eval: runner waits not read: ${String((e as Error).message ?? e).slice(0, 200)}`); return [] as RunnerWaitFact[]; }),
   ]);
-  const groups = detect({ facts, checks, nowMs, runnerFreshMs: d.runnerFreshMs });
+  const groups = detect({ facts, checks, nowMs, runnerFreshMs: d.runnerFreshMs, runnerWaits });
   const stored = await loadEvalCauses(db, groups.map((g) => g.key));
   let added = 0;
   const merged = groups.map((g) => { const m = mergeGroup(stored.get(g.key), g, nowIso); added += m.added; return m.cause; });

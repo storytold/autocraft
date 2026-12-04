@@ -78,6 +78,13 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
   },
 };
 
+const MOCK_RUNNERS: NonNullable<ItemResponse["runners"]> = [
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "dylan", place: "shared", takes: false, why: "reserved", text: "dylan (shared Task Runner): its free slots are held for tasks starting on it; 40 slots, 14 free, 26 leased (0 background), 14 runs bound without a call; Max calls at once 20, 10 leased" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "aiden", place: "shared", takes: false, why: "manual-only", text: "aiden (shared Task Runner): set to Manual only" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "ben", place: "shared", takes: false, why: "version", text: "ben (shared Task Runner): its Task Runner is too old for workspace sessions: update it; laptop: helper too old for workspace sessions (1.3.2)" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "mira", place: "approver", takes: false, why: "offline", text: "mira (approver's Task Runner): offline" },
+];
+
 /** An issue's investigation of its bug as the item page shows it. */
 const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
   taskId: 4101, head: "9c0d1e2f",
@@ -96,6 +103,8 @@ const detail = (r: ItemsRow): ItemResponse => ({
   wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  // Staff see why each Task Runner does or does not take a queued task: one item whose review waits for a runner.
+  ...(mockRole() !== "viewer" && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
   duplicates: r.item.number === 12031 ? [
     { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
     { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },

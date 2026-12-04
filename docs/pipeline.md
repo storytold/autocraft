@@ -481,6 +481,7 @@ Once an hour the `eval` step looks for stalls, loops, repeated failures, slow st
 | `ci-slow` | A build task (AutoCraft CI, a push's build check, a merge car's build) takes over 15 minutes from queued to ended and over 1.5 times the 7-day median of the same repo and step (at least 3 builds). | `ci-slow:<step>` |
 | `pod-start-slow` | A build or workspace pod is scheduled or ready more than 3 minutes after its task was claimed. | `pod-start:build:<step>`, `pod-start:workspace:<kind>` |
 | `task-start-gap` | An item task's first model call starts more than 2 minutes after its workspace was ready. | `task-start-gap:<kind>` |
+| `task-waits-free-runner` | An item task waits 5 minutes or more for a Task Runner while a runner that may take it reports free slots. | `runner-wait:<why>` |
 <!-- stages:end eval-detectors -->
 
 - **What they read.** Jobs (the item core's `item`, `effects`, `sweep` and `task` jobs and the autopilot's), queued model calls and the Task Runners' reports, audit rows, health checks, merged pull requests with their Claude runs, the item core's task runs (`task_runs` with their tasks, and each run's first model call), build tasks of the last 7 days with each step's reported time, and the pod phase times below.

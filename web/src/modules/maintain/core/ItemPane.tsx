@@ -20,6 +20,7 @@ import { useIsPhone, useWidth } from "../../../shell/useMedia";
 import { Duplicates } from "./Duplicates";
 import { ItemBody, type DockSide } from "./ItemBody";
 import { StateLine } from "./StateLine";
+import { RunnerReasons } from "./RunnerReasons";
 
 export type ItemPaneProps = {
   item: ItemKey;
@@ -81,7 +82,7 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
             {mode === "split" && <ButtonLink to={listHref} onClick={close} className="px-2" aria-label={t("Close")} title={t("Close (Esc)")}><XIcon aria-hidden /></ButtonLink>}
           </div>
         </div>
-        {d && <StateLine s={d}><Duplicates key={`${repo}#${number}`} items={d.duplicates} /></StateLine>}
+        {d && <StateLine s={d}><Duplicates key={`${repo}#${number}`} items={d.duplicates} /><RunnerReasons key={`runners:${repo}#${number}`} items={d.runners} /></StateLine>}
         {d?.wait && (
           <p className="flex flex-wrap gap-x-2 gap-y-0.5 text-xs text-ink/70">
             <span>{d.wait.text}</span>

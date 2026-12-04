@@ -45,12 +45,12 @@ import { DISCORD_SHARED_FIRST_MS, POOL_ROOM_WAIT_MS } from "../stages/registry.t
 import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
-import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, settingsOf, type RemoteView } from "./view.ts";
+import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 
-export { judges, roleFits, runnerTakes };
+export { judges, olderVersion, roleFits, runnerTakes, WORKSPACE_HELPER };
 export type { Cand };
 
 // The lease and caller limits live in the runners module, which applies them in SQL.
@@ -93,8 +93,6 @@ export function resumeRefusal(parent: runners.SessionParent | undefined, login: 
 export const CLAIM_RETRY_S = scaledS(15);
 /** The oldest helper version that may run a lease. */
 export const REQUIRED_HELPER = "1.2.0";
-/** The oldest helper that may run a workspace call: earlier ones run the session with no tools, and bill it, when the MCP server fails to load (worker `claudeMcpProblem`). */
-export const WORKSPACE_HELPER = "1.3.7";
 /** Where interactive calls go (claimOrder): only to the interactive lane, to no claim (the claim's pipeline slots), or, for a helper older than INTERACTIVE_HELPER that has no such lane, to any claim. */
 type InteractiveMode = "lane" | "off" | "legacy";
 /** Where a claim's bound calls go (claimOrder). */
@@ -274,13 +272,6 @@ export function parseClaim(raw: unknown): Claim {
   const wait = protocol >= 4 ? c.wait : undefined;
   if (wait !== undefined && (!Number.isInteger(wait) || (wait as number) < 0 || (wait as number) > 30)) throw new HttpError(400, "wait must be whole seconds from 0 to 30");
   return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
-}
-
-/** Whether dotted version `v` is older than `min` (numeric parts compared in order; a part that is not a number counts as 0). */
-export function olderVersion(v: string, min: string): boolean {
-  const a = v.split(/[.+-]/).map((x) => Number.parseInt(x, 10) || 0), b = min.split(".").map((x) => Number(x));
-  for (let i = 0; i < b.length; i++) if ((a[i] ?? 0) !== b[i]) return (a[i] ?? 0) < b[i]!;
-  return false;
 }
 
 /** One line for the lease: the prompt and its first item. */

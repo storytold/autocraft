@@ -2,7 +2,7 @@
 // No imports: the docs generator (scripts/gen-docs.ts) renders the table in docs/pipeline.md from these.
 
 export type Detector = "queued-call-idle-runner" | "queued-job" | "jobs-wait-on-calls" | "step-failing" | "idle-repeat"
-  | "comment-churn" | "refused-write" | "retries" | "health-stays-on" | "calls-per-merge" | "ci-slow" | "pod-start-slow" | "task-start-gap";
+  | "comment-churn" | "refused-write" | "retries" | "health-stays-on" | "calls-per-merge" | "ci-slow" | "pod-start-slow" | "task-start-gap" | "task-waits-free-runner";
 
 /** What each detector looks for, in one sentence (shown to the model and in the issue). */
 export const DETECTOR_RULES: Record<Detector, string> = {
@@ -19,6 +19,7 @@ export const DETECTOR_RULES: Record<Detector, string> = {
   "ci-slow": "A build task (AutoCraft CI, a push's build check, a merge car's build) takes over 15 minutes from queued to ended and over 1.5 times the 7-day median of the same repo and step (at least 3 builds).",
   "pod-start-slow": "A build or workspace pod is scheduled or ready more than 3 minutes after its task was claimed.",
   "task-start-gap": "An item task's first model call starts more than 2 minutes after its workspace was ready.",
+  "task-waits-free-runner": "An item task waits 5 minutes or more for a Task Runner while a runner that may take it reports free slots.",
 };
 
 /** The cause keys each detector groups its evidence under: they name the cause, never an item. */
@@ -36,4 +37,5 @@ export const CAUSE_KEYS: Record<Detector, string> = {
   "ci-slow": "ci-slow:<step>",
   "pod-start-slow": "pod-start:build:<step>, pod-start:workspace:<kind>",
   "task-start-gap": "task-start-gap:<kind>",
+  "task-waits-free-runner": "runner-wait:<why>",
 };

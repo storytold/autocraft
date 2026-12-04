@@ -114,6 +114,18 @@ export type ItemResponse = ItemFacts & StateFields & {
    * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
    */
   wait: { text: string; order: string | null } | null;
+  /** Staff only, for an item with a queued model task: for each Task Runner login its route considers, whether it takes the task now and why not. */
+  runners?: ItemRunnerReason[];
+};
+
+/**
+ * One Task Runner login's answer for a queued task of the item (src/runner/core-route.ts runnerReasons): `place` where it stands in
+ * the task's route, `takes` whether routing binds the task to it now, `why` the reason code when not, `text` the whole answer in
+ * one line with the numbers its room comes from.
+ */
+export type ItemRunnerReason = {
+  task: number; kind: TaskKind; since: string; login: string; place: "shared" | "interactive" | "asker" | "approver" | "starter" | "own";
+  takes: boolean; why: string | null; text: string;
 };
 
 /** A duplicate of an item; `main`: the duplicate check keeps it as the main item of the pair. */

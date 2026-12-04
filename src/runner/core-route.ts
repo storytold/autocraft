@@ -7,9 +7,10 @@
 // own runner, in its own lane. Any other
 // task goes first to a runner whose user opted in for the repo, the task kind and the item; a task a person asked for, started or
 // approved goes, when no such runner has room, to the runner of who asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
-// a recent empty claim), runs the claude harness (every turn is a workspace session), offers the models the task needs and whose
-// harness login is not about to refresh; and only while its free slots, less every lease it holds and the runs bound to it that
-// are about to make a call, leave room.
+// a recent empty claim), runs the claude harness (every turn is a workspace session) in a helper new enough for workspace sessions,
+// offers the models the task needs and whose harness login is not about to refresh; and only while its free slots, less every
+// lease it holds and the runs bound to it that are about to make a call, leave room. `runnerReasons` says, from the same rules, why
+// each login does or does not take a queued task.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
@@ -25,7 +26,8 @@ import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
+import { t } from "../i18n/index.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
@@ -93,66 +95,139 @@ export function tiersFor(kind: TaskKind, scope: TaskScope | null): Tier[] {
 /**
  * `room`: the slots a task may take now; `idle`: of them, those free now rather than held by a background call it goes past.
  * `fault`: the credentials whose own state is the reason (offline, not ready, quota-held, not claiming), not yet cooling off; a
- * give-back for that reason counts toward their cool-off (giveBackCheck).
+ * give-back for that reason counts toward their cool-off (giveBackCheck). `denied`: `not-ready` because the user may not write to the repo.
  */
-type LoginState = { ok: true; room: number; idle: number } | { ok: false; why: RunnerWhy; offlineSince?: string; fault?: CoolRunner[] };
+type LoginState = { ok: true; room: number; idle: number } | { ok: false; why: RunnerWhy; offlineSince?: string; denied?: true; fault?: CoolRunner[] };
 
 /** Where a login's runners take the task: their slots (or own lane), or their user's Interactive slots. */
 type Lane = "slots" | "interactive";
 
 /**
+ * The numbers a login's room for a task comes from (loginState), on its `lane`. Slots: `slots` the slots of the runners that would
+ * take the task, less each one's fast lane; `free` those not held by a lease (for a person's task, background calls do not hold
+ * one); `leased` their leases outside the own lane, `background` of them background calls; `pending` the runs bound to the login
+ * that have no call yet. Interactive: `slots` the user's Interactive slots for questions, `leased` their interactive leases,
+ * `pending` the questions bound to them without one. `maxCalls`: the Max calls at once of the runners that would take the task, added up; `userLeased`: the leases
+ * they hold that count toward it.
+ */
+export type LoginNumbers = { lane: Lane; slots: number; free: number; leased: number; background: number; pending: number; maxCalls: number; userLeased: number };
+
+/**
+ * Why one runner of a login is no room for a task, the first in loginState's order: its status is stale (`offline`), it cools off,
+ * it is not ready (quota-held, its harness login refreshing, or another readiness), it is not claiming, it runs another harness
+ * than claude, its helper is too old for workspace sessions (`version`), it offers no model of the task's turn tier, or (on the
+ * interactive lane) it runs no interactive lane. Null: it passes every check, and the login's room counts it.
+ */
+export type RunnerSkip = "offline" | "cooled-off" | "quota-held" | "login-refresh" | "not-ready" | "not-claiming" | "harness" | "version" | "no-model" | "no-lane";
+
+/** One runner of a login as runnerReasons reports it: what it reported and why it is no room, if it is not. */
+export type RunnerCheck = { tokenId: number; label: string | null; helperVersion: string | null; slots: number | null; busy: number | null; skip: RunnerSkip | null };
+
+/**
  * Whether the login's runners can take a task needing `tiers` (the first is its turn's) on `repo` now, and the room they have
  * for it; else the first reason in the order a person fixes them: offline, not ready (cooling off, quota-held, its harness
  * login about to refresh, or reporting but not claiming), no claude runner with a model of each needed tier (a turn is a
- * workspace session, which only the claude harness leases: src/remote/calls.ts leaseOne), or every slot taken. On the
+ * workspace session, which only the claude harness leases: src/remote/calls.ts leaseOne), its claude runners too old for
+ * workspace sessions (`version`: calls.ts WORKSPACE_HELPER), or no room: no free slot (`busy`), free slots but their own Max calls
+ * at once used up (`at-limit`), or free slots that the runs bound to it without a call yet will take (`reserved`). On the
  * `interactive` lane only runners that run an interactive lane (HelperStatus.interactiveLane) count, and the room is the user's
  * Interactive slots for questions (questionSlotsOf: the number they set, else 1 on a shared runner), less their interactive leases
  * and the questions bound to them without one. `person`: the task is a person's work (asked for, started or approved), which goes
  * past the background calls a slot runs (freeSlotsOf `past`): its bound call takes that slot next. Automatic work waits for a free slot. Pure.
  */
 function loginState(v: RouteView, login: string, repo: string, tiers: readonly Tier[], lane: Lane = "slots", person = false): LoginState {
+  return loginRead(v, login, repo, tiers, lane, person).state;
+}
+
+/** loginState with the numbers its room comes from, once it gets that far (null before). Pure. */
+function loginRead(v: RouteView, login: string, repo: string, tiers: readonly Tier[], lane: Lane, person: boolean): { state: LoginState; numbers: LoginNumbers | null } {
   const s = v.snapshot, key = lower(login), now = v.now;
+  const no = (why: RunnerWhy, o: { offlineSince?: string; denied?: true; fault?: CoolRunner[] } = {}) => ({ state: { ok: false as const, why, ...o }, numbers: null });
   const mine = s.runners.filter((r) => lower(r.login) === key && takesCalls(r));
   const fresh = mine.filter((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS);
   // Only the claude harness runs turns, the calls a give-back returns.
   const fault = (rs: RunnerRow[]): CoolRunner[] => rs.filter((r) => r.harness === "claude" && !s.cooled.has(r.tokenId)).map((r) => ({ tokenId: r.tokenId, login: r.login }));
   if (!fresh.length) {
     const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
-    return { ok: false, why: "offline", fault: fault(mine), ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) };
+    return no("offline", { fault: fault(mine), ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) });
   }
-  if (!canWriteOf(s)(login, repo)) return { ok: false, why: "not-ready" };
+  if (!canWriteOf(s)(login, repo)) return no("not-ready", { denied: true });
   const ready = fresh.filter((r) => freshReady(s, r, now));
   if (!ready.length) {
     const why = fresh.some((r) => s.cooled.has(r.tokenId)) ? "not-ready" : fresh.some((r) => r.readiness === "quota-held") ? "quota-held" : fresh.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
-    return { ok: false, why, ...(why !== "login-refresh" && { fault: fault(fresh) }) };
+    return no(why, why !== "login-refresh" ? { fault: fault(fresh) } : {});
   }
   // A harness login that renews soon leaves every core turn (an hour's limit) for after its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS).
   const roomy = ready.filter((r) => (r.loginRenewsAt ?? 0) <= now);
-  if (!roomy.length) return { ok: false, why: "login-refresh" };
+  if (!roomy.length) return no("login-refresh");
   const active = roomy.filter((r) => isActive(r, now));
-  if (!active.length) return { ok: false, why: "not-ready", fault: fault(roomy) };
+  if (!active.length) return no("not-ready", { fault: fault(roomy) });
   const offers = (r: RunnerRow, t: Tier) => tiersOf(r.models, v.accepted).has(t);
-  const able = active.filter((r) => r.harness === "claude");
+  const claude = active.filter((r) => r.harness === "claude");
+  // The claim leases no workspace session to a helper older than WORKSPACE_HELPER (src/remote/calls.ts), so it is no room.
+  const able = claude.filter((r) => !tooOldForWorkspaces(r));
+  if (claude.length && !able.length) return no("version");
   const turn = tiers[0];
   const takers = turn ? able.filter((r) => offers(r, turn)) : able;
-  if (!takers.length || tiers.some((t) => !able.some((r) => offers(r, t)))) return { ok: false, why: "no-model" };
+  if (!takers.length || tiers.some((t) => !able.some((r) => offers(r, t)))) return no("no-model");
+  const st = settingsOf(s, login), leases = s.leasedByLogin.get(key);
+  const base = { maxCalls: takers.reduce((n, r) => n + r.maxCalls, 0), userLeased: takers.reduce((n, r) => n + r.leased, 0) };
   if (lane === "interactive") {
-    const slots = questionSlotsOf(settingsOf(s, login));
-    if (slots <= 0 || !takers.some((r) => r.interactiveLane === true)) return { ok: false, why: "not-opted-in" };
-    const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
-    return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
+    const slots = questionSlotsOf(st);
+    if (slots <= 0 || !takers.some((r) => r.interactiveLane === true)) return no("not-opted-in");
+    const leased = leases?.interactive ?? 0, pending = v.interactivePending.get(key) ?? 0;
+    const numbers: LoginNumbers = { lane, slots, free: Math.max(0, slots - leased), leased, background: 0, pending, ...base };
+    const room = slots - leased - pending;
+    return { state: room > 0 ? { ok: true, room, idle: room } : { ok: false, why: "busy" }, numbers };
   }
   const pending = v.pending.get(key) ?? 0;
   const slotsFree = (past: boolean, max = true) => takers.reduce((n, r) => n + freeSlotsOf(r, { past, max }), 0);
   const roomOf = (past: boolean) => slotsFree(past) - pending;
+  const free = slotsFree(person);
+  const numbers: LoginNumbers = {
+    lane, slots: takers.reduce((n, r) => n + slotsLimitOf(r, false), 0), free,
+    leased: takers.reduce((n, r) => n + r.leased, 0), background: takers.reduce((n, r) => n + r.yielding, 0), pending, ...base,
+  };
   const room = roomOf(person);
-  if (room > 0) return { ok: true, room, idle: roomOf(false) };
-  // The runners have free slots, but each one's own Max calls at once is used up by calls and runs about to make one.
-  return { ok: false, why: slotsFree(person, false) - pending > 0 ? "at-limit" : "busy" };
+  if (room > 0) return { state: { ok: true, room, idle: roomOf(false) }, numbers };
+  // No free slot; free slots, but each runner's own Max calls at once is used up by calls and runs about to make one; or free slots
+  // that the runs bound to the login without a call yet will take.
+  return { state: { ok: false, why: slotsFree(person, false) - pending > 0 ? "at-limit" : free > 0 ? "reserved" : "busy" }, numbers };
 }
 
-/** Every slot the task could take is in use, or its runners' Max calls at once are: a slot frees in time. */
-const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === "at-limit";
+/** Why each of a login's runners that takes calls is or is not room for a task needing `tiers` on `lane` (RunnerSkip), in loginRead's order. Pure. */
+function runnerChecks(v: RouteView, login: string, tiers: readonly Tier[], lane: Lane): RunnerCheck[] {
+  const s = v.snapshot, now = v.now, turn = tiers[0];
+  const skipOf = (r: RunnerRow): RunnerSkip | null => {
+    if (r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS) return "offline";
+    if (s.cooled.has(r.tokenId)) return "cooled-off";
+    if (r.readiness !== "ready") return r.readiness === "quota-held" ? "quota-held" : r.readiness === "login-refresh" ? "login-refresh" : "not-ready";
+    if ((r.loginRenewsAt ?? 0) > now) return "login-refresh";
+    if (!isActive(r, now)) return "not-claiming";
+    if (r.harness !== "claude") return "harness";
+    if (tooOldForWorkspaces(r)) return "version";
+    if (turn && !tiersOf(r.models, v.accepted).has(turn)) return "no-model";
+    if (lane === "interactive" && r.interactiveLane !== true) return "no-lane";
+    return null;
+  };
+  return s.runners.filter((r) => lower(r.login) === lower(login) && takesCalls(r))
+    .map((r) => ({ tokenId: r.tokenId, label: r.label, helperVersion: r.helperVersion, slots: r.slots, busy: r.busy, skip: skipOf(r) }));
+}
+
+/** Every slot the task could take is in use, held for runs bound to it, or its runners' Max calls at once are: a slot frees in time. */
+const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === "at-limit" || why === "reserved";
+
+/**
+ * What holds full shared runners (each `busy`, `at-limit` or `reserved`), as the wait names it: `at-limit` when one of them is held
+ * by its own Max calls at once, else `reserved` when one has free slots that runs bound to it will take, else `busy`. So the
+ * line says "all slots busy" only when no shared runner that takes the task has a free slot.
+ */
+const heldBy = (whys: readonly RunnerWhy[]): "busy" | "at-limit" | "reserved" =>
+  whys.includes("at-limit") ? "at-limit" : whys.includes("reserved") ? "reserved" : "busy";
+
+/** RunnerFacts' flags for full shared runners held by `why` (heldBy). */
+const sharedFlags = (why: "busy" | "at-limit" | "reserved"): Pick<RunnerFacts, "sharedAtLimit" | "sharedHeld"> =>
+  why === "at-limit" ? { sharedAtLimit: true } : why === "reserved" ? { sharedHeld: true } : {};
 
 /**
  * Whether a user's Task Runner settings let their runners take the repo's task of `kind` and `scope` on the row that nobody
@@ -162,14 +237,25 @@ const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === 
  * says (owner, 11-28); a `do` passes `redMain: false`, as that opt-in covers main-fix work only. A null row is automatic work not
  * yet taken up. Pure.
  */
-function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: RouteRow | null; redMain?: boolean; asker?: string | null }): boolean {
-  if ((o.redMain ?? !!o.row?.redMain) && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
-  if (st.manualOnly || (st.repos.length > 0 && !st.repos.includes(o.repo))) return false;
+function takesUnasked(st: UserSettings, login: string, o: UnaskedTask): boolean {
+  return unaskedSkip(st, login, o) === null;
+}
+
+type UnaskedTask = { repo: string; kind: TaskKind; scope: TaskScope | null; row: RouteRow | null; redMain?: boolean; asker?: string | null };
+
+/** The setting that leaves a task out of what a user's runners take unasked (takesUnasked): Manual only, My repos, My tasks, the item choice. */
+export type SettingSkip = "manual-only" | "repos" | "task-kind" | "items";
+
+/** The first of the user's settings that leaves the task out (takesUnasked), in that order; null when they take it. Pure. */
+function unaskedSkip(st: UserSettings, login: string, o: UnaskedTask): SettingSkip | null {
+  if ((o.redMain ?? !!o.row?.redMain) && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return null;
+  if (st.manualOnly) return "manual-only";
+  if (st.repos.length > 0 && !st.repos.includes(o.repo)) return "repos";
   const choice = o.kind === "do" ? (pushesOf(o.kind, o.scope) ? taskChoiceOf("fix", null) : null) : taskChoiceOf(o.kind, o.scope);
-  if ((o.kind !== "do" && choice === null) || (choice !== null && skipsIn(st.skipTasks).has(choice))) return false;
-  if (st.taskItems === "all") return true;
+  if ((o.kind !== "do" && choice === null) || (choice !== null && skipsIn(st.skipTasks).has(choice))) return "task-kind";
+  if (st.taskItems === "all") return null;
   const by = [o.row?.approved?.login, o.row?.started?.login, o.asker];
-  return st.taskItems === "mine" ? by.some((l) => !!l && lower(l) === lower(login)) : by.some(person);
+  return (st.taskItems === "mine" ? by.some((l) => !!l && lower(l) === lower(login)) : by.some(person)) ? null : "items";
 }
 
 /** The logins with a runner of a maintainer or operator, sorted. */
@@ -228,18 +314,20 @@ export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskK
   const tiers = tiersFor(kind, scope);
   const st = loginState(v, login, repo, tiers, "slots", true);
   if (kind !== "do") return slotsOf(v, login, repo, tiers, true);
-  let busy = false;
+  let busy = false, held: Pick<RunnerFacts, "sharedAtLimit" | "sharedHeld"> = {};
   if (pushesOf(kind, scope)) {
     const pool = doPool(v, login, repo, o.row ?? null);
     if (mostRoom(v, pool, repo, tiers, true)) return { first: login, ready: true };
-    busy = pool.some((l) => { const x = loginState(v, l, repo, tiers, "slots", true); return !x.ok && full(x.why); });
+    const fulls = pool.flatMap((l) => { const x = loginState(v, l, repo, tiers, "slots", true); return !x.ok && full(x.why) ? [x.why] : []; });
+    busy = fulls.length > 0;
+    if (busy) held = sharedFlags(heldBy(fulls));
   } else if (asksElsewhere(kind, scope, o.quiet ?? false)) {
     const other = interactiveRoute(v, login, repo, tiers, o.row ?? null);
     if (other && other !== "busy") return { first: login, ready: true };
     busy = other === "busy";
   }
   if (st.ok || full(st.why)) return { first: login, ready: true };
-  return { first: login, ready: false, why: busy ? "busy" : st.why, ...(busy && { shared: true as const }), ...(!busy && st.offlineSince && { offlineSince: st.offlineSince }) };
+  return { first: login, ready: false, why: busy ? "busy" : st.why, ...(busy && { shared: true as const, ...held }), ...(!busy && st.offlineSince && { offlineSince: st.offlineSince }) };
 }
 
 /**
@@ -301,8 +389,8 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
  * The route of one model kind of an item: the shared runners first (those whose users opted in for the repo, the task kind and the
  * item), then the approver's or starter's runner when none of them has room. Ready while one of them can take the task now. When
  * no shared runner can, the person's runner's facts, with `shared` when some shared runner is full (the task goes to whichever
- * frees first) and `sharedAtLimit` when each such runner is held by its own Max calls at once rather than by its slots; without
- * a person, full opted-in runners read `busy`, or `at-limit` when only Max calls at once holds them. `redMain`: the item is a red-main PR (the
+ * frees first), and `sharedAtLimit` or `sharedHeld` for what holds them (heldBy); without a person, full opted-in runners read
+ * what holds them: `at-limit`, `reserved` or `busy` (heldBy). `redMain`: the item is a red-main PR (the
  * row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
  * `asker`: the person who asked for the task, whose work goes past background calls and counts for the item choice. A null row is
  * automatic work not yet taken up.
@@ -317,10 +405,9 @@ export function runnerRoute(v: RouteView, o: { row: RouteRow | null; repo: strin
   const states = takers.map((l) => loginState(v, l, o.repo, tiers, "slots", first !== null || asker !== null));
   if (states.some((x) => x.ok)) return { first: null, ready: true };
   const fulls = states.flatMap((x) => (!x.ok && full(x.why) ? [x.why] : []));
-  const atLimit = fulls.length > 0 && fulls.every((w) => w === "at-limit");
   const own = first ? slotsOf(v, first, o.repo, tiers, true) : null;
-  if (own) return fulls.length ? { ...own, shared: true, ...(atLimit && { sharedAtLimit: true as const }) } : own;
-  if (fulls.length) return { first: null, ready: false, why: atLimit ? "at-limit" : "busy" };
+  if (own) return fulls.length ? { ...own, shared: true, ...sharedFlags(heldBy(fulls)) } : own;
+  if (fulls.length) return { first: null, ready: false, why: heldBy(fulls) };
   const manual = loginsOf(v.snapshot).some((l) => settingsOf(v.snapshot, l).manualOnly && loginState(v, l, o.repo, tiers).ok);
   return { first: null, ready: false, why: manual ? "manual-only" : "not-opted-in" };
 }
@@ -456,6 +543,130 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
   }
   return out;
 }
+
+// ---- why each runner does or does not take a queued task -----------------------------------------------------------------------
+
+/**
+ * Where a login stands in a task's route (routeTasks): `shared` a runner whose settings may take it unasked (a person's change: one
+ * that takes their fix-up work); `interactive` another user's Interactive slots, for a person's question; `asker`, `approver` and
+ * `starter` the runners it falls back to when no shared runner has room; `own` the asker's own runner, in its own lane, for their `do`.
+ */
+export type RunnerPlace = "shared" | "interactive" | "asker" | "approver" | "starter" | "own";
+
+/** Why a login does not take a task now: the routing's reason (RunnerWhy), a setting (SettingSkip), `no-write` (no write access to the repo) or `quiet` (a question on a quiet pull request goes to no other user). */
+export type RunnerReasonWhy = RunnerWhy | SettingSkip | "no-write" | "quiet";
+
+/**
+ * One login's answer for a queued task: `takes` whether routing would bind the task to it now, else `why` not; `numbers` what its
+ * room comes from (null when it fails before room is counted); `runners` each of its runners with why it is no room, if it is not.
+ */
+export type RunnerReason = { login: string; place: RunnerPlace; takes: boolean; why: RunnerReasonWhy | null; numbers: LoginNumbers | null; runners: RunnerCheck[] };
+
+/**
+ * For one queued task, each login the routing considers, in its order (routeTasks): a person's `do` goes by doRoute (a change to the
+ * runners that take their fix-up work, a question to other users' Interactive slots, then their own runner in its own lane); any
+ * other task to the runners that take it unasked (optedInRoute), then, for a person's task, to who asked for it and the approver or
+ * starter (ownRoute). Built from the rules routeTasks binds by, so routing `c` alone over `v` binds it exactly when some entry
+ * takes it, and to one of those. Reads `v`, counts no claim. Pure.
+ */
+export function runnerReasons(v: RouteView, c: RouteCand): RunnerReason[] {
+  const { task, row } = c, repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+  const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
+  const entry = (login: string, place: RunnerPlace, lane: Lane, personal: boolean, skip: RunnerReasonWhy | null = null, ownLane = false): RunnerReason => {
+    const runners = runnerChecks(v, login, tiers, lane);
+    if (skip) return { login, place, takes: false, why: skip, numbers: null, runners };
+    const { state, numbers } = loginRead(v, login, repo, tiers, lane, personal);
+    const takes = state.ok || (ownLane && full(state.why));
+    return { login, place, takes, why: takes || state.ok ? null : state.denied ? "no-write" : state.why, numbers, runners };
+  };
+  const logins = loginsOf(v.snapshot), out: RunnerReason[] = [];
+  if (asked && task.kind === "do") {
+    const others = logins.filter((l) => lower(l) !== lower(asked));
+    const as = { repo, kind: "do" as const, row, redMain: false, asker: asked };
+    if (pushesOf(task.kind, task.scope)) for (const l of others) out.push(entry(l, "shared", "slots", true, unaskedSkip(settingsOf(v.snapshot, l), l, { ...as, scope: "push" })));
+    else if (asksElsewhere(task.kind, task.scope, c.quiet ?? false)) for (const l of others) out.push(entry(l, "interactive", "interactive", true, unaskedSkip(settingsOf(v.snapshot, l), l, { ...as, scope: "read-only" })));
+    else for (const l of others) out.push(entry(l, "interactive", "interactive", true, "quiet"));
+    out.push(entry(asked, "own", "slots", true, null, true));
+    return out;
+  }
+  const routeAs = routeAsOf(task), personal = personsTask(task, row);
+  if (!(task.kind === "do" && !routeAs)) {
+    const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
+    for (const l of logins) out.push(entry(l, "shared", "slots", personal, unaskedSkip(settingsOf(v.snapshot, l), l, { repo, ...as, row, asker: asked })));
+  }
+  if (personal) {
+    const first = firstLogin(row);
+    if (asked) out.push(entry(asked, "asker", "slots", true));
+    if (first && (!asked || lower(first) !== lower(asked))) out.push(entry(first, person(row.approved?.login) ? "approver" : "starter", "slots", true));
+  }
+  return out;
+}
+
+const PLACE_TEXT: Record<RunnerPlace, () => string> = {
+  shared: () => t("shared Task Runner"),
+  interactive: () => t("Interactive slots"),
+  asker: () => t("Task Runner of who asked for it"),
+  approver: () => t("approver's Task Runner"),
+  starter: () => t("starter's Task Runner"),
+  own: () => t("own Task Runner, in its own lane"),
+};
+
+const WHY_TEXT: Record<RunnerReasonWhy, () => string> = {
+  offline: () => t("offline"),
+  busy: () => t("no free slot"),
+  "at-limit": () => t("Max calls at once reached"),
+  reserved: () => t("its free slots are held for tasks starting on it"),
+  "quota-held": () => t("holding back for its usage reserve"),
+  "login-refresh": () => t("waiting for its login to refresh"),
+  "not-ready": () => t("not ready to take work"),
+  "no-model": () => t("it offers no model this task needs"),
+  version: () => t("its Task Runner is too old for workspace sessions: update it"),
+  "not-opted-in": () => t("no Interactive slots for questions"),
+  "manual-only": () => t("set to Manual only"),
+  repos: () => t("My repos leave this repo out"),
+  "task-kind": () => t("My tasks leave this kind of task out"),
+  items: () => t("its item choice leaves this item out"),
+  "no-write": () => t("its user may not write to this repo"),
+  quiet: () => t("questions on a quiet pull request go to no other user"),
+};
+
+const SKIP_TEXT: Record<RunnerSkip, () => string> = {
+  offline: () => t("offline"),
+  "cooled-off": () => t("cooling off"),
+  "quota-held": () => t("holding back for its usage reserve"),
+  "login-refresh": () => t("its login refreshes soon"),
+  "not-ready": () => t("not ready"),
+  "not-claiming": () => t("not claiming"),
+  harness: () => t("not a claude harness"),
+  version: () => t("helper too old for workspace sessions"),
+  "no-model": () => t("no model of the task's tier"),
+  "no-lane": () => t("no interactive lane"),
+};
+
+/** A login's numbers in one line (LoginNumbers). */
+export function numbersText(n: LoginNumbers): string {
+  return n.lane === "interactive"
+    ? t("{slots} Interactive slots, {leased} leased, {pending} questions bound without a call", { slots: n.slots, leased: n.leased, pending: n.pending })
+    : t("{slots} slots, {free} free, {leased} leased ({background} background), {pending} runs bound without a call; Max calls at once {max}, {used} leased", { slots: n.slots, free: n.free, leased: n.leased, background: n.background, pending: n.pending, max: n.maxCalls, used: n.userLeased });
+}
+
+/**
+ * One English line for a login's answer (RunnerReason): where it stands, whether it takes the task or why not, its numbers, and
+ * (unless `runners` is false) its runners that are no room, by label.
+ */
+export function reasonText(r: RunnerReason, o: { runners?: boolean } = {}): string {
+  const verdict = r.takes ? t("takes it now") : WHY_TEXT[r.why ?? "not-ready"]();
+  const parts = [t("{login} ({place}): {verdict}", { login: r.login, place: PLACE_TEXT[r.place](), verdict })];
+  if (r.numbers) parts.push(numbersText(r.numbers));
+  const skipped = r.runners.filter((x) => x.skip !== null);
+  if (o.runners !== false && skipped.length && !(r.why && SETTING_WHYS.has(r.why))) {
+    parts.push(skipped.map((x) => t("{runner}: {why}", { runner: x.label ?? `#${x.tokenId}`, why: `${SKIP_TEXT[x.skip!]()}${x.skip === "version" && x.helperVersion ? ` (${x.helperVersion})` : ""}` })).join(", "));
+  }
+  return parts.join("; ");
+}
+
+/** The reasons that are the user's settings or the item, not their runners. */
+const SETTING_WHYS: ReadonlySet<RunnerReasonWhy> = new Set(["manual-only", "repos", "task-kind", "items", "quiet"]);
 
 /**
  * A queued task with its item's row, as routeTasks reads it. `sched`: the item's rank score (item_rank) and whether the task's
