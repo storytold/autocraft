@@ -684,6 +684,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
   ["remote_calls", "sched_score", "REAL"],
   ["workspaces", "sched_score", "REAL"],
+  // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
+  ["build_envs", "reported_workspace_slots", "INTEGER"],
 ];
 
 const STATE_INDEXES = [

@@ -132,6 +132,8 @@ export class TaskAccessError extends Error {
 /** `settings` is the stored JSON, parsed, for the caller's `settingsOf`; `slots` is the smaller of the operator's and the reported count. */
 export type EnvRecord = Omit<BuildEnv, "settings"> & {
   keyHash: string; settings: unknown; health: EnvHealth | null; confidentialOnlineAt: string | null; operatorSlots: number; reportedSlots: number | null;
+  /** The workspace pool size the launcher last derived from cluster capacity; null: the `workspaceSlots` setting (src/build/envs.ts workspaceSlotsOf). */
+  reportedWorkspaceSlots: number | null;
   confidentialSince: string | null; updatedBy: string | null; updatedAt: string | null; createdAt: string;
 };
 export type EnvHealth = {

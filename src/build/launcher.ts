@@ -8,7 +8,9 @@
 //
 // Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes, the namespace's quota and
 // its pods once per pass when a task waits, and claims while the next task fits node room left by the namespace's other
-// pods, our own runs' reservations and the quota; the slots are the ceiling. It sees no pod of another namespace, so a
+// pods, our own reservations (build runs, and workspace pods on their nodes) and the quota; the slots are the ceiling. The
+// workspace pass that follows sizes its pool from the same view (sharedCapacity), so builds and workspaces book the same
+// room; Kubernetes priority classes still decide who yields. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
@@ -46,11 +48,13 @@ import {
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
+import { WORKSPACE_APP, workspaceRequest } from "./workspace-pods.ts";
+import { warmOf } from "./workspace-layout.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
+import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
@@ -110,7 +114,7 @@ export type LauncherDeps = {
  * One pass's view of cluster capacity for envs that share a namespace, arch and node reserve: `take` deducts from it, so
  * envs that share it see each other's claims. `error`: the reads failed, and those envs run their fixed slots.
  */
-type CapView = {
+export type CapView = {
   cap: Capacity;
   /** Why a request can never fit (`by` names what bounds it: the arch's nodes, or the namespace's quota); null when it can. */
   tooLarge: (r: Res) => { text: string; by: "nodes" | "quota" } | null;
@@ -176,9 +180,10 @@ const statusOf = (pod: KPod, name: string): ContainerStatus | undefined =>
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 
 export async function launcherPass(d: LauncherDeps, state: LauncherState): Promise<void> {
+  // First, so the workspace pass never sees an earlier pass's view.
+  state.reads = new PassReads();
   const pass = await loadEnvPass(d.db, "kubernetes");
   const envs = pass.envs.map((e): EnvRow => ({ id: e.id, enabled: e.enabled, slots: e.operatorSlots, settings: e.settings, health: e.health }));
-  state.reads = new PassReads();
   if (envs.length && d.configMaps) {
     state.warm ??= new WarmStatus(d.configMaps, { namespace: envVar("WARM_STATUS_NAMESPACE"), now: d.now, log: d.log });
     await state.warm.refresh();
@@ -458,8 +463,11 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   return { res: { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpuOf(c.s, sizing, plan), plan))), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit }, memory };
 }
 
+/** What the capacity reads use of an environment's pass. */
+type CapCtx = Pick<EnvCtx, "d" | "state" | "s">;
+
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
-async function capacityView(c: EnvCtx): Promise<CapView> {
+async function capacityView(c: CapCtx): Promise<CapView> {
   const s = c.s;
   const key = [s.namespace, s.arch, s.nodeReserveCpu, s.nodeReserveMemory].join("|");
   let v = c.state.reads.views.get(key);
@@ -470,7 +478,15 @@ async function capacityView(c: EnvCtx): Promise<CapView> {
   return await v;
 }
 
-async function readView(c: EnvCtx): Promise<CapView> {
+/**
+ * The build pass's capacity view for an environment with settings `s`, for the workspace pass that follows it: the same view,
+ * with what this pass's build claims took already taken off. Null without node and quota reads.
+ */
+export async function sharedCapacity(d: LauncherDeps, state: LauncherState, s: KubeSettings): Promise<CapView | null> {
+  return d.capacity ? await capacityView({ d, state, s }) : null;
+}
+
+async function readView(c: CapCtx): Promise<CapView> {
   const api = c.d.capacity!, reads = c.state.reads, ns = c.s.namespace;
   try {
     reads.nodes ??= api.listNodes().then((ns) => ns.map(toCapNode));
@@ -489,14 +505,43 @@ async function readView(c: EnvCtx): Promise<CapView> {
     const quota = quotaRoom(quotas), hard = quotaHard(quotas);
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
-    // Every environment's runs reserve on the nodes they were placed on, whatever their namespace.
+    // Every environment's runs reserve on the nodes they were placed on, whatever their namespace, and so does every
+    // workspace pod on its node, with its environment's workspace request.
     const reservations = new Map<string, Res>(), runs = new Map<string, number>();
-    for (const r of (await loadEnvPass(c.d.db, "kubernetes")).reservations) {
-      const u = reservations.get(r.node) ?? { cpu: 0, mem: 0 };
-      u.cpu += r.cpuM;
-      u.mem += r.memBytes;
-      reservations.set(r.node, u);
+    const book = (node: string, cpu: number, mem: number) => {
+      const u = reservations.get(node) ?? { cpu: 0, mem: 0 };
+      u.cpu += cpu;
+      u.mem += mem;
+      reservations.set(node, u);
+    };
+    const [pass, placed] = await Promise.all([loadEnvPass(c.d.db, "kubernetes"), loadWorkspacePlacements(c.d.db)]);
+    for (const r of pass.reservations) {
+      book(r.node, r.cpuM, r.memBytes);
       runs.set(r.node, (runs.get(r.node) ?? 0) + 1);
+    }
+    const wsRequest = new Map(pass.envs.map((e) => [e.id, workspaceRequest(envSettings(e))]));
+    // A workspace pod this namespace's pod list shows bound to a node already comes off that node's room (computeCapacity);
+    // booking it too would count it twice.
+    const counted = new Set(pods.filter((p) => p.node && p.phase !== "Succeeded" && p.phase !== "Failed").map((p) => p.name));
+    const nsOf = (w: { envId: string }): string | null => {
+      const e = pass.envs.find((x) => x.id === w.envId);
+      return e ? envSettings(e).namespace : null;
+    };
+    const seen = (w: { envId: string; pod: string | null }): boolean => !!w.pod && nsOf(w) === ns && counted.has(w.pod);
+    // A pod takes its node's room from the scheduler's binding on, not only once it is ready (image pull, warm copy): the row's
+    // node, else the warm node it is pinned to, else the node the pod's spec names. The quota already counts every pod it holds.
+    const unplaced = placed.filter((w) => !(w.node ?? warmOf(w)?.use?.node) && w.pod && wsRequest.has(w.envId) && !seen(w));
+    const podNode = new Map<string, string>();
+    if (unplaced.length && c.d.api) {
+      const spaces = new Set(unplaced.map((w) => envSettings(pass.envs.find((e) => e.id === w.envId)!).namespace));
+      for (const ns of spaces) for (const p of await c.d.api.listPods(ns, `app.kubernetes.io/name=${WORKSPACE_APP}`)) if (p.spec?.nodeName) podNode.set(`${ns}/${p.metadata.name}`, p.spec.nodeName);
+    }
+    for (const w of placed) {
+      const r = wsRequest.get(w.envId);
+      if (!r || seen(w)) continue;
+      const wns = nsOf(w);
+      const node = w.node ?? warmOf(w)?.use?.node ?? (wns && w.pod ? podNode.get(`${wns}/${w.pod}`) : undefined);
+      if (node) book(node, r.cpu, r.mem);
     }
     // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
     // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
@@ -520,7 +565,7 @@ async function readView(c: EnvCtx): Promise<CapView> {
 }
 
 /** The nodes' CPU use from the metrics API, or null when there is no such read or it fails (logged when the reason changes). */
-async function nodeCpuUse(c: EnvCtx): Promise<Map<string, number> | null> {
+async function nodeCpuUse(c: CapCtx): Promise<Map<string, number> | null> {
   const read = c.d.capacity?.nodeCpuUse;
   if (!read) return null;
   try {
@@ -1290,6 +1335,7 @@ export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string
         log(`pod launcher: ${(e as Error).stack ?? e}`);
       }
       workspaces.warm = state.warm;
+      workspaces.capacity = deps.capacity ? (s) => sharedCapacity(deps, state, s) : null;
       try {
         await section("workspaces", () => workspacePass(deps, workspaces));
       } catch (e) {

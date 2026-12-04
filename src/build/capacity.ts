@@ -1,8 +1,8 @@
 /**
- * Cluster capacity for build pods: a pure model over what the cluster reports. Free room on a node is
- * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own runs'
- * reservations there, minus a per-node reserve. Build pods are excluded because each run reserves its
- * largest stage's request for its whole life, so the pod itself would count twice.
+ * Cluster capacity for build and workspace pods: a pure model over what the cluster reports. Free room on a node is
+ * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own reservations there (each
+ * build run's, and each workspace pod's request on its node: the row's, the warm node it is pinned to, or the one its pod was placed on), minus a per-node reserve. Build pods are
+ * excluded because each run reserves its largest stage's request for its whole life, so the pod itself would count twice.
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";
 import { APP_LABEL, quantity } from "./pods.ts";
@@ -220,6 +220,16 @@ export function computeCapacity(input: CapacityInput): Capacity {
       return n;
     },
   };
+}
+
+/**
+ * The size of a pool of pods (the workspace pool) under cluster capacity: the `active` pods it holds plus how many more of
+ * `request` fit, never above `ceiling`. While one of its pods is `stalled` (Unschedulable) it stays at `active`: the
+ * scheduler has told us there is no room the model sees.
+ */
+export function poolRoom(ceiling: number, active: number, cap: Pick<Capacity, "countFit">, request: Res, stalled: boolean): number {
+  if (stalled) return Math.min(ceiling, active);
+  return Math.min(ceiling, active + cap.countFit(request));
 }
 
 /**

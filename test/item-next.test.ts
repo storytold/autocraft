@@ -998,6 +998,15 @@ describe("next() on a pull request", () => {
     const fix = { item: pr().item, kind: "fix" as const, scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: "aaa1111" };
     const holds = decide(pr({ row: approved({ requests: [fix] }), pods: held }));
     assert.ok(holds.type === "start-task" && holds.task.pushes && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
+
+    // Under cluster capacity the pool is what the launcher last found fits, below the setting.
+    assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: 1 }], { active: 1 }).workspace, false, "a pool sized to the cluster's room is full sooner");
+    assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: null }], { active: 1 }).workspace, true, "without a stored size the setting applies");
+    // A stored size of 0 (nothing fits): no workspace, and no read-only task claims one either.
+    const none = podsOf([{ ...env, reportedWorkspaceSlots: 0 }], { active: 0 });
+    assert.equal(none.workspace, false, "a pool of 0 holds no workspace");
+    assert.equal(none.readOnly, false, "a pool of 0 takes no read-only task");
+    assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: 1 }], { active: 0 }).readOnly, true, "a pool of 1 takes a read-only task while it is free");
   });
 
   test("a rule-approved PR whose later head is sensitive goes to a write-maintainer before any model call or merge", () => {
