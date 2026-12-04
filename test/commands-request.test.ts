@@ -553,6 +553,31 @@ test("after holds the work behind the items it names: a wait that comes back to 
   assert.equal(ended.row.after, undefined);
 });
 
+test("an after's refused chain does not name an item of a private repo the sender cannot see", async () => {
+  const pc = (number: number) => ({ repo: "photocraft", number });
+  const vault = { repo: "vault", number: 5 };
+  const run = async (canSeeVault: boolean) => {
+    const w = world(rowOf({ kind: "issue" }), null);
+    // photocraft#20 waits on vault#5 through someone else's after, which waits on photocraft#12, the item the after is sent on.
+    w.store.afterGraph = async () => ({ known: new Set(["photocraft#20", "vault#5"]), publicRepos: new Set(["photocraft"]), edges: [{ item: pc(20), on: vault }, { item: vault, on: pc(12) }] });
+    const asked: string[] = [];
+    w.store.refusal = async (_db, login, repo) => {
+      asked.push(repo);
+      return repo === "vault" && !canSeeVault ? { code: "no-write-access", line: `${login} has no write access to vault.` } : null;
+    };
+    const r = await send("implement after #20", w);
+    assert.equal(r.kind, "refused");
+    return { line: r.kind === "refused" ? r.line : "", asked: asked.filter((x) => x === "vault").length };
+  };
+  const hidden = await run(false);
+  assert.ok(hidden.line.includes("a private repository's item"), hidden.line);
+  assert.ok(!hidden.line.includes("vault"), "the private repo is not named");
+  assert.ok(hidden.line.includes("photocraft#20"), "the items the sender may see are still named");
+  assert.equal(hidden.asked, 1, "the sender's access is asked once per repo");
+  const shown = await run(true);
+  assert.ok(shown.line.includes("vault#5"), "a sender who may see the repo gets the item named");
+});
+
 test("free text answering a plan question changes the plan on every surface, with no reader; plain commands and questions still read as they are", async () => {
   const planQuestion = (): Question => ({
     id: 8, item: ITEM, kind: "recommendation", text: "Plan revision 1 is ready (size L). Implement it as planned? Or reply with changes to the plan.",

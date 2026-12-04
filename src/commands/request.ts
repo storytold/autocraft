@@ -93,8 +93,8 @@ export type RequestStore = {
   /** The app's mention names, for a reading that runs without its surface. */
   slug(db: Db): Promise<readonly string[]>;
   /**
-   * What an `after` is checked against (afterRefusal): which of `items` the mirror has (`<repo>#<n>`), which of their repos are
-   * public, and the wait graph of the open items (loadWaitGraph).
+   * What an `after` is checked against (afterRefusal): which of `items` the mirror has (`<repo>#<n>`), the wait graph of the open
+   * items (loadWaitGraph), and which of the repos of `items` and of the graph's items are public.
    */
   afterGraph(db: Db, items: readonly ItemKey[]): Promise<{ known: ReadonlySet<string>; publicRepos: ReadonlySet<string>; edges: readonly WaitEdge[] }>;
 };
@@ -174,7 +174,10 @@ const STORE: RequestStore = {
   write: async (db, fn) => await db.write(fn),
   slug: mentionNames,
   afterGraph: async (db, items) => {
-    const [known, repos, edges] = await Promise.all([loadItems(db, [...items], "ref"), loadRepos(db, { names: [...new Set(items.map((k) => k.repo))], all: true }), loadWaitGraph(db)]);
+    const [known, edges] = await Promise.all([loadItems(db, [...items], "ref"), loadWaitGraph(db)]);
+    // Every repo a chain can pass through, so afterRefusal knows which of the chain's items it may name.
+    const names = new Set([...items.map((k) => k.repo), ...edges.flatMap((e) => [e.item.repo, e.on.repo])]);
+    const repos = await loadRepos(db, { names: [...names], all: true });
     return {
       known: new Set(known.keys()), edges,
       publicRepos: new Set([...repos].flatMap(([name, r]) => (r.visibility?.toLowerCase() === "public" ? [name] : []))),
@@ -716,19 +719,27 @@ export function resolveAfter(commands: readonly Command[], item: ItemKey, tracke
 /**
  * Why `item` cannot wait for the items an `after` names, or null when it can: an item the mirror does not have, an item of a repo
  * that is not public which the sender may not see (`canSee`: they can write to it), or a wait that comes back to the item
- * (itself, or a chain through the open items' waits, the item's earlier `after` replaced by this one). The line names the chain.
+ * (itself, or a chain through the open items' waits, the item's earlier `after` replaced by this one). The line names the chain;
+ * an item in it of another repo that is not public and that the sender may not see shows as a private repository's item.
  */
 export async function afterRefusal(item: ItemKey, row: ItemRow, on: readonly ItemKey[], g: { known: ReadonlySet<string>; publicRepos: ReadonlySet<string>; edges: readonly WaitEdge[] }, canSee: (repo: string) => Promise<boolean>): Promise<string | null> {
+  const seen = new Map<string, Promise<boolean>>();
+  const hidden = async (k: ItemKey): Promise<boolean> => {
+    if (k.repo === item.repo || g.publicRepos.has(k.repo)) return false;
+    let can = seen.get(k.repo);
+    if (!can) seen.set(k.repo, (can = canSee(k.repo)));
+    return !(await can);
+  };
+  const shown = async (k: ItemKey): Promise<string> => ((await hidden(k)) ? t("a private repository's item") : refOf(k));
   for (const k of on) {
-    const hidden = k.repo !== item.repo && !g.publicRepos.has(k.repo) && !(await canSee(k.repo));
-    if (hidden || !g.known.has(refOf(k))) return t("AutoCraft has not read {other}, so {ref} cannot wait for it.", { other: refOf(k), ref: refOf(item) });
+    if ((await hidden(k)) || !g.known.has(refOf(k))) return t("AutoCraft has not read {other}, so {ref} cannot wait for it.", { other: refOf(k), ref: refOf(item) });
   }
   if (on.some((k) => sameItem(k, item))) return t("{ref} cannot wait for itself.", { ref: refOf(item) });
   const earlier = new Set((row.after ?? []).map(refOf));
   const edges = [...g.edges.filter((e) => !(sameItem(e.item, item) && earlier.has(refOf(e.on)))), ...on.map((k) => ({ item, on: k }))];
   const chain = findCycle(edges, item);
   if (!chain) return null;
-  return t("{ref} cannot wait for {other}: the waits would come back to it ({chain}).", { ref: refOf(item), other: on.map(refOf).join(", "), chain: [...chain, item].map(refOf).join(" → ") });
+  return t("{ref} cannot wait for {other}: the waits would come back to it ({chain}).", { ref: refOf(item), other: on.map(refOf).join(", "), chain: (await Promise.all([...chain, item].map(shown))).join(" → ") });
 }
 
 /** How the message was read, for its item event: the model reading's record, else the reader that read it (the parser for text nobody read closer). */
