@@ -11,7 +11,7 @@ import { LIVE_JOB_STATES } from "./fragments.ts";
 import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
 import type { TaskKind, TaskScope } from "../../task/contract.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
-import { holdUntil } from "./leases.ts";
+import { JOB_HOLD_MS } from "./leases.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
 /** Longest a Task Runner caller may go unseen and still count as polling; the runner passes `CALLER_STALE_MS` of the remote protocol. */
@@ -152,13 +152,13 @@ function limitOf(params: string): number | null {
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
  * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
  * job still queued.
- * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead, and the next
+ * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead of the server's clock, and the next
  * claim number, which it returns; null when no row changed.
  */
 export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: string }): Promise<number | null> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: c.holder, held_until: holdUntil(), hold_epoch: eb("hold_epoch", "+", 1) }))
+  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: c.holder, held_until: kx.serverIso(db, JOB_HOLD_MS), hold_epoch: eb("hold_epoch", "+", 1) }))
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
       // The claimed row's own step and repo, not values: the batch's text carries no job parameters.

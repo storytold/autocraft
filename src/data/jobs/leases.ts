@@ -59,13 +59,12 @@ export async function loadItemLeases(db: Db): Promise<Map<string, number>> {
 
 // Job leases: the process that runs a job (`held_by`) holds it until `held_until` and renews it while it works; each claim raises
 // `hold_epoch`, so the process a lease was taken from finds it gone at its next renewal. A lease that ran out is taken back
-// (src/runner/lifecycle.ts reclaimExpired); a job that leaves `running` gives its lease up.
+// (src/runner/lifecycle.ts reclaimExpired); a job that leaves `running` gives its lease up. Leases are written and judged on the
+// database server's clock (kx.serverIso), as the leader lease is (src/db/leader.ts): processes on machines whose clocks differ
+// still agree on whether a lease ran out.
 
 /** How long a job lease runs from its claim or its last renewal; its holder renews it every third of it. */
 export const JOB_HOLD_MS = 30_000;
-
-/** The end of a lease taken or renewed at `nowMs`, as `held_until` holds it. */
-export const holdUntil = (nowMs: number = Date.now()): string => new Date(nowMs + JOB_HOLD_MS).toISOString();
 
 /** A job lease: the job and the claim number its holder took it under. */
 export type JobHold = { id: number; epoch: number };
@@ -75,12 +74,12 @@ export type JobHold = { id: number; epoch: number };
  * their claim number. Returns the ids it did not renew: the job left `running`, or another process holds it now. It takes only the
  * rows' locks: each row is written by its holder alone while it runs.
  */
-export async function renewJobHolds(db: Db, holder: string, holds: readonly JobHold[], nowMs: number = Date.now()): Promise<number[]> {
+export async function renewJobHolds(db: Db, holder: string, holds: readonly JobHold[]): Promise<number[]> {
   if (!holds.length) return [];
   const q = queryDb(db);
   const renewed = new Set<number>();
   for (const part of kx.batches([...holds])) {
-    const [r] = await retryRows(db, () => q.batch([q.k.updateTable("jobs").set({ held_until: holdUntil(nowMs) })
+    const [r] = await retryRows(db, () => q.batch([q.k.updateTable("jobs").set({ held_until: kx.serverIso(db, JOB_HOLD_MS) })
       .where(kx.inList(db, "id", part.map((h) => h.id), "bigint")).where("state", "=", "running").where("held_by", "=", holder)
       // The CASE is cast: its inlined literals are of unknown type, Postgres reads them as text, and it has no bigint = text.
       .where((eb) => eb("hold_epoch", "=", eb.cast<number>(kx.caseOf<number>("id", part.map((h) => [h.id, h.epoch] as const)), "bigint")))
@@ -101,9 +100,15 @@ export async function releaseJobHold(db: Db, holder: string, hold: JobHold): Pro
 /** A running job's row as recovery reads it: its process, its lease, and the stored error it keeps or fills. */
 export type HeldRow = { id: number; pid: number | null; cancel_requested_at: string | null; error: string | null; held_by: string | null; held_until: string | null };
 
-/** Running jobs whose lease ran out before `now` (an ISO time); a job without a lease (a command-line run) is not among them. */
-export async function expiredHolds(db: Db, now: string = nowIso()): Promise<HeldRow[]> {
+/** Running jobs whose lease ran out by the server's clock; a job without a lease (a command-line run) is not among them. */
+export async function expiredHolds(db: Db): Promise<HeldRow[]> {
   const q = queryDb(db);
   return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until"])
-    .where("state", "=", "running").where("held_until", "<", now).orderBy("id"));
+    .where("state", "=", "running").where("held_until", "<", kx.serverIso(db)).orderBy("id"));
+}
+
+/** The server's current time as `held_until` holds it, for judging leases read earlier (src/runner/lifecycle.ts mayRecover). */
+export async function serverNowIso(db: Db): Promise<string> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectNoFrom(kx.serverIso(db).as("now"))))!.now;
 }

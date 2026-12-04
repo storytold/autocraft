@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import { after, describe, test } from "node:test";
+import { after, describe, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -188,11 +188,17 @@ describe("runner", () => {
     const at = new Date().toISOString();
     const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "running", started_at: at, held_by: "other-pod:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
     await db.run(db.k.insertInto("work_leases").values({ key: `held:${id}`, job_id: id, step: "test-echo", taken_at: at }));
-    await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).state, "running", "a live holder keeps its job");
-    assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1, "and its work leases");
     const free = { skip: () => false, stop: () => {}, log: () => {} };
-    assert.deepEqual(await reclaimExpired(db, free), [], "a lease that has not run out is not taken back");
+    // This process's clock runs 5 minutes fast; leases are judged on the database's clock, so the lease is still live.
+    mock.timers.enable({ apis: ["Date"], now: Date.now() + 300_000 });
+    try {
+      await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
+      assert.equal((await getJob(db, id)).state, "running", "a live holder keeps its job");
+      assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1, "and its work leases");
+      assert.deepEqual(await reclaimExpired(db, free), [], "a lease that has not run out is not taken back");
+    } finally {
+      mock.timers.reset();
+    }
     // The holder is gone and renews nothing: its lease runs out.
     await db.run(db.k.updateTable("jobs").set({ held_until: new Date(Date.now() - 1000).toISOString() }).where("id", "=", id));
     assert.deepEqual(await reclaimExpired(db, free), [id]);

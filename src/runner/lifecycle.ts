@@ -4,7 +4,7 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
+import { clearLeases, expiredHolds, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState, serverNowIso, type HeldRow, type ResumeKind } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
@@ -186,8 +186,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
 type TakeBack = { stop: (job: { id: number; pid: number | null }) => void; log: (line: string) => void };
 
 /**
- * Whether recovery may take running job `r` at `now` (ISO): it has no lease (a command-line run, or a row from before leases), its
- * lease ran out, or its holder is this process or one of this machine that has exited (src/build/holder.ts mayTakeOver). A job
+ * Whether recovery may take running job `r` at `now` (the server's time, serverNowIso, as `held_until` holds it): it has no lease
+ * (a command-line run, or a row from before leases), its lease ran out, or its holder is this process or one of this machine that has exited (src/build/holder.ts mayTakeOver). A job
  * another live process holds is left to it.
  */
 export const mayRecover = (r: Pick<HeldRow, "held_by" | "held_until">, now: string): boolean =>
@@ -234,7 +234,7 @@ async function takeBack(db: Db, rows: HeldRow[], kind: ResumeKind, o: TakeBack &
  */
 export async function recoverJobs(db: Db, o: TakeBack & { skip: (id: number) => boolean }): Promise<number> {
   const rows = await loadRunning(db);
-  const now = new Date().toISOString();
+  const now = await serverNowIso(db);
   const mine = rows.filter((r) => !o.skip(r.id) && mayRecover(r, now));
   const kept = rows.filter((r) => !mine.includes(r)).map((r) => r.id);
   const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
@@ -259,7 +259,7 @@ export async function reclaimExpired(db: Db, o: TakeBack & { skip: (id: number) 
   if (!rows.length) return [];
   const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
   await takeBack(db, rows, kind, { ...o, why: "the job's lease ran out", who: "a process whose lease ran out", scoped: true });
-  const now = new Date().toISOString();
+  const now = await serverNowIso(db);
   if ((await loadRunning(db)).every((r) => o.skip(r.id) || mayRecover(r, now))) await noteStopped(db);
   return rows.map((r) => r.id);
 }
