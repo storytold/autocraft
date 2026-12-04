@@ -509,3 +509,22 @@ test("only a line that states a dependency, or a Depends on section's list, hold
   const changed = await computeLinks(db, { repo: "app", number: 1 }, at);
   assert.deepEqual(changed.map((k) => k.number), [2], "the item the text no longer names hears it");
 });
+
+test("a long run of spaces on a Depends on line is read in linear time, and trailing whitespace still holds", async () => {
+  const { holdRefs } = await import("../src/deps/text.ts");
+  const self = { repo: "app", number: 9 };
+  const numbers = (body: string) => holdRefs(body, self, ["app"]).map((k) => `${k.repo}#${k.number}`);
+  const gap = " ".repeat(60_000);
+  const bodies = [`Depends on${gap}x`, `## Depends on${gap}x`, `## Depends on:${gap}#${gap}x`, `## Depends on\n#1${gap}x`];
+  // holdRefs is synchronous, so a timer cannot interrupt a slow one: read the bodies in a child process that the time limit can kill.
+  // The old regexes needed tens of seconds on these bodies; linear ones need milliseconds.
+  const script = `import { holdRefs } from ${JSON.stringify(new URL("../src/deps/text.ts", import.meta.url).href)};
+    const bodies = JSON.parse((await import("node:fs")).readFileSync(0, "utf8"));
+    process.stdout.write(JSON.stringify(bodies.map((b) => holdRefs(b, { repo: "app", number: 9 }, ["app"]).length)));`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", input: JSON.stringify(bodies), timeout: 10_000 });
+  assert.equal(child.error, undefined, `reading the bodies did not finish within the time limit: ${child.error?.message}`);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), bodies.map(() => 0), "none of the lines is a dependency");
+  assert.deepEqual(numbers("Depends on #3 \nBlocked by: #5. \t"), ["app#3", "app#5"]);
+  assert.deepEqual(numbers("## Depends on: ## \n- #6 \n##  \n- #7"), ["app#6"], "a heading with trailing spaces opens the section, a bare one ends it");
+});
