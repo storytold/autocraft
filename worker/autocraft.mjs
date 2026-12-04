@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.14.1";
+export const HELPER_VERSION = "1.15.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -2776,6 +2776,7 @@ const helperStatusFile = () => join(cacheDir(), "status.json");
  * @property {{ version: string, at: number, reason: string }} [updateAvailable]  a newer runner exists that `work` did not apply (git checkout, opt-out) or is about to
  * @property {{ until: number, reason: string }} [cooloff]  the server gives this token no calls until then (repeated lost leases)
  * @property {Hold} [hold]  a `work` process holds its claims: a run's stop, or calls failed in a row
+ * @property {{ pid: number, since: number, runner: number }} [awake]  macOS: `work` process `runner` keeps the Mac awake while calls run, through caffeinate `pid` (stayAwake); the hold counts only while both are alive
  * @property {number} [at]
  * @property {number} [sentAt]
  * @property {string} [sentKey]
@@ -4254,6 +4255,75 @@ function dropParallel(argv) {
   return [...argv.slice(0, i), ...argv.slice(i + 2)];
 }
 
+/** Ships with macOS. `-i` blocks idle sleep, `-s` system sleep, `-w <pid>` ends it with that process; without `-d` the display may sleep. */
+export const CAFFEINATE = "/usr/bin/caffeinate";
+
+/**
+ * A process that keeps the Mac awake, as `stayAwake` starts it.
+ * @typedef {{ pid?: number, kill: (signal?: NodeJS.Signals) => boolean, on: (event: string, listener: (...args: any[]) => void) => unknown }} AwakeProcess
+ */
+
+/**
+ * Keeps a Mac out of idle and system sleep while `work` runs calls: an `acquire` with no caffeinate running starts one (tied to
+ * the runner's `pid`, so it ends with the runner), and the `release` of the last running call ends it, so an idle runner lets
+ * the Mac sleep. Other platforms start nothing. A caffeinate that fails to start or exits early is logged, and calls run on
+ * without it; the next call to start tries again, even while other calls still run. `note` gets the hold (caffeinate's pid and when it started) and null when it ends.
+ * @param {{ platform?: string, pid?: number, start?: (bin: string, args: string[]) => AwakeProcess, log?: (line: string) => void, note?: (held: { pid: number, since: number } | null) => void, now?: () => number }} [o]
+ * @returns {{ acquire: () => void, release: () => void, held: () => boolean, stop: () => void }}
+ */
+export function stayAwake(o = {}) {
+  const platform = o.platform ?? process.platform, pid = o.pid ?? process.pid;
+  const start = o.start ?? ((bin, args) => spawn(bin, args, { stdio: "ignore" }));
+  const log = o.log ?? console.log, now = o.now ?? Date.now;
+  // The hold never stops a call: a note that fails (the status file) is only logged.
+  /** @param {{ pid: number, since: number } | null} held */
+  const note = (held) => { try { o.note?.(held); } catch (e) { log(`could not record the hold on sleep: ${msg(e)}`); } };
+  let calls = 0, failSaid = false;
+  /** @type {AwakeProcess | null} */
+  let child = null;
+  /** @param {string} why */
+  const fail = (why) => {
+    if (!failSaid) log(`could not keep the Mac awake (${why}); calls run on, and the Mac may sleep during them`);
+    failSaid = true;
+  };
+  /** @param {AwakeProcess} c @param {string} why */
+  const lost = (c, why) => {
+    // A caffeinate this ended (kill) is not a failure; one that never started (no pid) is.
+    if (child === c) { child = null; note(null); fail(why); } else if (c.pid === undefined) fail(why);
+  };
+  const end = () => {
+    const c = child;
+    if (!c) return;
+    child = null;
+    try { c.kill("SIGTERM"); } catch { /* already gone */ }
+    note(null);
+    log("letting the Mac sleep: no calls run");
+  };
+  return {
+    acquire: () => {
+      calls++;
+      if (platform !== "darwin" || child) return;
+      /** @type {AwakeProcess} */
+      let c;
+      try { c = start(CAFFEINATE, ["-i", "-s", "-w", String(pid)]); } catch (e) { fail(msg(e)); return; }
+      c.on("error", (/** @type {unknown} */ e) => lost(c, msg(e)));
+      c.on("exit", (/** @type {number | null} */ code, /** @type {string | null} */ signal) => lost(c, `caffeinate exited${signal ? ` on ${signal}` : ` with ${code}`}`));
+      // Spawning fails after the call returns (no pid); the error event says why.
+      if (c.pid === undefined) return;
+      child = c;
+      failSaid = false;
+      note({ pid: c.pid, since: now() });
+      log("keeping the Mac awake while calls run (idle and system sleep; the display may sleep)");
+    },
+    release: () => {
+      calls = Math.max(0, calls - 1);
+      if (calls === 0) end();
+    },
+    held: () => child !== null,
+    stop: () => { calls = 0; end(); },
+  };
+}
+
 /** A full set of slots looks again this often, besides when a call ends or Max calls at once rises. */
 const SLOTS_RECHECK_MS = scaled(60_000);
 
@@ -4373,6 +4443,10 @@ async function cmdWork(argv) {
   // A hold of an earlier process (its pid may be ours now) ends with it.
   updateHelperStatus(({ hold, ...s }) => (hold && hold.pid !== process.pid && alive(hold.pid) ? { ...s, hold } : s));
   for (const id of await releaseOrphans()) console.log(`gave back lease ${id}: the helper process that ran it stopped`);
+  // macOS: no idle or system sleep while a call of any lane runs; caffeinate ends with this process. An earlier process's
+  // entry is dropped once its caffeinate is gone.
+  updateHelperStatus(({ awake: was, ...s }) => (was && alive(was.pid) && alive(was.runner) ? { ...s, awake: was } : s));
+  const awake = stayAwake({ note: (held) => updateHelperStatus(({ awake: _a, ...s }) => (held ? { ...s, awake: { ...held, runner: process.pid } } : s)) });
   // The slots run up to this runner's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
   // One until a reply says, and with a server that leaves it out. A lowered limit lets running calls finish.
   let maxCalls = 1;
@@ -4497,7 +4571,7 @@ async function cmdWork(argv) {
       const run = async () => {
         if (counted) capacity.busy++;
         let s;
-        try { s = await runLease(loadConfig(), id, { signal: ac.signal, slotHeld: slot !== undefined }); } finally { if (counted) capacity.busy--; kept?.release(); }
+        try { awake.acquire(); s = await runLease(loadConfig(), id, { signal: ac.signal, slotHeld: slot !== undefined }); } finally { if (counted) capacity.busy--; awake.release(); kept?.release(); }
         console.log(s.line);
         return s;
       };
@@ -4545,8 +4619,10 @@ async function cmdWork(argv) {
       else console.log(`${failures === 1 ? "the call did not finish" : `${failures} calls in a row did not finish`}; claiming again in ${wait / 60_000} min`);
     }
   };
-  await Promise.all([claimLoop(undefined, false, false, false, true), ...(fast ? [loop(true)] : []), ...(own ? [loop(false, true)] : []), ...(interactiveOn ? [loop(false, false, true)] : [])]);
-  await Promise.all(interactiveRuns);
+  try {
+    await Promise.all([claimLoop(undefined, false, false, false, true), ...(fast ? [loop(true)] : []), ...(own ? [loop(false, true)] : []), ...(interactiveOn ? [loop(false, false, true)] : [])]);
+    await Promise.all(interactiveRuns);
+  } finally { awake.stop(); }
   if (updating && !ac.signal.aborted) {
     const { version, staged } = updating;
     const status = installStaged(staged);
@@ -4575,6 +4651,7 @@ async function cmdStatus() {
   if (s.updateAvailable) console.log(`update to ${s.updateAvailable.version} pending: ${s.updateAvailable.reason}`);
   if (c.pause) console.log(`paused ${c.pause.until === null ? "until `autocraft runner resume`" : `until ${clock(c.pause.until)}`}`);
   if (c.park) console.log(`held after a refusal ${c.park.until === null ? "until a usage reading shows headroom" : `until ${clock(c.park.until)}`}: ${c.park.reason}`);
+  if (s.awake && alive(s.awake.pid) && alive(s.awake.runner)) console.log(`keeping the Mac awake (idle and system sleep) since ${clock(s.awake.since)} while calls run; the display may sleep`);
   console.log(`status file: ${helperStatusFile()}`);
   return st.readiness === "ready" ? 0 : 3;
 }

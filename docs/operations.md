@@ -355,7 +355,7 @@ The move (`autocraft migrate`, also run at the first start of 1.3.0, before the 
 
 | Command | What it does |
 |---|---|
-| `runner status` | Prints whether the Task Runner claims now, with plan usage, reserve, pause and hold. Exit code 0 only when `ready`. |
+| `runner status` | Prints whether the Task Runner claims now, with plan usage, reserve, pause and hold, and on macOS whether it keeps the Mac awake. Exit code 0 only when `ready`. |
 | `runner logs [-n N] [-f]` | Prints the last `N` lines (default 50) of the service's log, and follows it with `-f`: `journalctl --user -u autocraft` on Linux, `$XDG_CACHE_HOME/autocraft-runner/service.log` on macOS. |
 | `runner pause` | Claims nothing until the plan window resets, whatever the usage. `runner resume` ends it. |
 | `runner resume` | Ends a pause, a hold after a provider refusal, and a hold of `work` (a stopped run, failed calls). The usage reading still decides. |
@@ -442,6 +442,7 @@ Task Runner state lives in `$XDG_CONFIG_HOME/autocraft-runner` (config, credenti
 - **Disk.** One git fetch per bare repo at a time across the user's Task Runner processes (a lock file beside the repo). `git gc --auto` runs after a fetch at most once a day per repo. Bare repos unused for 7 days are removed. Cached trees unused for 3 days are removed, then the least recently used ones while the cache is over `treeCacheGb` (default 20 GB); a tree used in the last 6 hours stays, since a running call may have it mounted. Pruning runs before a call, at most every 10 minutes.
 - **Memory.** Of the harness's output the Task Runner keeps only what it reads (the result, usage, session, and each tool use's stored arguments and result size) and the last 4,000 bytes of plain-text lines, which go into the error line with stderr.
 - **macOS orphans.** The harness runs in its own process group, recorded beside its slot. A Task Runner that crashed leaves that file; the next process to take the slot stops the group first (only while its leader is gone or has the recorded start time).
+- **Sleep (macOS).** While `work` runs at least one call, of any lane, it keeps the Mac out of idle and system sleep with `caffeinate -i -s -w <its pid>` (part of macOS), so its leases are not lost to idle sleep; the last call's end stops it, and an idle Task Runner lets the Mac sleep as usual. The display may still sleep. A closed lid still sleeps the Mac (unless it is on power with an external display): its heartbeats stop and the server gives the call to another Task Runner. The work log says when the hold starts and ends, and `runner status` shows it while it lasts. If caffeinate cannot start, calls run without it and the log says so.
 
 ### Sandbox
 
