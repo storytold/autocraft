@@ -70,23 +70,51 @@ export const JOB_HOLD_MS = 30_000;
 export type JobHold = { id: number; epoch: number };
 
 /**
- * Renews the leases `holds` of `holder` by JOB_HOLD_MS: one statement that extends only the running rows still held by `holder` under
- * their claim number. Returns the ids it did not renew: the job left `running`, or another process holds it now. It takes only the
- * rows' locks: each row is written by its holder alone while it runs.
+ * A lease renewJobHolds did not renew, with its job's row as it read it after the renewal: `state` null when the row is gone.
+ * `started_at` tells a job's own park (which keeps it) from a resume (which clears it).
  */
-export async function renewJobHolds(db: Db, holder: string, holds: readonly JobHold[]): Promise<number[]> {
+export type Unrenewed = { id: number; state: string | null; held_by: string | null; hold_epoch: number | null; started_at: string | null };
+
+/**
+ * Renews the leases `holds` of `holder` by JOB_HOLD_MS: one statement that extends only the running rows still held by `holder` under
+ * their claim number. Returns the leases it did not renew, each with its row's state, holder and claim number (takenFrom reads them):
+ * the job left `running` (it parked, or it ended), or another process holds it now. Those rows are read in one more statement, and only
+ * when some lease was not renewed. It takes only the rows' locks: each row is written by its holder alone while it runs.
+ */
+export async function renewJobHolds(db: Db, holder: string, holds: readonly JobHold[]): Promise<Unrenewed[]> {
   if (!holds.length) return [];
   const q = queryDb(db);
-  const renewed = new Set<number>();
+  const out: Unrenewed[] = [];
   for (const part of kx.batches([...holds])) {
     const [r] = await retryRows(db, () => q.batch([q.k.updateTable("jobs").set({ held_until: kx.serverIso(db, JOB_HOLD_MS) })
       .where(kx.inList(db, "id", part.map((h) => h.id), "bigint")).where("state", "=", "running").where("held_by", "=", holder)
       // The CASE is cast: its inlined literals are of unknown type, Postgres reads them as text, and it has no bigint = text.
       .where((eb) => eb("hold_epoch", "=", eb.cast<number>(kx.caseOf<number>("id", part.map((h) => [h.id, h.epoch] as const)), "bigint")))
       .returning("id")], { rows: true }));
-    for (const row of r!.rows) renewed.add(Number(row.id));
+    const renewed = new Set(r!.rows.map((row) => Number(row.id)));
+    const left = part.filter((h) => !renewed.has(h.id)).map((h) => h.id);
+    if (!left.length) continue;
+    const rows = new Map((await q.all(q.k.selectFrom("jobs").select(["id", "state", "held_by", "hold_epoch", "started_at"]).where(kx.inList(db, "id", left, "bigint"))))
+      .map((row) => [Number(row.id), row]));
+    for (const id of left) {
+      const row = rows.get(id);
+      out.push(row ? { id, state: row.state, held_by: row.held_by, hold_epoch: Number(row.hold_epoch), started_at: row.started_at } : { id, state: null, held_by: null, hold_epoch: null, started_at: null });
+    }
   }
-  return holds.filter((h) => !renewed.has(h.id)).map((h) => h.id);
+  return out;
+}
+
+/**
+ * Whether another process has taken job `row` from `holder`, whose lease `hold` renewJobHolds did not renew: a later claim (another
+ * claim number), another holder, or a row someone else ended (done, failed or cancelled: this process records its own jobs' ends only
+ * after they stopped renewing) or resumed (queued with no start: recovery's resume clears it). A row the job parked itself (waiting,
+ * or queued when its wait had ended as it parked: no holder, the same claim number, its start kept) is not taken: its process is
+ * about to exit. Neither is a row that is gone.
+ */
+export function takenFrom(holder: string, hold: JobHold, row: Unrenewed): boolean {
+  if (row.state === null) return false;
+  if (row.hold_epoch !== hold.epoch || (row.held_by !== null && row.held_by !== holder)) return true;
+  return !((row.state === "waiting" || row.state === "queued") && row.held_by === null && row.started_at !== null);
 }
 
 /** Gives up `holder`'s lease of job `id` under claim number `epoch`; false when it no longer held it. */
