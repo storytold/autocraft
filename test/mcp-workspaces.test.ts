@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { addLogin, setWorkspaces } from "../src/access.ts";
-import { AgentWorkspaceServer, SETUP_TOOL } from "../src/build/agent-workspaces.ts";
+import { AgentWorkspaceServer, BUILD_LOG_DIR, BUILD_TOOL, SETUP_TOOL } from "../src/build/agent-workspaces.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
 import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
@@ -343,6 +343,92 @@ test("a build runs its lines one after another, every line also after one fails,
   assert.equal(done.content.find((c: { type: string }) => c.type === "image")?.data, png);
   // The rows a build runs for its lines stay out of the workspace's recent calls.
   assert.deepEqual((await json(maint, "workspace_status", { workspace: ws })).recentCalls.map((c: { tool: string }) => c.tool), ["build"]);
+});
+
+/** A scripted build session: each line's command exits with `exits[command]`, a tail prints the line it read, other calls are refused. */
+function buildSession(w: World, exits: Record<string, number>, o: { hold?: string; ran?: { tool: string; args: any; row: number }[] } = {}) {
+  const lines = new Map<number, string>();
+  return () => ({
+    whenReady: async () => {},
+    call: async (tool: string, args: any, row: number) => {
+      o.ran?.push({ tool, args, row });
+      let res: WorkspaceToolResult;
+      if (tool === "shell" && args.background) {
+        lines.set(row, Object.keys(exits).find((c) => args.command.includes(`'${c}'`))!);
+        res = { text: JSON.stringify({ id: row }) };
+      } else if (tool === "shell_status") {
+        const line = lines.get(args.id) ?? (await w.db.get(w.db.k.selectFrom("workspace_calls").select("args").where("id", "=", args.id)).then((r) => Object.keys(exits).find((c) => r!.args.includes(`'${c}'`))))!;
+        if (line === o.hold) await new Promise(() => {}); // the runner restarts here: this call never answers
+        res = { text: `exited ${exits[line]} after 2.0 s, 10 bytes of output in all\n(no new output)` };
+      } else if (tool === "shell" && args.command.startsWith("tail")) res = { text: `exited 0 after 0.1 s\nend of the log of line ${/line-(\d+)\.log/.exec(args.command)![1]}` };
+      else res = { text: `refused: unexpected ${tool}`, isError: true };
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      return res;
+    },
+  });
+}
+
+test("a runner restart during a build carries on with it and returns the real exit status and log", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const before = new AgentWorkspaceServer(w.db, null, () => {}, buildSession(w, { "cargo build": 0, "cargo clippy": 3, "cargo test": 0 }, { hold: "cargo clippy" }));
+  const queued = await call(maint, "workspace_build", { workspace: ws, steps: ["cargo build", "cargo clippy", "cargo test"], wait_sec: 0 });
+  const build = Number(/call (\d+)/.exec(queued.text)![1]);
+  await before.serve();
+  const statusRunning = () => w.db.all(w.db.k.selectFrom("workspace_calls").select("id").where("parent_id", "=", build).where("tool", "=", "shell_status").where("state", "=", "running"));
+  await until("line 2's status wait", async () => (await statusRunning()).length > 0);
+  const held = (await statusRunning())[0]!.id;
+  assert.match((await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 0 })).text, /running line 2 of 3/);
+
+  // A new runner: the first one's build is still marked running, line 2's command still runs in the workspace and then exits 3.
+  const ran: { tool: string; args: any; row: number }[] = [];
+  const after = new AgentWorkspaceServer(w.db, null, () => {}, buildSession(w, { "cargo build": 0, "cargo clippy": 3, "cargo test": 0 }, { ran }));
+  await after.recover();
+  await settle(after);
+  const done = await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 5 });
+  assert.equal(done.isError, false, done.text);
+  assert.doesNotMatch(done.text, /restarted/);
+  assert.deepEqual(ran.filter((r) => r.tool === "shell" && r.args.background).map((r) => /'cargo [a-z]+'/.exec(r.args.command)![0]), ["'cargo test'"], "only the line that had not started starts");
+  assert.match(done.text, /1\. ok, \d+ s: cargo build/);
+  assert.match(done.text, /2\. failed \(exit 3\), \d+ s: cargo clippy/);
+  assert.match(done.text, /3\. ok, \d+ s: cargo test/);
+  for (const n of [1, 2, 3]) assert.match(done.text, new RegExp(`line ${n}, end of its log[^\\n]*\\nend of the log of line ${n}`));
+  assert.notEqual((await w.db.get(w.db.k.selectFrom("workspace_calls").select("state").where("id", "=", held)))!.state, "running", "the first runner's wait does not stay running");
+});
+
+test("a resumed build line without a recorded call reattaches its start row, or starts only when it has none", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const at = new Date().toISOString();
+  const insert = async (v: { tool: string; args: string; n?: number; parent_id?: number }): Promise<number> => Number((await w.db.get(w.db.k.insertInto("workspace_calls").values({ workspace_id: ws, state: "running", created_at: at, started_at: at, agent_login: "maint", ...v }).returning("id")))!.id);
+  // Two builds an earlier runner left with line 1 running before it recorded the line's call.
+  const seed = async (command: string): Promise<number> => {
+    const id = await insert({ tool: BUILD_TOOL, args: JSON.stringify({ steps: [command], step_minutes: 60, files: [], log_lines: 40 }) });
+    const progress = { startedAt: at, phase: "lines", lines: [{ line: 1, command, state: "running", exitCode: null, seconds: null, call: null, log: `${BUILD_LOG_DIR}/${id}/line-1.log` }] };
+    await w.db.run(w.db.k.updateTable("workspace_calls").set({ progress: JSON.stringify(progress) }).where("id", "=", id));
+    return id;
+  };
+  const started = await seed("cargo build");
+  const unstarted = await seed("cargo test");
+  // The first one's start row: the session had given it a call number, so it may run in the workspace.
+  const dir = `${BUILD_LOG_DIR}/${started}`;
+  const startRow = await insert({ tool: "shell", n: 7, parent_id: started, args: JSON.stringify({ command: `mkdir -p '${dir}' && bash -c 'cargo build' > '${dir}/line-1.log' 2>&1`, background: true }) });
+  const ran: { tool: string; args: any; row: number }[] = [];
+  const server = new AgentWorkspaceServer(w.db, null, () => {}, buildSession(w, { "cargo build": 0, "cargo test": 2 }, { ran }));
+  await server.recover();
+  await settle(server);
+  const starts = ran.filter((r) => r.tool === "shell" && r.args.background);
+  assert.deepEqual(starts.filter((r) => r.args.command.includes("'cargo build'")).map((r) => r.row), [startRow], "the start row goes back to the session");
+  assert.equal(starts.filter((r) => r.args.command.includes("'cargo test'")).length, 1, "a line with no start row starts once");
+  const startRows = async (build: number) => (await w.db.all(w.db.k.selectFrom("workspace_calls").select("args").where("parent_id", "=", build).where("tool", "=", "shell"))).filter((r) => JSON.parse(r.args).background === true).length;
+  assert.equal(await startRows(started), 1);
+  assert.equal(await startRows(unstarted), 1);
+  const a = await call(maint, "workspace_result", { workspace: ws, call: started, wait_sec: 5 });
+  assert.match(a.text, /1 of 1 lines passed/);
+  const b = await call(maint, "workspace_result", { workspace: ws, call: unstarted, wait_sec: 5 });
+  assert.match(b.text, /1\. failed \(exit 2\)/);
 });
 
 test("taking the workspaces permission back closes the login's workspaces and refuses their queued calls", async () => {

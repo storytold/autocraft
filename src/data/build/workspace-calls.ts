@@ -123,13 +123,17 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
 }
 
 /**
- * Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. Returns the
- * rows failed. A row write: a compare-and-set on each call's running state, as a settle of the call is (markCalls).
+ * Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. The rows of a
+ * running agent build (`agent-build`, src/build/agent-workspaces.ts) are left: the runner that restarts decides each one (a line's start
+ * row may still run in the pod, and the resumed build hands it back to the session). Returns the rows failed. A row write: a
+ * compare-and-set on each call's running state, as a settle of the call is (markCalls).
  */
 export async function failStuckCalls(db: Db, nowIso: string): Promise<number> {
   const q = queryDb(db);
   return (await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", nowIso).returning("id"))))).length;
+    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", nowIso)
+    .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
+    .returning("id"))))).length;
 }
 
 /** The state and result of one call (of the workspace when given), or null; callers wrap it in `db.fresh`. */
@@ -139,7 +143,7 @@ export async function loadCallResult(db: Db, id: number, workspaceId?: number): 
     .$if(workspaceId !== undefined, (b) => b.where("workspace_id", "=", workspaceId!)))) ?? null;
 }
 
-/** Calls of the workspace for the tool session, oldest first: by id, ids, tool and call number `n` (all given filters apply). */
+/** Calls of the workspace for the tool session, oldest first: by id, ids, tool, call number `n` and the build that made them (all given filters apply). */
 export async function loadToolCalls(db: Db, workspaceId: number, f: ToolCallQuery): Promise<WorkspaceCallRow[]> {
   if (f.ids && !f.ids.length) return [];
   const q = queryDb(db);
@@ -148,6 +152,7 @@ export async function loadToolCalls(db: Db, workspaceId: number, f: ToolCallQuer
     .$if(!!f.ids, (b) => b.where(kx.inList(db, "id", f.ids!, "bigint")))
     .$if(f.tool !== undefined, (b) => b.where("tool", "=", f.tool!))
     .$if(f.n !== undefined, (b) => b.where("n", "=", f.n!))
+    .$if(f.parentId !== undefined, (b) => b.where("parent_id", "=", f.parentId!))
     .orderBy("id"));
 }
 
