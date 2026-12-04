@@ -58,7 +58,12 @@ export type Command =
    */
   | { word: "update" }
   /** Clears the goal; the item is idle (design 7.1). */
-  | { word: "release" };
+  | { word: "release" }
+  /**
+   * `after #N`: the work the same message sets waits until these items have landed (a PR merged, an issue closed as completed);
+   * kept as ItemRow.after. Each is resolved to a tracked repo before the event is stored.
+   */
+  | { word: "after"; on: ItemKey[] };
 
 export type CommandWord = Command["word"];
 

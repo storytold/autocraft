@@ -3964,7 +3964,9 @@ CREATE TABLE IF NOT EXISTS pr_deps (
 
 -- Item-to-item relations the mirror found (src/deps/links.ts): the item (repo, number) waits on (on_repo, on_number) until
 -- that one merges or closes. source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) |
--- body (the PR's text says it depends on the other). A person's `ignore` is kept on the item's row (item_state.ignored).
+-- body (the item's text says it depends on the other). hold (added column, src/db.ts): 1 when the text states it on a line of its
+-- own (`Depends on #N`, `Blocked by owner/repo#N`, a `## Depends on` list), which holds the item's work until the other item lands
+-- (a PR merged, an issue closed as completed), not only its merge. A person's `ignore` is kept on the item's row (item_state.ignored).
 CREATE TABLE IF NOT EXISTS item_links (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,

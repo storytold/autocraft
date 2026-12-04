@@ -359,9 +359,9 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
 export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
- * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
- * without a merge; `detail` names it. `dependency-cycle`: it and the PRs it waits on wait on each other (LinkFacts.cycle);
- * `detail` names the chain.
+ * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
+ * closed without landing; `detail` names it. `dependency-cycle`: it and the items it waits on wait on each other
+ * (LinkFacts.cycle); `detail` names the chain. Both are asked on issues too, for the dependencies that hold their work.
  */
 export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default";
 
@@ -551,8 +551,13 @@ export type ItemRow = {
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */
   redMain: FailingTest[] | null;
-  /** A person's `ignore`s (design 7.1): the links to these items that the PR goes on without. */
+  /** A person's `ignore`s (design 7.1): the links to these items that the item goes on without. */
   ignored: Ignored[];
+  /**
+   * The items a person's `after #N` holds the item's work behind (design 7.1): no task starts until each has landed (a PR merged,
+   * an issue closed as completed). Goal work or pushing work sent without `after`, a release or a close clears it; absent: none.
+   */
+  after?: ItemKey[];
   /** Set while AutoCraft carries the PR to a pull request of its own (Carry); a push by someone else clears it. */
   carry: Carry | null;
   /** On a PR AutoCraft opened to carry another (ItemEvent `carried`): that PR and its author. */
@@ -962,8 +967,13 @@ export const OFF_DEFAULT_MOVES = 3;
  * move: the commit can reach another integration branch, or a pull request holding it can merge, with no event AutoCraft sees.
  */
 export const OFF_DEFAULT_RECHECK_MS = 3600_000;
-/** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
-export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
+/**
+ * `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. `source`
+ * `after`: a person's `after` (ItemRow.after). `hold`: the item's work waits until the other item lands (a text's `Depends on`
+ * line, or `after`), not only its merge. `state` `merged`: it landed (a PR merged, or an issue closed as completed); `closed`:
+ * it closed without landing (a PR closed unmerged; an issue closed as not planned, as a duplicate, or with no reason given).
+ */
+export type WaitLink = { item: ItemKey; source: "manifest" | "body" | "after"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean; hold?: true };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:

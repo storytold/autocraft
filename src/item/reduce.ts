@@ -14,7 +14,7 @@ import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
-import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, holdsOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -602,7 +602,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
   const head = under !== null ? row.acceptedHead : headOf(f);
   const applied = fns.applyCommands(row, commands, by, {
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
-    linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
+    linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
     reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
   });
@@ -1450,13 +1450,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // What waits on the items it links to, and a cycle through it, follow its goal, its parking and its ignores: when one of
     // them changes, the items it links to (before and after) and the PRs of a cycle through it hear it.
     const ended = (x: State): boolean => x === "merged" || x === "closed";
-    if (final.goal !== original.goal || !!final.parked !== !!original.parked || JSON.stringify(final.ignored) !== JSON.stringify(original.ignored) || (ended(state) && !ended(original.state))) {
+    if (final.goal !== original.goal || !!final.parked !== !!original.parked || JSON.stringify(final.ignored) !== JSON.stringify(original.ignored)
+      || JSON.stringify(final.after ?? []) !== JSON.stringify(original.after ?? []) || (ended(state) && !ended(original.state))) {
       const ons = new Map<string, ItemKey>();
       for (const f of [facts0, facts]) {
         for (const l of f.links?.waitsOn ?? []) ons.set(itemId(l.item), l.item);
         for (const k of f.links?.cycle?.chain ?? []) if (itemId(k) !== itemId(item)) ons.set(itemId(k), k);
       }
       for (const x of final.ignored) if (x.item) ons.set(itemId(x.item), x.item);
+      for (const x of [...(original.after ?? []), ...(final.after ?? [])]) ons.set(itemId(x), x);
       if (ons.size) await d.emit(db, ...[...ons.values()].map((on): ItemEvent => ({ item: on, at, key: `links:${itemId(item)}:${at}`, kind: "links-changed", from: item })));
     }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };

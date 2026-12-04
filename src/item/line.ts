@@ -44,6 +44,7 @@ export function commandText(c: Command): string {
     case "ask-author": return c.words ? `ask author ${oneLine(c.words, 80)}` : "ask author";
     case "weight": return `weight ${c.weight}`;
     case "ignore": return `ignore ${c.target}`;
+    case "after": return `after ${c.on.map(itemName).join(", ")}`;
     case "close": return c.reason?.as === "duplicate" ? `close as duplicate of ${itemName(c.reason.of)}` : c.reason ? `close as ${c.reason.as}` : "close";
     default: return c.word;
   }
@@ -300,7 +301,7 @@ function waitSaid(wait: Wait): Said {
     }
     case "item": {
       const d = wait.detail;
-      const other = d.hidden ? t("a private repository's PR") : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
+      const other = d.hidden ? (d.why === "blocker" ? t("a private repository's item") : t("a private repository's PR")) : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
       switch (d.why) {
         case "implementation-pr": return said(t("Waiting for the implementation PR {other}; ends when it merges or closes.", { other }), t("Waiting for the implementation PR {other}", { other }));
         case "blocker": return said(t("Blocked by {other}; ends when it merges, closes or moves.", { other }), t("Blocked by {other}", { other }));

@@ -37,7 +37,9 @@ export type CommandPart =
   }
   | { word: "weight"; weight: number }
   /** After an entry word's colon, a clause that puts the merge off ("keep it open"): the work comes back to the person instead of merging. */
-  | { word: "no-merge" };
+  | { word: "no-merge" }
+  /** `after #N[, owner/repo#M]` beside goal work: it starts once those items have landed. A null repo is the item's own. */
+  | { word: "after"; on: { repo: string | null; number: number }[] };
 
 /**
  * `items` is the list after a colon; empty means the item the text was written on. `understood` is the canonical text of what was

@@ -55,6 +55,11 @@ export type ApplyContext = {
   updateDropped?: boolean;
   /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
   asker?: Task | null;
+  /**
+   * The dependencies that hold the item's work and have not landed (LinkFacts.waitsOn `hold`): `after` from a person's `after`,
+   * `body` from the item's text. While one holds, pushing work a person sends waits in the row's requests.
+   */
+  holds?: readonly { item: ItemKey; source: "after" | "body" }[];
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -109,6 +114,9 @@ export function seenHeadOf(x: object): string | null {
 /** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
 const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
 
+/** Goal work a command sets: without an `after` beside it, it clears the `after` an earlier command set (ItemRow.after). */
+const CLEARS_AFTER: ReadonlySet<Command["word"]> = new Set(["review", "merge", "fix", "implement", "plan", "release", "close"]);
+
 /** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it. */
 const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update"]);
 
@@ -132,7 +140,7 @@ export function expandAnswer(commands: readonly Command[], q: Question | null): 
   // questions stored before reviews were read that way still hold a close beside the work.
   const rec = proposalOf(q) ? q.recommendation : issueDecision(q.recommendation).map(chosen);
   const out = commands.flatMap((c) => (c.word === "yes" ? rec : [c]));
-  const deciding = commands.filter((c) => c.word !== "weight");
+  const deciding = commands.filter((c) => c.word !== "weight" && c.word !== "after");
   if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...rec.filter((c) => WORK.has(c.word)), ...out];
   return out;
 }
@@ -180,8 +188,15 @@ function againTrigger(trigger: TaskTrigger): TaskTrigger {
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
 
-/** A link the item waits on: the other item, and the head a pin was read at (null: a text link). */
-export type Linked = { item: ItemKey; head: string | null };
+/** A link the item waits on: the other item, and the head a pin was read at (null: a text link). `after`: only a person's `after` names it. */
+export type Linked = { item: ItemKey; head: string | null; after?: true };
+
+/** The links an `ignore` may name, from the item's facts (LinkFacts.waitsOn). */
+export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head, ...(l.source === "after" ? { after: true as const } : {}) }));
+
+/** The dependencies that hold the item's work and have not landed (ApplyContext.holds), from its facts. */
+export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
+  (f?.links?.waitsOn ?? []).flatMap((l) => (l.hold && (l.state === "open" || l.state === "closed") ? [{ item: l.item, source: l.source === "after" ? "after" as const : "body" as const }] : []));
 
 /** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
@@ -245,7 +260,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         }
         break;
       case "ignore": {
-        if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
+        if (row.kind === "issue" && !linkedNamed(linked, c.target).length) return no(t("{ref} is an issue; ignore is for pull requests, and for an item the issue's work waits for.", { ref }));
         if (!linkedNamed(linked, c.target).length && !pinsNamed(offDefault, c.target).length) {
           return no(t("{ref} does not wait on {target}: ignore names a pull request of a tracked repository that it waits on, or a pin as <repo>@<commit> that is not on that repository's default branch.", { ref, target: c.target }));
         }
@@ -294,6 +309,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const who = { login: by.login };
 
   const list = expandAnswer(commands, o.question);
+  // `after`: the work this message sets waits for those items (ItemRow.after). Goal or pushing work sent without one ends the
+  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it.
+  const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
+  const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
+  if (clearsAfter) {
+    lines.push(t("No longer waits for {items}.", { items: (r.after ?? []).map(itemId).join(", ") }));
+    delete r.after;
+  }
+  // While a dependency holds the work, pushing work waits in the requests: next() starts it once each has landed.
+  const held = !!afterCmd || (o.holds ?? []).some((h) => h.source === "body" || !clearsAfter);
   // A person's command lifts the automatic default weight to the person default; a weight word in it, or one given before, stays.
   if (r.weightAuto && by.login !== AUTO_RULE && !list.some((c) => c.word === "weight")) Object.assign(r, { weight: WEIGHT_DEFAULT, weightAuto: false });
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
@@ -340,14 +365,15 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
-    if (!pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
+    if (!held && !pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
       if (live) replaced.push(live.task.id);
       tasks.push(spec);
       lines.push(t("Queued: {what}.", { what }));
     } else {
       r.requests.push(spec);
       queuedBehind = live?.task.id ?? null;
-      lines.push(queuedBehind === null ? t("Queued after the work already asked for: {what}.", { what }) : t("Queued after task {id}: {what}.", { what, id: queuedBehind }));
+      lines.push(held && queuedBehind === null && !r.requests.slice(0, -1).length ? t("Queued until the items it waits for have landed: {what}.", { what })
+        : queuedBehind === null ? t("Queued after the work already asked for: {what}.", { what }) : t("Queued after task {id}: {what}.", { what, id: queuedBehind }));
     }
     pushingPlaced = true;
   };
@@ -453,6 +479,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         const planning = o.live.readOnly.find((x) => x.task.kind === "plan");
         // An implement or merge in the same message moves the goal on after this, so the plan does not come back.
         const back = r.goal === "review" && !list.some((x) => x.word === "implement" || x.word === "merge");
+        if (held && !planning) {
+          r.requests.push(spec);
+          lines.push(t("The plan is written again with your changes once the items it waits for have landed."));
+          break;
+        }
         if (planning) {
           r.requests.push(spec);
           lines.push(back
@@ -617,8 +648,14 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       }
       case "ignore": {
-        // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now.
+        // The ignore names the head the link was read at, so it holds for that link whatever the PR's head is now. An item the
+        // row's `after` names leaves it.
         for (const l of linkedNamed(o.linked ?? [], c.target)) {
+          const after = (r.after ?? []).filter((k) => itemId(k) !== itemId(l.item));
+          if (after.length !== (r.after ?? []).length) {
+            if (after.length) r.after = after; else delete r.after;
+            if (l.after) continue;
+          }
           if (!r.ignored.some((x) => x.item?.repo === l.item.repo && x.item?.number === l.item.number && x.head === l.head)) r.ignored = [...r.ignored, { item: l.item, head: l.head }];
         }
         for (const p of pinsNamed(o.offDefault ?? [], c.target)) {
@@ -640,6 +677,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         if (r.approved?.login === AUTO_RULE) r.approved = by;
         lines.push(t("Taken over by {login}.", who));
         break;
+      case "after": {
+        const on = [...new Map(c.on.map((k) => [itemId(k), { repo: k.repo, number: k.number }])).values()];
+        r.after = on;
+        // An earlier `ignore` of the same item (a text link) would drop it from the wait: naming it again takes the ignore back.
+        r.ignored = r.ignored.filter((x) => !(x.item && on.some((k) => itemId(k) === itemId(x.item!))));
+        // The tasks AutoCraft queued for the work and no run took wait too: next() queues them again once the items have landed.
+        for (const x of [o.live.pushing, ...o.live.readOnly]) if (x && !x.claimed && x.task.requestedBy === null && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+        lines.push(t("Waits for {items} to land before the work starts.", { items: on.map(itemId).join(", ") }));
+        break;
+      }
       case "release":
         r.goal = null;
         r.approved = null;

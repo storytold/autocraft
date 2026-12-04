@@ -54,6 +54,10 @@ function common(f: Facts): Next | null {
   if (lagging) {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
+  // The items a person said the work waits for (`after #N`, a `Depends on #N` line): no task starts, and no request, until each
+  // has landed; one that closed without landing, or a cycle of them, asks.
+  const held = f.row.goal !== null || f.row.requests.length ? holdNext(f) : null;
+  if (held) return held;
   // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
   // asked at, so the session seeds that tree and the gate's head lease holds. Work asked for after an `update` starts only on a
   // head that holds the update's merge; the step drops it with a reply when the head will not hold it (afterUpdateDropped).
@@ -854,9 +858,63 @@ export function causeHolds(question: Question, facts: Facts): boolean {
 
 const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
 
-/** How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden). */
-function otherName(f: Facts, k: ItemKey): string {
-  return f.links?.hidden?.includes(k.repo) ? "a private repository's PR" : itemId(k);
+/**
+ * How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden).
+ * `what`: what a hidden one is called (a PR, unless it may be an issue).
+ */
+function otherName(f: Facts, k: ItemKey, what = "PR"): string {
+  return f.links?.hidden?.includes(k.repo) ? `a private repository's ${what}` : itemId(k);
+}
+
+/**
+ * The dependencies that hold the item's work (WaitLink.hold: a `Depends on #N` line of its text, or a person's `after #N`), first
+ * match: one closed without landing (a PR closed unmerged, an issue closed as not planned) asks the repo's maintainers how to go
+ * on, recommending going on without it; a cycle of waits through the item asks on the first item of the chain by repo and
+ * number (LinkFacts.cycle.asks); an open one is waited on (`blocker`) until it lands, closes or moves, which its mirror events
+ * tell the item (src/deps/links.ts tellDependants). One the mirror does not have holds nothing. Null when none holds.
+ */
+function holdNext(f: Facts): Next | null {
+  const holds = (f.links?.waitsOn ?? []).filter((l) => l.hold);
+  if (!holds.length) return null;
+  const self = f.kind === "pr" ? "this PR" : "this issue";
+  const head = f.kind === "pr" ? f.github.head : null;
+  const closed = holds.find((l) => l.state === "closed");
+  if (closed) {
+    const name = otherName(f, closed.item, "item");
+    const goOn: Command[] = [{ word: "ignore", target: itemId(closed.item) }];
+    const text = `The work on ${self} waits for ${name}, which was closed without landing. Go on without it, or say how to go on.`;
+    return {
+      type: "ask",
+      ask: {
+        kind: "decision", text, recommendation: goOn, cause: { kind: "decision", head, taskId: null, rule: "upstream-closed", detail: itemId(closed.item) },
+        options: [{ label: "Go on without it", commands: goOn }, { label: "Hold", commands: [{ word: "hold" }] }, { label: "Close", commands: [{ word: "close" }] }],
+      },
+      why: `${itemId(closed.item)} was closed without landing`,
+    };
+  }
+  const open = holds.filter((l) => l.state === "open");
+  const cycle = f.links?.cycle;
+  const drop = cycle?.asks ? open.filter((l) => cycle.chain.some((k) => itemId(k) === itemId(l.item))) : [];
+  if (cycle && drop.length) {
+    const chain = [...cycle.chain, f.item].map((k) => (itemId(k) === itemId(f.item) ? self : otherName(f, k, "item"))).join(" → ");
+    const text = `The work on ${self} and the items it waits for wait on each other: ${chain}. Drop one of these dependencies, or say how to go on.`;
+    const goOn: QuestionOption[] = drop.map((l) => ({ label: `Go on without ${otherName(f, l.item, "item")}`, commands: [{ word: "ignore", target: itemId(l.item) }] }));
+    return {
+      type: "ask",
+      ask: {
+        kind: "decision", text, recommendation: goOn[0]!.commands,
+        cause: { kind: "decision", head, taskId: null, rule: "dependency-cycle", detail: cycle.chain.map(itemId).join(" ") },
+        options: [...goOn, { label: "Hold", commands: [{ word: "hold" }] }],
+      },
+      why: `A cycle of waits: ${cycle.chain.map(itemId).join(" → ")}`,
+    };
+  }
+  const first = open[0];
+  if (!first) return null;
+  const ref = itemId(first.item);
+  const hidden = f.links?.hidden?.includes(first.item.repo) ? { hidden: true as const } : {};
+  const how = first.source === "after" ? "the work was sent after it" : "the text says the work depends on it";
+  return wait({ kind: "item", ref, since: since(f, "item", ref), detail: { item: first.item, why: "blocker", ...hidden } }, [], `${ref} is open: ${how}`);
 }
 
 /**
@@ -875,7 +933,8 @@ function otherName(f: Facts, k: ItemKey): string {
  * sync asks again on the infra retry series (no answer through it is held as off). Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
-  const links = f.links?.waitsOn ?? [];
+  // The links that hold all of the PR's work are holdNext's.
+  const links = (f.links?.waitsOn ?? []).filter((l) => !l.hold);
   const closed = links.find((l) => l.state === "closed");
   if (closed) {
     const ref = otherName(f, closed.item);

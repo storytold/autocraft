@@ -513,3 +513,42 @@ test("a weight word beside a command sets the weight with the work, whether the 
   assert.equal(haiku.now().row.afterReview, "implement");
   assert.ok(haiku.now().row.weight < rowOf().weight);
 });
+
+test("after holds the work behind the items it names: a wait that comes back to the item is refused with its chain, a later command without after ends it, and pushing work waits meanwhile", async () => {
+  const issue = () => world(rowOf({ kind: "issue" }), null);
+  const k = (number: number) => ({ repo: "photocraft", number });
+  const graph = (edges: { item: { repo: string; number: number }; on: { repo: string; number: number } }[]) =>
+    async () => ({ known: new Set(["photocraft#20", "photocraft#21", "photocraft#30"]), publicRepos: new Set(["photocraft"]), edges });
+
+  const cycle = issue();
+  cycle.store.afterGraph = graph([{ item: k(20), on: k(21) }, { item: k(21), on: k(12) }]);
+  const refused = await send("implement and merge after #20", cycle);
+  assert.equal(refused.kind, "refused");
+  assert.ok(refused.kind === "refused" && refused.line.includes("photocraft#12 → photocraft#20 → photocraft#21 → photocraft#12"), "the reply names the chain");
+  assert.equal(cycle.events.length, 0, "nothing is applied");
+  assert.equal(cycle.now().row.goal, null);
+  assert.equal((await send("implement after #12", cycle)).kind, "refused", "an item cannot wait for itself");
+  assert.equal((await send("implement after #99", cycle)).kind, "refused", "an item AutoCraft has not read holds nothing");
+
+  const a = issue();
+  a.store.afterGraph = graph([]);
+  assert.equal((await send("implement and merge after #30", a)).kind, "applied");
+  const e = a.events[0]!;
+  assert.ok(e.kind === "command" && e.commands.some((c) => c.word === "after" && c.on[0]?.repo === "photocraft" && c.on[0]?.number === 30), "the event keeps the resolved item");
+  assert.deepEqual(a.now().row.after, [k(30)]);
+  assert.equal(a.now().row.goal, "implement");
+  await send("implement", a);
+  assert.equal(a.now().row.after, undefined, "a later command without after ends the wait");
+
+  // While the item's text holds the work, pushing work a person sends waits in the requests, and a question still runs. Sent
+  // without after, the same work ends a wait an after set, and runs.
+  const started = { goal: "review" as const, started: { login: "mira", at: AT, via: "github" as const } };
+  const work = [{ word: "do" as const, instructions: "rename the helper", form: "push" as const }, { word: "do" as const, instructions: "why?", form: "read-only" as const }];
+  const ctx = { question: null, head: "h1", live: { pushing: null, readOnly: [] } };
+  const held = applyCommands(rowOf(started), work, { login: "mira", at: AT, via: "github" }, { ...ctx, holds: [{ item: k(30), source: "body" }] });
+  assert.deepEqual(held.tasks.map((x) => x.scope), ["read-only"]);
+  assert.equal(held.row.requests.length, 1);
+  const ended = applyCommands(rowOf({ ...started, after: [k(30)] }), work, { login: "mira", at: AT, via: "github" }, { ...ctx, holds: [{ item: k(30), source: "after" }] });
+  assert.deepEqual(ended.tasks.map((x) => x.scope), ["push", "read-only"]);
+  assert.equal(ended.row.after, undefined);
+});

@@ -41,7 +41,13 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
+};
+
+/** ItemRow.after as stored: absent when it names nothing. */
+const afterOf = (text: string | null | undefined): { after?: ItemKey[] } => {
+  const after = parse<ItemKey[]>(text ?? null, []);
+  return after.length ? { after } : {};
 };
 
 const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
@@ -84,6 +90,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     prNumber: r.pr_number === null ? null : Number(r.pr_number),
     redMain: parse<FailingTest[] | null>(r.red_main, null),
     ignored: parse<Ignored[]>(r.ignored, []),
+    ...afterOf(r.after_items),
     carry: parse<Carry | null>(r.carry ?? null, null),
     carriedFrom: parse<CarriedFrom | null>(r.carried_from ?? null, null),
     version: Number(r.version),
@@ -114,7 +121,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
   };
 }
 

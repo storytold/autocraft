@@ -25,8 +25,8 @@ import { WORKFLOWS_REASON } from "../src/github/push-error.ts";
 const START = "2026-12-01T08:00:00.000Z";
 const at = (min: number) => new Date(Date.parse(START) + min * 60_000).toISOString();
 
-/** The core on, one tracked repo, and PRs 1..n in the mirror, each with a core row patched by `rows`. */
-async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<number, { github: "OPEN" | "CLOSED" | "MERGED"; row: Partial<ItemRow> }>): Promise<Db> {
+/** The core on, one tracked repo, and PRs (or issues, `kind`) 1..n in the mirror, each with a core row patched by `rows`. */
+async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<number, { github: "OPEN" | "CLOSED" | "MERGED"; row: Partial<ItemRow>; kind?: "issue"; body?: string }>): Promise<Db> {
   const db = await t.open({ app: true });
   const { queryDb } = await import("../src/db/query-db.ts");
   const q = queryDb(db);
@@ -36,6 +36,12 @@ async function world(t: Awaited<ReturnType<typeof testDatabase>>, rows: Record<n
   await reloadRepoOwners(db);
   for (const [n, r] of Object.entries(rows)) {
     const number = Number(n);
+    if (r.kind === "issue") {
+      await q.run(q.k.insertInto("main.items").values({ repo: "app", number, kind: "issue", state: r.github, title: `Issue ${n}`, author: "someone", body: r.body ?? null, created_at: START, updated_at: START }));
+      const row = await ensureItemRow(db, { repo: "app", number }, "issue", START);
+      if (Object.keys(r.row).length) assert.ok(await writeItemRow(db, { ...row, ...r.row }, row.version));
+      continue;
+    }
     await q.run(q.k.insertInto("main.items").values({ repo: "app", number, kind: "pr", state: r.github, title: `PR ${n}`, author: "someone", additions: 5, deletions: 0, head_oid: "a".repeat(40), head_ref: `b${n}`, head_repo: "someone/app", base_ref: "main", created_at: START, updated_at: START, ...(r.github === "MERGED" ? { merged_by: "maint" } : {}) }));
     const row = await ensureItemRow(db, { repo: "app", number }, "pr", START);
     if (Object.keys(r.row).length) assert.ok(await writeItemRow(db, { ...row, ...r.row }, row.version));
@@ -315,6 +321,63 @@ test("a PR the mirror sees for the first time links the open PRs whose text alre
     const from = (await loadLinks(db, [key(1), key(2)])).from;
     assert.deepEqual(from.get("app#1")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}`), ["lib#7:body"]);
     assert.equal(from.get("app#2")?.length ?? 0, 0, "lib#70 does not name lib#7");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an issue whose text depends on an open issue waits for it: it starts once that closes as completed, asks once when it closes as not planned, and goes on when the line leaves its text", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    // 11 depends on 10, 13 on 12, 15 on 14; 16 only mentions 14 in prose.
+    const issue = (body?: string) => ({ github: "OPEN" as const, row: {}, kind: "issue" as const, ...(body ? { body } : {}) });
+    const db = await world(t, {
+      10: issue(), 11: issue("Part of the series.\n\nDepends on #10"), 12: issue(), 13: issue("## Depends on\n\n- #12\n\n## Notes\nnone"),
+      14: issue(), 15: issue("Blocked by #14, #10"), 16: issue("This is like #14, it depends on how #14 goes."),
+    });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const { emitMirrorChanges, mirrorBefore } = await import("../src/mirror-events.ts");
+    /** A mirror write of issue `n`, as the sync makes it: the events commit with it. */
+    const mirror = async (n: number, set: { body?: string; state?: string; state_reason?: string | null }, when: string): Promise<void> => {
+      await db.write(async () => {
+        const before = await mirrorBefore(db, [key(n)]);
+        await q.run(q.k.updateTable("main.items").set({ ...set, ...(set.state === "CLOSED" ? { closed_at: when } : {}), updated_at: when }).where("repo", "=", "app").where("number", "=", n));
+        await emitMirrorChanges(db, [key(n)], before);
+      });
+    };
+    const live = async (n: number) => (await q.all(q.k.selectFrom("main.tasks").select(["kind", "state"]).where("repo", "=", "app").where("number", "=", n).where("state", "in", ["queued", "running"])));
+    // The texts were written before AutoCraft read them: an edit the mirror sees finds their links.
+    for (const n of [11, 13, 15, 16]) await mirror(n, { body: `${(await q.get(q.k.selectFrom("main.items").select("body").where("repo", "=", "app").where("number", "=", n)))!.body}\n` }, at(1));
+    const start = async (n: number, when: string) => emit(db, { item: key(n), at: when, key: `command:${n}:${when}`, kind: "command", by: { ...by, at: when }, text: "review", commands: [{ word: "review" }] });
+    for (const n of [11, 13, 15, 16]) await start(n, at(2));
+
+    for (const n of [11, 13, 15]) {
+      const row = await loadItemRow(db, key(n));
+      assert.equal(row?.state, "waiting", `#${n} waits for its dependency`);
+      assert.equal(row?.wait?.kind, "item");
+      assert.equal((row?.wait?.detail as { why?: string }).why, "blocker");
+      assert.deepEqual(await live(n), [], `#${n} runs no task while it waits`);
+    }
+    assert.ok((await live(16)).length > 0, "a mention in prose holds nothing");
+
+    // 10 closes as completed: 11 starts its review.
+    await mirror(10, { state: "CLOSED", state_reason: "COMPLETED" }, at(3));
+    assert.ok((await live(11)).length > 0, "the dependant starts once its dependency closed as completed");
+    assert.equal((await loadItemRow(db, key(15)))?.state, "waiting", "one of two dependencies landing leaves the other waited on");
+
+    // 12 closes as not planned: 13 asks its maintainers once, and starts nothing.
+    await mirror(12, { state: "CLOSED", state_reason: "NOT_PLANNED" }, at(4));
+    const r13 = await loadItemRow(db, key(13));
+    assert.equal(r13?.state, "asking");
+    const asked = await q.all(q.k.selectFrom("main.questions").select(["kind", "cause", "state"]).where("repo", "=", "app").where("number", "=", 13));
+    assert.equal(asked.length, 1, "one question");
+    assert.equal(JSON.parse(asked[0]!.cause).rule, "upstream-closed");
+    assert.deepEqual(await live(13), []);
+
+    // The line leaves 15's text: nothing holds it any more.
+    await mirror(15, { body: "No dependency now." }, at(5));
+    assert.ok((await live(15)).length > 0, "a dependency removed from the text releases the item");
   } finally {
     await t.close();
   }

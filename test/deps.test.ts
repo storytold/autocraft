@@ -474,3 +474,38 @@ lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
 });
+
+test("only a line that states a dependency, or a Depends on section's list, holds an item's work: an issue's and a same-repo PR's links hold, prose, quotes and code do not", async () => {
+  const { holdRefs } = await import("../src/deps/text.ts");
+  const self = { repo: "app", number: 9 };
+  const numbers = (body: string) => holdRefs(body, self, ["app"]).map((k) => `${k.repo}#${k.number}`);
+  assert.deepEqual(numbers("Part of the series.\n\nDepends on #3, #4\nBlocked by: #5."), ["app#3", "app#4", "app#5"]);
+  assert.deepEqual(numbers("## Depends on\n\n- #6\n* #7, #8\nSee the thread.\n\n## Notes\n- #10"), ["app#6", "app#7", "app#8"], "the section's list, up to the next heading");
+  for (const body of [
+    "This depends on #3 for the renderer.", "Depends on #3 and the new API", "> Depends on #3", "```\nDepends on #3\n```", "<!-- Depends on #3 -->",
+    "Depends on other/elsewhere#3", "Depends on lib#3", "Depends on #9",
+  ]) assert.deepEqual(numbers(body), [], body);
+
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { computeLinks } = await import("../src/deps/links.ts");
+  const { loadLinks } = await import("../src/data/deps/index.ts");
+  const db = await connectDb(":memory:");
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+      ('app', 1, 'issue', 'OPEN', NULL, NULL, NULL, 'Depends on #2, #3, #404'),
+      ('app', 2, 'issue', 'OPEN', NULL, NULL, NULL, ''),
+      ('app', 3, 'pr', 'OPEN', '${"a".repeat(40)}', 'b3', 'acme/app', ''),
+      ('app', 4, 'pr', 'OPEN', '${"b".repeat(40)}', 'b4', 'acme/app', '## Depends on\n- #2'),
+      ('app', 5, 'pr', 'OPEN', '${"c".repeat(40)}', 'b5', 'acme/app', 'This depends on #2 being done first.');`);
+  const at = "2026-11-30T10:00:00Z";
+  for (const n of [1, 4, 5]) await computeLinks(db, { repo: "app", number: n }, at);
+  const from = (await loadLinks(db, [1, 4, 5].map((number) => ({ repo: "app", number })))).from;
+  const shown = (n: number) => (from.get(`app#${n}`) ?? []).map((l) => `${l.on.number}:${l.source}:${l.hold ? "hold" : "merge"}`).sort();
+  assert.deepEqual(shown(1), ["2:body:hold", "3:body:hold"], "an issue's links to an issue and a PR of its repo; an item the mirror does not have holds nothing yet");
+  assert.deepEqual(shown(4), ["2:body:hold"], "a PR's link to an issue of its own repo");
+  assert.deepEqual(shown(5), [], "prose holds nothing");
+  await db.script(`UPDATE items SET body = 'Depends on #3' WHERE repo = 'app' AND number = 1`);
+  const changed = await computeLinks(db, { repo: "app", number: 1 }, at);
+  assert.deepEqual(changed.map((k) => k.number), [2], "the item the text no longer names hears it");
+});

@@ -12,6 +12,8 @@
 //   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate of an item
 //   ask author [<words>]              the person's words for the author run to the end
 //   autorepin <pr> [via <branch>], ignore <pr> | [owner/]<repo>@<commit>
+//   implement and merge after #443    goal work that waits until the items named after `after` (`#n` or `owner/repo#n`, joined by
+//                                     commas or `and`) have landed; only at the end of the commands, beside goal work
 //   merge: photocraft#12 #15          a list of items after a colon; a bare number takes the repo before it
 //   review photocraft#12 urgent       items written inline: repo#n, owner/repo#n, a GitHub link, or #n after one (or in an item's context)
 //   fix-up and merge: <words>         an entry word's colon: everything after it is the instructions, as written, command words
@@ -77,6 +79,7 @@ export function describe(parts: readonly CommandPart[], items: readonly ItemRef[
     if ("weight" in p) return weightWord(p.weight) ?? `weight ${p.weight}`;
     if (p.word === "close") return p.reason ? `close ${closeText(p.reason)}` : "close";
     if (p.word === "no-merge") return "don't merge";
+    if (p.word === "after") return `after ${p.on.map((k) => `${k.repo ?? ""}#${k.number}`).join(", ")}`;
     return p.args ? `${p.word} ${p.args}` : p.word;
   }).join(", ");
   const refs = items.map((i) => `${i.repo}#${i.number}`).join(" ");
@@ -188,7 +191,7 @@ function sentenceForm(s: string, repo: string | undefined): Parsed | null {
   if (!m) return null;
   const head = withoutPoliteness(m[1]!)?.core ?? m[1]!.trim();
   const r = readList(head, repo);
-  if (r.kind !== "read" || r.yes || r.items.length || !r.parts.length || !r.parts.every((p) => ENTRY.has(p.word))) return null;
+  if (r.kind !== "read" || r.yes || r.items.length || !r.parts.length || !r.parts.every((p) => ENTRY.has(p.word) || p.word === "after")) return null;
   const read = colonForm(head, m[2]!.trim(), s, repo);
   return read.kind === "ambiguous" ? null : read;
 }
@@ -250,7 +253,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
       return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
     }
   }
-  const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review");
+  const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review" || p.word === "after");
   if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
   }
@@ -267,8 +270,41 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
 
 type ListRead = { kind: "read"; parts: CommandPart[]; items: ItemRef[]; yes: boolean; weight: number | null; last: string | null } | { kind: "unread"; parsed: Parsed };
 
-/** Commands separated by commas, semicolons, new lines, full stops, `and` or `then`; any segment that is no command leaves it unread. */
+/** A reference `after` takes: `#n` or `owner/repo#n`, nothing else. */
+const AFTER_REF = String.raw`(?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][\w.-]{0,99})?#\d{1,9}`;
+/** The commands, then `after` and its references at the end: `review, implement and merge after #443, #450`. */
+const AFTER_CLAUSE = new RegExp(String.raw`^([\s\S]*?\S)\s+after\s+(${AFTER_REF}(?:\s*(?:,|\band\b|&)\s*${AFTER_REF})*)$`, "i");
+/** Goal work: the commands `after` may stand beside. */
+const AFTER_WORK: ReadonlySet<string> = new Set(["review", "fix", "fix-up", "implement", "plan", "merge"]);
+
+/** The `after` clause at the end of a command list, cut off: the text before it and the items it names; null when there is none. */
+function afterClause(text: string): { text: string; on: { repo: string | null; number: number }[] } | null {
+  const m = AFTER_CLAUSE.exec(text.replace(/[\s.!]+$/, ""));
+  if (!m) return null;
+  const on: { repo: string | null; number: number }[] = [];
+  for (const r of m[2]!.matchAll(new RegExp(String.raw`(?:([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][\w.-]{0,99}))?#(\d{1,9})`, "g"))) {
+    const number = Number(r[2]);
+    if (!(number > 0)) return null;
+    if (!on.some((k) => k.repo === (r[1] ?? null) && k.number === number)) on.push({ repo: r[1] ?? null, number });
+  }
+  return on.length ? { text: m[1]!, on } : null;
+}
+
+/**
+ * Commands separated by commas, semicolons, new lines, full stops, `and` or `then`; any segment that is no command leaves it unread.
+ * An `after` clause at the end (afterClause) is read beside goal work only, and never in a model's recommendation (`titles`).
+ */
 function readList(text: string, repo: string | undefined, titles = false): ListRead {
+  const after = titles ? null : afterClause(text);
+  if (after) {
+    const r = readList(after.text, repo, titles);
+    if (r.kind !== "read") return r;
+    if (!r.parts.some((p) => AFTER_WORK.has(p.word))) return { kind: "unread", parsed: ambiguous(describe(r.parts, r.items), `after ${after.on.map((k) => `${k.repo ?? ""}#${k.number}`).join(", ")}`) };
+    // A second `after` earlier in the text ("merge after #3 after #4") joins this one's items: one part names them all.
+    const earlier = r.parts.flatMap((p) => (p.word === "after" ? p.on : []));
+    const on = [...earlier, ...after.on].filter((k, i, all) => all.findIndex((x) => x.repo === k.repo && x.number === k.number) === i);
+    return { ...r, parts: [...r.parts.filter((p) => p.word !== "after"), { word: "after", on }] };
+  }
   const inline = pullItems(text, repo);
   const parts: CommandPart[] = [];
   const unknown: string[] = [];
