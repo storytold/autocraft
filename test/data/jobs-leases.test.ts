@@ -77,3 +77,23 @@ both("claimReady: two holders claim disjoint jobs, at once too, and a job whose 
   assert.deepEqual(await claimReady(db, { holder: "pod-c:1", limit: 3, rules: () => null }), [], "a holder that runs none of the steps claims nothing");
   return claimed.length;
 });
+
+both("claimReady reads past full pages of blocked or unclaimable queued rows", async (db) => {
+  // For limit 1 a page is 4 rows: 8 reviews of `app` blocked by the running one fill two pages, 4 rows rules leave queued a third.
+  const ids = await seedJobs(db, [
+    { step: "review", repo: "app", state: "running" },
+    ...Array.from({ length: 8 }, () => ({ step: "review", repo: "app" })),
+    ...Array.from({ length: 4 }, (_, i) => ({ step: "other", repo: `o${i}` })),
+    { step: "review", repo: "lib" }, { step: "review", repo: "web" },
+  ]);
+  const lib = ids.length - 2, web = ids.length - 1;
+  const rules = (j: ReadyJob): ClaimRules | null => (j.step === "other" ? null : { step: j.step, repo: j.repo, number: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${j.id}.log` });
+  const at = (jobs: { id: number }[]): number[] => jobs.map((j) => ids.indexOf(j.id));
+  const first = at(await claimReady(db, { holder: "pod-a:1", limit: 1, rules }));
+  assert.deepEqual(first, [lib], "the claimable job behind the blocked and unclaimable rows is claimed");
+  const rows = await loadJobs(db, ids);
+  assert.deepEqual(ids.slice(1).map((id) => rows.get(id)!.state), ids.slice(1).map((_, i) => (i + 1 === lib ? "running" : "queued")), "the rest stays queued");
+  const second = at(await claimReady(db, { holder: "pod-a:1", limit: 1, rules }));
+  assert.deepEqual(second, [web]);
+  return [first, second];
+});

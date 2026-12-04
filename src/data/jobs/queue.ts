@@ -200,32 +200,44 @@ export type ClaimRules = { step: string; repo: string | null; number: number | n
 /** A queued job as claimReady offers it to its caller's rules. */
 export type ReadyJob = Pick<QueuedJob, "id" | "step" | "repo" | "params" | "requested_by" | "resumes">;
 
-/** How many queued rows claimReady looks at for each job it may claim: some of them are blocked by a job that runs. */
+/**
+ * claimReady's page size, in queued rows per job it may claim: some rows of a page are blocked by a job that runs or left queued by
+ * `rules`, so claimReady reads further pages until it has `limit` claims or the queue ends.
+ */
 const READY_SCAN = 4;
 
 /**
- * Claims up to `limit` queued jobs for `holder`, oldest first, in one transaction under the job queue's domain. On Postgres the
- * queued rows are read `FOR UPDATE SKIP LOCKED`, so a row another transaction holds is passed over, not waited for; SQLite runs
- * every write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this
+ * Claims up to `limit` queued jobs for `holder`, oldest first, in one transaction under the job queue's domain. The queued rows
+ * are read page by page in id order, each page `limit * READY_SCAN` rows above the last id read, so rows that are blocked, or that
+ * `rules` leaves queued, do not hide claimable jobs queued behind them; the reads stop at `limit` claims or a short page (the queue's
+ * end). On Postgres the rows are read `FOR UPDATE SKIP LOCKED`, so a row another transaction holds is passed over, not waited for;
+ * SQLite runs every write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this
  * process does not run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a
  * row a claim earlier in the same transaction blocks stays queued. Returns the jobs claimed with their claim numbers.
  */
 export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null }): Promise<(ReadyJob & { epoch: number })[]> {
   if (o.limit <= 0) return [];
   const q = queryDb(db);
+  const page = o.limit * READY_SCAN;
   return await jobsWrite(db, async () => {
-    const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued")
-      .orderBy("id").limit(o.limit * READY_SCAN).$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()));
+    // Fresh per try: the write runs again after a deadlock.
     const out: (ReadyJob & { epoch: number })[] = [];
-    for (const r of rows) {
-      if (out.length >= o.limit) break;
-      const job: ReadyJob = { id: Number(r.id), step: r.step, repo: r.repo, params: r.params, requested_by: r.requested_by, resumes: Number(r.resumes) };
-      const rules = o.rules(job);
-      if (!rules) continue;
-      const epoch = await claimJob(db, { ...rules, id: job.id, holder: o.holder });
-      if (epoch !== null) out.push({ ...job, epoch });
+    let lastId = 0;
+    for (;;) {
+      // `id > lastId`, not OFFSET: jobs claimed on earlier pages leave the queued set and would shift an offset.
+      const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued")
+        .where("id", ">", lastId).orderBy("id").limit(page).$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()));
+      for (const r of rows) {
+        if (out.length >= o.limit) break;
+        const job: ReadyJob = { id: Number(r.id), step: r.step, repo: r.repo, params: r.params, requested_by: r.requested_by, resumes: Number(r.resumes) };
+        lastId = job.id;
+        const rules = o.rules(job);
+        if (!rules) continue;
+        const epoch = await claimJob(db, { ...rules, id: job.id, holder: o.holder });
+        if (epoch !== null) out.push({ ...job, epoch });
+      }
+      if (out.length >= o.limit || rows.length < page) return out;
     }
-    return out;
   });
 }
 
