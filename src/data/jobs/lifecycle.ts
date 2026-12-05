@@ -88,8 +88,8 @@ const waitingForTaker = (eb: kx.AnyEb) => {
 
 /**
  * How a running job resumes: `graceful` after a stop of its runner, `crash` after a crash or kill (it counts toward MAX_RESUMES),
- * `handover` when the process that held it gave its lease up at its stop so another one goes on with it; a handover counts as a
- * graceful resume does, never as a crash or a failure.
+ * `handover` when its run found saved state newer than its build (NEWER_STATE_EXIT, src/runner/lifecycle.ts endJob), so a newer
+ * worker goes on with it; a handover is limited as a graceful resume is, and counts as neither a crash nor a failure.
  */
 export type ResumeKind = "graceful" | "crash" | "handover";
 

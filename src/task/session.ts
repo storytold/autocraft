@@ -18,7 +18,8 @@ import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, restartStage,
 } from "../data/task/index.ts";
-import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
+import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
+import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
@@ -778,8 +779,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
-    // A parked run does not end: its job goes on from here when woken.
-    if (e instanceof ParkedError) {
+    // A parked run does not end: its job goes on from here when woken. Nor does one whose saved state is newer than this build:
+    // a newer worker goes on with it.
+    if (e instanceof ParkedError || e instanceof NewerStateError) {
       parked = true;
       throw e;
     }
@@ -964,7 +966,9 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
     await withdrawRunCalls(db, call === "open" ? run.callId : null, record, "its workspace was lost while the job restarted, so the try starts again");
     return { session, record, go: null };
   }
-  const gate = call === "read" ? await loadStage<GateStageData, GateResult>(db, run.id, gateStage(run.callId!)) : null;
+  // A stage newer than this build throws NewerStateError: the job is left for a newer worker.
+  const row = call === "read" ? await loadStage<unknown, unknown>(db, run.id, gateStage(run.callId!)) : null;
+  const gate = row ? gateStageOf(row) : null;
   return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : gate ? { gate } : call === "read" ? { ask: run.callId! } : null } };
 }
 
@@ -1195,7 +1199,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     };
     const stage = gateStage(r.callId);
     await beginStage(db, run.id, stage, data, c.now());
-    const out = await atGate({ stage, data, result: null }, end);
+    const out = await atGate({ stage, data, result: null, version: SAVED_STATE_VERSION }, end);
     if (out) return out;
   }
 }
