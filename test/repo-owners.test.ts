@@ -9,18 +9,37 @@ import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
 import { ownerOf, resetOwners, UnknownOwnerError } from "../src/owners.ts";
 import { trackedOwners } from "../src/repos.ts";
 import { runSync } from "../src/mirror.ts";
-import { RepoError, trackRepo, trackRepoChecked } from "../src/repos.ts";
+import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
 import { G } from "./guarded.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { testDatabase } from "./test-db.ts";
+
+test("a fresh database tracks no repos and a later migration keeps tracked repos", async () => {
+  const database = await testDatabase("", undefined, { empty: true });
+  try {
+    // Create the raw file first so SQLite does not copy the test template.
+    await database.open();
+    const db = await database.open({ app: true });
+    assert.deepEqual(await db.all(db.k.selectFrom("tracked_repos").select("name")), []);
+    assert.equal((await db.get(db.k.selectFrom("settings").select("value").where("key", "=", "tracked_seeded")))?.value, "1");
+
+    await trackRepo(db, "t", "storytold/designcraft");
+    await db.prepare("DELETE FROM settings WHERE key = 'schema_stamp'").run();
+    const reopened = await database.open({ app: true });
+    assert.deepEqual(await reopened.all(reopened.k.selectFrom("tracked_repos").select("name")), [{ name: "designcraft" }]);
+  } finally {
+    await database.close();
+  }
+});
 
 test("a tracked repo of another owner is written to under its own owner; storytold repos are unchanged", async () => {
   resetOwners();
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
   assert.ok(await trackRepo(db, "t", "example-org/autocraft-sandbox"));
-  await trackRepo(db, "t", "designcraft");
+  await trackRepo(db, "t", "storytold/designcraft");
   assert.equal(ownerOf("autocraft-sandbox"), "example-org");
   assert.equal(ownerOf("designcraft"), "storytold");
   assert.deepEqual(await trackedOwners(db), ["example-org", "storytold"]);
@@ -52,6 +71,7 @@ async function syncDb() {
   await db.run(db.k.insertInto("tracked_repos").values({ name: "designcraft", added_by: "t", added_at: "x", pipeline: 1 }));
   const marks = { synced_at: "2026-11-02T09:00:00Z", high_water: "2026-11-02T09:00:00Z", reconciled_at: "2026-11-02T09:00:00Z" };
   await putRepos(db, { name: "designcraft", owner: "storytold", ...marks });
+  await setHomeOwner(db, "t", "storytold");
   await saveSyncState(db, { org_high_water: "2026-11-02T09:30:00Z", repos_refreshed_at: "2999-01-01T00:00:00Z", search_catchup_at: "2999-01-01T00:00:00Z" });
   return db;
 }

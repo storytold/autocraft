@@ -24,6 +24,7 @@ test("incremental sync stops at the first old item and requests no further page"
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { reconcileRepo, runSync } from "../src/mirror.ts";
+import { setHomeOwner } from "../src/repos.ts";
 import { itemText, textHash } from "../src/embed/text.ts";
 import { inputHash } from "../src/runner/classify.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -51,9 +52,7 @@ function fakeClient(nodes: unknown[], issueCount = nodes.length, failAfter = Inf
 async function scratch() {
   const dir = mkdtempSync(join(SCRATCH, "fastsync-"));
   const db = await connectDb(join(dir, "m.db"));
-  // Only a and b are tracked and known: none of the new database's seeded repos.
-  await db.run(db.k.deleteFrom("tracked_repos"));
-  await db.run(db.k.deleteFrom("repos"));
+  await setHomeOwner(db, "t", "storytold");
   await db.run(db.k.insertInto("tracked_repos").values(["a", "b"].map((name) => ({ name, added_by: "t", added_at: "x", pipeline: 1 }))));
   const seen = "2026-11-02T09:00:00Z";
   await putRepos(db, ["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen })));

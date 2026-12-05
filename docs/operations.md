@@ -23,6 +23,8 @@ Each run stores `sync_points_last_run` (a full run: `sync_full_points_last_run`)
 
 #### Tracked repos
 
+A new database starts with no tracked repositories. Upgrading keeps the repositories already tracked.
+
 `autocraft-server repos track <owner/name>` tracks a repo; `autocraft-server repos track <name>` tracks a known repo, or else one of the home owner's. The name keeps the casing given, and sync compares names case-sensitively, so use the casing GitHub shows.
 
 - The home owner is the instance's own organization: sync lists its repos, and a bare repo name or item ref (`craft-libs#12`) names one of its repos. `autocraft-server repos home-owner [<owner>|none]` shows or sets it (audited as `home-owner`); without the setting the `AUTOCRAFT_HOME_OWNER` environment variable is used. A database that already tracked repos keeps storytold, its home owner until then.
