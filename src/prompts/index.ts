@@ -687,8 +687,8 @@ Reply with ONLY a JSON array with one object: {"ref": "<ref as given>", "refers"
 };
 
 const blockingCriteria = Object.fromEntries(BLOCKING_LABELS.map((l) => [l, BLOCKING_MEANINGS[l as keyof typeof BLOCKING_MEANINGS]]));
-const BLOCKING_EFFECT = "A security or data-loss finding pauses the repository's merges until its follow-up issue is fixed, the pull request is reverted, or a maintainer resumes the merges; a regression or an off-purpose change gets its follow-up issue implemented by AutoCraft and merges go on; a finding of no class is filed as a follow-up issue only.";
-const BLOCKING_UNREAD = "A finding both readings read and could not class keeps no class: it pauses the repository's merges like a security finding, until its follow-up issue is fixed, the pull request is reverted, or a maintainer who has read it resumes the merges. A finding either reading could not read (Jev unavailable, no Task Runner took the call, a failed call) is filed as a plain follow-up issue and pauses nothing.";
+const BLOCKING_EFFECT = "A finding of any class (regression, off-purpose, security, data loss) gets its follow-up issue implemented by AutoCraft and merges go on; a security or data-loss follow-up names its class and the merged pull request; a finding of no class is filed as a follow-up issue only.";
+const BLOCKING_UNREAD = "A finding neither reading could class (both read it and gave no class, or one could not read it: Jev unavailable, no Task Runner took the call, a failed call) keeps no class and is filed as a plain follow-up issue. No finding pauses the repository's merges.";
 
 const POSTMERGE_BLOCKING_JEV: JevPrompt = {
   id: "postmerge.blocking.jev",

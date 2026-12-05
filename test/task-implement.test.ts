@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { Db } from "../src/db/index.ts";
 import type { By, Facts, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { ensureItemRow, eventLines, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
-import { handOver } from "../src/task/kinds/implement.ts";
+import { handOver, prText } from "../src/task/kinds/implement.ts";
 import { reviewFacts } from "../src/item/facts.ts";
 import type { ReduceDeps } from "../src/item/reduce.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -83,4 +83,15 @@ test("a PR a person already started keeps its own intent", async () => {
   } finally {
     await db.close();
   }
+});
+
+test("the PR of a data-loss follow-up names the class in its title and links the merged PR; any other PR reads as before", () => {
+  const message = "Keep unsaved drafts on quit\n\nAsk before quitting.";
+  const plain = prText({ number: 12, title: "Quit drops drafts" }, message);
+  const found = prText({ number: 12, title: "Quit drops drafts" }, message, { merged: 7, class: "data-loss" });
+  assert.ok(found.title.startsWith("Data loss:") && found.title.includes(plain.title), "the title gains the class");
+  assert.ok(found.body.includes("Fixes #12."));
+  assert.ok(found.body.split("\n").some((l) => /data loss/i.test(l) && l.includes("#7")), "a body line names the class and the merged PR");
+  assert.ok(!/data loss|#7/i.test(plain.title + plain.body), "without a finding the text names neither");
+  assert.equal(prText({ number: 12, title: "x" }, "Data loss: keep drafts", { merged: 7, class: "data-loss" }).title, "Data loss: keep drafts", "a title that has the class keeps it once");
 });
