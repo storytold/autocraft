@@ -1,8 +1,8 @@
 /**
- * Cluster capacity for build pods: a pure model over what the cluster reports. Free room on a node is
- * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own runs'
- * reservations there, minus a per-node reserve. Build pods are excluded because each run reserves its
- * largest stage's request for its whole life, so the pod itself would count twice.
+ * Cluster capacity for build and workspace pods: a pure model over what the cluster reports. Free room on a node is
+ * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own reservations there (each
+ * build run's, and each workspace pod's request on its node: the row's, the warm node it is pinned to, or the one its pod was placed on), minus a per-node reserve. Build pods are
+ * excluded because each run reserves its largest stage's request for its whole life, so the pod itself would count twice.
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";
 import { APP_LABEL, quantity } from "./pods.ts";
@@ -158,6 +158,26 @@ export type CapacityInput = {
   settings: CapacitySettings;
 };
 
+/**
+ * `want`, the summed request of a plan's parallel run, lowered to what one node (of `rooms`) and the quota's hard total `hard`
+ * can hold, so the run's steps share it (pods.ts runCpu, RunCap) instead of the task never fitting. Never below `least`, what
+ * the plan needs with its steps one at a time: a task that does not fit even so is still too large.
+ */
+export function capRequest(want: Res, least: Res, rooms: readonly Res[], hard: Res | null): Res {
+  const out: Res = { ...want };
+  for (const [k] of QUOTA_KEYS) if (out[k] !== undefined && hard?.[k] !== undefined) out[k] = Math.min(out[k]!, hard[k]!);
+  if (rooms.length) {
+    /** The smaller share of the CPU and memory asked for that a node holds, at most all of it. */
+    const held = (n: Res) => Math.min(1, n.cpu / out.cpu, n.mem / out.mem);
+    let best: Res | null = null;
+    for (const n of rooms) if (n.cpu >= least.cpu && n.mem >= least.mem && (!best || held(n) > held(best))) best = n;
+    out.cpu = best ? Math.min(out.cpu, best.cpu) : least.cpu;
+    out.mem = best ? Math.min(out.mem, best.mem) : least.mem;
+  }
+  for (const [k] of QUOTA_KEYS) if (out[k] !== undefined) out[k] = Math.max(out[k]!, least[k] ?? 0);
+  return out;
+}
+
 const fits = (free: Res, r: Res) => free.cpu >= r.cpu && free.mem >= r.mem && !overQuota(free, r).length;
 
 export function computeCapacity(input: CapacityInput): Capacity {
@@ -240,6 +260,16 @@ export function computeCapacity(input: CapacityInput): Capacity {
       return Math.max(0, n);
     },
   };
+}
+
+/**
+ * The size of a pool of pods (the workspace pool) under cluster capacity: the `active` pods it holds plus how many more of
+ * `request` fit, never above `ceiling`. While one of its pods is `stalled` (Unschedulable) it stays at `active`: the
+ * scheduler has told us there is no room the model sees.
+ */
+export function poolRoom(ceiling: number, active: number, cap: Pick<Capacity, "countFit">, request: Res, stalled: boolean): number {
+  if (stalled) return Math.min(ceiling, active);
+  return Math.min(ceiling, active + cap.countFit(request));
 }
 
 /**

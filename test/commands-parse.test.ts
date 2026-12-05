@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dropsWords } from "../src/commands/plan.ts";
+import { classifyText } from "../src/commands/classify.ts";
 import { parse, statedWeight } from "../src/commands/parse.ts";
 import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
 
@@ -60,6 +61,28 @@ test("after a command word's colon, a clause that puts the merge off keeps the w
   for (const code of ["merge main first", "merge the two layers", "close the dialog", "merge them into one entry"]) {
     assert.deepEqual(words(parse(`fix-up: rename the helper, ${code}`)), ["fix-up", "fix"], code);
   }
+});
+
+test("instructions that open with merging the default branch run the command, inner colons, paths and line numbers and all", () => {
+  for (const sent of [
+    "fix-up: after merging current main, the test cmd::retouch_cmds::heal::tests::normal_mode_keeps_edges panics at src/cmd/retouch_cmds/heal.rs:112 with an index out of range. Update the branch to main and make the test pass.",
+    "update: after merging main, the test cmd::retouch_cmds::history_brush::tests::dissolve_keeps_alpha panics at src/cmd/retouch_cmds/history_brush.rs:112. Make it pass.",
+    "update: after merging main, the History Brush dissolve test fails at src/cmd/retouch_cmds/history_brush.rs line 112 with the alpha off by one. Make it pass.",
+    "implement: after merging current main, store the heal radius per document in cmd::retouch_cmds::heal and keep line 112's clamp.",
+  ]) {
+    const p = parse(sent);
+    assert.deepEqual(words(p), [sent.slice(0, sent.indexOf(":")), "fix"], sent);
+    assert.equal(fixText(p), sent.slice(sent.indexOf(":") + 1).trim(), `${sent}: the instructions stay as written`);
+  }
+  // A merge of the pull request after a condition word is still a wait.
+  assert.deepEqual(words(parse("fix-up: rename the helper, hold it until after merging the PR")), ["fix-up", "fix", "no-merge"]);
+  // Only the before/until/till/after alternative catches this one; no hold word is in it.
+  assert.deepEqual(words(parse("fix-up: rename the helper, only after merging the PR")), ["fix-up", "fix", "no-merge"]);
+});
+
+test("`do after merging main, …` runs as a do task with the instructions as sent", () => {
+  const instructions = "after merging main, the test x::y panics at a.rs:112. Make it pass.";
+  assert.deepEqual(classifyText(`do ${instructions}`), { kind: "do", instructions, form: "push" });
 });
 
 test("ask author keeps the person's words for the author, unless they speak about the process", () => {

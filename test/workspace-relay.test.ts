@@ -321,9 +321,13 @@ describe("workspace relay", async () => {
       assert.equal((await row()).state, "failed");
       assert.equal((JSON.parse((await row()).result!) as { start?: string }).start, "relay");
 
-      const next = relayWorkspaceCall(db, s, "read", { path: "/work/src/a" }, { live });
-      while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "queued"))) await new Promise((r) => setTimeout(r, 5));
-      await server.serve();
+      // Serve until the call's result is in: on Postgres the server's own listener may claim the row before a poll sees it queued.
+      let answered = false;
+      const next = relayWorkspaceCall(db, s, "read", { path: "/work/src/a" }, { live }).finally(() => { answered = true; });
+      while (!answered) {
+        await server.serve();
+        await new Promise((r) => setTimeout(r, 5));
+      }
       assert.equal((await next).text, "ran");
       // The hung call ends late: what the session was told stays on its row.
       release();

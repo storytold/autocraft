@@ -83,9 +83,11 @@ export function parseRequires(v: unknown): Requires {
 /** The longest argument a step may have: a Node fetch carries its source check (SOURCE_CHECK_JS) inline. */
 const CMD_ARG_MAX = 32_768;
 
+const PARALLEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
 export function parsePlan(v: unknown): TaskStep[] {
   if (!Array.isArray(v) || v.length < 1 || v.length > 20) throw new BuildError(400, "plan must list 1 to 20 steps");
-  return v.map((s, i): TaskStep => {
+  const plan = v.map((s, i): TaskStep => {
     const o = s as Record<string, unknown> | null;
     const where = `plan[${i}]`;
     if (!o || typeof o !== "object") throw new BuildError(400, `${where} must be an object`);
@@ -110,8 +112,21 @@ export function parsePlan(v: unknown): TaskStep[] {
       if (typeof o.cpuFromRequest !== "boolean") throw new BuildError(400, `${where}.cpuFromRequest must be a boolean`);
       if (o.cpuFromRequest) step.cpuFromRequest = true;
     }
+    if (o.parallel !== undefined) {
+      if (typeof o.parallel !== "string" || !PARALLEL_RE.test(o.parallel)) throw new BuildError(400, `${where}.parallel must be a short key (a-z, 0-9, -)`);
+      step.parallel = o.parallel;
+    }
     return step;
   });
+  // A parallel run is consecutive offline steps: the steps of one pod's regular containers (src/build/pods.ts stepPod).
+  plan.forEach((s, i) => {
+    if (s.parallel === undefined) return;
+    if (s.network !== "none") throw new BuildError(400, `plan[${i}].parallel is only for offline steps (network none)`);
+    if (i > 0 && plan[i - 1]!.parallel !== s.parallel && plan.slice(0, i - 1).some((x) => x.parallel === s.parallel)) {
+      throw new BuildError(400, `plan[${i}].parallel: the steps of a parallel run must be consecutive`);
+    }
+  });
+  return plan;
 }
 
 /** Checks a task a pipeline step or the CLI queues; the source is fetched by sha, so it must be a full commit id. */

@@ -222,7 +222,8 @@ function queueMock(): QueueResponse {
   const entry = (i: number): QueueEntryShape => {
     const [number, title, author] = QUEUE_PRS[i]!;
     return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
-      approver: (["ochre-fox", "mira", null, "kiri-n"] as const)[i % 4] ?? null, weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
+      approver: (["ochre-fox", "mira", null, "kiri-n"] as const)[i % 4] ?? null, weight: 5, head: "4c1d2e0", batch: null, redMain: false,
+      alone: number === 927 ? ["its head 4c1d2e0 failed in car 38"] : [], line: "In the merge queue", label: "Working", delayed: false, refused: null };
   };
   const chkIn = (repo: string) => (name: string, state: QueueCheckShape["state"], startMin: number | null, endMin: number | null, role: QueueCheckShape["role"] = "required", url: string | null = `https://github.com/example/${repo}/actions/runs/${name.length}`): QueueCheckShape =>
     ({ name, role, state, startedAt: startMin === null ? null : iso(startMin), completedAt: endMin === null ? null : iso(endMin), url });
@@ -233,6 +234,7 @@ function queueMock(): QueueResponse {
   const base = (id: number, index: number, phase: QueueCarShape["phase"], members: number[], openedMin: number, ciMin: number | null, repo = "craft-libs") => ({
     id, index, of: 4, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/${repo}/pull/${4400 + id}`,
     members, minutesLeft: null, ciEndsAt: ciMin === null ? null : iso(ciMin + 24), failedJob: null as string | null, openedAt: iso(openedMin), ciStartedAt: ciMin === null ? null : iso(ciMin),
+    alone: null as string | null,
   });
   const cars: QueueCarShape[] = [
     { ...base(41, 1, "green", [902, 911, 915], -28, -25), checks: [chk("AutoCraft CI", "passed", -25, -3, "required", "/ci/47/log"), chk("CodeQL", "passed", -25, -9), chk("Lockfile", "passed", -25, -20, "optional")],
@@ -241,7 +243,7 @@ function queueMock(): QueueResponse {
       wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })], lands: lands(-9, 14, 21, ["AutoCraft CI", 9, "gate"]) },
     { ...base(43, 3, "fixing", [923, 925], -50, -46), failedJob: "docs (scorecard)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
       wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })], lands: null },
-    { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")], lands: null },
+    { ...base(44, 4, "building", [927], -3, null), alone: "its head 4c1d2e0 failed in car 38", checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")], lands: null },
   ];
   const photo = (number: number, title: string, place: number): QueueEntryShape => ({ ...entry(place), title, item: { repo: "photocraft", number }, place });
   const photoCars: QueueCarShape[] = [

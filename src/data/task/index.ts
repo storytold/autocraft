@@ -136,6 +136,26 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMos
 }
 
 /**
+ * The newest done code review (kind `review`, no post-merge, issue or investigation scope, not failed) of each PR that started at
+ * the given head, by `<repo>#<n>`; a PR with none is absent. The merge train's risk read takes its uncovered files. 1 statement per
+ * chunk of heads.
+ */
+export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head: string })[]): Promise<Map<string, Task>> {
+  const out = new Map<string, Task>();
+  if (!heads.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(heads.map((h): [string, number, string] => [h.repo, h.number, h.head]))) {
+    const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
+      .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
+      .where("kind", "=", "review").where("state", "=", "done").where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
+      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
+    // Oldest first: the newest of each PR stays.
+    for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
+  }
+  return out;
+}
+
+/**
  * The item's plan tasks and issue reviews (investigations included) that ended with a result, oldest first: what its plans, current
  * plan and investigation read (src/task/plan.ts, src/task/investigate.ts).
  */

@@ -11,7 +11,7 @@ import { CAR_FIX_NOTE } from "./train/ci.ts";
 import { closeRule } from "./train/close.ts";
 import { loadMetrics } from "./train/metrics.ts";
 import { loadParams } from "./train/params.ts";
-import { minutesLeft } from "./train/status.ts";
+import { minutesLeft, runsGreen } from "./train/status.ts";
 import type { Car, CarCheck, CarRun, CloseWait, InFlight, Train, Waiting } from "./train/types.ts";
 
 /**
@@ -29,6 +29,8 @@ export type CarLine = {
   id: number; branch: string; state: BatchState; index: number; of: number; below: number | null;
   pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; phase: CarPhase; failedJob: string | null;
   summary: string | null;
+  /** Why it rides alone: its one PR was risky when it was packed (src/merge/train/risk.ts); null: not so. */
+  alone: string | null;
   /** When the car was made, and when its CI started (its PR opened). */
   openedAt: string; ciStartedAt: string | null;
   /** Its tip's checks as the last CI read saw them, required ones first. */
@@ -39,8 +41,6 @@ export type CarLine = {
   feed: CarFeedEntry[];
 };
 
-const PASSED = new Set(["success", "skipped", "neutral"]);
-
 /** The car's phase from its row and its recorded runs (the newest run per workflow counts; cancelled runs do not). Pure. */
 export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
   if (car.state !== "open") return "building";
@@ -49,13 +49,7 @@ export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
   if (car.fixAt !== null && car.summary?.startsWith(CAR_FIX_NOTE)) return "fixing";
   if (car.firstFailedAt !== null || car.buildState === "failed") return "failed";
   if (car.buildState === "passed" || car.buildState === "skipped") return "green";
-  const newest = new Map<string, CarRun>();
-  for (const r of runs) {
-    const had = newest.get(r.workflow);
-    if (!r.cancelled && (!had || r.createdAt >= had.createdAt)) newest.set(r.workflow, r);
-  }
-  const counted = [...newest.values()];
-  if (counted.length && counted.every((r) => r.completedAt !== null && r.conclusion !== null && PASSED.has(r.conclusion))) return "green";
+  if (runsGreen(runs)) return "green";
   return car.prAt ? "running" : "building";
 }
 
@@ -78,7 +72,7 @@ export async function carLinesWithCi(db: Db, train: Train, now: Date, always: bo
     return {
       id: c.id, branch: c.branch, state: c.state, index: i + 1, of, below: c.below, pr: c.pr?.number ?? null, prUrl: c.pr?.url ?? null,
       members: c.members.map((m) => m.number), minutesLeft: minutesLeft(c, ciMs, now), ciEndsAt: c.prAt ? new Date(Date.parse(c.prAt) + ciMs).toISOString() : null,
-      phase, failedJob: c.failedJob, summary: c.summary, openedAt: c.createdAt, ciStartedAt: c.prAt, checks: mine, wait: waitOf(c, phase, mine, ciMs), feed: feeds.get(c.id) ?? [],
+      phase, failedJob: c.failedJob, summary: c.summary, alone: c.alone, openedAt: c.createdAt, ciStartedAt: c.prAt, checks: mine, wait: waitOf(c, phase, mine, ciMs), feed: feeds.get(c.id) ?? [],
     };
   });
   return { lines, ciMs };
@@ -93,6 +87,7 @@ export async function closeWaitNow(db: Db, queue: MergeQueue, train: Train, now:
   const rows = new Map((await mergeQueueRows(db, queue.repo)).map((r) => [r.item.number, r] as const));
   const waiting = queue.entries.filter((e) => !inCar.has(e.item.number)).map((e): Waiting => ({
     item: e.item, head: e.head, approver: e.approver, queuedAt: rows.get(e.item.number)?.mergeQueued?.at ?? e.rank.startedAt, rank: e.rank, redMain: e.redMain, resolution: e.resolution,
+    ...(e.alone?.length ? { alone: e.alone } : {}),
   }));
   if (!waiting.length) return null;
   const params = await loadParams(db, queue.repo, now);

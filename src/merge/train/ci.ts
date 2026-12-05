@@ -6,7 +6,8 @@
 // succeeded. A workflow run is judged by its newest run per workflow and event, so a run that a newer one of the same workflow
 // replaced does not count. The repo's optional checks and AutoCraft's own merge check play no part. In a repo with no CI,
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
-import { cancelTasks } from "../../data/build/index.ts";
+import { cancelTasks, ciRunKey, loadCiRunsAt, type CiConclusion, type CiRunRow } from "../../data/build/index.ts";
+import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -31,7 +32,7 @@ import { BatchGit } from "../batch-git.ts";
 import { getBatch, MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
 import { approveBatchRuns, markReread, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
-import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, TipGreen, TrainDeps } from "./types.ts";
+import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, OwnCi, RerunStart, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
@@ -45,6 +46,9 @@ export const FINAL_RERUN_REFUSAL = /cannot be re-?tried|over a month|too old|wor
  * the refusal counts as the rerun used, so the car is split or ejected instead of waiting on a refusal that does not clear.
  */
 export const RERUN_REFUSED_MAX_MS = 30 * 60_000;
+
+/** The ends of an AutoCraft CI run that a car's rerun runs again. */
+const OWN_CI_RERUN: ReadonlySet<CiConclusion> = new Set(["failure", "timed_out", "cancelled"]);
 /** start() refuses with this when a member is no longer open at its car head: the car is rebuilt without it, not retried. */
 export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or turned into a draft";
 /** start() refuses with this when a control ended the car while its PR was being opened; the PR is closed again. */
@@ -346,6 +350,22 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return g;
   }
 
+  /** The car's AutoCraft CI run at its tip, in a repo whose CI AutoCraft runs: its integration PR is a head that CI runs on. */
+  async function ownCiRun(car: Car): Promise<CiRunRow | null> {
+    if (!car.pr || !(await ciRepos(db)).has(car.repo)) return null;
+    const t = { repo: car.repo, number: car.pr.number, head: car.tip };
+    return (await loadCiRunsAt(db, [t])).get(ciRunKey(t)) ?? null;
+  }
+
+  /** The car's AutoCraft CI run while its final check is not on GitHub (CarCiReading `ownCi`); decideFailure bounds the wait. */
+  async function ownCiOf(car: Car): Promise<OwnCi | null> {
+    const run = await ownCiRun(car);
+    if (!run) return null;
+    if (run.state === "active") return { state: "running", since: run.createdAt };
+    if (run.posted === "completed" || run.posted === "skipped") return null;
+    return { state: "ended", since: run.endedAt ?? run.createdAt, passed: run.conclusion === "success" };
+  }
+
   const reading = (state: CarCiState, first: FirstFailure | null = null): CarCiReading => ({ state, runs: [], first, at: at(), ended: state === "green" || state === "failed" });
 
   /**
@@ -514,7 +534,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (approved === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
       else if (judged.state !== "approval" && car.summary?.startsWith(STALE_RUNS_NOTE)) set.summary = null;
       if (Object.keys(set).length) await updateCars(db, car.repo, [{ id: car.id, at: at(), set }]);
-      return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}) };
+      const own = judged.state === "failed" ? await ownCiOf(car) : null;
+      return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}), ...(own ? { ownCi: own } : {}) };
     },
 
     async failing(car) {
@@ -547,45 +568,65 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       return now().getTime() - Date.parse(stored.readAt) >= UNREAD_BOUND_MS ? unreadable() : "unread";
     },
 
-    async rerunFailed(car, runIds) {
-      if (!runIds.length) return false;
+    async rerunFailed(car, runIds): Promise<RerunStart> {
+      const ownRun = await ownCiRun(car);
+      const own = ownRun?.state === "ended" && ownRun.conclusion !== null && OWN_CI_RERUN.has(ownRun.conclusion) ? ownRun : null;
+      // Nothing the train can rerun failed (a status, another app's check): no pass could start a rerun, so it is used.
+      if (!runIds.length && !own && car.buildState !== "failed") {
+        log(`  ${car.branch}: no failed run of its tip can be rerun`);
+        return "used";
+      }
       const stamp = at();
       // Recorded before the calls: one rerun per tip, also when this process dies in the middle of them.
       await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, firstFailedAt: null, failedJob: null } }]);
+      // A rerun surely not started for some run is no rerun of it: the stamp is taken back, so the next pass asks again (for every
+      // failed run, also when others started). A request that may have gone out (no `sent: false`, no refusal, not the run read
+      // before it) keeps the stamp, and the car waits for the rerun. A refusal GitHub keeps (FINAL_RERUN_REFUSAL) is the rerun used,
+      // and so is a refusal that went on for RERUN_REFUSED_MAX_MS since the car's first failure: a refusal that never clears (a
+      // deleted run, a missing permission) must not hold the car for good. The first failure's time stays across the takes-back
+      // (the car's `firstFailedAt`, set at the take-back when the car had none).
+      const firstAt = car.firstFailedAt ?? stamp;
+      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, firstFailedAt: firstAt, failedJob: car.failedJob } }]);
+      const expired = Date.parse(stamp) - Date.parse(firstAt) >= RERUN_REFUSED_MAX_MS;
       if (car.buildState === "failed" && car.taskId !== null) {
         try {
           const id = await cloneTask(db, car.taskId);
           await updateBatch(db, car.repo, car.id, at(), { task_id: id, build_state: "pending", build_tries: 1 });
           log(`  ${car.branch}: the tip build failed; queued it again in task #${id}`);
-          return true;
+          return "started";
         } catch (e) {
           log(`  ${car.branch}: the tip build could not be queued again: ${oneLine(String((e as Error).message ?? e), 120)}`);
-          return false;
+          if (expired) return "used";
+          await back();
+          return "again";
         }
       }
-      // A rerun GitHub surely did not start for some run is no rerun of it: the stamp is taken back, so the next pass asks again (for
-      // every failed run, also when others started). A request that may have gone out (no `sent: false`, no refusal, not the run
-      // read before it) or a refusal GitHub keeps (FINAL_RERUN_REFUSAL) keeps the stamp, and the car is handled as one whose rerun
-      // was used. So does a refusal that went on for RERUN_REFUSED_MAX_MS since the car's first failure: a refusal that never
-      // clears (a deleted run, a missing permission) must not hold the car for good. The first failure's time stays across the
-      // takes-back (the car's `firstFailedAt`, set at the take-back when the car had none).
-      const firstAt = car.firstFailedAt ?? stamp;
-      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, firstFailedAt: firstAt, failedJob: car.failedJob } }]);
-      const expired = Date.parse(stamp) - Date.parse(firstAt) >= RERUN_REFUSED_MAX_MS;
-      const g = await carGrant(car);
-      if (!g) { if (!expired) await back(); return false; }
-      let started = 0, kept = false, again = false;
-      for (const id of runIds) {
-        const r = await ghRerunMainFailed(w, g, deps.exec, { repo: car.repo, head: car.tip, runId: id }, { batch: car.branch });
-        if (r.code === 0) { started++; continue; }
-        const why = oneLine(r.stderr || r.stdout, 160);
-        const unsent = r.sent === false || refusedWrite(why) || why.startsWith(`run ${id} not rerun:`);
-        if ((FINAL_RERUN_REFUSAL.test(why) && !rateLimited(why)) || !unsent) kept = true;
-        else again = true;
-        log(`  ${car.branch}: run ${id} not rerun: ${why}`);
+      let started = 0, maybe = false, final = false, again = false, ownAgain = false;
+      // AutoCraft's own CI runs again in its build pods (a database write, no GitHub grant); its fresh check replaces the failed one.
+      if (own) {
+        const r = await rerunCi(db, { repo: own.repo, number: own.number, head: own.head }, ACTOR, stamp);
+        if ("refused" in r) { ownAgain = true; log(`  ${car.branch}: its ${CI_CHECK_NAME} run not rerun: ${r.refused}`); }
+        else started++;
       }
-      if (again && !kept && !expired) await back();
-      return started === runIds.length;
+      if (runIds.length) {
+        const g = await carGrant(car);
+        if (!g) again = true;
+        else for (const id of runIds) {
+          const r = await ghRerunMainFailed(w, g, deps.exec, { repo: car.repo, head: car.tip, runId: id }, { batch: car.branch });
+          if (r.code === 0) { started++; continue; }
+          const why = oneLine(r.stderr || r.stdout, 160);
+          const unsent = r.sent === false || refusedWrite(why) || why.startsWith(`run ${id} not rerun:`);
+          if (FINAL_RERUN_REFUSAL.test(why) && !rateLimited(why)) final = true;
+          else if (!unsent) maybe = true;
+          else again = true;
+          log(`  ${car.branch}: run ${id} not rerun: ${why}`);
+        }
+      }
+      // A refused AutoCraft CI rerun is asked again whatever the workflow runs did: a workflow rerun alone would let the car be
+      // decided on an AutoCraft CI failure that never ran again.
+      if (ownAgain && !expired) { await back(); return "again"; }
+      if (again && !final && !maybe && !expired) { await back(); return "again"; }
+      return started > 0 || maybe ? "started" : "used";
     },
 
     cancel,

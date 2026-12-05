@@ -36,20 +36,25 @@
 // A layout-2 workspace (src/build/workspace-layout.ts) first reads its CI gate at the base commit (`prepared`, in the
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
 // while seeding also copies in the gate's extra checkouts and sets the checkout's mtimes.
+// The pool's size: `workspaceSlots` under capacity `fixed`. Under `cluster`, the workspaces holding a pod plus how many more
+// fit on the nodes and in the quota, read from the build pass's capacity view (src/build/launcher.ts sharedCapacity, so
+// builds and workspaces book the same room), with `workspaceSlots` as the ceiling; it stays where it is while one of the
+// pool's pods is Unschedulable. The pass stores it on the environment (reported_workspace_slots, read by the claim's slot
+// check through workspaceSlotsOf) and sends a capacity-freed re-check when it grows.
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
 import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
-import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";
+import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reportWorkspaceSlots, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
-import { nodeRefusal } from "./capacity.ts";
-import { envSettings } from "./envs.ts";
+import { feedbackCapacity, nodeRefusal, poolRoom, type Capacity, type Res } from "./capacity.ts";
+import { envSettings, workspaceSlotsOf } from "./envs.ts";
 import { KubeError, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { waitsOnVolume } from "./volumes.ts";
 import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
-import type { LauncherDeps } from "./launcher.ts";
+import type { CapView, LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
 import { RESIZE_HOLD_MS, resizePending, workspaceCpu } from "./workspace-cpu.ts";
@@ -58,7 +63,7 @@ import { COPY_MARK_FILE, type WarmTarget, type WarmUse } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
 import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspacePreparedOf, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
-import { buildPodKept, fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
+import { buildPodKept, fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceRequest, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
 import { SRC_ROOT } from "./workspace-tool-specs.ts";
 import { checkoutRefs, resolveGate } from "../worker/gate.ts";
 import { gateConfig } from "./gate-settings.ts";
@@ -167,6 +172,10 @@ export class WorkspaceState {
   fullUntil = new Map<string, number>();
   /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
+  /** The build pass's capacity view for an environment's settings (src/build/launcher.ts sharedCapacity); null: every pool runs its fixed slots. */
+  capacity: ((s: KubeSettings) => Promise<CapView | null>) | null = null;
+  /** Per environment, why its capacity view could not be read, logged when it changes. */
+  capacityError = new Map<string, string>();
   /** Resolves when nothing runs in the background (tests). */
   async idle(): Promise<void> {
     while (this.busy.size) await Promise.allSettled([...this.busy.values()]);
@@ -182,7 +191,7 @@ export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
   return await failStuckCalls(db, new Date(now).toISOString());
 }
 
-type EnvRow = { id: string; enabled: boolean };
+type EnvRow = { id: string; enabled: boolean; settings: unknown; reportedWorkspaceSlots: number | null };
 /** `ended`: the item session the workspace belongs to has ended; `idle`: it is a pushing session whose `item` has no live task. */
 type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
 /**
@@ -261,9 +270,14 @@ async function envPass(c: Ctx): Promise<void> {
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
-  if (c.env.enabled && !(back && back > c.now())) {
+  // The pool's size under cluster capacity; null: the fixed workspaceSlots.
+  let live: number | null = null;
+  if (c.env.enabled) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
+    const pool = await clusterPool(c, rows, pods);
+    if (pool) live = poolRoom(s.workspaceSlots, active, pool.cap, pool.request, pool.stalled);
+    const size = live ?? s.workspaceSlots;
     const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
     // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
     let waiting = 0;
@@ -272,11 +286,11 @@ async function envPass(c: Ctx): Promise<void> {
     // The slots the other rows may not take: those claims promised to runs whose workspace is not requested yet, and sessionLeft.
     // Read once, at the first other row while a slot is free, after every item session's row had its turn.
     let held: number | null = null;
-    for (const w of order) {
+    if (!(back && back > c.now())) for (const w of order) {
       if (w.state !== "requested") continue;
       const session = itemSessionOf(w) !== null;
-      if (!session && held === null && active < s.workspaceSlots) held = sessionLeft + (c.promises ? await loadPromisedSlots(c.d.db, rows.filter((r) => r.state === "requested" || POD_STATES.includes(r.state as WorkspaceStateName))) : 0);
-      if (active + (session ? 0 : held ?? 0) >= s.workspaceSlots) {
+      if (!session && held === null && active < size) held = sessionLeft + (c.promises ? await loadPromisedSlots(c.d.db, rows.filter((r) => r.state === "requested" || POD_STATES.includes(r.state as WorkspaceStateName))) : 0);
+      if (active + (session ? 0 : held ?? 0) >= size) {
         waiting++;
         continue;
       }
@@ -291,9 +305,14 @@ async function envPass(c: Ctx): Promise<void> {
       }
       if (!await start(c, w)) break;
       active++;
+      // Taken off the shared view, so an environment that shares it later in the pass sees this pod.
+      pool?.cap.take(pool.request);
     }
     if (waiting) await yieldSlots(c, rows, waiting);
   }
+  if (live !== c.env.reportedWorkspaceSlots) await reportWorkspaceSlots(c.d.db, c.env.id, live);
+  // A pool that grew: claims waiting for a workspace slot check again at once.
+  if ((live ?? s.workspaceSlots) > workspaceSlotsOf(c.env)) await workspaceFreed(c.d.db);
 
   // Pods and volumes no live row owns: ended and failed workspaces, a parked one's old pod, a create that failed late, and
   // fetch and build pods whose workspace is no longer ready on the pod they were made for, fetch pods that outlived any fetch,
@@ -307,11 +326,39 @@ async function envPass(c: Ctx): Promise<void> {
   sweepOwn(c, owned);
 
   const n = (st: string) => owned.filter((w) => w.state === st).length;
-  const line = `${n("starting") + n("seeding") + n("ready")}/${s.workspaceSlots} running (${n("ready")} ready), ${n("parked")} parked, ${n("requested")} waiting`;
+  const sizeText = live === null ? `${s.workspaceSlots}` : `${live} (cluster room, at most ${s.workspaceSlots})`;
+  const line = `${n("starting") + n("seeding") + n("ready")}/${sizeText} running (${n("ready")} ready), ${n("parked")} parked, ${n("requested")} waiting`;
   if (c.state.counts.get(c.env.id) !== line) {
     c.state.counts.set(c.env.id, line);
     c.d.log(`workspace launcher: ${c.env.id}: workspaces ${line}`);
   }
+}
+
+/**
+ * Under capacity `cluster`, the shared capacity view (its free room, with what the build pass claimed already taken off), one
+ * workspace pod's request, and whether one of the pool's pods sits Unschedulable. A pod pinned to one node (a resume onto its
+ * kept volume, a warm copy from its node) is left out of that: no room there says nothing of the others. Null under `fixed`,
+ * or when the view cannot be read (logged when the reason changes): the pool then runs its fixed slots.
+ */
+async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly KPod[]): Promise<{ cap: Capacity; request: Res; stalled: boolean } | null> {
+  if (c.s.capacity !== "cluster" || !c.state.capacity) return null;
+  let why: string | null;
+  let view: CapView | null = null;
+  try {
+    view = await c.state.capacity(c.s);
+    why = !view ? "no node and quota reads" : "error" in view ? view.error : null;
+  } catch (e) {
+    why = errText(e);
+  }
+  const before = c.state.capacityError.get(c.env.id) ?? null;
+  if (why !== before) c.d.log(`workspace launcher: ${c.env.id}: ${why === null ? "cluster capacity can be read again; the pool is sized to what fits" : `cluster capacity could not be read, so the pool runs its fixed ${c.s.workspaceSlots} slots: ${why}`}`);
+  if (why === null) c.state.capacityError.delete(c.env.id);
+  else c.state.capacityError.set(c.env.id, why);
+  if (why !== null || !view || "error" in view) return null;
+  const pinned = (w: WorkspaceRow): boolean => (w.volume_fresh === 0 && w.node !== null) || (w.volume_fresh === 1 && !!warmOf(w)?.use);
+  const held = new Set(rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName) && !pinned(w)).map((w) => w.pod));
+  const stalled = pods.some((p) => held.has(p.metadata.name) && feedbackCapacity(null, p).stop);
+  return { cap: view.cap, request: workspaceRequest(c.s), stalled };
 }
 
 /**

@@ -18,7 +18,9 @@ import { ownerOf } from "../../owners.ts";
 import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
-import { superseded } from "../session.ts";
+import { HarnessFault, superseded } from "../session.ts";
+import { StoppedError } from "../../agents/call.ts";
+import { ParkedError } from "../../runner/park.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
@@ -194,8 +196,13 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }
 
-/** A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as AutoCraft's own. */
+/**
+ * A run of a harness merge kind that ended before its end: an error a layer raised is infra; anything else fails the try as
+ * AutoCraft's own. A park (the gate waits for a build task), a stop of the job or the task, and AutoCraft's own fault are no end of
+ * the try: they go on to the task step, as a session run's do (src/task/session.ts runTask), so a parked run goes on when woken.
+ */
 export function harnessError(e: unknown): RunEnd {
+  if (e instanceof ParkedError || e instanceof StoppedError || e instanceof HarnessFault) throw e;
   const layer = infraLayerOf(e);
   if (layer) return { end: "infra", layer, error: (e as Error).message };
   return ownFailed(`the harness failed: ${(e as Error).message}`);

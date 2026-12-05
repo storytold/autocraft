@@ -59,8 +59,8 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
       entries.push({
         title, author, url, githubState, draft, createdAt, updatedAt, item: e.item, place: i + 1, line, label, delayed,
         ...(quiet
-          ? { approver: null, weight: WEIGHT_DEFAULT, head: "", batch: null, redMain: false }
-          : { approver: e.approver, weight: e.rank.weight, head: e.head, batch: v.queue?.batch ?? null, redMain: e.rank.redMain }),
+          ? { approver: null, weight: WEIGHT_DEFAULT, head: "", batch: null, redMain: false, alone: [] }
+          : { approver: e.approver, weight: e.rank.weight, head: e.head, batch: v.queue?.batch ?? null, redMain: e.rank.redMain, alone: (e.alone ?? []).map((a) => a.text) }),
         refused: r.staff && !quiet ? row?.mergeRefused?.reason ?? null : null,
       });
     });
@@ -73,7 +73,7 @@ export async function get(db: Db, req: Req): Promise<QueueResponse> {
       minutesLeft: c.minutesLeft, ciEndsAt: c.ciEndsAt, failedJob: c.failedJob, openedAt: c.openedAt, ciStartedAt: c.ciStartedAt,
       checks: c.checks.map((k): QueueCheckShape => ({ name: k.name, role: k.role, state: checkState(k), startedAt: k.startedAt, completedAt: k.completedAt, url: k.url })),
       wait: c.wait, waitText: `${waitText(c.wait)}; checks: ${checksSummary(c.checks)}`, feed: c.feed.filter((f) => f.number === null || !quiet.has(f.number)),
-      lands: plan.cars.get(c.id) ?? null,
+      lands: plan.cars.get(c.id) ?? null, alone: c.members.some((n) => quiet.has(n)) ? null : c.alone,
     }));
     const wait: QueueWaitShape | null = closeWait === null ? null
       : closeWait.close ? { kind: "now", until: null }

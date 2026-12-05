@@ -8,7 +8,7 @@ import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
-import { EFFECTS_AT_ONCE, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
+import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { effectsStep, effectsWork, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -105,6 +105,19 @@ test("a job whose time is up leaves the writes it did not reach pending and uncl
   assert.equal(await w.rows("SELECT id FROM effects WHERE state = 'pending'").then((r) => r.length), 0);
   assert.equal(gh.seen.length, 8);
   assert.equal(new Set(gh.seen).size, gh.seen.length, `each write reached GitHub once: ${gh.seen.join(", ")}`);
+});
+
+test("a PR that left the merge queue wakes its repo's merge pass, though the repo has no queue left, and reaches no writer", async () => {
+  const w = await setup(0);
+  await enqueue(w.db, [{ item: { repo: "app", number: 1 }, as: null, key: "leave-merge:app#1:h1:t", kind: "leave-merge", head: "h1" }], AT);
+  assert.equal(await effectsWork(w.db, AT, { queues: false, ci: false }), true, "the leave makes the next effects job due");
+  const passed: string[] = [];
+  const merge = { run: async (_db: unknown, repo: string) => { passed.push(repo); return { events: [], batches: [] }; } } as never;
+  const sent: string[] = [];
+  await effectsStep(w.db, AT, { querier: null, merge, send: async (_db, row) => { sent.push(row.effect.kind); return { ok: true, result: null }; } });
+  assert.deepEqual(passed, ["app"]);
+  assert.deepEqual(sent, [], "no writer is called for it");
+  assert.deepEqual(await w.rows("SELECT state FROM effects"), [{ state: "done" }]);
 });
 
 test("a job whose time is up starts no merge pass past each worker's first, and the repos left keep the next job due", async () => {

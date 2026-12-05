@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
-import { BUILD_CLASSES, groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepContainer, stepCpu, stepCpuOf, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { BUILD_CLASSES, groupsOf, parseSettings, planCpu, preferWorkers, quantity, shrunkCpu, stepContainer, stepCpu, stepCpuOf, stepMemory, stepPod, taskLimits, taskRequest, widestRun, type Prepared } from "../src/build/pods.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { raiseAfterOom, repoMemory, repoSizing, repoWarmTarget, setWarmTarget } from "../src/build/sizing.ts";
 import { warmKeyOf } from "../src/build/tasks.ts";
@@ -188,4 +188,37 @@ test("a Node test step is sized from its CPU-seconds for the target time, not fr
   assert.equal(shrunkCpu(capped, cpuCapped, plan, 1, small), null, "a pod at the capped test size is not shrunk");
   assert.throws(() => parseSettings({ testCpuMax: 64 }, s), /testCpuMax/);
   await db.close();
+});
+
+test("a parallel run reserves the sum of its steps, and a reservation short of it splits among them", () => {
+  const s = parseSettings({ cpuRequest: "2", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", toolchainImages: { "node-24": "node-24:test" } });
+  const cpu = { check: 3000, lint: 6000 };
+  const offline = (name: string, more: Partial<TaskStep> = {}): TaskStep => ({ name, cmd: ["true"], network: "none", timeoutSec: 600, parallel: "ci", ...more });
+  const plan: TaskStep[] = [{ name: "fetch deps", cmd: ["true"], network: "fetch", timeoutSec: 600 }, offline("check"), offline("lint"), offline("test", { cpuFromRequest: true })];
+  const plain = plan.map(({ parallel: _, ...x }) => x);
+  const run = plan.slice(1);
+  const sum = run.reduce((n, x) => n + stepCpu(s, cpu, x), 0);
+  assert.ok(planCpu(s, cpu, plan) >= sum && planCpu(s, cpu, plan) > planCpu(s, cpu, plain), "the run's CPU adds up");
+  const wide = widestRun(s, cpu, plan);
+  const together = taskRequest(s, null, 0, false, planCpu(s, cpu, plan), wide.steps);
+  const apart = taskRequest(s, null, 0, false, planCpu(s, cpu, plain), widestRun(s, cpu, plain).steps);
+  assert.ok(together.cpuM >= sum && together.memBytes >= run.length * quantity(stepMemory(s, null).request), "the reservation covers every step of the run at once");
+  assert.ok(together.cpuM > apart.cpuM && together.memBytes > apart.memBytes);
+  const lim = taskLimits(s, null, 0, false, wide), limApart = taskLimits(s, null, 0, false);
+  assert.ok(lim.memBytes > limApart.memBytes && lim.ephRequest > limApart.ephRequest, "and so do the quota's limits");
+
+  const prepared: Prepared = { env: {}, mounts: [], packages: [], checkouts: [] };
+  const ctx = { s, envId: "pods", taskId: 1, stage: 3, name: "p", pvc: "v", deadlineSec: 600, cpu, node: "node-a" };
+  const requests = (cpuCap?: number) => {
+    const pod = stepPod({ ...ctx, ...(cpuCap ? { cpuCap } : {}) }, "node-24:test", "autocraft:test", plan, groupsOf(plan)[1]!, prepared, false, "app") as { spec: Record<string, any> };
+    return (pod.spec.containers as { resources: { requests: { cpu: string } } }[]).map((c) => Math.round(quantity(c.resources.requests.cpu) * 1000));
+  };
+  assert.deepEqual(requests(together.cpuM), run.map((x) => stepCpu(s, cpu, x)), "with the run's reservation each step gets its own request");
+  const shrunk = shrunkCpu(s, cpu, plan, 1, together.cpuM)!;
+  const after = requests(shrunk);
+  assert.ok(shrunk < together.cpuM && after.reduce((n, m) => n + m, 0) <= shrunk, "a shrink makes the run smaller");
+  assert.ok(after[2] === stepCpu(s, cpu, run[2]!) && after[0]! < stepCpu(s, cpu, run[0]!), "its test step keeps its size; the others share the rest");
+  assert.equal(shrunkCpu(s, cpu, plan, 1, after.reduce((n, m) => n + m, 0), shrunk), null, "and it is not shrunk below that again");
+  const short = requests(Math.floor(sum / 2));
+  assert.ok(short.reduce((n, m) => n + m, 0) <= sum / 2 && short.every((m, i) => m > 0 && m < stepCpu(s, cpu, run[i]!)), "a short reservation is shared, each step getting less");
 });

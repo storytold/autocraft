@@ -57,6 +57,15 @@ export const slotsOf = (r: { slots: number; reported_slots: number | null }): nu
 /** The kubernetes settings of an environment record, with the defaults filled in. */
 export const envSettings = (r: Pick<EnvRecord, "settings">): ReturnType<typeof settingsOf> => settingsOf(r.settings === null || r.settings === undefined ? null : JSON.stringify(r.settings));
 
+/**
+ * The environment's workspace pool size now: under cluster capacity what the workspace launcher last found fits
+ * (`reportedWorkspaceSlots`), with the `workspaceSlots` setting as the ceiling; the setting itself otherwise.
+ */
+export const workspaceSlotsOf = (r: Pick<EnvRecord, "settings"> & { reportedWorkspaceSlots?: number | null }): number => {
+  const ceiling = envSettings(r).workspaceSlots;
+  return Math.min(ceiling, r.reportedWorkspaceSlots ?? ceiling);
+};
+
 const toEnv = (r: EnvRecord): BuildEnv => ({
   id: r.id, label: r.label, kind: r.kind, enabled: r.enabled, online: r.online, lastSeenAt: r.lastSeenAt, slots: r.slots, running: r.running, tasks: r.tasks,
   capabilities: r.capabilities, version: r.version, pausedReason: r.pausedReason, confidential: r.confidential,

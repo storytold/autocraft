@@ -517,6 +517,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         return { ok: true, result: out };
       }
       case "request-merge":
+      case "leave-merge":
         return { ok: true, result: null };
       // The simulated CI always reports, and no simulated repo lacks CI.
       case "restart-ci":
