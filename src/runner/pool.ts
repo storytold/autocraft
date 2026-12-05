@@ -1,6 +1,6 @@
 // The runner's worker pool: W long-lived worker processes (src/runner/worker-main.ts) that run jobs side by side, so a job costs
-// its own memory and no process, database pool or listening connection of its own. The runner keeps every job's deadline,
-// no-progress stop and cancel (src/runner/runner.ts) and records every end with endJob; the pool maps them onto workers:
+// its own memory and no process, database pool or listening connection of its own. The job host keeps every job's deadline,
+// no-progress stop and cancel (src/runner/job-host.ts) and records every end with endJob; the pool maps them onto workers:
 // - stop: the job stops as SIGTERM stopped its own process (src/runner/exec.ts ScopedJob.stop); `ended` carries its exit code.
 // - kill (a job that did not end within the runner's kill time): its worker is restarted. The worker's other jobs stop
 //   gracefully and resume (endJob with `stopping`); the worker is killed once they ended, or after the kill time.
@@ -231,7 +231,7 @@ export class WorkerPool {
     }
   }
 
-  /** Fencing: kills every worker's process group at once, writing nothing (Runner.abandon). */
+  /** Fencing: kills every worker's process group at once, writing nothing (JobHost.abandon, src/runner/job-host.ts). */
   abandon(): void {
     this.#closing = true;
     for (const w of this.#workers.values()) killGroup(w.child.pid, "SIGKILL");
