@@ -165,7 +165,7 @@ const REVIEW_FINAL = review(
 const REVIEW_POST_MERGE = review(
   "task.review.post-merge",
   "The check of a merged pull request whose code AutoCraft changed after the approval, or that the automatic rule merged: blocking problems in what landed; every finding becomes a follow-up issue, and a blocking one is fixed at once.",
-  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. Each finding becomes a follow-up issue. A regression or an off-purpose change is fixed at once; a security or data-loss finding pauses the repository's merges until its fix merges or the pull request is reverted, so give every blocking finding its class.",
+  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. Each finding becomes a follow-up issue. A blocking finding with a class (regression, off-purpose, security, data loss) is fixed at once through an ordinary pull request, and a security or data-loss follow-up names its class, so give every blocking finding its class.",
     BLOCKING, LOCATED, SETTLE, NUMBERED].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', false,
 );

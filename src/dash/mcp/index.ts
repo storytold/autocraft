@@ -455,7 +455,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "resume_breaker",
-    description: `Resumes a tripped circuit breaker, as the Pipeline page does. merge:<repo> is a repository's merge breaker, which a post-merge review's security, data-loss or unclassed finding trips: operators, and maintainers with write access to the repository. ${OUTSIDE_SURGE_KEY} is the instance-wide outside-author surge breaker: operators only. list_repos shows a paused merge breaker.`,
+    description: `Resumes a tripped circuit breaker, as the Pipeline page does. merge:<repo> is a repository's merge breaker, which pauses its merges while it is open (nothing trips it now): operators, and maintainers with write access to the repository. ${OUTSIDE_SURGE_KEY} is the instance-wide outside-author surge breaker: operators only. list_repos shows a paused merge breaker.`,
     inputSchema: { type: "object", additionalProperties: false, required: ["breaker"], properties: { breaker: { type: "string", description: `merge:<repo>, e.g. merge:photocraft, or ${OUTSIDE_SURGE_KEY}.` } } },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },

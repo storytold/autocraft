@@ -6,7 +6,8 @@ import type { Db } from "../../db/index.ts";
 import { AUTO_RULE, itemId, WEIGHT_DEFAULT, type By, type ItemKey, type ItemRow } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult } from "../contract.ts";
-import { loadItemRow } from "../../data/item/index.ts";
+import { loadItemRow, postMergeFindingOf } from "../../data/item/index.ts";
+import { CLASS_FOUND, classTitle, isNamedClass, type NamedClass } from "../../effects/followup-template.ts";
 import { runsOf } from "../../data/task/index.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
@@ -161,14 +162,19 @@ export function implementBranch(number: number, title: string, login: string): s
   return `autocraft/impl-${number}${slug ? `-${slug}` : ""}`;
 }
 
-/** Title and body of the PR from the commit message (the session's summary) and the issue. */
-export function prText(issue: { number: number; title: string }, message: string): { title: string; body: string } {
+/**
+ * Title and body of the PR from the commit message (the session's summary) and the issue. `found`: the security or data-loss
+ * post-merge finding the issue follows up (src/effects/followups.ts onPostMergeFinding), named in the title and linked in the body.
+ */
+export function prText(issue: { number: number; title: string }, message: string, found?: { merged: number; class: NamedClass }): { title: string; body: string } {
   const [first = "", ...rest] = message.replace(/\r\n/g, "\n").trim().split("\n");
   const subject = plainText(first).replace(/\s+/g, " ").trim().slice(0, 100);
-  const title = subject || `Implement issue ${issue.number}: ${plainText(issue.title).replace(/\s+/g, " ").trim().slice(0, 80)}`;
+  const plain = subject || `Implement issue ${issue.number}: ${plainText(issue.title).replace(/\s+/g, " ").trim().slice(0, 80)}`;
+  const title = found ? classTitle(found.class, plain, 120) : plain;
   const description = plainText(rest.join("\n").trim()).slice(0, 20_000);
   const body = [
     `Fixes #${issue.number}.`,
+    ...(found ? [`Follow-up to #${found.merged}: ${CLASS_FOUND[found.class]} its post-merge review found.`] : []),
     ...(description ? [description] : []),
     "Written in an AutoCraft workspace session. Before the push AutoCraft checked it for protected paths, dependency licences, fmt and clippy, and against the issue's scope.",
   ].join("\n\n");
@@ -237,7 +243,10 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   let url = found.stdout.trim().split("\n")[0] ?? "";
   if (!urlOk(url)) {
     const message = await git.git(["show", "-s", "--format=%B", input.commit]);
-    const text = prText({ number, title: row.title ?? "" }, message.code === 0 ? message.stdout : "");
+    const finding = await postMergeFindingOf(db, issue);
+    // A security or data-loss post-merge finding's fix names the class and links the merged PR.
+    const named = finding?.merged.repo === repo && isNamedClass(finding.class) ? { merged: finding.merged.number, class: finding.class } : undefined;
+    const text = prText({ number, title: row.title ?? "" }, message.code === 0 ? message.stdout : "", named);
     const opened = await ghOpenPr(w, g.item, d.exec, "implement-pr", { repo, target: itemId(issue), base, head: `${owner}:${branch}`, title: text.title, body: text.body },
       { by: "model", kind: "pull request", model: null }, { ...details, branch });
     url = opened.stdout.trim().split("\n").pop() ?? "";

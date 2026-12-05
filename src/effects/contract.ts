@@ -3,7 +3,7 @@
 // item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
 // MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
 import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
-import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type FindingClass } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
@@ -49,10 +49,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   /** One of AutoCraft's own branches; `remote`: its repository (owner/name), else the PR's head repository. */
   | { kind: "delete-branch"; branch: string; remote?: string }
   /**
-   * A follow-up issue for a non-blocking finding, or a regression found after the merge. `repo`: the tracked repo it is filed
-   * in when that is not the item's (a placement finding's upstream).
+   * A follow-up issue for a non-blocking finding, or a blocking finding found after the merge. `regression`: the follow-up of a
+   * classed blocking post-merge finding (any class; the name stays for stored rows), implemented at once once filed
+   * (src/effects/followups.ts onPostMergeFinding); `class`: that finding's class. `repo`: the tracked repo it is filed in when
+   * that is not the item's (a placement finding's upstream).
    */
-  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; repo?: string }
+  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; class?: FindingClass; repo?: string }
   | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
   | { kind: "close-red-main-pr"; branch: string }
   /**

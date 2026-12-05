@@ -213,12 +213,11 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * A finding of a review, as the session reports it with its file and line claim. `class`: why it blocks, with `why` in one
  * sentence; absent on a blocking finding the review gave no valid class (a post-merge one is classed after the review,
- * src/task/review/classify.ts) and on every non-blocking one. `unread`: a blocking post-merge finding with no class that Jev
- * and Haiku could not read (an outage, no Task Runner took the call), as opposed to one both read and could not class.
+ * src/task/review/classify.ts) and on every non-blocking one.
  * `placement`: code the PR adds or changes that belongs upstream; such a finding never blocks.
  */
 /** `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list. */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
 /**

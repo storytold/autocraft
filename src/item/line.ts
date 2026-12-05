@@ -343,7 +343,7 @@ function waitSaid(wait: Wait): Said {
       }
       if (wait.detail.by === "breaker" && wait.ref.startsWith("breaker:merge:")) {
         const repo = wait.ref.slice("breaker:merge:".length);
-        return said(t("Merges of {repo} are paused by a post-merge finding; ends when its follow-up issue is fixed, the pull request is reverted, or a maintainer resumes the merges.", { repo }), t("Merges of {repo} are paused by a post-merge finding", { repo }));
+        return said(t("Merges of {repo} are paused by a breaker; ends when a maintainer resumes the merges.", { repo }), t("Merges of {repo} are paused by a breaker", { repo }));
       }
       if (wait.detail.by === "breaker") {
         const step = refTail(wait.ref);
