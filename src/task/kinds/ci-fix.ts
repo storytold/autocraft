@@ -4,7 +4,9 @@
 // (design 4.4) the failure is the task, never someone else's.
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
-// that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top; a failure
+// that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
+// default branch moved past that commit after a CI fix of the car, the merge is with the default-branch head the trigger names
+// (`onMain`), so the session sees whether the failure is still there; a failure
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
 // the PR's head (a merge batch is where the default branch meets the PR).
@@ -88,10 +90,11 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
   let named: string | null;
   const batch = task.trigger.ciAt !== undefined ? task.trigger.failedBatch?.id : undefined;
   if (task.trigger.ciAt !== undefined) {
-    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`. With no
+    // A batch is built on the default branch, or on the cars ahead of it in the train, whose bottom stands on `root_sha`; once the
+    // default branch moved past that after a CI fix of the car, the trigger's `onMain` is the commit to merge with instead. With no
     // batch, `ciAt` is the default-branch head whose failures the task fixes (a red-main PR whose own CI does not show them).
-    const b = batch !== undefined ? (await loadBatches(db, [batch])).get(batch) : undefined;
-    named = batch === undefined ? task.trigger.ciAt : b ? b.root_sha ?? b.base_sha : null;
+    const b = batch !== undefined && !task.trigger.onMain ? (await loadBatches(db, [batch])).get(batch) : undefined;
+    named = batch === undefined ? task.trigger.ciAt : task.trigger.onMain ?? (b ? b.root_sha ?? b.base_sha : null);
   } else {
     const tested = await (deps.tested ?? readTested)(task.item.repo, task.item.number, head);
     if (!tested.merge) return null;
