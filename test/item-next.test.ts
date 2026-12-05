@@ -12,6 +12,7 @@ import { parse } from "../src/commands/parse.ts";
 import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
+import { reviewKind } from "../src/task/kinds/review.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -1164,6 +1165,51 @@ describe("review and plan on an issue", () => {
     const back = decide(issue({ row: started, reviewDone: true, review: { taskId: 40, recommendation: null }, plan: { taskId: 50, rev: 1, head: "fff0000", size: "M" } }));
     assert.ok(back.type === "ask" && back.ask.recommendation.length === 1);
     assert.deepEqual(back.ask.recommendation[0], { word: "implement", thenMerge: true });
+  });
+});
+
+describe("review, implement and merge on an issue", () => {
+  const live = { pushing: null, readOnly: [] };
+  const startedRow = (): ItemRow => {
+    const parsed = parse("review, implement and merge");
+    assert.ok(parsed.kind === "commands");
+    return applyCommands(issue().row, commandsOf(parsed, { repo: REPO, parts: null }), MIRA, { question: null, head: null, live }).row;
+  };
+
+  test("a review that recommends implementing starts the work with the merge approval kept, asking nothing", () => {
+    const started = startedRow();
+    assert.deepEqual([started.goal, started.afterReview, started.approved?.login], ["review", "implement", MIRA.login]);
+    const review = decide(issue({ row: started }));
+    assert.ok(review.type === "start-task" && review.task.kind === "review" && review.task.scope === "issue");
+    const reviewTask = task("review", { item: started.item, scope: "issue", state: "running", headAtStart: null });
+    // The session's report as written, read by the review kind as in production.
+    const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "Real and open.", recommendation: { text: "Implement it: store it per document.", commands: "implement: store it per document" } }));
+    const end = reviewKind.end(reviewTask, report);
+    assert.ok(end.end === "outcome" && end.outcome === "replied");
+    const reviewed = applyIntent({ ...started, state: "working" }, { item: started.item, at: NOW, kind: "run-ended", taskId: reviewTask.id, runId: 1 }, { facts: null, task: reviewTask, end });
+    assert.equal(reviewed.asks.length, 0);
+    assert.deepEqual([reviewed.row.goal, reviewed.row.approved], ["implement", started.approved]);
+    const after = decide(issue({ row: reviewed.row, reviewDone: true, review: { taskId: reviewTask.id, recommendation: end.result?.recommendation ?? null } }));
+    assert.ok(after.type === "start-task" && after.task.kind === "plan", JSON.stringify(after));
+  });
+
+  test("a recommendation that comes back offers implementing and merging as the approval asked", () => {
+    const approvedRow = { ...startedRow(), afterReview: null };
+    const asked = decide(issue({ row: approvedRow, reviewDone: true, review: { taskId: 40, recommendation: { text: "Ask the reporter which documents.", commands: [{ word: "ask-author" }] } } }));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation");
+    assert.deepEqual(asked.ask.recommendation.map((c) => c.word), ["ask-author"]);
+    assert.deepEqual(asked.ask.options?.[0]?.commands, [{ word: "implement", thenMerge: true }], "implementing and merging comes first");
+    const unread = decide(issue({ row: approvedRow, reviewDone: true, review: { taskId: 40, recommendation: null } }));
+    assert.ok(unread.type === "ask");
+    assert.deepEqual(unread.ask.recommendation, [{ word: "implement", thenMerge: true }], "a yes keeps the merge approval");
+    const implement = decide(issue({ row: approvedRow, reviewDone: true, review: { taskId: 40, recommendation: { text: "Implement it.", commands: [{ word: "implement", thenMerge: false, instructions: "x" }] } } }));
+    assert.ok(implement.type === "ask");
+    assert.deepEqual(implement.ask.recommendation, [{ word: "implement", thenMerge: true, instructions: "x" }]);
+    // Without a merge approval a yes implements only, as before.
+    const plain = decide(issue({ row: { ...issue().row, goal: "review", started: MIRA }, reviewDone: true }));
+    assert.ok(plain.type === "ask");
+    assert.deepEqual(plain.ask.recommendation, [{ word: "implement", thenMerge: false }]);
+    assert.ok(!plain.ask.options?.some((o) => o.commands.some((c) => c.word === "implement" && c.thenMerge)));
   });
 });
 

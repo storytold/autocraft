@@ -1233,14 +1233,22 @@ function recommendationAsk(f: PrFacts): Ask {
   };
 }
 
+/**
+ * An issue review's recommendation comes back. When the merge is approved already (`review, implement and merge`), a yes and an
+ * implement it recommends keep the merge, as planAsk's do.
+ */
 function issueRecommendationAsk(f: IssueFacts): Ask {
   const review = f.review;
+  const approved = f.row.approved !== null;
   const implement: Command = { word: "implement", thenMerge: false };
+  const merge: Command = { word: "implement", thenMerge: true };
+  const both = [{ label: "Implement", commands: [implement] }, { label: "Implement and merge", commands: [merge] }];
+  const recommended = review?.recommendation?.commands.map((c): Command => (approved && c.word === "implement" ? { ...c, thenMerge: true } : c));
   return {
     kind: "recommendation",
-    text: review?.recommendation?.text ?? "The issue review is done. Implement it?",
-    recommendation: review?.recommendation?.commands ?? [implement],
-    options: [{ label: "Implement", commands: [implement] }, { label: "Ask the reporter", commands: [{ word: "ask-author" }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+    text: review?.recommendation?.text ?? (approved ? "The issue review is done. Implement it and merge it?" : "The issue review is done. Implement it?"),
+    recommendation: recommended ?? [approved ? merge : implement],
+    options: [...(approved ? both.reverse() : [both[0]!]), { label: "Ask the reporter", commands: [{ word: "ask-author" }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: recommendationCause(null, review?.taskId ?? null),
   };
 }
