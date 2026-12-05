@@ -1,7 +1,8 @@
 // Build environments: claim matching, lost workers, cancels, worker key auth, size caps,
 // the artifact type allowlist, and the dashboard API (visibility, operator-only writes, downloads).
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { BuildTaskDetail, TaskPage } from "../web/src/api/types.ts";
@@ -22,6 +23,7 @@ import { scopeToTracked } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { GO_SOURCE_CHECK_SH, GO_SOURCE_EXIT, GO_VENDORED, goFetchScript, goPlan } from "../src/worker/go.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-test-"));
@@ -377,4 +379,92 @@ describe("cancel and the worker API limiter", () => {
       await w.close();
     }
   });
+});
+
+// ---- the Go plan's steps, run with sh against a stand-in for the image's Go that records each call and its environment ----
+
+const goTree = (files: Record<string, string>): { root: string; goroot: string; calls: () => { args: string; env: Map<string, string> }[] } => {
+  const base = mkdtempSync(join(SCRATCH, "go-plan-"));
+  const root = join(base, "repo"), goroot = join(base, "goroot"), log = join(base, "calls");
+  for (const [p, text] of Object.entries(files)) {
+    mkdirSync(join(root, p, ".."), { recursive: true });
+    writeFileSync(join(root, p), text);
+  }
+  mkdirSync(join(goroot, "bin"), { recursive: true });
+  writeFileSync(join(goroot, "bin", "go"), `#!/bin/sh\n{ echo "ARGS $*"; env; echo END; } >> ${log}\n[ "$1 $2" = "env GOVERSION" ] && echo go1.27.4\nexit 0\n`, { mode: 0o755 });
+  const calls = () => (existsSync(log) ? readFileSync(log, "utf8") : "").split("END\n").filter((c) => c.trim()).map((c) => {
+    const [first = "", ...rest] = c.split("\n");
+    return { args: first.replace(/^ARGS /, ""), env: new Map(rest.filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)])) };
+  });
+  return { root, goroot, calls };
+};
+/** Settings a hostile caller of the step could have, which no go command may see. */
+const HOSTILE = { ...process.env, GOFLAGS: "-toolexec=/tmp/evil", GOPROXY: "https://proxy.example.net,direct", GOTOOLCHAIN: "go1.99.0", GONOSUMDB: "*", GOINSECURE: "*" };
+const MOD = "module example.com/m\n\ngo 1.26\n\nrequire golang.org/x/text v0.21.0\n";
+
+test("the Go plan reaches the network only in its fetch, and every go command runs in the fixed environment, offline ones with no proxy", () => {
+  const t = goTree({ "go.mod": MOD, "go.sum": "golang.org/x/text v0.21.0 h1:x\n" });
+  const plan = goPlan({ goroot: t.goroot });
+  assert.deepEqual(plan.filter((s) => s.network !== "none").map((s) => s.name), ["fetch deps"]);
+  for (const s of plan) {
+    const script = s.network === "none" ? s.cmd[2]! : goFetchScript(t.root, { modcache: join(t.root, "..", "mod"), gocache: "/tmp/c", gopath: "/tmp/p" }, { goroot: t.goroot });
+    const r = spawnSync("sh", ["-c", script], { cwd: t.root, encoding: "utf8", env: HOSTILE });
+    assert.equal(r.status, 0, `${s.name}: ${r.stdout}${r.stderr}`);
+  }
+  const calls = t.calls();
+  const download = calls.filter((c) => c.args === "mod download");
+  assert.equal(download.length, 1, calls.map((c) => c.args).join(" | "));
+  assert.equal(download[0]!.env.get("GOPROXY"), "https://proxy.golang.org");
+  const offline = calls.filter((c) => /^(build|vet|test) /.test(c.args));
+  assert.deepEqual(offline.map((c) => c.args.split(" ")[0]), ["build", "vet", "test"]);
+  for (const c of [...download, ...offline]) {
+    assert.equal(c.env.get("GOTOOLCHAIN"), "local", c.args);
+    assert.doesNotMatch(c.env.get("GOFLAGS") ?? "", /toolexec/, c.args);
+    assert.equal(c.env.get("GONOSUMDB"), "", c.args);
+    assert.equal(c.env.get("GOINSECURE"), "", c.args);
+  }
+  for (const c of offline) assert.equal(c.env.get("GOPROXY"), "off", c.args);
+  assert.doesNotMatch(offline.find((c) => c.args.startsWith("test"))!.args, /-vet=off/, "with a vet step, go test keeps its own vet checks");
+  // The gate's build and test leaves vet to the lint step, which judges it by line; go test must not run part of it unfiltered.
+  const gateTest = goPlan({ goroot: t.goroot, vet: false }).find((s) => s.name === "test")!;
+  assert.equal(spawnSync("sh", ["-c", gateTest.cmd[2]!], { cwd: t.root, encoding: "utf8", env: HOSTILE }).status, 0);
+  assert.match(t.calls().at(-1)!.args, /^test -vet=off /);
+});
+
+test("the Go fetch's source check refuses a replace path outside the repository and accepts one inside it", () => {
+  const check = (files: Record<string, string>) => {
+    const t = goTree(files);
+    return spawnSync("sh", ["-c", GO_SOURCE_CHECK_SH, "check", t.root, "go1.27.4"], { encoding: "utf8" });
+  };
+  const sum = { "go.sum": "golang.org/x/text v0.21.0 h1:x\n" };
+  const inside = check({ "go.mod": `${MOD}\nreplace example.com/sub => ./sub\n`, "sub/go.mod": "module example.com/sub\n", ...sum });
+  assert.equal(inside.status, 0, inside.stderr);
+  const outside = check({ "go.mod": `${MOD}\nreplace (\n\texample.com/sub v1.0.0 => ../../elsewhere // local\n)\n`, ...sum });
+  assert.equal(outside.status, GO_SOURCE_EXIT);
+  assert.match(outside.stderr, /^AUTOCRAFT-REFUSED\tgo\.mod\t\.\.\/\.\.\/elsewhere\t/m);
+  const work = check({ "go.mod": MOD, ...sum, "go.work": "go 1.26\n\nuse (\n\t.\n\t../other\n)\n" });
+  assert.equal(work.status, GO_SOURCE_EXIT);
+  assert.match(work.stderr, /^AUTOCRAFT-REFUSED\tgo\.work\t\.\.\/other\t/m);
+  const quotedInside = check({ "go.mod": `${MOD}\nreplace example.com/sub => "./sub" // local\n`, "sub/go.mod": "module example.com/sub\n", ...sum });
+  assert.equal(quotedInside.status, 0, quotedInside.stderr);
+  // Go reads a quoted path whole and decodes it: a // or a space inside it is the path's, and . is a dot.
+  for (const target of ['"./sub//../../outside"', "`../outside`", '"\\u002e\\u002e/outside"', '"sub /../../outside"']) {
+    const r = check({ "go.mod": `${MOD}\nreplace example.com/sub => ${target}\n`, ...sum });
+    assert.equal(r.status, GO_SOURCE_EXIT, `${target}: ${r.stderr}`);
+    assert.match(r.stderr, /^AUTOCRAFT-REFUSED\tgo\.mod\t/m, target);
+  }
+  const unsummed = check({ "go.mod": MOD });
+  assert.equal(unsummed.status, GO_SOURCE_EXIT, "go.mod requires a module, and there is no go.sum to check it against");
+  const local = check({ "go.mod": "module example.com/m\n\ngo 1.26\n\nrequire example.com/sub v0.0.0\n\nreplace example.com/sub => ./sub\n", "sub/go.mod": "module example.com/sub\n" });
+  assert.equal(local.status, 0, `a module the repository holds needs no checksum: ${local.stderr}`);
+  const newer = check({ "go.mod": MOD.replace("go 1.26", "go 1.29"), ...sum });
+  assert.equal(newer.status, GO_SOURCE_EXIT, "a go line the image's Go refuses under GOTOOLCHAIN=local is the tree's, not the network's");
+});
+
+test("a Go tree that vendors its modules downloads nothing in the networked fetch", () => {
+  const t = goTree({ "go.mod": MOD, "vendor/modules.txt": "# golang.org/x/text v0.21.0\n## explicit\n" });
+  const r = spawnSync("sh", ["-c", goFetchScript(t.root, { modcache: "/tmp/m", gocache: "/tmp/c", gopath: "/tmp/p" }, { goroot: t.goroot })], { encoding: "utf8", env: HOSTILE });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(GO_VENDORED));
+  assert.deepEqual(t.calls().filter((c) => c.args.startsWith("mod")), [], "go mod download never ran");
 });

@@ -34,8 +34,9 @@ import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
 import { cargoLocksDiffer, ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
 import { warmOf } from "./workspace-layout.ts";
 import { isNodeToolchain, LOCK_SOURCE_EXIT, NODE_OFFLINE_EXPORTS, nodeInstall, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
+import { GO_SOURCE_EXIT, GO_VENDORED, isGoToolchain } from "../worker/go.ts";
 import {
-  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, NODE_COPY_EXIT, nodeFetchCommand, workspaceFetchPodSpec,
+  FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, goFetchCommand, NODE_COPY_EXIT, nodeFetchCommand, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
 import { CALL_GRACE_MS, cleanOutput, execInWorkspace, getWorkspace, MAX_CALL_OUTPUT, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
@@ -74,12 +75,14 @@ const terminated = (p: KPod, name: string) =>
   [...(p.status?.initContainerStatuses ?? []), ...(p.status?.containerStatuses ?? [])].find((x) => x.name === name)?.state?.terminated;
 
 /**
- * Fetches the dependencies of the tree at `dir` (a path in the workspace) for workspace call `row`: cargo fetch, or in a Node
- * workspace the pnpm fetch and offline install (nodeDependencies). Never throws for an outcome of the fetch.
+ * Fetches the dependencies of the tree at `dir` (a path in the workspace) for workspace call `row`: cargo fetch, in a Node
+ * workspace the pnpm fetch and offline install (nodeDependencies), in a Go workspace go mod download (goDependencies). Never
+ * throws for an outcome of the fetch.
  */
 export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions = {}): Promise<FetchResult> {
   const w = await getWorkspace(db, workspaceId);
   if (w && isNodeToolchain(w.toolchain)) return await nodeDependencies(db, api, w, row, dir, o);
+  if (w && isGoToolchain(w.toolchain)) return await goDependencies(db, api, w, row, dir, o);
   const r = await runMirrorPod(db, api, workspaceId, row, fetchCommand(dir), o);
   if ("text" in r) return r;
   if (r.pod.status?.phase !== "Succeeded") return failure(r.pod, r.log, r.ms);
@@ -114,6 +117,28 @@ async function nodeDependencies(db: Db, api: KubeApi, w: WorkspaceRow, row: numb
   if (x.exitCode === 124) return failed(`${head} pnpm install --offline did not finish within ${NODE_INSTALL_LIMIT_SEC / 60} min\n${out}`);
   if (x.exitCode !== 0) return failed(`${head} pnpm install --offline exited ${x.exitCode}${LOCKFILE_REFUSAL.test(out) ? ` (${LOCKFILE_HINT})` : ""}\n${out || "(no output)"}`);
   return { text: `${head} pnpm install --offline installed node_modules from pnpm-lock.yaml.${out ? `\n${out}` : ""}` };
+}
+
+/**
+ * A Go workspace's modules: `go mod download` of go.mod and go.sum in a pod with network `fetch` (goFetchCommand) into the module
+ * cache on the volume, which the workspace pod's go reads with no proxy (goWorkspaceEnv). A tree with vendor/modules.txt
+ * downloads nothing. go.mod and go.sum are fetched as the tree has them: a requirement the session adds is not resolved
+ * (AutoCraft does not read Go module licences yet), so the session's go build names what is missing.
+ */
+async function goDependencies(db: Db, api: KubeApi, w: WorkspaceRow, row: number, dir: string, o: FetchOptions): Promise<FetchResult> {
+  const r = await runMirrorPod(db, api, w.id, row, goFetchCommand(dir), { ...o, network: "fetch" });
+  if ("text" in r) return r;
+  if (r.pod.status?.phase !== "Succeeded") {
+    const t = terminated(r.pod, FETCH_CONTAINER);
+    if (t?.exitCode === 124) return infraFailed("network", `go mod download did not finish within ${FETCH_LIMIT_SEC / 60} min\n${r.log}`);
+    if (r.pod.status?.reason === "DeadlineExceeded") return infraFailed("network", `the fetch pod passed its ${FETCH_DEADLINE_SEC / 60} min deadline\n${r.log}`);
+    if (!t) return infraFailed("pod", `the fetch pod failed before go ran${r.pod.status?.message ? `: ${cleanOutput(Buffer.from(r.pod.status.message)).slice(0, 300)}` : ""}`);
+    if (t.exitCode === NODE_COPY_EXIT) return failed(`the tree could not be copied into the fetch pod, so nothing was fetched\n${r.log}`);
+    if (t.exitCode === GO_SOURCE_EXIT) return failed(`the fetch was refused before go reached the network: a replace or go.work path outside the repository, a missing go.mod or go.sum, or a go line newer than the toolchain image's Go; change the change's own go.mod or go.work, or, when the base commit already has them, report blocked with them named\n${r.log}`);
+    return failed(`go mod download exited ${t.exitCode} after ${seconds(r.ms)}\n${r.log || "(no output)"}`);
+  }
+  if (r.log.includes(GO_VENDORED)) return { text: "vendor/modules.txt is present: go builds from the vendor directory, so no module was downloaded." };
+  return { text: `go mod download finished in ${seconds(r.ms)}: the modules of go.mod and go.sum are in the module cache.${r.log ? `\n${r.log}` : ""}` };
 }
 
 const PACKAGE_JSON = ":(glob)**/package.json";
@@ -306,7 +331,7 @@ const SEED_POLL_MS = 3000;
 
 /** One seed fetch this process runs: `done` never rejects. `told`: a tool call has returned its failure. */
 /** `startedMs`: when this process started it; `overdue`: a call was told it ran past its deadline. */
-type SeedFetch = { row: number; node: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean; startedMs: number; overdue: boolean };
+type SeedFetch = { row: number; node: boolean; go: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean; startedMs: number; overdue: boolean };
 /** By workspace id: the seed fetch this process runs, or the one that failed until a tool call has returned its failure. */
 const seedFetches = new Map<number, SeedFetch>();
 
@@ -324,8 +349,9 @@ export function seedFetchDir(args: string): string | null {
  * What a session is told when the seed's fetch failed: a build that fails on a missing package or crate is not the code's
  * fault. The note a session's prompt carried when the model call was made only after the fetch.
  */
-export function seedFetchFailure(text: string, node: boolean): string {
+export function seedFetchFailure(text: string, node: boolean, go = false): string {
   const said = text.trim().split("\n").slice(-3).join(" / ").slice(0, 400);
+  if (go) return `Note: downloading the modules of go.mod and go.sum failed at seed or rebuild, so some may be missing from the module cache. A build or test that fails on a missing module is not a fault of the code. The fetch said: ${said}`;
   return node
     ? `Note: fetching and installing the packages of pnpm-lock.yaml failed at seed or rebuild, so node_modules may be missing or incomplete. A build, check or test that fails on a missing package is not a fault of the code. The fetch said: ${said}`
     : `Note: fetching the crates of the Cargo.lock files failed at seed or rebuild, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${said}`;
@@ -335,14 +361,14 @@ export function seedFetchFailure(text: string, node: boolean): string {
 export type FetchNeed = "fetch" | "unchanged" | "no-mirror";
 
 /**
- * Whether the tree of workspace `w` seeded at `at` (a commit in AutoCraft's clone) needs its dependencies fetched. A Node workspace
- * always does: it has no warm version, and its packages are fetched and installed offline at every seed. A Rust one does when its
+ * Whether the tree of workspace `w` seeded at `at` (a commit in AutoCraft's clone) needs its dependencies fetched. A Node or Go
+ * workspace always does: it has no warm version, and its packages or modules are fetched at every seed. A Rust one does when its
  * Cargo.lock files differ from those of the warm version the target or CARGO_HOME came from (with no warm version, whenever it
  * has any: a cold volume's CARGO_HOME holds no crates), or when `lockChanged` (a checkpoint applied on the tree changed a
  * Cargo.lock); without a crate mirror it cannot be fetched (`no-mirror`).
  */
 export async function seedFetchNeed(db: Db, w: Pick<WorkspaceRow, "repo" | "toolchain" | "env_id" | "warm_commit" | "warm">, at: string, o: { lockChanged?: boolean } = {}): Promise<FetchNeed> {
-  if (isNodeToolchain(w.toolchain)) return "fetch";
+  if (isNodeToolchain(w.toolchain) || isGoToolchain(w.toolchain)) return "fetch";
   if (!o.lockChanged && !await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
   const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
   return s.crateMirror ? "fetch" : "no-mirror";
@@ -362,7 +388,7 @@ function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolch
   const now = o.now ?? Date.now;
   // A fetch of an earlier seed of the workspace still running finishes first: two fetches never write the same tree and store.
   const prior = seedFetches.get(w.id)?.done;
-  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), settled: false, told: false, startedMs: now(), overdue: false, done: Promise.resolve({ text: "" }) };
+  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), go: isGoToolchain(w.toolchain), settled: false, told: false, startedMs: now(), overdue: false, done: Promise.resolve({ text: "" }) };
   f.done = (async (): Promise<FetchResult> => {
     await prior;
     let r: FetchResult;
@@ -503,7 +529,7 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
     if (seedFetches.get(workspaceId) === f && (!r.isError || f.told)) seedFetches.delete(workspaceId);
     if (!r.isError || (!waited && f.told)) return null;
     f.told = true;
-    return failureResult(seedFetchFailure(r.text, f.node));
+    return failureResult(seedFetchFailure(r.text, f.node, f.go));
   }
   let waited = false;
   for (;;) {
@@ -520,7 +546,7 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   if (!waited) return null;
   const w = await getWorkspace(db, workspaceId);
   const last = await latestSeedFetch(db, workspaceId);
-  return last?.state === "failed" ? failureResult(seedFetchFailure(last.output, !!w && isNodeToolchain(w.toolchain))) : null;
+  return last?.state === "failed" ? failureResult(seedFetchFailure(last.output, !!w && isNodeToolchain(w.toolchain), !!w && isGoToolchain(w.toolchain))) : null;
 }
 
 /**

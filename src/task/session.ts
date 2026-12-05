@@ -28,7 +28,7 @@ import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspac
 import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
 import { BuildError } from "../build/envs.ts";
-import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { isGoToolchain, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck, loadPassRouter, runLane } from "../runner/core-route.ts";
@@ -1251,7 +1251,8 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promis
   const id = as?.promptId ?? taskPromptId(task);
   if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
   await ensurePrompts(db);
-  const toolchain = isNodeToolchain((await repoToolchain(db, task.item.repo)).toolchain) ? "node" : "rust";
+  const tc = (await repoToolchain(db, task.item.repo)).toolchain;
+  const toolchain = isNodeToolchain(tc) ? "node" : isGoToolchain(tc) ? "go" : "rust";
   const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain }], false);
   if (as && !p.models.includes(as.model)) throw new HarnessFault(`task ${task.id}: prompt ${id} does not run on ${as.model}`);
   return {

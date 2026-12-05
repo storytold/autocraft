@@ -17,7 +17,8 @@ import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod 
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
-import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { isGoToolchain, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { goModChanges, goModLineAt } from "./go-mod.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
@@ -192,7 +193,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     };
     note("lease", await lease(db, input));
     step = "mechanical";
-    const ctx = await changeContext(await deps.tree(input), input, { node: await isNodeRepo(db, input.repo) });
+    const ctx = await changeContext(await deps.tree(input), input, await gateToolchain(db, input.repo));
     note("mechanical", mechanical(input, ctx));
     step = "dependencies";
     note("dependencies", await dependencies(input, deps, ctx, db));
@@ -300,8 +301,11 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
   return out;
 }
 
-/** Whether the repo builds in a node-* toolchain: only then do the gate's npm rules apply. */
-export const isNodeRepo = async (db: Db, repo: string): Promise<boolean> => isNodeToolchain((await repoToolchain(db, repo)).toolchain);
+/** Whether the repo builds in a node-* toolchain, where the gate's npm rules apply, or a go-1.* one, where its go.mod rules do. */
+export async function gateToolchain(db: Db, repo: string): Promise<{ node: boolean; go: boolean }> {
+  const t = (await repoToolchain(db, repo)).toolchain;
+  return { node: isNodeToolchain(t), go: isGoToolchain(t) };
+}
 
 /** What the mechanical and dependency steps read from AutoCraft's clone. */
 export type ChangeContext = {
@@ -310,6 +314,8 @@ export type ChangeContext = {
    * package.json settings, pnpm-lock.yaml parsing and its direct dependencies). A Rust repo's gate reads none of them.
    */
   node: boolean;
+  /** Each changed go.mod, read as `manifests` are, when the repo builds in a go-1.* toolchain (a Rust or Node repo reads none). */
+  goMods?: Map<string, Manifest | "unreadable">;
   /** The build scripts Cargo runs at the base, at each of the input's other parents, and at the commit; null when that side could not be read. */
   scripts: { base: BuildScripts; parents: BuildScripts[]; commit: BuildScripts };
   /**
@@ -343,6 +349,7 @@ const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PNPM_LOCK = /(^|\/)pnpm-lock\.yaml$/;
 const PACKAGE_JSON = /(^|\/)package\.json$/;
 const PNPM_WORKSPACE = /(^|\/)pnpm-workspace\.yaml$/;
+const GO_MOD = /(^|\/)go\.mod$/;
 
 /** The build scripts at `sha` that exist there: Cargo's default `build.rs` beside a manifest counts only when the file is there. */
 async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
@@ -353,8 +360,9 @@ async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
   return new Set([...scripts].filter((p) => files.has(p)));
 }
 
-export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean } = {}): Promise<ChangeContext> {
+export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean; go?: boolean } = {}): Promise<ChangeContext> {
   const node = o.node ?? false;
+  const go = o.go ?? false;
   const parents = input.parents ?? [];
   const scripts = {
     base: await scriptsAt(tree, input.base), parents: await Promise.all(parents.map((p) => scriptsAt(tree, p))), commit: await scriptsAt(tree, input.commit),
@@ -382,7 +390,7 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   const none = new Map<string, Manifest | "unreadable">();
   return {
     node, scripts, manifests: await sidesOf(MANIFEST), lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
-    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none,
+    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, goMods: go ? await sidesOf(GO_MOD) : none,
   };
 }
 
@@ -526,6 +534,7 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     const lock = ctx.lockfiles.get(f.path);
     if (lock === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     else if (lock && onEverySide(lock, (b) => npmDependencyChanges(b, lock.after)) === null) add("protected-path", `${f.path} does not parse as a pnpm lockfile`, { path: f.path });
+    if (ctx.goMods?.get(f.path) === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
     const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
     count(before, r.testsBefore);
@@ -579,7 +588,8 @@ const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-lar
 
 /**
  * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
- * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
+ * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml; a Go one a direct requirement or a replacement in
+ * a go.mod, whose licence AutoCraft does not read yet, so a Go dependency change never passes: it is refused, saying so. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
  * there. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
  * the problems of the other steps.
  */
@@ -596,13 +606,20 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
-  if (!changes.length && !npm.length) return [];
+  const goMod = input.diff.flatMap((f) => {
+    const m = ctx.goMods?.get(f.path);
+    if (!m || m === "unreadable") return [];
+    const changed = onEverySide(m, (b) => goModChanges(b, m.after), (d) => `${d.module}\0${d.version}\0${d.kept}`);
+    return (changed ?? []).map((d) => ({ ...d, path: f.path, ...goModLineAt(f.patch, d.module) }));
+  });
+  if (!changes.length && !npm.length && !goMod.length) return [];
   const kind = input.task.kind;
   if (!DEPENDENCY_KINDS.includes(kind)) {
     const at = (c: { path: string; line?: number }) => ({ path: c.path, ...(c.line !== undefined && { line: c.line }) });
     return [
       ...changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, at(c))),
       ...npm.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.name}${c.importer === "." ? "" : ` of ${c.importer}`}; a ${kind} task may change only the locked versions of indirect packages`, at(c))),
+      ...goMod.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes Go module ${c.module}; a ${kind} task may change only indirect requirements and go.sum`, at(c))),
     ];
   }
   const out: GateProblem[] = [];
@@ -610,6 +627,10 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     if (l === null) out.push(problem("dependencies", "dependency-licence", `${name} names no licence`));
     else if (!licenceAllowed(l)) out.push(problem("dependencies", "dependency-licence", `${name} is licensed ${l}, which is not on the allowed list`));
   };
+  const goKept = goMod.filter((c) => c.kept);
+  if (goKept.length) {
+    out.push(problem("dependencies", "dependency-licence", `${[...new Set(goKept.map((c) => c.module))].join(", ")}: AutoCraft does not read the licences of Go modules yet, so a change that adds or changes a direct Go requirement or a replacement cannot pass its licence check; leave go.mod's requirements as they are, or report needs-decision`, { path: goKept[0]!.path, ...(goKept[0]!.line !== undefined && { line: goKept[0]!.line }) }));
+  }
   const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
   if (kept.length) {
     const licences = await deps.licences(input, kept, db);

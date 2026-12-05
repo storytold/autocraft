@@ -18,7 +18,9 @@ import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
 import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
-import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
+import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isGoToolchain, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
+import { GO_LINT_STEP, GOFMT_ARTIFACT, GOFMT_ERR_ARTIFACT, goLintPlan, goPlan, GOVET_ARTIFACT, GOVET_CODE_ARTIFACT } from "../worker/go.ts";
+import { changedGoFiles, goVetFindings } from "./lint/go.ts";
 import {
   licenceKey, LOCK_SOURCE_EXIT, NODE_LICENCES_ARTIFACT, NODE_LICENCES_ERR_ARTIFACT, NODE_LINT_SCRIPTS, nodeLicencePlan, nodeLintCode, nodeLintLog, nodeLintPlan, nodePlan,
   SOURCE_REFUSED, type NpmLicenceTarget,
@@ -292,7 +294,7 @@ export class GateCannot extends Error {
  * and goes back to the session. When the base has every one, the repository cannot be built in AutoCraft that way at all,
  * which no session can fix: GateCannot with rule `package-sources`, naming them.
  */
-export async function judgeSourceRefusal(tree: TreeReader, input: GateInput, log: string, step: "lint" | "dependencies"): Promise<GateProblem[]> {
+export async function judgeSourceRefusal(tree: TreeReader, input: GateInput, log: string, step: "lint" | "dependencies", toolchain: string): Promise<GateProblem[]> {
   const refused = refusedSources(log);
   const at = async (sha: string, path: string): Promise<string | null> => {
     const r = await tree.file(sha, path);
@@ -305,7 +307,9 @@ export async function judgeSourceRefusal(tree: TreeReader, input: GateInput, log
     const was = await at(base, r.file);
     if (was === null || !(r.value ? was.includes(r.value) : was === await at(input.commit, r.file))) fresh.push(r);
   }
-  const allowed = "AutoCraft fetches packages only from the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and paths inside the repository, and with no pnpm-workspace.yaml setting for registries, proxies, TLS, another lockfile, config dependencies or a pnpmfile";
+  const allowed = isGoToolchain(toolchain)
+    ? "AutoCraft fetches Go modules only through the public module proxy (https://proxy.golang.org), with replace and go.work paths inside the repository, a go.mod and a go.sum at its root, and a go line no newer than the toolchain image's Go"
+    : "AutoCraft fetches packages only from the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and paths inside the repository, and with no pnpm-workspace.yaml setting for registries, proxies, TLS, another lockfile, config dependencies or a pnpmfile";
   if (!refused.length) return [{ step, code: "package-source", detail: `The package fetch was refused before it ran. ${allowed}:\n${log.trim().split("\n").slice(-10).join("\n") || "(no output)"}`.slice(0, 6000) }];
   if (fresh.length) return [{ step, code: "package-source", path: fresh[0]!.file, detail: `The change names package sources or settings AutoCraft does not fetch with. ${allowed}:\n${fresh.map(line).join("\n")}`.slice(0, 6000) }];
   throw new GateCannot({ rule: "package-sources", detail: `the default branch already names package sources or settings AutoCraft does not fetch with, so AutoCraft cannot install this repository's packages (${refused.map(line).join("; ")})`.slice(0, 1000) });
@@ -336,8 +340,10 @@ export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader)
 async function buildTest(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   const tc = await repoToolchain(db, input.repo);
   if (!(await hasKnownBuild(tree, input.commit, tc.toolchain))) return [];
-  // A Node repo's lint scripts are the lint step's (nodeLintOnPod), which compares them with the base.
-  const plan = isNodeToolchain(tc.toolchain) ? nodePlan(tc.scripts.filter((s) => !(NODE_LINT_SCRIPTS as readonly string[]).includes(s))) : buildTestPlanOf(tc);
+  // A Node repo's lint scripts are the lint step's (nodeLintOnPod), which compares them with the base; so is a Go repo's go vet
+  // (goLintOnPod), which counts only the lines the change touched.
+  const plan = isNodeToolchain(tc.toolchain) ? nodePlan(tc.scripts.filter((s) => !(NODE_LINT_SCRIPTS as readonly string[]).includes(s)))
+    : isGoToolchain(tc.toolchain) ? goPlan({ vet: false }) : buildTestPlanOf(tc);
   const id = await queue(db, input, BUILD_CHECK_STEP, plan, tree, tc.toolchain, async (id) => {
     const t = (await loadTasks(db, [id])).get(id);
     return !!t && (await readBuildTest(db, t)).kind === "passed";
@@ -349,7 +355,7 @@ async function buildTest(db: Db, input: GateInput, tree: TreeReader): Promise<Ga
   if (r.kind === "pending") throw new InfraError("pod", `build task ${id} ended without a result`);
   if (r.kind === "lost") throw new InfraError(r.layer, r.reason);
   if (r.kind === "passed") return [];
-  if (r.step === FETCH_STEP && sourceRefused(t.results.find((x) => x.step === FETCH_STEP)?.exitCode ?? null, r.tail ?? "")) return await judgeSourceRefusal(tree, input, r.tail ?? "", "lint");
+  if (r.step === FETCH_STEP && sourceRefused(t.results.find((x) => x.step === FETCH_STEP)?.exitCode ?? null, r.tail ?? "")) return await judgeSourceRefusal(tree, input, r.tail ?? "", "lint", tc.toolchain);
   return [{ step: "lint", code: "build-test", detail: `The repo has no CI, so AutoCraft builds and tests every push: the ${r.step} step failed on the changed tree:\n${r.tail || "(no output)"}`.slice(0, 6000) }];
 }
 
@@ -368,8 +374,8 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
- * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build
- * task is a `too-large` problem.
+ * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod), a Go repo gofmt and go vet
+ * (goLintOnPod). A change too large for a build task is a `too-large` problem.
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   return await lint(db, input, tree).catch(tooLargeProblem);
@@ -378,6 +384,7 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
 async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   const tc = await repoToolchain(db, input.repo);
   if (isNodeToolchain(tc.toolchain)) return await nodeLintOnPod(db, input, tree, tc);
+  if (isGoToolchain(tc.toolchain)) return await goLintOnPod(db, input, tree, tc);
   const own = input.diff.map((f) => f.patch).join("");
   const plan = lintPlan(changedRsFiles(own));
   if (!plan) return [];
@@ -424,7 +431,7 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
   if (now.kind !== "ran" || !failing.length) await cancelTasks(db, { ids: [base] }, "core").catch(() => []);
   if (now.kind === "lost") throw new InfraError(now.layer === "network" ? "network" : "lint", now.reason);
   if (now.kind === "failed") {
-    if (now.step === FETCH_STEP && sourceRefused(now.exitCode, now.tail)) return await judgeSourceRefusal(tree, input, now.tail, "lint");
+    if (now.step === FETCH_STEP && sourceRefused(now.exitCode, now.tail)) return await judgeSourceRefusal(tree, input, now.tail, "lint", tc.toolchain);
     const what = now.step === FETCH_STEP ? "the package fetch (pnpm fetch --frozen-lockfile)" : "the offline install (pnpm install --offline --frozen-lockfile)";
     return [{ step: "lint", code: "lint-script", detail: `${what} failed on the changed tree:\n${now.tail || "(no output)"}`.slice(0, 6000) }];
   }
@@ -447,6 +454,45 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
 }
 
 const tailOf = (log: string): string => log.slice(-STEP_TAIL_BYTES).trim();
+
+/**
+ * Step 4 in a Go repo: gofmt -l on the .go files the change touches and go vet ./... on the changed tree, from the Go of the
+ * toolchain image (goLintPlan), after the fetch. A file gofmt lists is a `fmt` problem, a file it cannot parse a `vet` problem
+ * (the change broke its syntax); a go vet finding on a line the change added, or a type error anywhere, is a `vet` problem. A
+ * change with no .go file passes. A refused fetch is judged by judgeSourceRefusal; a task that could not run is its layer's
+ * failure.
+ */
+async function goLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: ToolchainChoice): Promise<GateProblem[]> {
+  const own = input.diff.map((f) => f.patch).join("");
+  const files = changedGoFiles(own);
+  if (!files.length) return [];
+  const read = async (id: number) => {
+    const code = (await artifactText(db, id, GOVET_CODE_ARTIFACT))?.trim() ?? "";
+    if (!/^\d+$/.test(code)) return null;
+    return { listed: ((await artifactText(db, id, GOFMT_ARTIFACT)) ?? "").split("\n").map((l) => l.trim()).filter(Boolean), fmtErr: ((await artifactText(db, id, GOFMT_ERR_ARTIFACT)) ?? "").trim(), vet: goVetFindings((await artifactText(db, id, GOVET_ARTIFACT)) ?? "", Number(code), own) };
+  };
+  const id = await queue(db, input, LINT_STEP, goLintPlan(files), tree, tc.toolchain, async (id) => {
+    const r = await read(id);
+    return !!r && !r.listed.length && !r.fmtErr && !r.vet.length;
+  });
+  await awaitBuildTask(db, id);
+  const t = (await loadTasks(db, [id])).get(id);
+  if (!t) throw new InfraError("lint", `lint task ${id} is gone`);
+  const b = await readBuildTest(db, t, { tail: true });
+  if (b.kind === "pending") throw new InfraError("lint", `lint task ${id} ended without a result`);
+  if (b.kind === "lost") throw new InfraError(b.layer === "network" ? "network" : "lint", b.reason);
+  if (b.kind === "failed") {
+    if (b.step === FETCH_STEP && sourceRefused(t.results.find((x) => x.step === FETCH_STEP)?.exitCode ?? null, b.tail ?? "")) return await judgeSourceRefusal(tree, input, b.tail ?? "", "lint", tc.toolchain);
+    return [{ step: "lint", code: "vet", detail: `the ${b.step === FETCH_STEP ? "module fetch (go mod download)" : b.step} step failed on the changed tree:\n${b.tail || "(no output)"}`.slice(0, 6000) }];
+  }
+  const r = await read(id);
+  if (!r) throw new InfraError("lint", `lint task ${id} returned no exit code for go vet (${GO_LINT_STEP})`);
+  const out: GateProblem[] = [];
+  for (const path of r.listed) out.push({ step: "lint", code: "fmt", path, detail: `gofmt changes ${path}: run gofmt -w on it` });
+  if (r.fmtErr) out.push({ step: "lint", code: "vet", detail: `gofmt could not read the changed files:\n${r.fmtErr}`.slice(0, 6000) });
+  for (const f of r.vet) out.push({ step: "lint", code: "vet", ...(f.file && { path: f.file }), ...(f.line && { line: f.line }), detail: `${f.typeError ? "go vet could not type-check the package" : "go vet"}: ${f.file ? `${f.file}:${f.line}: ` : ""}${f.message}`.slice(0, 2000) });
+  return out;
+}
 
 /** A Node lint task's end: each script's exit code and output, or the step that failed before them, or why it did not run. */
 type LintRun = { kind: "ran"; scripts: Map<string, { code: number; log: string }> } | { kind: "failed"; step: string; exitCode: number | null; tail: string } | { kind: "lost"; layer: InfraLayer; reason: string };
@@ -569,7 +615,7 @@ async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[
   if (fetch) {
     const tail = await stepTail(db, id, FETCH_STEP);
     if (sourceRefused(fetch.exitCode, tail)) {
-      const problems = await judgeSourceRefusal(tree, input, tail, "dependencies");
+      const problems = await judgeSourceRefusal(tree, input, tail, "dependencies", tc.toolchain);
       return { failed: problems.map((p) => p.detail).join("\n") };
     }
     if (!LOCKED_REFUSAL.test(tail)) throw new InfraError("network", `licence task ${id}: the package fetch failed: ${tail.split("\n").filter((l) => l.trim()).slice(-3).join(" / ").slice(0, 300) || "no output"}`);

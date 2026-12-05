@@ -24,7 +24,7 @@ import { gateConfig, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts
 import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { nodePlan } from "../worker/node.ts";
-import { isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
+import { buildTestPlanOf, isGoToolchain, isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
 import { LAYOUT_CI, warmOf } from "./workspace-layout.ts";
 import { listHelpers } from "../remote/helpers.ts";
@@ -54,7 +54,7 @@ const USAGE = `usage: autocraft-server envs list
          {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}; their order is part of the warm CI env hash)
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
-       autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
+       autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24 or go-1.27; auto: use the detected one)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
        autocraft-server tasks cancel <id>
@@ -437,7 +437,8 @@ async function tasks(args: string[]): Promise<void> {
 /**
  * A smoke-test task: system facts with no network, then the cargo version. `--build` instead runs, in the repo's toolchain
  * (src/build/toolchain-choice.ts) with the CI gate of that commit as the pipeline's builds do: for Rust, the crate fetch and
- * the workspace's test build (`cargo test --no-run`); for Node, the package fetch and the repo's gate scripts.
+ * the workspace's test build (`cargo test --no-run`); for Node, the package fetch and the repo's gate scripts; for Go, the module
+ * fetch, go build, go vet and go test.
  */
 async function enqueueTest(db: Db, args: string[]): Promise<void> {
   const { opt } = options(args, ["build"]);
@@ -457,6 +458,8 @@ async function enqueueTest(db: Db, args: string[]): Promise<void> {
     plan: tc
       ? isNodeToolchain(tc.toolchain)
         ? nodePlan(tc.scripts)
+        : isGoToolchain(tc.toolchain)
+        ? buildTestPlanOf(tc)
         : [
           { name: "fetch deps", cmd: ["sh", "-c", FETCH_SCRIPT], network: "fetch", timeoutSec: 900 },
           { name: "build tests", cmd: ["cargo", "test", "--workspace", "--no-run", "--offline", "--locked"], network: "none", timeoutSec: 7200 },

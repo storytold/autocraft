@@ -82,7 +82,7 @@ class FakeKube implements Partial<KubeApi> {
 const kube = new FakeKube();
 const api = kube as unknown as KubeApi;
 
-const settings = { image: "autocraft:test", toolchainImages: { "rust-stable": "toolchain:test", "node-24": "node:test" } };
+const settings = { image: "autocraft:test", toolchainImages: { "rust-stable": "toolchain:test", "node-24": "node:test", "go-1.27": "golang:test" } };
 await createEnv(db, { id: "plain", label: "Plain", kind: "kubernetes", slots: 2, settings }, "op");
 await createEnv(db, { id: "mirrored", label: "Mirrored", kind: "kubernetes", slots: 2, settings: { ...settings, crateMirror: "10.43.0.9" } }, "op");
 await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
@@ -157,6 +157,22 @@ test("a Node workspace's seed fetches the lockfile's packages in a fetch-class p
   assert.doesNotMatch(fetch, /pnpm install/, "with package.json unchanged, nothing is resolved or installed where the network is");
   assert.match(kube.events[3]!, /pnpm install --offline --frozen-lockfile/);
   assert.doesNotMatch(kube.events[3]!, /pnpm fetch/);
+});
+
+test("a Go workspace's seed downloads its modules in a fetch-class pod, without a crate mirror and without cargo", async () => {
+  const id = await workspace("plain");
+  await moveWorkspace(db, id, ["ready"], "ready", { toolchain: "go-1.27" });
+  kube.created.length = 0;
+  kube.events.length = 0;
+  const r = await fetchIfNeeded({ db, api, log: () => {} }, (await getWorkspace(db, id))!, base);
+  assert.equal(r.state, "started", JSON.stringify(r));
+  assert.equal(await seedFetchWait(db, id), null, "the fetch succeeded");
+  assert.deepEqual(kube.events, ["pod fetch"], "one fetch-class pod, and nothing installed in the workspace pod after it");
+  const pod = kube.created[0]!;
+  assert.equal(pod.spec.hostAliases, undefined, "a fetch-class pod does not go through the crate mirror");
+  const fetch = pod.spec.containers[0]!.command.join(" ");
+  assert.match(fetch, /go mod download/);
+  assert.doesNotMatch(fetch, /\bcargo\b/);
 });
 
 test("a shell call made while the seed's fetch runs waits for it and returns its failure; a read does not wait", async () => {

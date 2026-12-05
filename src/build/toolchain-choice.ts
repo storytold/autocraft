@@ -4,28 +4,35 @@
 //  - rust-toolchain.toml or rust-toolchain names a channel → rust-stable (a nightly channel too: rust-nightly is chosen only by
 //    the repo's setting, so the repo keeps its warm builds);
 //  - a root Cargo.toml → rust-stable (also when there is a package.json);
+//  - a root go.mod → go-1.<minor>, the higher minor of its `go` and `toolchain` lines, else GO_DEFAULT_MINOR. It comes after the
+//    Rust files, so a Rust repo with Go tooling beside it keeps its warm builds, and before the Node rules, so a Go repo with a
+//    package.json for its docs or web assets still builds its Go;
 //  - a root package.json with a root pnpm-lock.yaml → node-<major>, the major from engines.node, else .nvmrc, else .node-version,
 //    else NODE_DEFAULT_MAJOR; a package.json without pnpm-lock.yaml (npm, Yarn) gets no Node build;
 //  - nothing of these: no signal.
 // A detected Rust toolchain counts only when an enabled environment has an image for it, a Node one falls back to the nearest
-// node-* image there is; with no usable image, no signal or no read yet, the repo gets DEFAULT_TOOLCHAIN, which is what every
-// repo ran in before toolchains were detected (a Node repo has no build there: no Cargo.toml).
+// node-* image there is, a Go one to the nearest go-1.* image whose minor is not lower (with GOTOOLCHAIN=local an older Go
+// refuses a newer go.mod); with no usable image, no signal or no read yet, the repo gets DEFAULT_TOOLCHAIN, which is what every
+// repo ran in before toolchains were detected (a Node or Go repo has no build there: no Cargo.toml).
 import type { Db } from "../db/index.ts";
 import { readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepoToolchains, type StoredToolchain } from "../data/build/index.ts";
 import { listEnvs } from "./envs.ts";
+import { goMinorOf, goPlan, isGoToolchain } from "../worker/go.ts";
 import { isNodeToolchain, NODE_GATE_SCRIPTS, nodePlan } from "../worker/node.ts";
 import { rustPlan } from "../worker/rust.ts";
 import type { TaskStep } from "../worker/types.ts";
 
 export const DEFAULT_TOOLCHAIN = "rust-stable";
 export const NODE_DEFAULT_MAJOR = 24;
+/** The Go minor of a go.mod that names no readable version: the current stable release. */
+export const GO_DEFAULT_MINOR = 27;
 /** The root files the decision reads. */
-export const TOOLCHAIN_FILES: readonly string[] = ["rust-toolchain.toml", "rust-toolchain", "Cargo.toml", "package.json", "pnpm-lock.yaml", ".nvmrc", ".node-version"];
+export const TOOLCHAIN_FILES: readonly string[] = ["rust-toolchain.toml", "rust-toolchain", "Cargo.toml", "go.mod", "package.json", "pnpm-lock.yaml", ".nvmrc", ".node-version"];
 /** Files read for their presence only (their text is large and not used). */
 export const PRESENCE_FILES: readonly string[] = ["pnpm-lock.yaml"];
 
-export { isNodeToolchain };
+export { isGoToolchain, isNodeToolchain };
 export const isRustToolchain = (t: string): boolean => t.startsWith("rust-");
 
 /** The channel a rust-toolchain(.toml) file names: `channel = "…"` (TOML form) or the file's one line (legacy form). */
@@ -111,6 +118,17 @@ export function nodeMajor(spec: string): number | null {
   return best;
 }
 
+/**
+ * The Go minor a go.mod asks for: the higher of its `go 1.N[.P]` line and its `toolchain go1.N[.P]` line, null when neither is
+ * readable. Only Go 1 is read.
+ */
+export function goMinor(text: string): number | null {
+  const at = (re: RegExp): number | null => { const m = re.exec(text); return m ? Number(m[1]) : null; };
+  const go = at(/^\s*go\s+1\.(\d+)(?:\.\d+|rc\d+|beta\d+)?\s*(?:\/\/.*)?$/m);
+  const tc = at(/^\s*toolchain\s+go1\.(\d+)(?:\.\d+|rc\d+|beta\d+)?(?:-\S+)?\s*(?:\/\/.*)?$/m);
+  return go === null && tc === null ? null : Math.max(go ?? 0, tc ?? 0);
+}
+
 /** `scripts`: the gate scripts (NODE_GATE_SCRIPTS) a root package.json defines. */
 export type ToolchainRead = { toolchain: string | null; why: string; scripts?: string[] };
 
@@ -136,8 +154,15 @@ function readFiles(files: ReadonlyMap<string, string>, pkg: string | undefined, 
     const ch = rustChannel(text);
     if (ch) return { toolchain: "rust-stable", why: `${f} names channel ${ch}${ch.startsWith("nightly") ? " (rust-nightly is chosen by the repo's toolchain setting only)" : ""}` };
   }
-  if (files.has("Cargo.toml")) return { toolchain: "rust-stable", why: `Cargo.toml at the root${files.has("package.json") ? " (and a package.json)" : ""}` };
-  if (pkg === undefined) return { toolchain: null, why: "no Cargo.toml, package.json or rust-toolchain file at the root" };
+  if (files.has("Cargo.toml")) return { toolchain: "rust-stable", why: `Cargo.toml at the root${files.has("package.json") ? " (and a package.json)" : ""}${files.has("go.mod") ? " (and a go.mod)" : ""}` };
+  const mod = files.get("go.mod");
+  if (mod !== undefined) {
+    const minor = goMinor(mod);
+    return minor === null
+      ? { toolchain: `go-1.${GO_DEFAULT_MINOR}`, why: "go.mod at the root, no Go version named" }
+      : { toolchain: `go-1.${minor}`, why: `go.mod at the root, Go 1.${minor} (the higher of its go and toolchain lines)` };
+  }
+  if (pkg === undefined) return { toolchain: null, why: "no Cargo.toml, go.mod, package.json or rust-toolchain file at the root" };
   if (!files.has("pnpm-lock.yaml")) return { toolchain: null, why: "package.json at the root without a pnpm-lock.yaml (only pnpm repos get a Node build)" };
   const engines = (parsed as { engines?: { node?: unknown } } | null)?.engines?.node;
   const specs: [string, string | undefined][] = [["engines.node", typeof engines === "string" ? engines : undefined], [".nvmrc", files.get(".nvmrc")], [".node-version", files.get(".node-version")]];
@@ -161,6 +186,16 @@ export function nearestNodeToolchain(want: string, available: ReadonlySet<string
   return `node-${majors[0]}`;
 }
 
+/**
+ * Of the go-1.* toolchains in `available`, the one for a Go repo that wants `want`: the lowest minor that is not lower than the
+ * wanted one, since the image's Go must be at least the go.mod's (GOTOOLCHAIN=local); null when every image is older.
+ */
+export function nearestGoToolchain(want: string, available: ReadonlySet<string>): string | null {
+  const wanted = goMinorOf(want);
+  const minors = [...available].filter(isGoToolchain).map(goMinorOf).filter((m) => m >= wanted).sort((a, b) => a - b);
+  return minors.length ? `go-1.${minors[0]}` : null;
+}
+
 /** The decision from the stored read (null: not read yet), the repo's override (null: none) and the toolchains that have an image. */
 export function chooseToolchain(read: Pick<StoredToolchain, "toolchain" | "why" | "scripts"> | null, override: string | null, available: ReadonlySet<string>): ToolchainChoice {
   const scripts = read?.scripts ?? [];
@@ -173,15 +208,23 @@ export function chooseToolchain(read: Pick<StoredToolchain, "toolchain" | "why" 
     if (near) return { toolchain: near, source: "detected", why: `${read.why}; no ${read.toolchain} image, so ${near}`, scripts };
     return { toolchain: DEFAULT_TOOLCHAIN, source: "default", why: `${read.why}, but no build environment has a node-* image, so the repo has no build`, scripts };
   }
+  if (isGoToolchain(read.toolchain)) {
+    const near = nearestGoToolchain(read.toolchain, available);
+    if (near) return { toolchain: near, source: "detected", why: `${read.why}; no ${read.toolchain} image, so ${near}`, scripts };
+    return { toolchain: DEFAULT_TOOLCHAIN, source: "default", why: `${read.why}, but no build environment has a go-1.* image of Go 1.${goMinorOf(read.toolchain)} or newer, so the repo has no build`, scripts };
+  }
   return { toolchain: DEFAULT_TOOLCHAIN, source: "default", why: `${read.why}, but no enabled build environment has a ${read.toolchain} image`, scripts };
 }
 
 /** The root file a tree needs for AutoCraft's build and test in `toolchain` (buildTestPlanOf). */
-export const buildManifestOf = (toolchain: string): string => (isNodeToolchain(toolchain) ? "pnpm-lock.yaml" : "Cargo.toml");
+export const buildManifestOf = (toolchain: string): string => (isNodeToolchain(toolchain) ? "pnpm-lock.yaml" : isGoToolchain(toolchain) ? "go.mod" : "Cargo.toml");
 
-/** What CI would run for the repo, in its toolchain: the package.json gate scripts for Node, the whole workspace's build and test for Rust. */
+/**
+ * What CI would run for the repo, in its toolchain: the package.json gate scripts for Node, go build, vet and test of every
+ * package for Go, the whole workspace's build and test for Rust.
+ */
 export const buildTestPlanOf = (c: Pick<ToolchainChoice, "toolchain" | "scripts">): TaskStep[] =>
-  isNodeToolchain(c.toolchain) ? nodePlan(c.scripts) : rustPlan({ cargoArgs: ["--workspace"] });
+  isNodeToolchain(c.toolchain) ? nodePlan(c.scripts) : isGoToolchain(c.toolchain) ? goPlan() : rustPlan({ cargoArgs: ["--workspace"] });
 
 /**
  * The toolchains an enabled build environment that takes a repo's builds (not a warm writer) has an image for; with `envId`,
@@ -220,7 +263,7 @@ const TOOLCHAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/;
 export async function setRepoToolchain(db: Db, repo: string, input: string, by: string): Promise<string | null> {
   const v = input.trim();
   const value = v === "auto" ? null : v;
-  if (value !== null && !TOOLCHAIN_NAME.test(value)) throw new Error("a toolchain is a short name such as rust-stable or node-24, or auto");
+  if (value !== null && !TOOLCHAIN_NAME.test(value)) throw new Error("a toolchain is a short name such as rust-stable, node-24 or go-1.27, or auto");
   if (value !== null) {
     const have = await availableToolchains(db);
     if (!have.has(value)) throw new Error(`no build environment has a ${value} image; available: ${[...have].sort().join(", ") || "none"}`);

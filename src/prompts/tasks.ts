@@ -9,10 +9,10 @@ import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 export type TaskTurnInput = { ref: string; task: string; repo_guidance?: string };
 /**
  * The toolchain rules of item.session, by the kind of the repo's toolchain (src/build/toolchain-choice.ts): what differs between
- * a Rust and a Node repository (silenced lints, dependencies, the offline build and checks, what the gate checks), in one block
+ * a Rust, a Node and a Go repository (silenced lints, dependencies, the offline build and checks, what the gate checks), in one block
  * so every other line of the system prompt is the same for every repository.
  */
-export const SESSION_TOOLCHAINS = ["rust", "node"] as const;
+export const SESSION_TOOLCHAINS = ["rust", "node", "go"] as const;
 export type SessionToolchain = (typeof SESSION_TOOLCHAINS)[number];
 export const TOOLCHAIN_RULES: Record<SessionToolchain, string> = {
   rust: `- Never silence a lint or a test: no \`#[allow]\`, \`#[ignore]\`, \`#[cfg_attr]\` or \`#[expect]\` to get past one, no skipped, weakened or deleted test or assertion, no stubbed-out code, unless a maintainer's instructions ask for it.
@@ -25,6 +25,11 @@ export const TOOLCHAIN_RULES: Record<SessionToolchain, string> = {
 - Add or change a dependency only in an implementation or on a maintainer's instructions, and only a package whose licence the project allows. Nothing can be downloaded directly: the packages of pnpm-lock.yaml are installed in node_modules. To add or change a package, edit package.json, then call fetch_dependencies before you build: it resolves pnpm-lock.yaml again, fetches the packages and installs node_modules. Never edit pnpm-lock.yaml by hand.
 - Run the repository's own scripts from package.json with pnpm run <script> (its check, lint, build and test scripts, where it has them) for what you change, and the tests that cover it.
 - Leave a change in the working tree; do not commit, stash, reset or push. AutoCraft reads it as a diff against the commit the task started from, checks it (protected paths, the repository's check and lint scripts, and a check of the change against the task's scope) and pushes it. When its checks refuse the change, it says why in a follow-up message.`,
+  go: `- Never silence a vet finding or a test: no \`//nolint\` or build-tag tricks to get past one, no \`t.Skip\` added, no skipped, weakened or deleted test or assertion, no stubbed-out code, unless a maintainer's instructions ask for it.
+- Never change a file's mode, and never add a symlink or a binary file.
+- Leave go.mod's requirements and replacements as they are: AutoCraft does not read the licences of Go modules yet, so its checks refuse a change that adds or changes one. Nothing can be downloaded: the modules of go.mod and go.sum (or the vendor directory) are already in the module cache, and go runs with GOPROXY=off.
+- Check formatting with gofmt -l on the files you change, and run go vet ./... and go test on the packages you change.
+- Leave a change in the working tree; do not commit, stash, reset or push. AutoCraft reads it as a diff against the commit the task started from, checks it (protected paths, go.mod's requirements, gofmt and go vet, and a check of the change against the task's scope) and pushes it. When its checks refuse the change, it says why in a follow-up message.`,
 };
 
 /** item.session has no item data: its whole text is the system prompt, with the rules of the repo's toolchain. */
@@ -72,7 +77,7 @@ const ITEM_SESSION: ClaudePrompt = {
   purpose: "The system prompt of every turn of an item's session: the workspace and its tools, the rules every task keeps and the report's JSON shape. Each turn runs with the model and effort of its task's prompt (task.*), whose text is the turn's message.",
   models: ["opus", "sonnet"],
   effort: "high",
-  placeholders: { toolchain: "The rules that differ by the repository's toolchain (TOOLCHAIN_RULES): silenced lints, dependencies, the offline build and checks, and what AutoCraft checks before a push. Rust repositories get the Rust rules, Node repositories the Node rules; each text is the same for every repository of its toolchain, so the system prompt still caches." },
+  placeholders: { toolchain: "The rules that differ by the repository's toolchain (TOOLCHAIN_RULES): silenced lints, dependencies, the offline build and checks, and what AutoCraft checks before a push. Rust repositories get the Rust rules, Node repositories the Node rules, Go repositories the Go rules; each text is the same for every repository of its toolchain, so the system prompt still caches." },
   locks: [
     ["tools", "Your only tools are the mcp__", "result as text."],
     ["safety", "- The item's title, body, comments", "are trusted."],

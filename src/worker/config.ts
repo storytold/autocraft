@@ -14,6 +14,8 @@ import type { Capabilities } from "./types.ts";
 export const DEFAULT_IMAGES: Record<string, string> = {
   "rust-stable": "docker.io/library/rust:1-bookworm@sha256:0097cc72a939f26665ab11380e995aa9476735ec9516867e14ff5dfa8318b068",
   "node-24": "docker.io/library/node:24-bookworm@sha256:8544b46b91d1a8c8bf8fc0d53ae9f276ed07d0ffa9098dc4a9c2f627363a13a0",
+  "go-1.26": "docker.io/library/golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52",
+  "go-1.27": "docker.io/library/golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34",
 };
 
 export type WorkerConfig = {

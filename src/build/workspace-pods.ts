@@ -8,6 +8,7 @@ import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 import { WS_IMAGE_PATH, WS_POD_PATH } from "./workspace.ts";
 import { ciStepEnv, LAYOUT_SH, workspaceEnvHash, type WorkspacePrepared } from "./workspace-layout.ts";
 import { isNodeToolchain, nodeFetchScript, nodeWorkspaceEnv, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
+import { goFetchScript, goWorkspaceEnv, isGoToolchain, WORKSPACE_GO_DIRS } from "../worker/go.ts";
 
 export const WORKSPACE_APP = "autocraft-workspace";
 /** The PriorityClass of workspace pods: above every build pod's, never preempting, so a session's pod waits for room. */
@@ -88,7 +89,7 @@ export function workspacePvcSpec(s: KubeSettings, envId: string, id: number, nam
 /** A layout-2 pod: the checkout path, the gate's inputs and the warm version it copies first (the target is always on the volume). */
 export type WorkspaceCiLayout = { checkout: string; prepared: WorkspacePrepared; copy: WarmUse | null };
 
-/** `toolchain`: the one the workspace was made with (workspaces.toolchain); a Node one adds the pnpm settings (nodeWorkspaceEnv). */
+/** `toolchain`: the one the workspace was made with (workspaces.toolchain); a Node one adds the pnpm settings (nodeWorkspaceEnv), a Go one the module cache and no proxy (goWorkspaceEnv). */
 export type WorkspacePodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; limits: WorkspaceLimits; pod?: string; pvc?: string; ci?: WorkspaceCiLayout };
 
 /** Layout 2's mounts of the workspace volume at the CI paths, beside /work. */
@@ -100,7 +101,7 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
 ] : []);
 
 const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined, toolchain: string): Record<string, string> =>
-  ({ ...(ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch)), ...(isNodeToolchain(toolchain) ? nodeWorkspaceEnv() : {}) });
+  ({ ...(ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch)), ...(isNodeToolchain(toolchain) ? nodeWorkspaceEnv() : isGoToolchain(toolchain) ? goWorkspaceEnv() : {}) });
 
 const HELPER_RESOURCES = { requests: { cpu: "100m", memory: "64Mi", "ephemeral-storage": "64Mi" }, limits: { cpu: "1", memory: "256Mi", "ephemeral-storage": "256Mi" } };
 
@@ -242,6 +243,19 @@ exit $rc`;
 /** Where a Node workspace's fetch links its packages: on the volume beside the store, so they are hard links, not copies in /tmp; removed after the fetch. */
 const NODE_FETCH_VIRTUAL_STORE = "/work/pnpm/fetch-links";
 
+/**
+ * A Go workspace's fetch (goFetchScript), `$1` the directory and `$2` the script: the tree without .git is copied to the pod's own
+ * /tmp and fetched there, so nothing go writes touches the session's tree, and the module cache on the volume
+ * (WORKSPACE_GO_DIRS) gets the modules. Prints the end of go's output and exits with its code (124: the time limit;
+ * NODE_COPY_EXIT: the tree was not copied).
+ */
+export const GO_FETCH_SH = `rm -rf /tmp/src && mkdir /tmp/src || exit ${NODE_COPY_EXIT}
+tar -C "$1" -c --exclude=.git . | tar -C /tmp/src -x || exit ${NODE_COPY_EXIT}
+timeout -k 10 ${FETCH_LIMIT_SEC} sh -c "$2" >/tmp/fetch.log 2>&1
+rc=$?
+tail -c ${FETCH_LOG_TAIL} /tmp/fetch.log
+exit $rc`;
+
 /** `$1` is the directory to fetch in. Prints the end of cargo's output and exits with cargo's code (124: the time limit). */
 export const FETCH_SH = `cd "$1" || exit 2
 timeout -k 10 ${FETCH_LIMIT_SEC} cargo fetch >/tmp/fetch.log 2>&1
@@ -268,9 +282,9 @@ export function fetchPodKept(p: { metadata: { name: string; labels?: Record<stri
 }
 
 /**
- * `command`: what the pod runs, `fetchCommand` (cargo fetch), `nodeFetchCommand` or the upstream clones' script (src/task/upstreams.ts).
- * `network`: `mirror` (the default) reaches the crate mirror only; `fetch` is a build task's fetch class, the public package
- * registries, for nodeFetchCommand alone, whose fetch runs no repository code.
+ * `command`: what the pod runs, `fetchCommand` (cargo fetch), `nodeFetchCommand`, `goFetchCommand` or the upstream clones' script
+ * (src/task/upstreams.ts). `network`: `mirror` (the default) reaches the crate mirror only; `fetch` is a build task's fetch class,
+ * the public package registries, for nodeFetchCommand and goFetchCommand alone, whose fetches run no repository code.
  */
 export type FetchPodCtx = { s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; name: string; pvc: string; ci?: WorkspaceCiLayout; command: string[]; network?: "mirror" | "fetch" };
 
@@ -283,6 +297,9 @@ export const fetchCommand = (dir: string): string[] => ["/bin/sh", "-c", FETCH_S
  */
 export const nodeFetchCommand = (dir: string, resolve = false): string[] =>
   ["/bin/sh", "-c", NODE_FETCH_SH, "fetch", dir, nodeFetchScript("/tmp/src", WORKSPACE_PNPM_DIRS, { virtualStore: NODE_FETCH_VIRTUAL_STORE, resolve }), NODE_FETCH_VIRTUAL_STORE, resolve ? "resolve" : ""];
+
+/** The fetch pod's command that downloads the modules of the Go tree at `dir`, a path in the workspace (GO_FETCH_SH). */
+export const goFetchCommand = (dir: string): string[] => ["/bin/sh", "-c", GO_FETCH_SH, "fetch", dir, goFetchScript("/tmp/src", WORKSPACE_GO_DIRS)];
 
 /**
  * A short-lived pod with network `mirror` (or `fetch`, FetchPodCtx) on the workspace's volume, at the workspace's paths and env (without

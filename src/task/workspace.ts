@@ -12,7 +12,7 @@ import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, startSeedFetch } from "../build/workspace-fetch.ts";
-import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { availableToolchains, isGoToolchain, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
@@ -227,8 +227,8 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
  * its fetch before the workspace counts as ready (src/build/workspace-launch.ts seed); its latest seed fetch row (the launcher's,
  * or the one this run started before a restart) is the tree's fetch, and no second fetch runs beside it. Otherwise (a reseed, or a
  * workspace seeded with no row) the fetch starts when seedFetchNeed asks for one: a Rust tree whose Cargo.lock files differ from
- * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
- * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
+ * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node or Go tree always,
+ * as it has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
  * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
  * pod, which can fetch, stay the check.
  */
@@ -239,7 +239,7 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
   if (last && !last.dropped) {
     if (last.noMirror) return { state: "no-mirror" };
     if (last.state === "running") return { state: "started", row: last.id, ...(node && { node: true }) };
-    return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
+    return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node, isGoToolchain(w.toolchain)) } : { state: "unchanged" };
   }
   const need = await seedFetchNeed(db, w, at);
   if (need !== "fetch") return { state: need };

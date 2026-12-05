@@ -11,7 +11,7 @@ import {
   SCOPE_SENTENCES,
   type GateInput, type GateProblem, type GateResult, type KindModule, type RunEnd, type SessionInput, type Task, type TaskRun,
 } from "../contract.ts";
-import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
+import { changeContext, gate, gateDeps, gateToolchain, lease, mechanical, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
@@ -196,7 +196,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     const markers = await markersLeft(s, input.commit, files);
     if (markers.length) {
       const held = await lease(d, input);
-      const ctx = await changeContext(await gd.tree(input), input, { node: await isNodeRepo(d, input.repo) });
+      const ctx = await changeContext(await gd.tree(input), input, await gateToolchain(d, input.repo));
       return { pass: false, step: held.length ? "lease" : "mechanical", problems: [...held, ...mechanical(input, ctx), ...markers] };
     }
     const after = await s.git.diffText(s.defaultHead, input.commit);

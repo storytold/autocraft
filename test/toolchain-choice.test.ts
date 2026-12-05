@@ -7,7 +7,8 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCK_SOURCE_EXIT, NODE_FETCH_SCRIPT, SOURCE_CHECK_JS } from "../src/worker/node.ts";
 import { test } from "node:test";
-import { chooseToolchain, detectToolchain, nodeMajor, repoToolchain, setRepoToolchain } from "../src/build/toolchain-choice.ts";
+import { buildManifestOf, buildTestPlanOf, chooseToolchain, detectToolchain, GO_DEFAULT_MINOR, nodeMajor, repoToolchain, setRepoToolchain } from "../src/build/toolchain-choice.ts";
+import { goMinorOf } from "../src/worker/go.ts";
 import { refreshMirrorSources } from "../src/build/mirror-sources.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { envSettings } from "../src/build/envs.ts";
@@ -58,6 +59,39 @@ test("a Node repo uses the nearest node image and never rust-stable while one ex
   const none = chooseToolchain(node, null, new Set(["rust-stable"]));
   assert.equal(none.toolchain, "rust-stable");
   assert.match(none.why, /no build/);
+});
+
+test("Go detection: the go line's minor, a newer toolchain line's, the default when neither reads; Rust files win over go.mod, go.mod over package.json", () => {
+  const go = (text: string, extra: Record<string, string> = {}) => detectToolchain(files({ "go.mod": text, ...extra })).toolchain;
+  assert.equal(go("module example.com/m\n\ngo 1.22\n"), "go-1.22");
+  assert.equal(go("module example.com/m\n\ngo 1.22.3 // patch\n"), "go-1.22");
+  assert.equal(go("module example.com/m\n\ngo 1.21\n\ntoolchain go1.24.2\n"), "go-1.24", "a newer toolchain line wins");
+  assert.equal(go("module example.com/m\n\ngo 1.25.0\n\ntoolchain go1.23.1\n"), "go-1.25", "an older toolchain line does not lower the go line");
+  assert.equal(go("module example.com/m\n"), `go-1.${GO_DEFAULT_MINOR}`);
+  assert.equal(go("module example.com/m\n\ngo two\n"), `go-1.${GO_DEFAULT_MINOR}`);
+  assert.equal(go("module example.com/m\n\ngo 1.22\n", { "Cargo.toml": "[workspace]\n" }), "rust-stable");
+  assert.equal(go("module example.com/m\n\ngo 1.22\n", { "rust-toolchain": "1.100.0\n" }), "rust-stable");
+  assert.equal(go("module example.com/m\n\ngo 1.22\n", { "package.json": pkg({}), "pnpm-lock.yaml": "" }), "go-1.22");
+});
+
+test("a Go repo falls back to an equal or newer Go image, never an older one; with none it has no build", () => {
+  const read = { toolchain: "go-1.24", why: "go.mod at the root" };
+  const near = chooseToolchain(read, null, new Set(["rust-stable", "go-1.22", "go-1.23", "go-1.26", "go-1.27"]));
+  assert.ok(near.toolchain.startsWith("go-1."), near.toolchain);
+  assert.ok(goMinorOf(near.toolchain) >= 24, `${near.toolchain} is not older than the go.mod's Go`);
+  assert.ok(goMinorOf(near.toolchain) < 27, "the nearest of the newer images, not the newest");
+  const none = chooseToolchain(read, null, new Set(["rust-stable", "node-24", "go-1.22", "go-1.23"]));
+  assert.equal(none.toolchain, "rust-stable");
+  assert.equal(none.source, "default");
+  assert.match(none.why, /no build/);
+});
+
+test("a Go repo's build is Go's: its manifest is go.mod and no step runs cargo or pnpm", () => {
+  assert.equal(buildManifestOf("go-1.27"), "go.mod");
+  const plan = buildTestPlanOf({ toolchain: "go-1.27", scripts: ["check", "test"] });
+  assert.ok(plan.length > 1);
+  for (const s of plan) assert.doesNotMatch(s.cmd.join(" "), /\b(cargo|rustc|pnpm|npm)\b/, s.name);
+  assert.ok(plan.some((s) => /\bgo test\b/.test(s.cmd.join(" "))));
 });
 
 test("pnpm fetch ignores a hostile pnpm-workspace.yaml: its pnpmfile does not run", { skip: spawnSync("pnpm", ["--version"]).status !== 0 }, () => {
@@ -155,4 +189,36 @@ test("a Node repo read at its default branch builds and works in node-24; a Rust
   assert.equal((await repoToolchain(db, "web")).source, "setting");
   await setRepoToolchain(db, "web", "auto", "op");
   assert.equal((await repoToolchain(db, "web")).toolchain, "node-24");
+});
+
+test("a Go repo read at its default branch builds in its go-1.* image, with the networked fetch its only step that has network", async () => {
+  const db = await connectDb(":memory:");
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('svc', 1);
+    INSERT INTO repos (name, owner, visibility) VALUES ('svc', 'acme', 'public')`);
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust:test", "go-1.27": "golang:test" } } }, "op");
+  const tree: Record<string, string> = { "go.mod": "module example.com/svc\n\ngo 1.26\n", "go.sum": "" };
+  const client: Querier = {
+    spent: 0, remaining: null,
+    query: async (_q, vars) => {
+      const v = vars as Record<string, string>;
+      const js = Object.keys(v).filter((k) => k.startsWith("n")).map((k) => k.slice(1));
+      return Object.fromEntries(js.map((j) => {
+        const blob = (expr: string | undefined) => { const p = expr?.split(":")[1]; return p && p in tree ? { __typename: "Blob", text: tree[p], isTruncated: false } : null; };
+        const node: Record<string, unknown> = { object: blob(v[`e${j}`]) };
+        for (let f = 0; v[`x${String.fromCharCode(97 + f)}${j}`] !== undefined; f++) node[`f${f}`] = blob(v[`x${String.fromCharCode(97 + f)}${j}`]);
+        return [`a${j}`, node];
+      })) as never;
+    },
+  };
+  const sha = (c: string) => c.repeat(40);
+  await refreshMirrorSources(db, client, [{ repo: "svc", branch: "main", sha: sha("a"), committedAt: null, headline: null, checks: [] }]);
+  const tc = await repoToolchain(db, "svc");
+  assert.equal(tc.toolchain, "go-1.27", tc.why);
+  await saveMainHeads(db, [{ repo: "svc", sha: sha("a"), branch: "main", state: "success", failing: "[]", checks: "[]", committed_at: null, headline: null }], new Date().toISOString());
+  const id = await queueBuildCheck(db, { repo: "svc", number: 3 }, sha("c"));
+  const task = (await loadTasks(db, [id])).get(id)!;
+  assert.deepEqual(task.requires.toolchains, ["go-1.27"]);
+  assert.deepEqual(task.plan.filter((s) => s.network !== "none").map((s) => s.name), ["fetch deps"]);
+  await setRepoToolchain(db, "svc", "go-1.27", "op");
+  assert.equal((await repoToolchain(db, "svc")).source, "setting");
 });
