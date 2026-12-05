@@ -128,8 +128,9 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   // A flip to failing re-checks the layer's waits; so does every pass, also one that changes nothing stored: a task past its
   // infra retries waits for a pass after its last failure (next.ts queuedHold).
   const sent = new Map<InfraLayer, boolean>([...flips.filter((x) => !x.healthy).map((x) => [x.layer, false] as const), ...[...found].filter(([, ok]) => ok)]);
+  const recovered = new Set(flips.filter((x) => x.healthy).map((x) => x.layer));
   for (const [layer, healthy] of sent) {
-    await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
+    await emit(db, { kind: "health-changed", layer, healthy, ...(recovered.has(layer) && { recovered: true as const }), at: now, keys: [{ kind: "infra", ref: layer }] });
     n++;
   }
   return n;

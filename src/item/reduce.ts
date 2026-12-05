@@ -156,6 +156,8 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
     items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   }
+  // A layer whose check passes again ends the infra-repeats questions on it: the task gets one more try.
+  if (event.kind === "health-changed" && event.recovered) items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   const seen = new Set<string>();
   const out: Reduced[] = [];
   for (const item of items) {
@@ -489,7 +491,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !endsTry(task, event.runId, ctx.newest)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       // A review that was kept through someone else's push ends at its start head while the PR is already at a newer one: its
       // question is asked at the head the PR has now, or the same step would withdraw it (causeHolds). The delta review of the
       // newer commits starts once it is answered.
@@ -512,7 +514,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !endsTry(task, event.runId, ctx.newest)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
     // A task the sweep found running with no open run: its try ended on the runner layer, and the retry rule queues the next
@@ -521,7 +523,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const newest = ctx.newest ?? null;
       if (!task || task.state !== "running" || newest?.open || (newest?.id ?? null) !== event.runId) break;
-      onRunEnd(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, false, NO_STOPS, prDefaultHead(f), carryCtx(f));
+      onRunEnd(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, false, NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
     case "merge-event": {
@@ -667,6 +669,7 @@ const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
 
 const prDefaultHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.defaultHead : null);
+const prHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.head : null);
 /** What a carry needs of the PR's facts (carries): an open PR on the author's fork that AutoCraft did not open. */
 type CarryCtx = { app: boolean; editsOff: boolean; reviewed: readonly string[] };
 const carryCtx = (f: Facts | null): CarryCtx | null =>
@@ -678,14 +681,15 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * sources are the default branch's, so its next head ends the question too.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }) };
 }
 
 /**
  * `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress
  * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause). `carry`: the PR is open on the author's fork (carries).
+ * `liveHead`: a PR's head now.
  */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null): void {
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null, liveHead: string | null): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
@@ -704,7 +708,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: cannotCause(task, end.cannot, defaultHead) });
       return;
     }
-    retry(it, task, end, tries, at, fns, stops);
+    retry(it, task, end, tries, at, fns, stops, liveHead);
     return;
   }
   const result = end.result;
@@ -823,6 +827,7 @@ function cannotText(c: CannotBlock): string {
   if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. A person must push this change: the author, or a maintainer on GitHub; AutoCraft goes on at the new head.`;
   if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule === "diff-unread") return `${c.detail}. AutoCraft tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`;
+  if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released or once the failing layer recovers, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule !== "protected-file") return c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
@@ -949,10 +954,10 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
 /**
  * The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. An
  * infra end or an own fault while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's
- * session, so the run after the wait still goes on from that stop's workspace.
+ * session, so the run after the wait still goes on from that stop's workspace. `liveHead`: a PR's head now.
  */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops): void {
-  const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn);
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null): void {
+  const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn, task.id);
   // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
   const work = end.end === "outcome" || end.end === "stopped";
   const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread") && stops.pending !== null;
@@ -979,7 +984,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
-      if (task.trigger.carFix) break;
+      // A car's CI fix asks nobody, and neither does a task the PR's head has moved past at the infra bound: its question would end at once.
+      if (task.trigger.carFix || (d.block.rule === "infra-repeats" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) break;
       it.asks.push({ kind: "cannot", text: cannotText(d.block), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
@@ -1008,6 +1014,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
  * report's `fixedParts` only narrows them (its claims about the diff count for nothing, design 3.1). Other kinds: the report's.
  */
 function fixedBy(task: Task, result: TaskResult): Set<number> {
+  if (result.reportLost) return new Set();
   const claimed = result.fixedParts ?? [];
   const scope = task.kind === "fix" ? task.trigger.parts ?? [] : [];
   if (!scope.length) return new Set(claimed);

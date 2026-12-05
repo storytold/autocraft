@@ -36,6 +36,22 @@ export async function loadStage<D, R>(db: Db, runId: number, stage: string): Pro
   }
 }
 
+/** The stages of run `runId` whose names start with `prefix`, as the journal has them, oldest first. 1 statement. */
+export async function loadStagesOf<D, R>(db: Db, runId: number, prefix: string): Promise<StageRow<D, R>[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.task_run_stages").select(["stage", "data", "result", "started_at", "ended_at"]).where("run_id", "=", runId)
+    .where("stage", "like", `${prefix}%`).orderBy("started_at"));
+  const out: StageRow<D, R>[] = [];
+  for (const r of rows) {
+    try {
+      out.push({ stage: r.stage, data: JSON.parse(r.data) as D, result: r.result === null ? null : JSON.parse(r.result) as R, startedAt: r.started_at, endedAt: r.ended_at });
+    } catch {
+      // A row that does not parse names no stage the caller can use.
+    }
+  }
+  return out;
+}
+
 /** Records `data` as what `stage` of run `runId` begins with, for a stage still open. 1 statement. */
 export async function restartStage(db: Db, runId: number, stage: string, data: unknown): Promise<void> {
   const q = queryDb(db);

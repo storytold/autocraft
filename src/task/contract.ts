@@ -304,6 +304,8 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /** `pushed`: the session's report was lost after its push landed, so the push fixed no part for certain and its parts run again. */
+  reportLost?: true;
   /** `implement`: the PR it opened. */
   openedPr?: number;
   /** `plan`: the implementation plan. */
@@ -425,7 +427,8 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
-export type CannotBlock = { rule: CannotRule; detail: string };
+/** `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds). */
+export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
@@ -435,6 +438,14 @@ export const GIVEN_BACK = "call given back:";
  * infra failure, and the task tries again at once from the item as it is (retry.ts, data/task).
  */
 export const REPORT_LOST = "the report was lost:";
+/**
+ * How the error of a run starts that ended because no Task Runner or slot had room for its call or build (no taker, the queue's
+ * wait limit, a call nobody took, a full build queue): capacity, not a fault. It backs off and waits as any infra end does, but
+ * never counts toward the infra bound (INFRA_SAME_MAX, INFRA_GIVE_UP_MAX).
+ */
+export const NO_ROOM = "no room:";
+/** What every gate stage's name in a run's journal starts with (src/task/journal.ts gateStage). */
+export const GATE_STAGE_PREFIX = "gate:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
@@ -508,6 +519,18 @@ export type RetryDecision =
 export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 /** The infra failure at one head that finds no retry left and gives wait infra. */
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
+/**
+ * Where infra retries at one head end: the INFRA_SAME_MAX-th infra end of one task in a row with the same error (infraErrorKey),
+ * or the INFRA_GIVE_UP_MAX-th infra end of any kind since the newest outcome or stop, ends the task and asks a person `cannot`
+ * (rule `infra-repeats`). Past the backoff series a task on a layer with a health check runs again only once that check passes
+ * after its last failure; a layer with none (runner, call, lint, network) runs it again after the backoff alone (next.ts
+ * queuedHold). So the same error again and again is most often the commit's or AutoCraft's, which another retry does not
+ * change. An end that found no room (NO_ROOM) says nothing about the task and counts toward neither.
+ */
+export const INFRA_SAME_MAX = 6;
+export const INFRA_GIVE_UP_MAX = 12;
+/** An infra error with its ids, counts and commits taken out, so two ends of one cause compare equal. */
+export const infraErrorKey = (error: string): string => error.replace(/\b[0-9a-f]{7,40}\b/g, "<sha>").replace(/\d+/g, "#").slice(0, 300);
 /** The diff read at one head that fails for this many runs of a kind in a row asks a person (UnreadEnd). */
 export const DIFF_UNREAD_MAX = 3;
 /** Two failed work tries of one kind at one head ask failed-twice. */

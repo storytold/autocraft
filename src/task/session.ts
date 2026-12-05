@@ -16,7 +16,7 @@ import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, restartStage,
+  runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, loadStagesOf, restartStage,
 } from "../data/task/index.ts";
 import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
@@ -45,7 +45,7 @@ import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, GATE_STEPS, GIVEN_BACK, HARNESS_KINDS, isIssueReview, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
@@ -369,9 +369,13 @@ async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRu
  * The PR diff text the session gets. A diff GitHub does not serve is not placed for a kind other than review: the session has
  * the tree. A review reads it from git (prDiffOrGit), and a diff neither gives ended its run before the seed (reviewBeforeRun).
  */
-async function placedDiff(db: Db, task: Task, d: InputDeps): Promise<string | null> {
+async function placedDiff(db: Db, task: Task, d: InputDeps, movedOk: boolean): Promise<string | null> {
   const r = await d.prDiff(db, task);
   if (!r || (!r.ok && r.tooLarge)) return null;
+  if (!r.ok && r.moved !== undefined) {
+    if (movedOk) return null;
+    throw new HeadMovedError(task.headAtStart ?? "", r.moved);
+  }
   if (!r.ok) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
   return r.text;
 }
@@ -397,7 +401,8 @@ export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<
 }
 
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
-export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones }): Promise<{ input: SessionInput; files: InputFile[] }> {
+/** `movedOk`: a PR head that moved since the task started leaves the diff out instead of ending the run (HeadMovedError). */
+export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones; movedOk?: boolean }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
   // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one. An issue's task
   // starts at the default branch head, so a head alone does not make the item a PR.
@@ -406,7 +411,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item);
   const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
-    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d) : Promise.resolve(null),
+    ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
   ]);
@@ -516,6 +521,53 @@ export class TaskStoppedError extends StoppedError {
  * with this error named and lists it on health. (contract-requests.md, T1.5 fix: a RunEnd for it.)
  */
 export class HarnessFault extends Error {}
+
+/** The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff (headMovedEnd). */
+export class HeadMovedError extends Error {
+  readonly from: string;
+  readonly head: string;
+  constructor(from: string, head: string) {
+    super(`the head moved to ${head.slice(0, 7)} since ${from.slice(0, 7)}`);
+    this.from = from;
+    this.head = head;
+  }
+}
+
+/**
+ * The end of a run whose task's head moved. A push of this task's own that landed there is the task's push: the head-moved event
+ * of an own push cancels no task, so nothing else would end it. It is its own when the journal of one of the task's runs (newest
+ * first: a cut run the sweep ended keeps its open gate stage, endRun) holds a gate stage for that head that passed, or that is
+ * still open while the push of its commit landed (the job was cut after the push and before the stage took its result;
+ * own_pushes names no task, so the stage ties the push to this task). The end is the one the stage's report gives, as at the
+ * gate. When only an earlier run's gate record shows the pass, the report went with that run's journal: the end says so and
+ * marks no part fixed, so they are worked on again. Another move is the github layer's failure until that move's head-moved
+ * event cancels the task, within the retry rule's bound.
+ */
+async function headMovedEnd(db: Db, task: Task, run: TaskRun, kind: KindModule, e: HeadMovedError): Promise<RunEnd> {
+  const moved: RunEnd = { end: "infra", layer: "github", error: `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}` };
+  if (task.kind === "implement") return moved;
+  const runs = await runsOf(db, task.id);
+  const ids = [...new Set([run.id, ...runs.map((r) => r.id)])].sort((a, b) => b - a);
+  for (const id of ids) {
+    const stage = await ownGateStage(db, task, id, e.head);
+    if (!stage) continue;
+    const end = withModel(kind.end(task, stage.data.report), stage.data.model);
+    if (end.end === "outcome" && end.outcome === "pushed") return { ...end, pushedHead: e.head };
+    break;
+  }
+  const recorded = runs.some((r) => r.gate.some((g) => g.result.pass && g.result.head === e.head));
+  if (!recorded) return moved;
+  return { end: "outcome", outcome: "pushed", pushedHead: e.head, result: { summary: `Pushed ${e.head.slice(0, 7)}. The run that pushed it was cut off, and its report was lost.`, reportLost: true } };
+}
+
+/** The gate stage of run `runId` that pushed `head` for this task: passed at it, or still open with its commit's push landed. */
+async function ownGateStage(db: Db, task: Task, runId: number, head: string): Promise<GateStageRow | null> {
+  for (const st of (await loadStagesOf<GateStageData, GateResult>(db, runId, GATE_STAGE_PREFIX)).toReversed()) {
+    if (st.result?.pass === true && st.result.head === head) return st;
+    if (st.result === null && st.data.input.commit === head && await ownPushLanded(db, { repo: task.item.repo, number: task.item.number, to: head })) return st;
+  }
+  return null;
+}
 
 /**
  * The base the gate compares a session's commit with: the task's head, or for a session seeded at the default branch head (an
@@ -727,7 +779,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       session = cut.session;
       ws = cut.go.ws;
       const quiet = task.pushes && await d.quiet(db, task.item);
-      const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind });
+      // The try's inputs are in the workspace already, and a push of its own that landed before the cut moved the head: the gate
+      // stage it goes on from finds that push (replayable), and the lease refuses any other move.
+      const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, movedOk: true });
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
@@ -778,6 +832,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
+    if (e instanceof HeadMovedError) {
+      // A head-moved event that cancelled the task is the stop.
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = await headMovedEnd(db, task, run, kind, e));
+    }
     // A parked run does not end: its job goes on from here when woken.
     if (e instanceof ParkedError) {
       parked = true;
@@ -1361,11 +1420,11 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     }
   } catch (e) {
     if (e instanceof GivenBackError) throw new InfraError("runner", `${GIVEN_BACK} ${e.message}`, { cause: e });
-    if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", (e as Error).message, { cause: e });
+    if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", `${NO_ROOM} ${(e as Error).message}`, { cause: e });
     throw e;
   }
   await finishCallRun(db, out);
-  if (out.state === "unclaimed") throw new InfraError("runner", `call ${id} was not taken by the session's Task Runner`);
+  if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} call ${id} was not taken by the session's Task Runner`);
   // A turn its helper ended at a progress limit or a cut is the session's stop or cut, not the call's failure: the task goes on
   // from the workspace.
   if (out.state === "failed" && out.stop) {

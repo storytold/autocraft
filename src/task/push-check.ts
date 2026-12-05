@@ -2,7 +2,7 @@
 // task's scope sentence and passes or names what is outside the scope or blocking. It runs on the Task Runner that runs the
 // task's session (the run's runner, which the item core's routing chose), in a call of its own with no tools.
 import type { Db } from "../db/index.ts";
-import type { GateInput, GateProblem, Task } from "./contract.ts";
+import { NO_ROOM, type GateInput, type GateProblem, type Task } from "./contract.ts";
 import type { PushCheckInput } from "../prompts/tasks.ts";
 import { runsOf } from "../data/task/index.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
@@ -99,11 +99,11 @@ export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task
     if (await withdrawIfStopped(db, task.id, id)) throw new InfraError("call", `task ${task.id} ended; its ${what} call ${id} was withdrawn`);
     out = await awaitCall(db, id, { log: () => {}, maxWaitMs: PUSH_CHECK_QUEUE_WAIT_MS });
   } catch (e) {
-    if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", (e as Error).message, { cause: e });
+    if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", `${NO_ROOM} ${(e as Error).message}`, { cause: e });
     throw e;
   }
   await finishCallRun(db, out);
-  if (out.state === "unclaimed") throw new InfraError("runner", `${what} call ${id} was not taken by the task's Task Runner`);
+  if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} ${what} call ${id} was not taken by the task's Task Runner`);
   if (out.state === "failed") throw new InfraError("call", `${what} call ${id} failed: ${out.error.slice(0, 300)}`);
   return { id, text: out.text };
 }

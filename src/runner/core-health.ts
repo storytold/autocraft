@@ -11,8 +11,8 @@ import { freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { ownFaultAfter } from "../data/task/index.ts";
 import type { InfraLayer } from "../task/contract.ts";
 
-/** What a layer's health check found when it last ran. */
-export type LayerSeen = { healthy: boolean; at: string };
+/** What a layer's health check found when it last ran, and `since` when it last changed (absent: never since the first check). */
+export type LayerSeen = { healthy: boolean; at: string; since?: string };
 /**
  * `releasedAt`: when faults were last released; only faults that ended after it hold `harness`. `releasedFor`: the code
  * versions (codeVersion) that released them, newest last, so a version released once never releases again, also when two
@@ -80,8 +80,11 @@ export async function storeLayerHealth(db: Db, found: ReadonlyMap<InfraLayer, bo
     const layers = { ...h.layers };
     const flips: { layer: InfraLayer; healthy: boolean }[] = [];
     for (const [layer, healthy] of found) {
-      if ((layers[layer]?.healthy ?? true) !== healthy) flips.push({ layer, healthy });
-      layers[layer] = { healthy, at };
+      const prev = layers[layer];
+      const flipped = (prev?.healthy ?? true) !== healthy;
+      if (flipped) flips.push({ layer, healthy });
+      const since = flipped ? at : prev?.since;
+      layers[layer] = { healthy, at, ...(since !== undefined && { since }) };
     }
     return { next: { ...h, layers }, out: flips };
   });

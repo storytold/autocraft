@@ -4,7 +4,7 @@
 // In a repo with no CI (design Q5) AutoCraft's build and test is the check: the gate runs it on every push, and a PR head no
 // gated push made gets its own build task (`queueBuildCheck`, sent as a `build-check` effect), whose end the facts read.
 import type { Db } from "../db/index.ts";
-import type { CannotBlock, GateInput, GateProblem, InfraLayer, LicenceFailure } from "./contract.ts";
+import { NO_ROOM, type CannotBlock, type GateInput, type GateProblem, type InfraLayer, type LicenceFailure } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, MAX_PATCH_BYTES, warmKeyOf } from "../build/tasks.ts";
@@ -163,7 +163,7 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
     }, passed);
   } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
+    if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", `${NO_ROOM} ${e.message}`, { cause: e });
     throw e;
   }
 }
@@ -230,7 +230,7 @@ export async function queueBuildCheck(db: Db, item: ItemKey, head: string): Prom
       warm: { key: warmKeyOf(item.repo), role: "use" }, plan: buildTestPlanOf(tc),
     });
   } catch (e) {
-    if (e instanceof BuildError && e.status === 429) throw new InfraError("pod", e.message, { cause: e });
+    if (e instanceof BuildError && e.status === 429) throw new InfraError("pod", `${NO_ROOM} ${e.message}`, { cause: e });
     throw e;
   }
 }

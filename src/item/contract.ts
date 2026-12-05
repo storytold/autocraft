@@ -375,7 +375,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
  * `repin`); a yes tries the merge, and so the repin, again.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
+/**
+ * `infra-repeats`: a task's runs at one head kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
+ * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
+ * cause's `layer` once (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "infra-repeats" | "package-sources";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -415,7 +420,7 @@ export type Cause =
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer };
 
 export type QuestionOption = { label: string; commands: Command[] };
 
@@ -635,6 +640,14 @@ export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
+  /**
+   * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop.
+   * `sameInfra`: the newest of them in a row with one error (infraErrorKey), with that key, how many, and the task of the newest.
+   * A new task starts its own streak unless `carries`: that task ended at the bound, so the try after its question goes on with
+   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome or a stop ends both.
+   */
+  infraBound?: number;
+  sameInfra?: { key: string; n: number; taskId: number; carries?: true };
   lastTaskId?: number;
   /**
    * `ci-fix`: its ends at the head that found nothing of the PR's to fix (`notOursEnd`), oldest first, each with the failing tests
@@ -965,7 +978,7 @@ type FactsBase = {
    * What each checked layer's health check found when it last ran, and when (src/runner/core-health.ts): a pass after a task's
    * last infra failure ends its infra wait. A layer never checked is absent.
    */
-  layerChecks?: Partial<Record<InfraLayer, { healthy: boolean; at: string }>>;
+  layerChecks?: Partial<Record<InfraLayer, { healthy: boolean; at: string; since?: string }>>;
   /**
    * The upstream pull requests of the item's live and requested autorepins, keyed by the upstream's id (`TaskTrigger.upstream`);
    * none for an autorepin whose target names no tracked repository.
@@ -1266,7 +1279,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`, sent when a layer's check flips to failing and at each check that
  *   passes (src/runner/core-steps.ts healthFlips); new code's release of AutoCraft's own faults (layer `harness`, healthy)
- *   also re-checks every infra wait and the open failed-twice and cannot questions.
+ *   also re-checks every infra wait and the open failed-twice and cannot questions. A check that flips to passing
+ *   (`recovered`) also re-checks the open cannot questions: an infra-repeats question on that layer ends (next.ts causeHolds).
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.
@@ -1285,7 +1299,7 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "switch-changed"; repo: string | null }
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
-  | { kind: "health-changed"; layer: HealthLayer; healthy: boolean }
+  | { kind: "health-changed"; layer: HealthLayer; healthy: boolean; recovered?: true }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }
   | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }
