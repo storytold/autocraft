@@ -5,14 +5,16 @@ import type { Db } from "./index.ts";
 import { queryDb } from "./query-db.ts";
 import * as kx from "./kx.ts";
 import { sql } from "./sql.ts";
+import { SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 
 const lits = (states: readonly string[]): RawBuilder<unknown> => sql.join(states.map((s) => sql.lit(s)));
 
 /**
  * The park as one Postgres statement: CTEs that read the wait's rows for share, the look over them (`ready`, and the keys of the
  * job's open calls besides the named ones), the job's update, the release of its work leases once it parked, and the caller
- * stamp of its calls once it waits. It returns the job's new state, or no row when it did not park. The values are ids,
- * numbers, a time and the wake keys (wakeKeyText checks them), so a batch may write them in.
+ * stamp of its calls once it waits. Like the SQLite park, the update clears the job's lease and stamps its saved-state version.
+ * It returns the job's new state, or no row when it did not park. The values are ids, numbers, a time and the wake keys
+ * (wakeKeyText checks them), so a batch may write them in.
  */
 export function parkStatement(db: Db, id: number, o: { wakeAt: number; wakeText: string; wait: ParkWait; starting: readonly string[]; terminal: readonly string[] }): Compilable<{ state: string }> {
   const q = queryDb(db);
@@ -47,7 +49,8 @@ export function parkStatement(db: Db, id: number, o: { wakeAt: number; wakeText:
     state = CASE WHEN look.ready THEN 'queued' ELSE 'waiting' END,
     wake_key = CASE WHEN look.ready THEN NULL ELSE ${o.wakeText} || coalesce(look.more || '|', '') END,
     wake_at = CASE WHEN look.ready THEN NULL ELSE ${new Date(o.wakeAt).toISOString()} END,
-    waits = j.waits + 1, resumes = j.resumes + 1, pid = NULL, progress = NULL, held_by = NULL, held_until = NULL
+    waits = j.waits + 1, resumes = j.resumes + 1, pid = NULL, progress = NULL, held_by = NULL, held_until = NULL,
+    saved_version = ${sql.lit(SAVED_STATE_VERSION)}
     FROM look WHERE j.id = ${sql.lit(id)} AND j.state = 'running' AND j.cancel_requested_at IS NULL AND j.error IS NULL RETURNING j.state)`);
   ctes.push(sql`released AS (DELETE FROM ${T("work_leases")} WHERE job_id = ${sql.lit(id)} AND EXISTS (SELECT 1 FROM parked) RETURNING key)`);
   const named = w.calls.length ? sql` OR ${inList(w.calls)}` : sql``;
