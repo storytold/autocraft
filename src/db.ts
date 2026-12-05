@@ -684,6 +684,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
   ["remote_calls", "sched_score", "REAL"],
   ["workspaces", "sched_score", "REAL"],
+  // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
+  ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [

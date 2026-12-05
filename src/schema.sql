@@ -1015,13 +1015,27 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER,              -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
-  sched_score REAL                    -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
+  sched_score REAL,                   -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
+  steer INTEGER NOT NULL DEFAULT 0    -- whether the latest lease could be steered (protocol Claim.steer; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry the call's steer messages (remote_steers)
 );
 CREATE INDEX IF NOT EXISTS remote_calls_state ON remote_calls(state, tier);
 CREATE INDEX IF NOT EXISTS remote_calls_ended ON remote_calls(state, ended_at);
 CREATE INDEX IF NOT EXISTS remote_calls_seen ON remote_calls(state, seen_at);
 CREATE INDEX IF NOT EXISTS remote_calls_job ON remote_calls(job_id) WHERE job_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS remote_calls_secret ON remote_calls(lease_secret_hash) WHERE lease_secret_hash IS NOT NULL;
+
+-- Messages for a running call (src/remote/steer.ts): queued for the lease they were sent to, handed to its Task Runner in each heartbeat
+-- reply until a heartbeat acknowledges them (protocol Heartbeat.steerAck). A message of a lease that ended unacknowledged was not delivered.
+CREATE TABLE IF NOT EXISTS remote_steers (
+  call_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,               -- 1, 2, ... per call
+  lease_secret_hash TEXT NOT NULL,    -- the lease it was sent to: a later lease of the call never gets it
+  text TEXT NOT NULL,
+  sent_by TEXT NOT NULL,              -- who or what sent it
+  created_at INTEGER NOT NULL,        -- ms since epoch
+  delivered_at INTEGER,               -- when a heartbeat acknowledged it
+  PRIMARY KEY (call_id, seq)
+);
 
 -- `check` calls of a remote call's harness, relayed from the dashboard to the job process that holds the call's CheckTool
 -- (src/remote/check-relay.ts): the dashboard inserts a request and polls for its result, the job's awaitCall loop runs it.

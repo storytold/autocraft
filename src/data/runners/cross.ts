@@ -79,7 +79,7 @@ export async function loadRunnerRole(db: Db, tokenId: number, now: number): Prom
 
 const LEASE_COLS = ["c.id", "c.job_id", "c.run_id", "c.user_login", "c.prompt_id", "c.items", "c.repo", "c.repos", "c.root", "c.lease_secret_hash", "c.token_id", "c.tier", "c.model", "c.asked_model", "c.step", "c.attempt", "c.max_attempts", "c.leased_at", "c.parent_id", "c.for_login", "c.refusals", "c.setup_retries", "c.lease_timeout_ms", "c.started_at", "c.timeout_ms"] as const;
 
-type Found = { lease: LiveLease; bundle: string | null; harness: string | null; harnessVersion: string | null; referenceRepo: string | null };
+type Found = { lease: LiveLease; bundle: string | null; harness: string | null; harnessVersion: string | null; referenceRepo: string | null; steer: boolean };
 
 /**
  * The lease of `secret` with its credential check and lost flag, in one statement; the slow paths (lost lease, credential gone) run here and
@@ -92,7 +92,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.kind", "=", "runner").on("t.expires_at", ">", new Date(now).toISOString()))
     .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]))
     .select([...LEASE_COLS, "a.login as ok", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost")])
-    .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo"]))
+    .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo", "c.steer"]))
     .where("c.lease_secret_hash", "=", hash).where("c.state", "=", "leased"));
   if (!r) return null;
   if (Number(r.lost) === 1) {
@@ -113,7 +113,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     leaseTimeoutMs: r.lease_timeout_ms === null ? null : Number(r.lease_timeout_ms), startedAt: r.started_at === null ? null : Number(r.started_at),
     timeoutMs: Number(r.timeout_ms),
   };
-  return { lease, bundle: r.bundle ?? null, harness: r.harness ?? null, harnessVersion: r.harness_version ?? null, referenceRepo: r.reference_repo ?? null };
+  return { lease, bundle: r.bundle ?? null, harness: r.harness ?? null, harnessVersion: r.harness_version ?? null, referenceRepo: r.reference_repo ?? null, steer: Number(r.steer ?? 0) === 1 };
 }
 
 const validSecret = (secret: string | undefined): secret is string => !!secret && secret.length <= 200 && secret.startsWith("aclease_");
@@ -123,33 +123,35 @@ export async function loadLiveLease(db: Db, secret: string, now: number): Promis
   return validSecret(secret) ? (await findLease(db, secret, now))?.lease ?? null : null;
 }
 
-/** The live lease with its bundle, harness and reference repo in one statement. */
-export async function loadLeaseBundle(db: Db, secret: string, now: number): Promise<{ lease: LiveLease; bundle: string; harness: string | null; harnessVersion: string | null; referenceRepo: string | null } | null> {
+/** The live lease with its bundle, harness, reference repo and whether it can be steered, in one statement. */
+export async function loadLeaseBundle(db: Db, secret: string, now: number): Promise<{ lease: LiveLease; bundle: string; harness: string | null; harnessVersion: string | null; referenceRepo: string | null; steer: boolean } | null> {
   const f = validSecret(secret) ? await findLease(db, secret, now, { bundle: true }) : null;
-  return f ? { lease: f.lease, bundle: f.bundle!, harness: f.harness, harnessVersion: f.harnessVersion, referenceRepo: f.referenceRepo } : null;
+  return f ? { lease: f.lease, bundle: f.bundle!, harness: f.harness, harnessVersion: f.harnessVersion, referenceRepo: f.referenceRepo, steer: f.steer } : null;
 }
 
 /**
  * Fast path of a heartbeat: one compare-and-set update guarded by the lease, the lost test and a valid credential. It
  * takes only row locks: it writes the leased call's own heartbeat, progress and start time, and its guard reads rows whose
- * change it races with anyway (a lease that ends a moment later is found by the next heartbeat).
+ * change it races with anyway (a lease that ends a moment later is found by the next heartbeat). It returns whether the lease can be
+ * steered and its secret hash, which its steer messages are queued under.
  */
-export async function heartbeatLease(db: Db, secret: string, h: { progress: string | null; phase: string | null }, now: number): Promise<{ runId: number | null } | null> {
+export async function heartbeatLease(db: Db, secret: string, h: { progress: string | null; phase: string | null }, now: number): Promise<{ id: number; runId: number | null; steer: boolean; hash: string } | null> {
   if (!validSecret(secret)) return null;
   const q = queryDb(db);
+  const hash = sha256hex(secret);
   const r = await atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
     heartbeat_at: now, ...(h.progress !== null && { progress: h.progress }),
     ...(h.phase === "running" && { started_at: eb.case().when("started_at", "is", null).then(now).else(eb.ref("started_at")).end() }),
-  })).where("lease_secret_hash", "=", sha256hex(secret)).where("state", "=", "leased")
+  })).where("lease_secret_hash", "=", hash).where("state", "=", "leased")
     .where((eb) => eb.not(lostLeaseExpr(db, eb, now))).where((eb) => credentialLive(eb, "remote_calls.token_id", new Date(now).toISOString()))
-    .returning(["id", "run_id"])));
+    .returning(["id", "run_id", "steer"])));
   if (!r) {
     // No row: the lease is lost, ended or its credential gone; the slow path ends it as needed and the route answers 410.
     await findLease(db, secret, now);
     return null;
   }
   if (h.progress !== null && r.run_id !== null) await setRunProgress(db, [{ id: r.run_id, line: h.progress }]);
-  return { runId: r.run_id };
+  return { id: Number(r.id), runId: r.run_id, steer: Number(r.steer) === 1, hash };
 }
 
 /** Deletes the last status of tokens that no longer exist (the backstop of `removeHelpers`). */

@@ -24,7 +24,7 @@ import type { ClaimFacts, LiveLease, PollRow, QueueSnapshot, RefusalRetry, Runne
 import { familyOf, isEffort, isTier, meetsEffort, modelsOf, REMOTE_MODELS_KEY, TIERS } from "./mode.ts";
 import { expectTranscript, storeCallTranscript, takeTranscript, transcriptAwaited, transcriptsOn } from "../transcripts/index.ts";
 import { addLiveEvents, pruneLiveEvents } from "../transcripts/live.ts";
-import { ACCEPTED_PROTOCOLS, CLAIM_ID_TTL_S, LAST_TEXT_CAP, ROUTES, TRANSCRIPT_MAX, TRANSCRIPT_WAIT_S, type Claim, type ClaimReply, type Effort, type HarnessId, type Heartbeat, type Release, type Reserve, type Submit, type SubmitReply, type TaskBundle, type Tier } from "./protocol.ts";
+import { ACCEPTED_PROTOCOLS, CLAIM_ID_TTL_S, LAST_TEXT_CAP, ROUTES, TRANSCRIPT_MAX, TRANSCRIPT_WAIT_S, type Claim, type ClaimReply, type Effort, type HarnessId, type Heartbeat, type HeartbeatReply, type Release, type Reserve, type Submit, type SubmitReply, type TaskBundle, type Tier } from "./protocol.ts";
 import type { TurnStopLimit } from "../task/contract.ts";
 import { claimReposOf } from "./my-repos.ts";
 import { skipsIn, taskOfStep } from "./my-tasks.ts";
@@ -267,11 +267,14 @@ export function parseClaim(raw: unknown): Claim {
   if (c.interactiveLane !== undefined && typeof c.interactiveLane !== "boolean") throw new HttpError(400, "interactiveLane must be a boolean");
   if (c.interactiveLane === true && (c.fastLane === true || c.ownLane === true || c.withOwnLane === true)) throw new HttpError(400, "interactiveLane excludes the other lanes");
   if (c.withOwnLane !== undefined && typeof c.withOwnLane !== "boolean") throw new HttpError(400, "withOwnLane must be a boolean");
+  // Helpers before protocol 6 cannot steer a running call; a field they might send is not read.
+  const steer = protocol >= 6 ? c.steer : undefined;
+  if (steer !== undefined && typeof steer !== "boolean") throw new HttpError(400, "steer must be a boolean");
   if (c.maxTimeoutSeconds !== undefined && (!Number.isInteger(c.maxTimeoutSeconds) || (c.maxTimeoutSeconds as number) < 1)) throw new HttpError(400, "maxTimeoutSeconds must be whole seconds, at least 1");
   // Protocol 3 helpers know no wait; a field they might send is not read.
   const wait = protocol >= 4 ? c.wait : undefined;
   if (wait !== undefined && (!Number.isInteger(wait) || (wait as number) < 0 || (wait as number) > 30)) throw new HttpError(400, "wait must be whole seconds from 0 to 30");
-  return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
+  return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), ...(steer === true && { steer: true }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
 }
 
 /** One line for the lease: the prompt and its first item. */
@@ -708,11 +711,23 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
   const prompt = packPrompt(joinParts(forHarness(bundle, claim.harness, claim.root ?? "", claim.harnessVersion)));
   const l = await runners.leaseCall(db, {
     id: r.id, caller: { tokenId: caller.tokenId, login: caller.login, role: caller.role, claimId: claim.requestId },
-    claim: { harness: claim.harness, harnessVersion: claim.harnessVersion, root: claim.root ?? null, requestId: claim.requestId, ownLane: claim.ownLane === true },
+    claim: { harness: claim.harness, harnessVersion: claim.harnessVersion, root: claim.root ?? null, requestId: claim.requestId, ownLane: claim.ownLane === true, steer: steerable(claim, bundle) },
     model: claim.tiers[r.tier]!, now: Date.now(), caps, started, ...(tiered && { tierTokens: tiered }), clearIdle, timeoutMs, source, prompt, rewrite: rewritten ? { bundle: JSON.stringify(bundle), baseStdin: base } : null, live,
   });
   if (l === null || l === "limit" || l === "gone") return l;
   return { id: l.id, secret: l.secret, title: titleOf(source.promptId, source.items), requiredHelper: REQUIRED_HELPER };
+}
+
+/**
+ * Whether a lease of this bundle to this claim can be steered: a protocol 6 claim that says it steers (parseClaim reads `steer` only
+ * then), the claude harness, and `claude` hints that stream JSON output, which stream-json input needs (the sandboxed calls; a call
+ * with `--output-format json` cannot take further user messages). Codex claims never steer.
+ */
+export function steerable(claim: Pick<Claim, "steer" | "harness">, bundle: Pick<TaskBundle, "hints">): boolean {
+  const args = bundle.hints.claude?.args ?? [];
+  const i = args.indexOf("--output-format");
+  const streams = (i >= 0 && args[i + 1] === "stream-json") || args.includes("--output-format=stream-json");
+  return claim.steer === true && claim.harness === "claude" && streams;
 }
 
 // ---- lease routes ------------------------------------------------------------------
@@ -750,25 +765,40 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };
-  return { ...forHarness(b, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, liveEvents: true, ...(await transcriptsOn(db) && { transcriptAfter: true }) };
+  return { ...forHarness(b, l.harness as HarnessId, l.lease.root ?? "", l.harnessVersion), ...cut, callId: l.lease.id, liveEvents: true, ...(await transcriptsOn(db) && { transcriptAfter: true }), ...(l.steer && { steer: true as const }) };
 }
 
 /** A plain one-line progress text from the helper: control characters removed, scrubbed, cut. */
 const progressLine = (v: unknown): string | null => (typeof v === "string" && v.trim() ? scrub(v.replace(/[\u0000-\u001f\u007f]+/g, " ").trim()).slice(0, PROGRESS_MAX) : null);
 
-/** Records a heartbeat; the first `running` one starts the call's time limit. False when the lease is gone (the route answers 410). */
-export async function heartbeat(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {
-  if (!secret) return false;
+/**
+ * Records a heartbeat; the first `running` one starts the call's time limit. Null when the lease is gone (the route answers 410). A
+ * steerable lease's heartbeat marks its messages up to `steerAck` delivered and gets the ones still unacknowledged; any other lease's
+ * heartbeat stays one statement.
+ */
+export async function leaseHeartbeat(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<HeartbeatReply | null> {
+  if (!secret) return null;
   const h = raw as Partial<Heartbeat> | undefined;
   const text = typeof h?.progress === "string" && h.progress.trim() ? h.progress : null;
   // A progress line names paths below the claim's path root: the lease is read first for its root (a heartbeat without one is a single statement).
   let root: string | null = null;
   if (text !== null) {
     const l = await runners.loadLiveLease(db, secret, nowMs);
-    if (!l) return false;
+    if (!l) return null;
     root = l.root;
   }
-  return (await runners.heartbeatLease(db, secret, { progress: progressLine(text === null ? null : unrooted(text, root)), phase: h?.phase ?? null }, nowMs)) !== null;
+  const beat = await runners.heartbeatLease(db, secret, { progress: progressLine(text === null ? null : unrooted(text, root)), phase: h?.phase ?? null }, nowMs);
+  if (!beat) return null;
+  if (!beat.steer) return { ok: true };
+  const ack = h?.steerAck;
+  if (typeof ack === "number" && Number.isSafeInteger(ack) && ack >= 1) await runners.ackSteers(db, beat.id, beat.hash, ack, nowMs);
+  const steer = await runners.loadPendingSteers(db, beat.id, beat.hash);
+  return { ok: true, ...(steer.length > 0 && { steer }) };
+}
+
+/** Records a heartbeat (leaseHeartbeat); false when the lease is gone (the route answers 410). */
+export async function heartbeat(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {
+  return (await leaseHeartbeat(db, secret, raw, nowMs)) !== null;
 }
 
 /** The first helper that sends live events (TaskBundle.liveEvents). */
