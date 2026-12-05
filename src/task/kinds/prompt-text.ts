@@ -21,7 +21,8 @@ export const listOf = (ns: readonly (number | string)[]): string => ns.length <=
 /** The tree the session starts from and where the pull request's diff is. */
 function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batch?: number }): string[] {
   const head = i.task.headAtStart ? ` at ${i.task.headAtStart}` : "";
-  const tested = merged?.batch !== undefined ? `as merge batch ${merged.batch} tested its changes on ${merged.branch}` : "the tree its pull_request CI run tested";
+  const tested = merged?.batch === undefined ? "the tree its pull_request CI run tested"
+    : i.task.trigger.onMain ? `its head since merge batch ${merged.batch} failed` : `as merge batch ${merged.batch} tested its changes on ${merged.branch}`;
   const tree = merged
     ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, ${tested}, committed as a clean tree; AutoCraft pushes that merge with your change.`
     : `/work/src holds the pull request's head${head}, a clean tree.`;
@@ -107,6 +108,9 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     ? [
       `This pull request's own CI passes at this head. It failed alone in merge batch ${batch.id}${at ? `, at commit ${at.slice(0, 12)}` : ""}: its changes merged on top of the default branch. The failure is there, not in this head's CI.`,
       ...(batch.summary ? ["The batch's summary (untrusted output):", batch.summary] : []),
+      ...(trigger.onMain && o.merged ? [
+        `The default branch moved on since merge batch ${batch.id} failed: the tree is this head merged with the default branch at ${o.merged.sha.slice(0, 12)}, not with the commit the batch was built on. Check whether the failure is still there. If nothing of this pull request's fails there, change nothing and report nothing-to-do with "notThePrs": true.`,
+      ] : []),
       "",
     ]
     : [];

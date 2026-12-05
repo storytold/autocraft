@@ -1333,19 +1333,21 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
-  // Once a ci-fix of this failure ended without clearing it and the default branch moved past the car's base, the failure may be
-  // gone with the change on it: the PR goes into a car again on the new base, and a failure that is its own is ejected again there,
-  // where it gets its own ci-fix (and the retry rule's question). Every failure gets its ci-fix before the PR joins another car.
+  // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at
+  // the head without clearing it and the default branch moved past the car's base, the failure may be gone on the new default
+  // branch, or still there: the next ci-fix merges the head with that branch's head (MergeFacts.ejected.onMain), where a failure
+  // that is gone sets the ejection aside and one that stays is fixed.
   const tasksOfKey = new Map(own.map((o) => [keyOf(o.k), o.tasks] as const));
-  for (const [key, a] of aloneOf) {
+  const onMainOf = (key: string, a: { car: number }): string | null => {
     const b = aloneBatches.get(a.car), main = latestMain.get(key.slice(0, key.lastIndexOf("#")))?.head_sha ?? null;
-    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === a.car && t.state === "done");
-    if (b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded) aloneOf.delete(key);
-  }
+    const head = headOfItem(present.find((x) => keyOf(x) === key)!);
+    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === a.car && t.state === "done" && t.headAtStart === head);
+    return b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded ? main : null;
+  };
   const ejectedOf = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, a]) => {
     const k = present.find((x) => keyOf(x) === key)!;
     const failing = failingOf(await eventLines(db, k, { limit: EJECTED_LINES }), a.car);
-    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing }] as const;
+    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing, onMain: onMainOf(key, a) }] as const;
   }))));
   // A writer's changes-requested review (src/merge/changes-requested.ts), from the newest stored reading of the PR's writer
   // reviews; where one requests changes, each person's instructions on the item are read too.
