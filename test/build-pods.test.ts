@@ -651,20 +651,24 @@ test("a warm producer's pods: the mirror for the fetch, then restore, build with
   assert.equal(build.metadata.labels!["craft.build/network"], "none");
   assert.equal(build.metadata.labels!["craft.build/cache"], "write");
   const names = all(build).map((c) => c.name);
-  assert.ok(names.indexOf("warm-restore") < names.indexOf("step-1") && names.indexOf("step-1") < names.indexOf("warm-publish"), "restore, build, publish in that order");
+  assert.ok(names.indexOf("warm-restore") < names.indexOf("step-1") && names.indexOf("step-1") < names.indexOf("step-2") && names.indexOf("step-2") < names.indexOf("warm-publish"), "restore, build, clippy, publish in that order");
   assert.equal(names.at(-1), "warm-gc");
   const byName = Object.fromEntries(all(build).map((c) => [c.name, c]));
   for (const c of all(build)) {
-    assert.deepEqual(secretsOf(c).length > 0, ["step-1", "warm-publish", "warm-gc"].includes(c.name), `writer credentials on ${c.name}`);
+    assert.deepEqual(secretsOf(c).length > 0, ["step-1", "step-2", "warm-publish", "warm-gc"].includes(c.name), `writer credentials on ${c.name}`);
     assert.equal(mounts(c).some((m) => m.name === "warm-signing"), c.name === "warm-publish", `private signing key on ${c.name}`);
     assert.equal(mounts(c).some((m) => m.name === "warm-verify"), ["warm-restore", "warm-gc"].includes(c.name), `public key on ${c.name}`);
   }
-  const step = byName["step-1"]!, env = envOf(step);
-  assert.equal(env.SCCACHE_WEBDAV_ENDPOINT, "http://cache.test:8081");
-  assert.equal(env.SCCACHE_WEBDAV_RW_MODE, undefined);
-  assert.equal(env.AUTOCRAFT_WARM_COMMAND, gate.warmCommand);
+  const step = byName["step-1"]!, clippy = byName["step-2"]!;
+  for (const c of [step, clippy]) {
+    const env = envOf(c);
+    assert.equal(env.SCCACHE_WEBDAV_ENDPOINT, "http://cache.test:8081");
+    assert.equal(env.SCCACHE_WEBDAV_RW_MODE, undefined);
+    assert.equal(env.AUTOCRAFT_WARM_COMMAND, gate.warmCommand);
+  }
+  assert.deepEqual(envOf(clippy), envOf(step), "clippy runs with the build's env, or cargo would rebuild");
   const target = `${step.workingDir}/target`;
-  for (const c of [step, byName["warm-restore"]!, byName["warm-publish"]!]) assert.ok(mounts(c).some((m) => m.name === "warm-target" && m.mountPath === target), `${c.name} sees the build's target dir`);
+  for (const c of [step, clippy, byName["warm-restore"]!, byName["warm-publish"]!]) assert.ok(mounts(c).some((m) => m.name === "warm-target" && m.mountPath === target), `${c.name} sees the build's target dir`);
   assert.equal(build.spec.volumes.find((v: { name: string }) => v.name === "warm-target").emptyDir.medium, "Memory");
   assert.equal(envOf(byName["warm-publish"]!).AUTOCRAFT_WARM_TARGET, target, "published at the path the build used");
   const slug = envOf(byName["warm-publish"]!).AUTOCRAFT_WARM_REPO!;

@@ -8,6 +8,7 @@ import { absolute } from "../../build/artifacts.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
+import { CLIPPY_COMMAND } from "../../worker/rust-targets.ts";
 import type { Db } from "../../db/index.ts";
 
 export const CLIPPY_ARTIFACT = "clippy.txt";
@@ -17,8 +18,9 @@ export const LINT_FILES_MAX = 40;
 /** Characters of one diagnostic's rendered text kept for the model. */
 const RENDERED_CAP = 2000;
 
-// The step ends in `true`: clippy exits non-zero on findings, and the artifacts must come back either way.
-const CLIPPY_SCRIPT = `cargo clippy --offline --locked --workspace --all-targets --message-format=json -- -D warnings > /out/${CLIPPY_ARTIFACT} 2> /out/${CLIPPY_ERR_ARTIFACT}; true`;
+// The step ends in `true`: clippy exits non-zero on findings, and the artifacts must come back either way. The JSON message
+// format changes only the output, not what cargo builds, so the warm producer's units still match.
+const CLIPPY_SCRIPT = `${CLIPPY_COMMAND.replace(" -- ", " --message-format=json -- ")} > /out/${CLIPPY_ARTIFACT} 2> /out/${CLIPPY_ERR_ARTIFACT}; true`;
 
 /** The paths of the patch's `.rs` files, new side (deleted files excluded). */
 export function changedRsFiles(patch: string): string[] {

@@ -106,7 +106,7 @@ export async function mainHead(db: Db, repo: string): Promise<string | null> {
  * warm plan, the publish path) changes what a published warm version contains, so every repo's current head is built once
  * more: a finished warm build counts for its head only when it was queued under this revision or a later one.
  */
-export const WARM_PRODUCER_REV = 2;
+export const WARM_PRODUCER_REV = 3;
 
 /** The AutoCraft version a warm task is queued under: the runner's image. A failure under another version may have been a bug since fixed. */
 export const autocraftVersion = (): string => envVar("IMAGE") ?? "unknown";
