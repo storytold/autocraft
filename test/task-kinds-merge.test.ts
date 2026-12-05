@@ -22,7 +22,7 @@ import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts"
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
 import { endsWithoutProgress, insertTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
-import { carFixesAt, resolutionAt } from "../src/data/landing/index.ts";
+import { carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -239,6 +239,24 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
       session, identity: async () => who, branch: async () => ({ fork: true, editsOff: false, app: true }),
       tested: async () => ({ merge: true, base: null }), source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }),
     };
+
+    // A PR ejected from a merge car whose CI fix runs on the moved default branch (`onMain`): the merge with it brings in workflow
+    // changes, which GitHub refuses to take from the app on a fork, so only the session's change goes onto the PR's head, and the
+    // head records no landing refusal (the train merges the default branch in its car).
+    edits.unshift({ "b.txt": "w\n" });
+    const ejectedTask: Task = { ...task("ci-fix", head), id: 99, trigger: { failingChecks: ["test"], failingTests: ["t1"], failedBatch: { id: 8, summary: null }, ciAt: main, onMain: main } };
+    const ejectedEnd = await runCiFix(db, ejectedTask, run, deps);
+    assert.ok(ejectedEnd.end === "outcome" && ejectedEnd.outcome === "pushed", JSON.stringify(ejectedEnd));
+    assert.equal(seeds[0]!.at, "merge-commit", "the session works on the head merged with the moved default branch");
+    const pushed = gated[0]!.commit;
+    assert.deepEqual((await git.must(["rev-list", "--parents", "-n1", pushed])).trim().split(" ").slice(1), [head], "one commit on the PR's own head");
+    assert.equal(await git.must(["cat-file", "blob", `${pushed}:b.txt`]), "w\n");
+    assert.equal(await git.must(["cat-file", "blob", `${pushed}:${ci}`]), "v1\n", "none of the default branch's workflow changes is pushed");
+    assert.equal(await git.must(["cat-file", "blob", `${pushed}:a.txt`]), "one\n", "nor any other change of the default branch");
+    assert.equal(ejectedEnd.result?.landing, undefined);
+    assert.equal((await loadLanding(db, [{ repo: "demo", number: 7, head }])).get("demo#7")?.refusal ?? null, null);
+    seeds.length = 0;
+    gated.length = 0;
 
     const end = await runCiFix(db, fixTask, run, deps);
     assert.equal(seeds[0]!.at, "merge-commit", "the session works on the tree CI tested");

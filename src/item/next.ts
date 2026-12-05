@@ -363,9 +363,11 @@ export function nextPr(f: PrFacts): Next {
     return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} failed with no pull request named in its log: a model triages the failure on the car`);
   }
   // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
-  // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's
-  // yes on its failed-twice question, sets the ejection aside (reduce.ts); and after a ci-fix, the default branch moved past the
-  // car's base (facts).
+  // to fix, with its merge approval kept, and the head joins no car again. It ends with a new head; a ci-fix that finds the failure
+  // is not the PR's, or a person's yes on its failed-twice question, sets the ejection aside (reduce.ts); or a carry takes the PR.
+  // Once a ci-fix of the car ended at this head and the default branch moved past the car's base, the next ci-fix merges the head
+  // with that branch's head instead (`onMain`), with tries of its own: a failure gone there sets the ejection aside, one that stays
+  // is fixed there.
   const ejected = f.merge.ejected;
   if (ejected && !f.merge.batch) {
     const held = reviewHold(f);
@@ -373,9 +375,12 @@ export function nextPr(f: PrFacts): Next {
     const checks = [...new Set(ejected.failing.flatMap((t) => (t.check ? [t.check] : [])))];
     const trigger: TaskTrigger = {
       failingChecks: checks, failingTests: ejected.failing.map((t) => t.id), failedBatch: { id: ejected.car, summary: ejected.reason },
-      ...(ejected.commit ? { ciAt: ejected.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+      ...(ejected.commit ? { ciAt: ejected.commit } : {}), ...(ejected.onMain ? { onMain: ejected.onMain } : {}), ...(f.redMain ? { redMain: true as const } : {}),
     };
-    return start(f, "ci-fix", null, trigger, `Ejected from merge car ${ejected.car}${ejected.reason ? `: ${ejected.reason}` : ""}`);
+    const why = ejected.onMain
+      ? `Ejected from merge car ${ejected.car}, and the default branch moved past its base to ${short(ejected.onMain)}: the CI fix runs on it`
+      : `Ejected from merge car ${ejected.car}${ejected.reason ? `: ${ejected.reason}` : ""}`;
+    return start(f, "ci-fix", null, trigger, why);
   }
   // 18b. A red-main PR merges only a change. One with none is closed once the default branch is green (above); while it is red,
   // its CI fix starts from the default branch's failures.
@@ -856,8 +861,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     case "author-work":
       return f.kind === "pr" && !f.review.headAccepted && f.github.head === c.head;
     case "failed-twice": {
-      const key = triesKey({ kind: c.task, taskId: c.taskId });
+      const key = triesKey({ kind: c.task, taskId: c.taskId, trigger: c.onMain ? { onMain: true } : {} });
       if (c.task === "ci-fix" && f.kind === "pr" && notOursAsk(f)) return true;
+      // The CI fix of an ejection on the car's base (its question names the failed batch) gives way to the one on the moved default
+      // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before.
+      if (c.task === "ci-fix" && !c.onMain && c.batch !== undefined && f.kind === "pr" && f.merge.ejected?.onMain) return false;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
@@ -1341,7 +1349,7 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
       : `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} Try again, or answer with instructions?`,
     recommendation: again,
     options: [{ label: batch ? "Batch again" : "Try again", commands: again }, { label: "Hold", commands: [{ word: "hold" }] }],
-    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}) },
+    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}), ...(batch ? { batch: batch.id } : {}) },
   };
 }
 

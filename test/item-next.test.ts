@@ -273,7 +273,7 @@ describe("next() on a pull request", () => {
     assert.ok(n.type === "merge", "the car on the current default branch decides");
     assert.equal(endsWithoutProgress({ kind: "ci-fix", scope: null, pushes: true }, "nothing-to-do", { summary: "", landing: { why: "fork-workflows", detail: ".github/workflows/ci.yml" } }), false, "that fix is no failed try");
     // The train ejected the head from a car as the culprit of its failure: that failure is the PR's own, and gets the CI fix.
-    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: null, failing: [{ id: "lint", check: "lint" }] } };
+    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: null, failing: [{ id: "lint", check: "lint" }], onMain: null } };
     const fixed = decide(pr({ row: approved(), review: covered, github: fork, ci: { ...red }, merge: alone, landing: viaFix }));
     assert.ok(fixed.type === "start-task" && fixed.task.kind === "ci-fix" && fixed.task.trigger.failedBatch?.id === 8);
   });
@@ -392,7 +392,7 @@ describe("next() on a pull request", () => {
   test("a PR the train ejected from a car goes to its CI fix, and a re-approval keeps the full review", () => {
     const covered = { ...pr().review, finalCovered: true };
     const failing = [{ id: "test suite::adds", check: "test" }, { id: "test suite::subs", check: "test" }];
-    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: "named by the failure's trace", failing } };
+    const alone = { ...pr().merge, ejected: { car: 8, commit: "ddd4444", reason: "named by the failure's trace", failing, onMain: null as string | null } };
     // Its own CI is green: without the ejection it would go into the next car.
     const stale = pr().ci;
     const fix = decide(pr({ row: approved(), review: covered, ci: stale, merge: alone }));
@@ -421,10 +421,82 @@ describe("next() on a pull request", () => {
     assert.equal(yes([]).release?.batch, 8);
     assert.equal(yes([{ word: "hold" }]).release, null);
 
+    // A CI fix of the car ended at this head and the default branch moved past the car's base: the next CI fix merges the head with
+    // the new default branch, with tries of its own. The two failed tries on the car's base ask nothing, and their question gives way.
+    const moved = { ...alone, ejected: { ...alone.ejected, onMain: "eee5555" } };
+    const onMainFacts = (o: Partial<PrFacts> = {}) => pr({ row: approved(), review: covered, ci: stale, merge: moved, tries, ...o });
+    for (const question of [null, q]) {
+      const again = decide(onMainFacts({ question }));
+      assert.ok(again.type === "start-task" && again.task.kind === "ci-fix", `a CI fix on the new default branch, not a car or a question (${JSON.stringify(again)})`);
+      assert.equal(again.task.trigger.onMain, "eee5555");
+      assert.equal(again.task.trigger.failedBatch?.id, 8);
+      assert.equal(again.task.trigger.ciAt, "ddd4444", "the failures are still read at the car's tip");
+    }
+    assert.equal(causeHolds(q, onMainFacts({ question: q })), false);
+    // A question of the PR's own red CI (no failed batch in its cause) is not the ejection's: it holds as before.
+    const own: Question = { ...q, id: 9, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 0 } };
+    assert.equal(causeHolds(own, onMainFacts({ question: own })), causeHolds(own, pr({ row: approved(), review: covered, ci: stale, merge: alone, tries, question: own })));
+    assert.equal(causeHolds(own, onMainFacts({ question: own })), true);
+    // Two failed tries of that CI fix ask, in their own question, which holds.
+    const mainTries = { ...tries, "ci-fix:main": { head: "aaa1111", since: null, work: 2, infra: 0 } };
+    const twiceMain = decide(onMainFacts({ tries: mainTries }));
+    assert.ok(twiceMain.type === "ask" && twiceMain.ask.kind === "failed-twice" && twiceMain.ask.cause.kind === "failed-twice" && twiceMain.ask.cause.onMain === true);
+    const qMain: Question = { ...q, id: 7, ...twiceMain.ask, options: twiceMain.ask.options ?? [] };
+    assert.ok(causeHolds(qMain, onMainFacts({ tries: mainTries, question: qMain })));
+    const heldMain = decide(onMainFacts({ tries: mainTries, question: qMain }));
+    assert.ok(heldMain.type === "done" && heldMain.state === "asking");
+    // It finds the failure is not the PR's on the new default branch: the ejection is set aside, though the CI fix on the car's
+    // base failed twice.
+    const mainFix = task("ci-fix", { id: 51, state: "running", trigger: { failedBatch: { id: 8, summary: null }, ciAt: "ddd4444", onMain: "eee5555" } });
+    const mainEnded = applyIntent(onMainFacts().row, { item: onMainFacts().item, at: NOW, kind: "run-ended", taskId: 51, runId: 1 }, { facts: onMainFacts(), task: mainFix, end: notMine });
+    assert.equal(mainEnded.release?.batch, 8);
+
     // The approver lost write access: a yes approves again as `review and merge` when that was what they sent.
     const lost = decide(pr({ row: approved({ fullReview: true }), review: { ...covered, fullCovered: true }, merge: { ...pr().merge, approverCanWrite: false } }));
     assert.ok(lost.type === "ask" && lost.ask.kind === "cannot");
     assert.deepEqual(lost.ask.recommendation, [{ word: "merge", fullReview: true }]);
+  });
+
+  test("an ejected head stays out of cars after its CI fix ended; once the default branch moved past the car's base, the facts name it for the next CI fix", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { insertTask, moveTask } = await import("../src/data/task/index.ts");
+    const { openBatch, recordEjections } = await import("../src/data/merge/index.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), OLD = "9".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), MOVED = "e".repeat(40);
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
+    const item = { repo: "app", number: 5 };
+    await ensureItemRow(db, item, "pr", NOW);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
+    const { id: car } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP, parentId: null, taskId: null, members: [{ number: 5, head_oid: H }], at: NOW, build: null, runId: "1", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car, at: NOW, source: "trace", reason: "its change breaks a test" }]);
+    const mainAt = (sha: string, at: string) => db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('app', '${sha}', 'main', 'green', '[]', '[]', '${at}', '${at}', '${at}', '${at}');`);
+    const ejected = async () => { const f = await loadFacts(db, item, NOW); assert.ok(f?.kind === "pr"); return f.merge.ejected; };
+    const fixEnded = async (head: string) => {
+      const t = await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { failedBatch: { id: car, summary: null }, ciAt: TIP }, requestedBy: null, headAtStart: head }, NOW);
+      await moveTask(db, t.id, ["queued"], { state: "done", at: NOW, outcome: "failed", result: { summary: "no luck" } });
+    };
+
+    // The default branch is still at the car's base: no CI fix ended, then one did; the ejection holds and names no new base.
+    await mainAt(BASE, "2026-11-29T08:00:00.000Z");
+    assert.equal((await ejected())?.onMain, null);
+    await fixEnded(H);
+    assert.equal((await ejected())?.onMain, null, "the default branch has not moved");
+    // The default branch moves on: the ejection still holds, and the next CI fix is to run on the moved branch.
+    await mainAt(MOVED, "2026-11-29T09:00:00.000Z");
+    const held = await ejected();
+    assert.equal(held?.car, car, "the ejected head joins no car again");
+    assert.equal(held?.onMain, MOVED);
+
+    // A CI fix that ended at an older head does not count for this one.
+    await db.script(`DELETE FROM tasks;`);
+    assert.equal((await ejected())?.onMain, null);
+    await fixEnded(OLD);
+    assert.equal((await ejected())?.onMain, null, "a CI fix at another head");
   });
 
   test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {

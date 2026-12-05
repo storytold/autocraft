@@ -211,12 +211,12 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
   const t = await testDatabase();
   const db = await t.open({ app: true });
   try {
-    const BASE = "3".repeat(40), MAIN = "4".repeat(40), BATCH = "5".repeat(40), MERGED = "6".repeat(40);
+    const BASE = "3".repeat(40), MAIN = "4".repeat(40), BATCH = "5".repeat(40), MERGED = "6".repeat(40), MOVED = "8".repeat(40);
     const { id: batch } = await openBatch(db, { repo: item.repo, baseSha: BASE, commitSha: BATCH, parentId: null, taskId: null, members: [{ number: item.number, head_oid: HEAD }], at: T0, build: null, runId: "1", prs: [item.number] });
     const parents: string[][] = [];
     // AutoCraft's clone: the default branch is at MAIN, which holds BASE; the PR head holds neither.
     const git = {
-      git: async (args: string[]) => ({ code: args[1] === "--is-ancestor" && args[2] === BASE && args[3] === MAIN ? 0 : 1, stdout: "", stderr: "" }),
+      git: async (args: string[]) => ({ code: args[1] === "--is-ancestor" && (args[2] === BASE || args[2] === MOVED) && args[3] === MAIN ? 0 : 1, stdout: "", stderr: "" }),
       must: async () => "",
       mergeTreeOf: async () => ({ clean: true, tree: "7".repeat(40), conflicted: [] }),
       commitMerge: async (_tree: string, p: string[]) => (parents.push(p), MERGED),
@@ -233,6 +233,18 @@ test("ci-fix: a PR that failed alone in a merge batch is seeded at its head merg
     });
     assert.equal(seed?.commit, MERGED, "the batch's failure is reproduced on a merge, not at the bare head");
     assert.deepEqual(parents, [[HEAD, BASE]], "the head is merged with the commit the batch was built on");
+
+    // After a CI fix of the batch ended and the default branch moved past its base: merged with the default-branch commit the
+    // trigger names, not the batch's base.
+    parents.length = 0;
+    const onMain: Task = { ...task, trigger: { ...task.trigger, onMain: MOVED } };
+    const moved = await mergedSeed(db, onMain, {
+      source: async () => ({ git, head: HEAD, defaultBranch: "main", defaultHead: MAIN }),
+      tested: async () => { throw new Error("a batch's failure reads no pull_request run"); },
+      identity: async () => ({ name: "AutoCraft", email: "autocraft@example.invalid" }),
+    });
+    assert.deepEqual(parents, [[HEAD, MOVED]], "the head is merged with the moved default branch");
+    assert.equal(moved?.batch, batch, "the prompt still names the batch");
 
     // A red-main PR whose own CI does not show the failures: seeded at its head merged with the red default-branch head they were read at.
     parents.length = 0;
