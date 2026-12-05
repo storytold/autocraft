@@ -77,6 +77,42 @@ export function investigationSection(v: ViewInvestigation): string {
   return [`<details><summary>${head}</summary>`, ...blocks, "</details>"].join("\n\n");
 }
 
+/** The most characters of one suggested text the status comment shows, of one part's suggestion, and of all parts' suggestions together. */
+export const SUGGESTED_TEXT_MAX = 1000;
+export const SUGGESTED_SECTION_MAX = 6000;
+export const SUGGESTED_TOTAL_MAX = 20_000;
+
+/** `s` cut at SUGGESTED_TEXT_MAX characters, not inside a surrogate pair. */
+function shown(s: string): string {
+  if (s.length <= SUGGESTED_TEXT_MAX) return s;
+  const cut = s.slice(0, SUGGESTED_TEXT_MAX);
+  return `${/[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut}…`;
+}
+
+/**
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
+ * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ * The comment has a size limit, so each text is cut at SUGGESTED_TEXT_MAX and the edits stop once the section is `max` characters;
+ * the rest are counted, not shown.
+ */
+export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, max = SUGGESTED_SECTION_MAX): string {
+  const lines = [`**${t("Suggested description change (part {n}):", { n })}**`];
+  if (s.title) lines.push(`${t("Title:")} ${prose(s.title)}`);
+  let size = lines.join("\n").length;
+  for (const [i, e] of s.edits.entries()) {
+    const quoted = shown(e.new).split(/\r?\n/).map((l) => prose(l));
+    const block = ["", `${t("Replace:")} ${shown(prose(e.old))}`, t("With:"), ...(quoted.some(Boolean) ? quoted.map((l) => (l ? `> ${l}` : ">")) : [`> ${t("(nothing)")}`])];
+    const text = block.join("\n");
+    if (size + text.length + 1 > max) {
+      lines.push("", t("Edits not shown here: {count}.", { count: s.edits.length - i }));
+      break;
+    }
+    lines.push(...block);
+    size += text.length + 1;
+  }
+  return lines.join("\n");
+}
+
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
   if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
@@ -110,6 +146,13 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  let suggestedLeft = SUGGESTED_TOTAL_MAX;
+  for (const p of v.parts) {
+    if (!p.suggested || p.state === "dropped") continue;
+    const section = suggestedSection(p.n, p.suggested, Math.min(SUGGESTED_SECTION_MAX, suggestedLeft));
+    suggestedLeft = Math.max(0, suggestedLeft - section.length);
+    out.push(section);
+  }
   if (v.investigation) out.push(investigationSection(v.investigation));
   if (v.plan) out.push(planSection(v.plan));
   // A proposal of a message sent off GitHub quotes that message, which is not public.

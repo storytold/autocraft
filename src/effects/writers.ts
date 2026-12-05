@@ -13,7 +13,7 @@ import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, liveOf, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
@@ -308,6 +308,21 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
   return { dismissed: e.reviewId, reviewer: e.reviewer, state: out.state };
 }
 
+/**
+ * Edits the title and description of one of AutoCraft's own PRs as a fix's description-only parts asked (src/item/reduce.ts
+ * describeEnds), under the core's grant for the item. The write reads the PR live: a PR whose author is not AutoCraft's, or one
+ * where no edit's text is in the body, is skipped; an edit whose text is gone is left out (named in the result) and the rest is made;
+ * an edit made already sends nothing.
+ */
+async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row: EffectRow): Promise<unknown> {
+  const g = await grants(db, e);
+  const out = await ghEditOwnPr({ db, login: ACTOR }, g.item, d.exec, { repo: e.item.repo, number: e.item.number, ...(e.title && { title: e.title }), edits: e.edits }, { effect: row.id, parts: e.parts });
+  if ("refused" in out) return { skipped: out.refused };
+  if ("unchanged" in out) return { unchanged: out.unchanged };
+  if (out.code !== 0) throw failed(`${itemId(e.item)}: the pull request's description was not edited`, out);
+  return { edited: e.parts, ...(out.left && { skipped: out.left }) };
+}
+
 /** Every writer the core sends through. `request-merge` never reaches a writer (the effects step runs the merge pass instead). */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
@@ -355,6 +370,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     notify: (db, e) => notify(db, d, e),
     assignment: (db, e, row) => assignment(db, d, e, row),
     "dismiss-review": (db, e, row) => dismissReview(db, d, e, row),
+    "pr-description": (db, e, row) => prDescription(db, d, e, row),
     ...redMainWriters(),
     ...carryWriters(),
   };

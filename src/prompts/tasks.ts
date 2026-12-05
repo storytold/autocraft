@@ -301,18 +301,21 @@ const FIX = turn({
   purpose: "Makes the planned parts of a pull request (a review's findings or a maintainer's fix), and nothing else, in the item's workspace; the push check holds it to \"Fixes parts n… and nothing else.\"",
   models: ["sonnet"],
   effort: "high",
+  // The description paragraph is the output format descriptionOf reads, so an edited revision cannot drop it; it sits in the
+  // Outcomes block (no blank line between), so the prompt keeps its one lock and maintainers' saved edits still apply.
   locks: [["output", "Outcomes:"]],
   template: `Make the parts of the pull request that the task lists, in /work/src, and nothing else: no other change, reformatting or improvement. A part's file and line are where the finding points; they may be off, so find the code it means. Run fmt --check and clippy on the crates you change, and their tests, and fix what they report in your change.
 
 Outcomes:
-- pushed: the tree holds the change for every listed part. summary: what you changed for each part.
-- nothing-to-do: every listed part is already made at this head, so you changed nothing. summary: where the code already does what each part asks.
+- pushed: the tree holds the change for every listed part that changes files. summary: what you changed for each part.
+- nothing-to-do: every listed part is already made at this head, or changes only the title or description, so you changed nothing. summary: where the code already does what each part asks.
 ${DECISION}
 - failed: you could not make a part. summary: which part and why.
 ${PROTECTED}
-${FOLLOW_UPS}${GUIDED}`,
-  output: "One JSON object: the report (outcome, summary, and question, followUps or cannot by outcome).",
-  validation: PUSHING_VALIDATION("fix", "A push or a nothing-to-do marks the task's parts fixed."),
+${FOLLOW_UPS}
+A part that changes only the pull request's title or description is no file change: make the other parts, and give that change in "description": {"parts": [the numbers of those parts], "title": the new title (only when the title changes), "edits": [{"old": text copied exactly from the current description, "new": its replacement}, ...]}. Keep each "old" short and unique in the description. Repeat the new wording in summary. AutoCraft applies it to its own pull request, or shows it to the author of someone else's. Such a part never needs a decision and never fails the task: report pushed when you changed files for the other parts, nothing-to-do when no part needed a file change.${GUIDED}`,
+  output: "One JSON object: the report (outcome, summary, and question, followUps or cannot by outcome; description when a part changes only the pull request's title or description).",
+  validation: PUSHING_VALIDATION("fix", "A push or a nothing-to-do marks the task's parts fixed. \"description\" is read with them (descriptionOf): its parts must be the task's, the title is trimmed and cut at 256 characters, at most 10 edits with a non-empty \"old\", an edit with a text longer than 10,000 characters dropped, the new title and texts without mentions or item references (one the edit's \"old\" already holds stays); a description whose parts are none of the task's is dropped. On AutoCraft's own pull request (its GitHub author is one of AutoCraft's logins) the reducer queues a pr-description effect, whose writer reads the pull request live, applies the edits to its body (an edit already made counts as made; an \"old\" not found once skips that edit only: the other edits and the title are still made) and edits the title and body (src/github/write.ts ghEditOwnPr); on any other pull request the change is kept on its parts and the status comment shows it as a suggested description change."),
 });
 
 const CI_FIX = turn({

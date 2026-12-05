@@ -25,7 +25,7 @@ import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_S
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
-import { loadPermissions, permKey } from "../data/access/index.ts";
+import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -65,7 +65,7 @@ import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
-import { githubIdentity } from "../github/identity.ts";
+import { githubIdentity, plainLogin } from "../github/identity.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -1306,7 +1306,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     return [key, now?.red && now.at && now.at !== cut ? [now.at, cut] : [cut]];
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
-  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released] = await db.together(() => Promise.all([
+  const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
     Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
@@ -1323,7 +1323,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? githubIdentity(db) : Promise.resolve(null),
     loadEjectionsAt(db, prHeads),
     loadReleasedHeads(db, prKeys),
+    prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
+  const ours = new Set([...selfLogins].map(plainLogin));
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
@@ -1598,6 +1600,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
+        // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
+        ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
       },
       app: identity === "app",
       ...(afterUpdate ? { afterUpdate } : {}),

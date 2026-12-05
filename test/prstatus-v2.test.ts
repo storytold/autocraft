@@ -67,3 +67,22 @@ test("the comment ends with the commands that fit the item's state, and none onc
   const withSlug = statusText(idle, { slug: "bot", base: null });
   assert.ok(withSlug.body.includes("Take actions") && !withSlug.line.includes("Take actions"));
 });
+
+test("a description change suggested for a part shows its new wording, with mentions and HTML of the model text cleaned; a dropped part's does not", () => {
+  const suggested = { title: "Decode 16-bit PNGs only", edits: [{ old: "Also fixes 8-bit images.", new: "Only 16-bit images change, as @lee asked <b>here</b>." }] };
+  const part = (state: "fixed" | "dropped") => ({ n: 3, title: "Correct the description", source: "review" as const, blocking: false, state, suggested });
+  const shown = statusText({ ...base, parts: [part("fixed")] }, o).line;
+  assert.ok(shown.includes("Decode 16-bit PNGs only") && shown.includes("Also fixes 8-bit images.") && shown.includes("Only 16-bit images change"));
+  assert.doesNotMatch(shown, /@lee|<b>/);
+  const dropped = statusText({ ...base, parts: [part("dropped")] }, o).line;
+  assert.ok(!dropped.includes("Only 16-bit images change") && !dropped.includes("Decode 16-bit PNGs only"));
+});
+
+test("a suggested description change is cut to fit the comment: long texts are shortened and the edits past the budget are counted", () => {
+  const long = (c: string) => `${c} `.repeat(5000);
+  const suggested = { edits: Array.from({ length: 10 }, (_, i) => ({ old: long(`o${i}`), new: long(`n${i}`) })) };
+  const parts = [1, 2, 3, 4, 5].map((n) => ({ n, title: "Correct the description", source: "review" as const, blocking: false, state: "fixed" as const, suggested }));
+  const out = statusText({ ...base, parts }, o).line;
+  assert.ok(out.length < 30_000, "the comment stays far below GitHub's limit");
+  assert.match(out, /Edits not shown here: \d+/);
+});

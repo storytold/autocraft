@@ -220,6 +220,15 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
+/** One find-and-replace in a pull request's description: `old` is text of the current body, `new` its replacement. */
+export type DescriptionEdit = { old: string; new: string };
+/**
+ * A `fix` report's change to the pull request's title or description, for the parts (`parts`, among the task's) that change
+ * nothing else: no file change makes them, so the session reports them here and never asks about them. AutoCraft edits its own
+ * pull request with it after the run; on a contributor's the status comment shows it as a suggestion.
+ */
+export type DescriptionChange = { parts: number[]; title?: string; edits: DescriptionEdit[] };
+
 /**
  * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
  * none reported), candidates it gave, and why it gave none. `late`: a parallel pass that had not ended when the passes' time
@@ -348,6 +357,8 @@ export type TaskResult = {
    * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
    */
   mergedDefault?: string;
+  /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
+  description?: DescriptionChange;
 };
 
 /**
@@ -748,4 +759,4 @@ export type PassRecord = { plan: unknown; calls: Record<string, { call: string; 
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown };
