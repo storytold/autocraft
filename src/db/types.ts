@@ -1723,6 +1723,7 @@ export interface Jobs {
   held_by: string | null;
   held_until: string | null;
   hold_epoch: Generated<number>;
+  saved_version: number | null;
 }
 
 export interface LandingRefusals {
@@ -3156,6 +3157,7 @@ export interface TaskRunStages {
   result: string | null;
   started_at: string;
   ended_at: string | null;
+  version: Generated<number>;
 }
 
 export interface TaskRuns {
@@ -4111,7 +4113,7 @@ export const COLUMNS = {
   jev_unsure: ["prompt_id", "ref", "input_hash", "answer", "at"],
   job_items: ["id", "job_id", "repo", "number", "outcome", "at", "ref"],
   job_log_chunks: ["job_id", "seq", "start", "next_start", "chunk", "at"],
-  jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects", "wake_key", "wake_at", "waits", "held_by", "held_until", "hold_epoch"],
+  jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects", "wake_key", "wake_at", "waits", "held_by", "held_until", "hold_epoch", "saved_version"],
   landing_refusals: ["repo", "number", "head", "why", "detail", "task_id", "at"],
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],
@@ -4225,7 +4227,7 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
-  task_run_stages: ["run_id", "stage", "data", "result", "started_at", "ended_at"],
+  task_run_stages: ["run_id", "stage", "data", "result", "started_at", "ended_at", "version"],
   task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "job_ends", "requested_workspace_id"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],

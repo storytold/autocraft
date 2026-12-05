@@ -693,6 +693,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
   // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
   ["build_envs", "reported_workspace_slots", "INTEGER"],
+  // The saved-state version (src/runner/saved-state.ts) of the build that last parked the job or handed it over because its saved
+  // state was newer than that build: a build older than it does not claim the job. NULL: written before versioning.
+  ["jobs", "saved_version", "INTEGER"],
+  // The saved-state version a journal stage's data and result were written in (src/data/task/stages.ts).
+  ["task_run_stages", "version", "INTEGER NOT NULL DEFAULT 1"],
 ];
 
 const STATE_INDEXES = [

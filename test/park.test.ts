@@ -32,6 +32,7 @@ const { needsPg, testDatabase } = await import("./test-db.ts");
 const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts");
 const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
 const { JobScope } = await import("../src/runner/job-scope.ts");
+const { SAVED_STATE_VERSION } = await import("../src/runner/saved-state.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type SessionDeps = import("../src/task/session.ts").SessionDeps;
 type KindModule = import("../src/task/contract.ts").KindModule;
@@ -477,6 +478,20 @@ test("a task's stop wakes its parked job, which loses the run; a cancel ends a p
   await cancelJob(s.db, s.jobId, "mira");
   assert.equal((await s.job()).state, "cancelled");
   await s.t.close();
+});
+
+test("a park stamps the job's saved-state version and gives up its lease, whether it waits or its wait already ended", async () => {
+  for (const ended of [false, true]) {
+    const s = await setup(true);
+    await s.db.run(s.db.k.updateTable("jobs").set({ held_by: "w:1", held_until: new Date(Date.now() + 30_000).toISOString() }).where("id", "=", s.jobId));
+    if (ended) assert.ok(await moveTask(s.db, s.task.id, ["running"], { state: "cancelled", at: new Date().toISOString() }));
+    assert.equal(await parkJob(s.db, s.jobId, { on: [`task:${s.task.id}`], until: Date.now() + 60_000 }), ended ? "queued" : "waiting");
+    const job = (await s.db.get(s.db.k.selectFrom("jobs").select(["saved_version", "held_by", "held_until"]).where("id", "=", s.jobId)))!;
+    assert.equal(Number(job.saved_version), SAVED_STATE_VERSION);
+    assert.equal(job.held_by, null);
+    assert.equal(job.held_until, null);
+    await s.t.close();
+  }
 });
 
 test("with runner_park off the wait stays in the job's process", async () => {

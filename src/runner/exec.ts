@@ -11,7 +11,7 @@ import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.
 import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
 import { exitCodeOf } from "./lifecycle.ts";
-import { recordResult } from "../data/jobs/index.ts";
+import { markSavedVersion, recordResult } from "../data/jobs/index.ts";
 import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
@@ -20,6 +20,7 @@ import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/writ
 import { jobItem } from "./job-items.ts";
 import { JOB_LEASE_ENV, JobScope, parseLeaseEnv } from "./job-scope.ts";
 import { ParkedError, parkJob, parksIn, PARKED_EXIT, stopParking, withParking, type ParkRequest } from "./park.ts";
+import { NEWER_STATE_EXIT, NewerStateError } from "./saved-state.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
@@ -98,11 +99,16 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       };
       const step = db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings, deadlineMin: o.deadlineMin }));
       void step.then(settle, settle);
-      const { value: { code, result, park }, stats } = await step;
-      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park.
+      const { value: { code, result, park, newer }, stats } = await step;
+      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park, or
+      // the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {
         const patch = await pulse.end();
         await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
+        if (newer !== undefined) {
+          await markSavedVersion(db, id, newer);
+          console.log(`${new Date().toISOString()} its saved state is version ${newer}, newer than this build: handed over`);
+        }
         ran.code = park ? await parked(db, id, park) : code;
       })();
       await ran.ending;
@@ -195,8 +201,11 @@ export async function execJob(id: number): Promise<number> {
   return code;
 }
 
-/** How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts). */
-type Ended = { code: number; result: JobResult; park?: ParkRequest };
+/**
+ * How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts), `newer` (the
+ * version found) when its run found saved state newer than this build (src/runner/saved-state.ts).
+ */
+type Ended = { code: number; result: JobResult; park?: ParkRequest; newer?: number };
 
 /**
  * Writes a parked run's park: PARKED_EXIT once the job is `waiting`, or `queued` again because its wait ended meanwhile; 1 when it
@@ -261,6 +270,8 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     return { code: 0, result };
   } catch (e) {
     if (e instanceof ParkedError) return { code: PARKED_EXIT, park: e.req, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
+    // Saved state newer than this build: no failure; endJob puts the job back in the queue for a newer worker.
+    if (e instanceof NewerStateError) return { code: NEWER_STATE_EXIT, newer: e.version, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
     if (e instanceof StoppedError || e instanceof NoTakerError) {
       const summary = e instanceof NoTakerError ? `skipped: ${e.message}` : "stopped: the pipeline was switched off";
       const result = { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}), summary };
