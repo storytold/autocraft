@@ -119,7 +119,11 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
 /** A commit's checks. */
 function checksOf(t: CommitNode): MainCheck[] {
   // AutoCraft's own merge check says where a PR is in the merge queue, never what CI found; "AutoCraft CI" (src/autoci) is CI like any other.
-  return (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c)).map((c) => ({
+  const nodes = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c));
+  // A cancelled run (a PR run replaced by a newer push, same SHA) is no failure while another run of the same check has a result.
+  const cancelled = (c: Ctx): boolean => c.__typename === "CheckRun" && c.status === "COMPLETED" && c.conclusion === "CANCELLED";
+  const superseded = (c: Ctx): boolean => cancelled(c) && nodes.some((o) => o !== c && o.__typename === "CheckRun" && o.name === c.name && !cancelled(o));
+  return nodes.filter((c) => !superseded(c)).map((c) => ({
     name: c.name ?? c.context ?? "?", state: contextState(c) as CheckState, url: c.detailsUrl ?? c.targetUrl ?? null,
   }));
 }
