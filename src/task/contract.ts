@@ -86,6 +86,11 @@ export type TaskTrigger = {
   /** `ci-fix`: the merge batch the PR failed alone in, with its summary (the failure's tail when no check names it). */
   failedBatch?: { id: number; summary: string | null };
   /**
+   * `ci-fix` of a car the PR was ejected from (`failedBatch`), after a CI fix of it ended at the head and the default branch moved
+   * past the car's base: the default-branch head the PR is merged with in place of that base. Its tries count as `ci-fix:main`.
+   */
+  onMain?: string;
+  /**
    * `ci-fix` of a red merge train car whose log traced no culprit (`needs-car-fix`), on the car's last PR: the triage session works on
    * the car's `tip` (also `ciAt`), with the car's PRs `prs` (absent on older tasks), judges the failure, and only a clear fix is kept,
    * on AutoCraft's side, for the PR at its head onto `base`, the commit before its merge in the car (car_fixes), which the car builder

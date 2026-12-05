@@ -15,14 +15,20 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { reportEnd, runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
+import { reportEnd, runUpdate, updateKind, type MergeSide } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
-import { endsWithoutProgress, insertTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
-import { carFixesAt, resolutionAt } from "../src/data/landing/index.ts";
+import { endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { saveSettings } from "../src/data/control/settings.ts";
+import { failQueuedTasks } from "../src/data/build/index.ts";
+import { awaitBuildTask, gateTaskOnce, LINT_STEP } from "../src/task/build-check.ts";
+import { taskStep } from "../src/runner/core-steps.ts";
+import { JobScope } from "../src/runner/job-scope.ts";
+import { ParkedError, parkJob, withParking } from "../src/runner/park.ts";
+import { carFixesAt, loadLanding, resolutionAt } from "../src/data/landing/index.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -110,6 +116,62 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.landing?.why === "push-denied", "a push a fork's branch refuses for good leaves the merge to a batch");
     const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
     assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an update whose gate waits for a queued build task parks its job and does not end; woken by the task's end, the run goes on to its push", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "update", r.clean);
+    const harnessRun = await insertRun(db, { taskId: 1, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: run.claimedAt });
+    const at = new Date().toISOString();
+    const jobId = Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: 1 }), requested_by: "core", requested_at: at, state: "running", started_at: at, pid: 4242 }).returning("id")))!.id);
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const seams = gateSeams(checked, pushed, r.git);
+    // The gate's lint as the real one waits: a build task of the merged tree, read once it ended.
+    const gd: GateDeps = {
+      ...seams,
+      async lint(input, d) {
+        const id = await gateTaskOnce(d, {
+          jobId, step: LINT_STEP, repo: "demo", number: 7, headSha: input.base, baseSha: r.main, requires: { os: "linux", toolchains: ["rust-stable"] },
+          plan: [{ name: "clippy", cmd: ["true"], network: "none", timeoutSec: 60 }], patch: "diff --git a/a.txt b/a.txt\n",
+        }, async () => false);
+        await awaitBuildTask(d, id);
+        return [];
+      },
+    };
+    const update = { ...updateKind, run: (d: Db, tk: Task, rn: TaskRun) => runUpdate(d, tk, rn, { gate: gd, recordGate: async () => {}, identity: async () => who, source: async () => r.side(r.clean) }) };
+    // One execution of the task job, as its host runs it: a fresh scope with its waits parkable.
+    const execute = async (resumes: number) => await new JobScope(jobId, () => {}).run(() => withParking({ db, jobId, waits: resumes }, () =>
+      taskStep(db, new Date().toISOString(), { kinds: { update } }, { taskId: 1, job: { id: jobId, resumes } })));
+
+    const thrown = await execute(0).then(() => null, (e: unknown) => e);
+    assert.ok(thrown instanceof ParkedError, "the wait for the queued build task parks the run instead of failing it");
+    assert.equal((await loadRun(db, harnessRun.id))!.end, null, "the parked run has not ended");
+    assert.equal((await loadTask(db, 1))!.state, "running");
+    assert.equal(await parkJob(db, jobId, thrown.req), "waiting");
+    assert.equal(pushed.length, 0);
+
+    const [build] = await db.all(db.k.selectFrom("build_tasks").select("id"));
+    await failQueuedTasks(db, [{ id: build!.id, summary: "no environment runs it" }], new Date().toISOString());
+    const woken = (await db.get(db.k.selectFrom("jobs").select(["state", "resumes"]).where("id", "=", jobId)))!;
+    assert.equal(woken.state, "queued", "the build task's end woke the job");
+    await db.run(db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", jobId));
+
+    await execute(Number(woken.resumes));
+    const ended = (await loadRun(db, harnessRun.id))!.end;
+    assert.equal(ended?.end === "outcome" && ended.outcome, "pushed", "the woken job runs the run on to its push");
+    assert.equal(pushed.length, 1, "the merge was pushed once");
+    assert.equal((await db.all(db.k.selectFrom("build_tasks").select("id"))).length, 1, "the resumed run read the build task it waited for and queued none");
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
@@ -239,6 +301,24 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
       session, identity: async () => who, branch: async () => ({ fork: true, editsOff: false, app: true }),
       tested: async () => ({ merge: true, base: null }), source: async () => ({ git, head, defaultBranch: "main", defaultHead: main }),
     };
+
+    // A PR ejected from a merge car whose CI fix runs on the moved default branch (`onMain`): the merge with it brings in workflow
+    // changes, which GitHub refuses to take from the app on a fork, so only the session's change goes onto the PR's head, and the
+    // head records no landing refusal (the train merges the default branch in its car).
+    edits.unshift({ "b.txt": "w\n" });
+    const ejectedTask: Task = { ...task("ci-fix", head), id: 99, trigger: { failingChecks: ["test"], failingTests: ["t1"], failedBatch: { id: 8, summary: null }, ciAt: main, onMain: main } };
+    const ejectedEnd = await runCiFix(db, ejectedTask, run, deps);
+    assert.ok(ejectedEnd.end === "outcome" && ejectedEnd.outcome === "pushed", JSON.stringify(ejectedEnd));
+    assert.equal(seeds[0]!.at, "merge-commit", "the session works on the head merged with the moved default branch");
+    const pushed = gated[0]!.commit;
+    assert.deepEqual((await git.must(["rev-list", "--parents", "-n1", pushed])).trim().split(" ").slice(1), [head], "one commit on the PR's own head");
+    assert.equal(await git.must(["cat-file", "blob", `${pushed}:b.txt`]), "w\n");
+    assert.equal(await git.must(["cat-file", "blob", `${pushed}:${ci}`]), "v1\n", "none of the default branch's workflow changes is pushed");
+    assert.equal(await git.must(["cat-file", "blob", `${pushed}:a.txt`]), "one\n", "nor any other change of the default branch");
+    assert.equal(ejectedEnd.result?.landing, undefined);
+    assert.equal((await loadLanding(db, [{ repo: "demo", number: 7, head }])).get("demo#7")?.refusal ?? null, null);
+    seeds.length = 0;
+    gated.length = 0;
 
     const end = await runCiFix(db, fixTask, run, deps);
     assert.equal(seeds[0]!.at, "merge-commit", "the session works on the tree CI tested");

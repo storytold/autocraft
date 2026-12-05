@@ -30,7 +30,7 @@ import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStep
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
-import { envSettings, sessionEnvProblem } from "../build/envs.ts";
+import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
 import { idleReady } from "../build/workspace-idle.ts";
 import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
@@ -41,6 +41,7 @@ import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
+import { isAncestor } from "../deps/history.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
@@ -84,6 +85,8 @@ export type FactsDeps = {
   readHead: HeadRead;
   /** Which default-branch commits the tree CI tested at a PR head holds (git and GitHub; `fromDefault`). */
   tested: TestedHolds;
+  /** Which of some commits a PR head holds (git; `reviewStartsUnder`). */
+  startsUnder: StartsUnder;
   /**
    * Readings of autorepin pins GitHub gave outside the reducer's transaction (`readPins`), by upstream id: why it still waits,
    * or null once it can run. An autorepin with none keeps the reading its wait holds.
@@ -109,7 +112,7 @@ let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
+const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -883,6 +886,41 @@ function gitTested(root = fixupDir(), tested: TestedRead = readTested): TestedHo
   };
 }
 
+/**
+ * Which of `shas` PR head `head` holds (each is `head` or one of its ancestors). A commit that is not a full id, cannot be fetched
+ * or git cannot place is left out; so is every one when the head cannot be read.
+ */
+export type StartsUnder = (repo: string, number: number, head: string, shas: readonly string[]) => Promise<Set<string>>;
+
+/**
+ * The real `StartsUnder`: AutoCraft's clone of the repo under `root` (fetching a commit it lacks, then the PR's head ref, as
+ * `gitTested` does). `gitOf` gives the clone, so a test can pass one of its own.
+ */
+export function gitStartsUnder(root = fixupDir(), gitOf: (repo: string) => Git = (repo) => new Git(exec, root, repo)): StartsUnder {
+  return async (repo, number, head, shas) => {
+    const out = new Set<string>();
+    if (!SHARED_NAME.test(repo) || !SHA40.test(head)) return out;
+    const git = gitOf(repo), org = ownerOf(repo);
+    try {
+      if (!await git.fetchCommit(org, repo, head)) {
+        await git.fetchPr(org, repo, number).catch(() => null);
+        if (!await git.fetchCommit(org, repo, head)) return out;
+      }
+      for (const sha of new Set(shas)) {
+        if (!SHA40.test(sha)) continue;
+        try {
+          if (await git.fetchCommit(org, repo, sha) && await isAncestor(git, sha, head)) out.add(sha);
+        } catch {
+          // Not read: not an ancestor.
+        }
+      }
+    } catch {
+      // The head could not be read: none is an ancestor.
+    }
+    return out;
+  };
+}
+
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
 async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead, inTx: Parameters<typeof noNewFailures>[7] = {}): Promise<boolean | "unknown"> {
   if (redMain) {
@@ -1005,8 +1043,9 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
- * seeding or ready and running or about to run something, below its `workspaceSlots`), or the item's live pushing session
- * already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
+ * seeding or ready and running or about to run something, below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
+ * or the item's live pushing session already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only
+ * task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
  */
@@ -1018,9 +1057,9 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const build = envs.some((e) => !e.confidential && ok(e));
   if (misconfigured) return { workspace: false, build, misconfigured };
   const env = session[0]!;
-  const slots = envSettings(env).workspaceSlots;
+  const slots = workspaceSlotsOf(env);
   return {
-    workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < Math.max(1, slots - 1), build,
+    workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < (slots > 1 ? slots - 1 : slots), build,
     ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id, ...(env.health.volumes && { volumes: env.health.volumes.provisioner }) } : {}),
     ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
   };
@@ -1045,7 +1084,7 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
-  const slots = envSettings(env).workspaceSlots;
+  const slots = workspaceSlotsOf(env);
   // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
   const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
     loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
@@ -1333,19 +1372,21 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
-  // Once a ci-fix of this failure ended without clearing it and the default branch moved past the car's base, the failure may be
-  // gone with the change on it: the PR goes into a car again on the new base, and a failure that is its own is ejected again there,
-  // where it gets its own ci-fix (and the retry rule's question). Every failure gets its ci-fix before the PR joins another car.
+  // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at
+  // the head without clearing it and the default branch moved past the car's base, the failure may be gone on the new default
+  // branch, or still there: the next ci-fix merges the head with that branch's head (MergeFacts.ejected.onMain), where a failure
+  // that is gone sets the ejection aside and one that stays is fixed.
   const tasksOfKey = new Map(own.map((o) => [keyOf(o.k), o.tasks] as const));
-  for (const [key, a] of aloneOf) {
+  const onMainOf = (key: string, a: { car: number }): string | null => {
     const b = aloneBatches.get(a.car), main = latestMain.get(key.slice(0, key.lastIndexOf("#")))?.head_sha ?? null;
-    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === a.car && t.state === "done");
-    if (b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded) aloneOf.delete(key);
-  }
+    const head = headOfItem(present.find((x) => keyOf(x) === key)!);
+    const fixEnded = (tasksOfKey.get(key) ?? []).some((t) => t.kind === "ci-fix" && t.trigger.failedBatch?.id === a.car && t.state === "done" && t.headAtStart === head);
+    return b && main && main !== (b.root_sha ?? b.base_sha) && fixEnded ? main : null;
+  };
   const ejectedOf = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, a]) => {
     const k = present.find((x) => keyOf(x) === key)!;
     const failing = failingOf(await eventLines(db, k, { limit: EJECTED_LINES }), a.car);
-    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing }] as const;
+    return [key, { car: a.car, commit: aloneBatches.get(a.car)?.commit_sha ?? null, reason: a.reason, failing, onMain: onMainOf(key, a) }] as const;
   }))));
   // A writer's changes-requested review (src/merge/changes-requested.ts), from the newest stored reading of the PR's writer
   // reviews; where one requests changes, each person's instructions on the item are read too.
@@ -1685,6 +1726,24 @@ async function itemEdges(db: Db, row: ItemRow): Promise<OwnEdge[]> {
 export async function droppedPushes(db: Db, row: ItemRow, head: string): Promise<string[] | null> {
   if (row.acceptedHead === null || row.acceptedHead === head) return null;
   return pushesBetween(await itemEdges(db, row), head, row.acceptedHead);
+}
+
+/**
+ * For someone else's push to `head`: which start heads of the PR's running reviews (not post-merge) the new head holds, so those
+ * reviews go on and a delta review covers the commits after them (src/item/reduce.ts). Git and GitHub are read, so the reducer
+ * calls this before its transaction. A start the read cannot place, and every one when git fails, is left out: its review is
+ * cancelled as at a force-push.
+ */
+export async function reviewStartsUnder(db: Db, item: ItemKey, head: string): Promise<Set<string>> {
+  const none = new Set<string>();
+  if (db.inTransaction()) return none;
+  const [rows, live] = await db.together(() => Promise.all([loadItemRows(db, [item]), liveTasksMany(db, [item])]));
+  if (rows.get(keyOf(item))?.kind !== "pr") return none;
+  const starts = [...new Set((live.get(keyOf(item)) ?? []).flatMap((t) => (
+    t.state === "running" && !t.pushes && t.kind === "review" && t.scope !== "post-merge" && t.headAtStart !== null && t.headAtStart !== head ? [t.headAtStart] : []
+  )))];
+  if (!starts.length) return none;
+  return await realDeps().startsUnder(item.repo, item.number, head, starts).catch(() => new Set<string>());
 }
 
 /** The heads of our own pushes on the way from `base` up to `top` (`top` included, `base` not), or null when `top` is not reached from `base` by them alone. */

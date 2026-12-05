@@ -7,7 +7,7 @@ import type { ItemRow } from "../item/contract.ts";
 import { loadEnvs, loadWorkspacePass, type EnvRecord } from "../data/build/index.ts";
 import { loadPaceRooms, readConfig, SETTINGS } from "../data/control/index.ts";
 import { loadWaitRows } from "../data/sched/index.ts";
-import { envSettings } from "../build/envs.ts";
+import { envSettings, workspaceSlotsOf } from "../build/envs.ts";
 import { itemSessionOf, POD_STATES } from "../build/workspaces.ts";
 import { workspacePool } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
@@ -91,7 +91,7 @@ export async function waitRecords(db: Db, asks: readonly WaitAsk[], o: { nowMs: 
           if (!pass || !park) return null;
           const live: LaunchRow[] = pass.rows.map((w) => ({ id: Number(w.id), state: w.state, stateAt: w.state_at, session: itemSessionOf(w) !== null }));
           const env = envs?.find((e) => e.id === n.workspace.envId);
-          const room = env ? { busy: live.filter((w) => (POD_STATES as readonly string[]).includes(w.state)).length, total: envSettings(env).workspaceSlots } : null;
+          const room = env ? { busy: live.filter((w) => (POD_STATES as readonly string[]).includes(w.state)).length, total: workspaceSlotsOf(env) } : null;
           return launchRecord(live, n.workspace.id, park.workspaceWaitPark ? (w) => pass.bound.get(w.id) ?? null : null, room);
         }
         case "call": return callRecord(n.call, o.calls ? callRoom(n.call.tier, o.calls.runners, o.calls.v.snapshot.runners) : null, nowMs);
@@ -129,5 +129,5 @@ async function poolRoom(db: Db, envs: readonly EnvRecord[], nowMs: number): Prom
   const session = sessionEnvs(envs);
   if (session.length !== 1) return null;
   const { active } = await workspacePool(db, envs.filter((e) => e.enabled), nowMs);
-  return { busy: active, total: envSettings(session[0]!).workspaceSlots };
+  return { busy: active, total: workspaceSlotsOf(session[0]!) };
 }

@@ -55,7 +55,8 @@ describe("user-local remote calls", async () => {
   const canWrite = async () => true;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const leaseFor = async (login: string, extra: Partial<Claim> = {}) => {
-    for (let i = 0; i < 200; i++) {
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
       // A call queued before the claim and not leased by it: nothing for this login. One queued while the claim ran is tried again.
       const queued = !!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"));
       const r = await claimCall(db, callers[login]!, { ...claim(), ...extra }, canWrite);

@@ -28,6 +28,7 @@ import { workspaceDiff } from "../task/diff.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
 import { MAX_PATCH_BYTES } from "./tasks.ts";
+import { forgetBuildPods } from "./workspace-build.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
 import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
 import { isToolName, SESSION_IMAGES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
@@ -471,7 +472,10 @@ export class AgentWorkspaceServer {
     const found = await loadWorkspaces(this.db, { ids: held });
     for (const id of held) {
       const w = found.get(id);
-      if (!w || !(LIVE_STATES as string[]).includes(w.state)) this.#sessions.delete(id);
+      if (!w || !(LIVE_STATES as string[]).includes(w.state)) {
+        this.#sessions.delete(id);
+        forgetBuildPods(id);
+      }
     }
   }
 

@@ -8,7 +8,7 @@ import { INFRA_BACKOFF_MS, type FindingClass } from "../task/contract.ts";
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
-  "dismiss-review",
+  "dismiss-review", "leave-merge",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -71,6 +71,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * (`ItemRow.mergeQueued`); this effect only wakes the pass, and its outcome never reports a refusal.
    */
   | { kind: "request-merge"; head: string }
+  /**
+   * The item left the repo's merge queue, where it was queued at `head` (held, released, closed, or any other end of its `merge`).
+   * Like `request-merge` it only wakes the repo's pass, which rebuilds a car holding it without it (src/merge/train/pass.ts
+   * leftQueue). A kind of its own: queue entries count `request-merge` rows, and no `request-merge` is sent while a question is open.
+   */
+  | { kind: "leave-merge"; head: string }
   /**
    * The pipeline's account assigned while AutoCraft works the item, unassigned once it stops for a person, so someone else
    * may pick it up (src/effects/assignment.ts). The writer acts only while the item is still that way.

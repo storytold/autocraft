@@ -247,7 +247,7 @@ test("a rerun GitHub did not start gives the rerun back (also when other runs st
   }
 });
 
-test("a red car of one whose AutoCraft CI check failed reruns that check and waits for it; with nothing it can rerun, its rerun is used", async () => {
+test("a red car of one whose AutoCraft CI check failed reruns that check and waits for it within a bound; with nothing it can rerun, its rerun is used", async () => {
   const tip = sha("a"), member = sha("5"), FAILED_AT = "2026-12-01T10:05:00Z";
   const w = await world();
   const db = w.db;
@@ -282,6 +282,10 @@ test("a red car of one whose AutoCraft CI check failed reruns that check and wai
   const later = githubCarCi(db, { ...deps, now: () => new Date(Date.parse(NOW) + 2 * RERUN_START_GRACE_MS) });
   const waiting = await later.read(rerun);
   assert.deepEqual(decideFailure(rerun, waiting, facts, params), { kind: "wait", why: "rerun-running" });
+  // A rerun run that never gets a build (no room in the build queue) holds the car only within its bound: a day on, its PR is ejected.
+  const dayOn = await githubCarCi(db, { ...deps, now: () => new Date(Date.parse(NOW) + 86_400_000) }).read(rerun);
+  const late = decideFailure(rerun, dayOn, facts, params);
+  assert.ok(late.kind === "eject" && late.culprits.map((c) => c.number).join() === "5", "the car's one PR is ejected");
 
   // With AutoCraft CI off for the repo nothing on the tip can be rerun: no pass could ever start one, so the rerun is used at once.
   await saveSettings(db, [{ key: REPO_SETTINGS.ci.name, repo: "app", value: null }], "test");

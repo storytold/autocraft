@@ -2,7 +2,8 @@
 // Pod Security `restricted` with nothing added, no credentials and no network (craft.build/network=none). The source
 // arrives over exec stdin; the helper `ws` (deploy/container/ws) is copied from the AutoCraft image by an init container.
 // The labels are not the build tasks': the build launcher's orphan sweep deletes every autocraft-build pod it does not own.
-import { mirrorParts, POD_UID, preferWorkers, type KubeSettings } from "./pods.ts";
+import { mirrorParts, POD_UID, preferWorkers, quantity, type KubeSettings } from "./pods.ts";
+import type { Res } from "./capacity.ts";
 import { toolchainIdParts, warmCopyParts, warmNodeVolume, warmVerifyVolume, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 import { WS_IMAGE_PATH, WS_POD_PATH } from "./workspace.ts";
@@ -101,6 +102,18 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
 
 const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined, toolchain: string): Record<string, string> =>
   ({ ...(ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch)), ...(isNodeToolchain(toolchain) ? nodeWorkspaceEnv() : {}) });
+
+/**
+ * What one workspace pod asks of a node and counts against a quota (src/build/capacity.ts Res): its main container's requests,
+ * limits and ephemeral storage. The init containers run before it and ask for less.
+ */
+export function workspaceRequest(s: KubeSettings): Res {
+  const cpu = (q: string) => Math.round(quantity(q) * 1000) || 0, bytes = (q: string) => Math.round(quantity(q)) || 0;
+  return {
+    cpu: cpu(s.workspaceCpuRequest), mem: bytes(s.workspaceMemoryRequest), limCpu: cpu(s.workspaceCpuLimit), limMem: bytes(s.workspaceMemoryLimit),
+    ephReq: bytes(s.workspaceEphemeralRequest), ephLim: bytes(s.workspaceEphemeralLimit),
+  };
+}
 
 const HELPER_RESOURCES = { requests: { cpu: "100m", memory: "64Mi", "ephemeral-storage": "64Mi" }, limits: { cpu: "1", memory: "256Mi", "ephemeral-storage": "256Mi" } };
 

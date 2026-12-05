@@ -3,13 +3,16 @@
 // goes after the keep time while the checkpoint stays. The build-task launcher leaves workspace pods alone. A background
 // command keeps a workspace from parking; a parked one comes back for its bound call, on its volume or rebuilt from the
 // base and the checkpoint; on a new volume, at its first start or rebuilt, it fetches its crates through the crate mirror before a
-// call that needs them runs. The cargo config seeding writes names only the workspace's own crates.
+// call that needs them runs. The cargo config seeding writes names only the workspace's own crates. Under cluster capacity
+// the pool is what fits, and holds while one of its pods cannot be placed.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createEnv } from "../src/build/envs.ts";
+import { computeCapacity } from "../src/build/capacity.ts";
+import { createEnv, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
+import { loadEnvs } from "../src/data/build/index.ts";
 import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
@@ -452,6 +455,48 @@ test("the opt-level config names only the workspace's members, and only names a 
   assert.ok(!/\[profile\.dev\]|"\*"/.test(config), "the dev profile and the other packages keep their settings");
   assert.equal(memberOptConfig("not json"), null);
   assert.equal(memberOptConfig(JSON.stringify({ packages: [], workspace_members: [] })), null);
+});
+
+test("under cluster capacity the pool is what fits below its ceiling, and holds while one of its pods cannot be placed", async () => {
+  const GI = 1024 ** 3;
+  await createEnv(db, {
+    id: "roomy", label: "Roomy", kind: "kubernetes", slots: 1,
+    settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, capacity: "cluster", workspaceSlots: 4, workspaceCpuRequest: "1", workspaceMemoryRequest: "1Gi" },
+  }, "op");
+  // The build pass's shared view: one node, with room for one such workspace at first.
+  let room = { cpu: 1500, mem: 8 * GI };
+  state.capacity = async () => ({
+    cap: computeCapacity({ nodes: [{ name: "node-a", ready: true, unschedulable: false, arch: "amd64", labels: {}, allocatable: room }], pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } }),
+    tooLarge: () => null, capped: (want) => want, hard: null, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set(),
+  });
+  const stored = async (id: string) => (await loadEnvs(db, { ids: [id] }))[0]!;
+  await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
+  try {
+    const a = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "roomy", owner: "cli" }, clock);
+    const b = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "roomy", owner: "cli" }, clock);
+    await pass();
+    assert.equal((await getWorkspace(db, a))!.state, "starting");
+    assert.equal((await getWorkspace(db, b))!.state, "requested", "only what fits starts");
+    const small = await stored("roomy");
+    assert.ok(workspaceSlotsOf(small) < 4, "the stored pool is below the ceiling");
+    assert.equal((await stored("pods")).reportedWorkspaceSlots, null, "a fixed environment keeps its setting and ignores the view");
+
+    // The view has room now, but the scheduler cannot place the pool's pod: nothing more starts.
+    room = { cpu: 4000, mem: 8 * GI };
+    kube.unschedulable(`ws-${a}`, "0/1 nodes are available: 1 Insufficient cpu.");
+    await pass();
+    assert.equal((await getWorkspace(db, b))!.state, "requested", "an Unschedulable pod holds the pool");
+
+    // Placed: the second starts in the room the view shows, and the stored pool grows.
+    kube.run(`ws-${a}`);
+    await pass();
+    assert.equal((await getWorkspace(db, b))!.state, "starting");
+    assert.ok(workspaceSlotsOf(await stored("roomy")) > workspaceSlotsOf(small), "the pool grew with the room");
+  } finally {
+    state.capacity = null;
+    await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "roomy"));
+  }
 });
 
 test("a failing checkpoint keeps its schedule across another environment's pass", async () => {

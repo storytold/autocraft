@@ -107,8 +107,12 @@ function nextLine(w: QueueWaitShape | null, leaves: string | null, running: numb
   return [leaves ? t("Leaves ~{time}", { time: clock(leaves) }) : null, why].filter(Boolean).join(", ");
 }
 
-/** One PR: its number and title, who queued it, and why the merge was refused or that main is red. */
-function PrRow({ e, number, repo }: { e: QueueEntryShape | undefined; number: number; repo: string }) {
+/**
+ * One PR: its number and title, who queued it, why the merge was refused or that main is red, and why it rides in a car of its own
+ * (`alone`: its car's reason, else the entry's own reasons).
+ */
+function PrRow({ e, number, repo, alone }: { e: QueueEntryShape | undefined; number: number; repo: string; alone?: string | null }) {
+  const why = alone || (e?.alone.length ? e.alone.join("; ") : null);
   // A veiled entry has no head (queue.ts): its approver is hidden, not absent.
   const by = e ? (e.approver ?? (e.head === "" ? null : t("the merge rule"))) : null;
   return (
@@ -120,8 +124,10 @@ function PrRow({ e, number, repo }: { e: QueueEntryShape | undefined; number: nu
       </Link>
       {e?.redMain && <span className="shrink-0 text-2xs text-warn">{t("red main")}</span>}
       {e?.refused && <span className="shrink-0 text-2xs text-warn">{t("refused")}</span>}
+      {why && <span className="shrink-0 text-2xs text-warn">{t("rides alone")}</span>}
       {by && <span className="max-w-[45%] shrink-0 truncate text-xs text-ink/70">{t("queued by {who}", { who: by })}</span>}
       {e?.refused && <p className="basis-full pl-[26px] text-xs text-warn">{e.refused}</p>}
+      {why && <p className="basis-full pl-[26px] text-xs text-ink/70">{t("Rides alone: {why}", { why })}</p>}
     </li>
   );
 }
@@ -192,7 +198,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
           return (
             <Group key={c.id} icon={<PhaseIcon phase={c.phase} />} name={name} line={carLine(c)} detail={<CarDetail c={c} now={now} />}
               when={<>{c.lands && <Bar name={name} l={c.lands} now={now} />}<When l={c.lands} now={now} none={t("does not land")} /></>}>
-              {members.map((m) => <PrRow key={m} e={byNumber.get(m)} number={m} repo={r.repo} />)}
+              {members.map((m) => <PrRow key={m} e={byNumber.get(m)} number={m} repo={r.repo} alone={c.alone} />)}
             </Group>
           );
         })}
