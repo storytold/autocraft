@@ -203,7 +203,7 @@ The item core, gates, Jev calls, embeddings, GitHub writes and builds always sta
 
 ```sh
 pnpm test        # the test suite on SQLite
-pnpm check       # typecheck and verify generated documentation
+pnpm check       # typecheck, lint and verify generated documentation
 pnpm -C web dev  # frontend on http://127.0.0.1:5173 with mock data
 VITE_MOCK=1 pnpm -C web build   # static mockup build, no server needed
 ```
