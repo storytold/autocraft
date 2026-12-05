@@ -1,4 +1,7 @@
-// Parked jobs (state `waiting`, src/runner/park.ts): the park, the wakes and the rollback (M07 jobs).
+// Parked jobs (state `waiting`, src/runner/park.ts): the park, the wakes and the rollback (M07 jobs). A park stamps the job's
+// `saved_version`, the saved-state version (src/runner/saved-state.ts) its wait rows and its run's journal were written in; a job
+// handed over because its saved state was newer than its build has it raised to that version (markSavedVersion). A build older
+// than a job's saved_version does not claim it (claimJob).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
@@ -6,6 +9,7 @@ import { JOBS_DOMAIN } from "../../db/domains.ts";
 import * as kx from "../../db/kx.ts";
 import { parkStatement } from "../../db/park-statement.ts";
 import { TERMINAL } from "../build/types.ts";
+import { SAVED_STATE_VERSION } from "../../runner/saved-state.ts";
 import { STARTING } from "../build/workspaces.ts";
 import { releaseLeases } from "./leases.ts";
 import { jobsWrite } from "./queue.ts";
@@ -74,7 +78,7 @@ export async function parkJob(db: Db, id: number, o: {
     const text = wakeKeyText(keys);
     const parked = !!await q.get(q.k.updateTable("jobs").set((eb) => ({
       ...(ready ? WOKEN : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
-      waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null, held_by: null, held_until: null,
+      waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null, held_by: null, held_until: null, saved_version: SAVED_STATE_VERSION,
     })).where("id", "=", id).where("state", "=", "running").where("cancel_requested_at", "is", null).where("error", "is", null)
       .returning("state"));
     if (!parked) return null;
@@ -82,6 +86,16 @@ export async function parkJob(db: Db, id: number, o: {
     if (!ready && calls.length > 0 && o.stampCalls) await o.stampCalls(calls, o.wakeAt);
     return ready ? "queued" : "waiting";
   });
+}
+
+/**
+ * Raises running job `id`'s saved_version to `version` (the newer saved state its run found), so only a build that reads that
+ * version claims it again; a higher saved_version stays. 1 statement.
+ */
+export async function markSavedVersion(db: Db, id: number, version: number): Promise<void> {
+  const q = queryDb(db);
+  await jobsWrite(db, async () => await q.run(q.k.updateTable("jobs").set({ saved_version: version }).where("id", "=", id).where("state", "=", "running")
+    .where((eb) => eb.or([eb("saved_version", "is", null), eb("saved_version", "<", version)]))));
 }
 
 /**
