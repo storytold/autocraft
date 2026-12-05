@@ -19,6 +19,7 @@ import { dbEnv } from "../db/open.ts";
 import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
 import { envVar } from "../env.ts";
+import type { JobLease } from "./job-scope.ts";
 import { BEAT_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
 
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
@@ -162,9 +163,9 @@ export class WorkerPool {
   /**
    * Starts claimed job `id`: on the fullest worker with fewer than WORKER_PACK jobs, so a few jobs share one worker's memory;
    * once every worker has that many, on a new worker while fewer than `size` run, then on the one with the fewest. Null when no
-   * worker takes one (room() is 0). `onEnd` is called once.
+   * worker takes one (room() is 0). `onEnd` is called once. `lease`: the claim's, which the job's writes are fenced to.
    */
-  start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void, step?: string): { pid: number | undefined } | null {
+  start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void, step?: string, lease?: JobLease): { pid: number | undefined } | null {
     if (this.#closing) return null;
     const taking = [...this.#workers.values()].filter((x) => this.#takes(x));
     const live = [...this.#workers.values()].filter((x) => !x.retiring && x.killAt === null).length;
@@ -173,7 +174,7 @@ export class WorkerPool {
     w ??= taking.sort((a, b) => a.jobs.size - b.jobs.size)[0];
     if (!w) return null;
     w.jobs.set(id, { id, step: step ?? null, onEnd, killed: false });
-    this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin, ...(step !== undefined && { step }) });
+    this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin, ...(step !== undefined && { step }), ...(lease && { holder: lease.holder, epoch: lease.epoch }) });
     return { pid: w.child.pid };
   }
 

@@ -13,6 +13,7 @@ import { now } from "./jobs.ts";
 import { endJob } from "./lifecycle.ts";
 import { holderId } from "../build/holder.ts";
 import { rootSection, section } from "../loop-sections.ts";
+import { JOB_LEASE_ENV, leaseEnvValue, type JobLease } from "./job-scope.ts";
 import { JOB_DEADLINE_ENV, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
@@ -247,7 +248,7 @@ export class JobHost {
     });
     let proc: JobProc;
     if (pool) {
-      const started = section("pool-start", () => pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName));
+      const started = section("pool-start", () => pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName, { holder: this.holder, epoch }));
       if (!started) {
         // Claimed, but no worker took it (room() said there was): the job ends as one whose process did not start, and resumes.
         ended({ code: null, signal: null, spawnError: "No worker of the runner's pool took the job.", graceful: true });
@@ -256,7 +257,7 @@ export class JobHost {
       }
       proc = { pid: started.pid, pooled: true, term: () => pool.stop(id), kill: () => pool.kill(id) };
     } else {
-      const child = section("spawn", () => this.spawnJob(id, logPath, deadlineMin));
+      const child = section("spawn", () => this.spawnJob(id, logPath, deadlineMin, { holder: this.holder, epoch }));
       // Registered before any await, so abandon() reaches every child that runs.
       let spawnError: string | null = null;
       child.on("error", (e) => (spawnError = e.message));
@@ -273,8 +274,11 @@ export class JobHost {
     return { pid: proc.pid ?? null };
   }
 
-  /** A process of the job's own: `autocraft-server runner exec <id>`, its own process group, its output to the job's log. */
-  private spawnJob(id: number, logPath: string, deadlineMin: number): ChildProcess {
+  /**
+   * A process of the job's own: `autocraft-server runner exec <id>`, its own process group, its output to the job's log, and the
+   * claim's `lease` in JOB_LEASE_ENV, which its writes are fenced to.
+   */
+  private spawnJob(id: number, logPath: string, deadlineMin: number, lease: JobLease): ChildProcess {
     const fd = openSync(logPath, "a");
     const viaRunner = forwardsListens(this.db);
     let child: ChildProcess;
@@ -282,7 +286,7 @@ export class JobHost {
       child = spawn(process.execPath, [CLI, "runner", "exec", String(id)], {
         detached: true,
         stdio: viaRunner ? ["ignore", fd, fd, "ipc"] : ["ignore", fd, fd],
-        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin), ...(viaRunner ? { [LISTEN_VIA_ENV]: "parent" } : {}) },
+        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin), [JOB_LEASE_ENV]: leaseEnvValue(lease), ...(viaRunner ? { [LISTEN_VIA_ENV]: "parent" } : {}) },
       });
     } finally {
       closeSync(fd);
