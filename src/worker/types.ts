@@ -31,6 +31,11 @@ export type TaskStep = {
   postgres?: boolean;
   /** A test runner that sets its concurrency from the pod's CPU request (Node test scripts), so build pods size it from its CPU-seconds. */
   cpuFromRequest?: boolean;
+  /**
+   * Consecutive offline steps with the same key run at the same time in build pods, and the next step starts when all of them
+   * have ended; a runtime without pods runs them in order.
+   */
+  parallel?: string;
 };
 
 export type StepResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; oomKilled?: boolean };
