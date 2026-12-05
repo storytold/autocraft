@@ -20,6 +20,8 @@ void [
   same<protocol.HelperStatus, H.HelperStatus>((b) => b), same<H.HelperStatus, protocol.HelperStatus>((b) => b),
   same<protocol.StatusReply, H.StatusReply>((b) => b), same<H.StatusReply, protocol.StatusReply>((b) => b),
   same<protocol.Heartbeat, H.Heartbeat>((b) => b), same<H.Heartbeat, protocol.Heartbeat>((b) => b),
+  same<protocol.SteerMessage, H.SteerMessage>((b) => b), same<H.SteerMessage, protocol.SteerMessage>((b) => b),
+  same<protocol.HeartbeatReply, H.HeartbeatReply>((b) => b), same<H.HeartbeatReply, protocol.HeartbeatReply>((b) => b),
   same<protocol.Machine, H.Machine>((b) => b), same<H.Machine, protocol.Machine>((b) => b),
   same<protocol.LoginStart, H.LoginStart>((b) => b), same<H.LoginStart, protocol.LoginStart>((b) => b),
   same<protocol.LoginStartReply, H.LoginStartReply>((b) => b), same<H.LoginStartReply, protocol.LoginStartReply>((b) => b),
@@ -578,4 +580,66 @@ test("on macOS the runner keeps the Mac awake from the first running call to the
   const before = said.length;
   failed.emit("error", new Error("spawn /usr/bin/caffeinate ENOENT"));
   assert.ok(!noPid.held() && said.length > before, "a spawn error is logged and nothing is held");
+});
+
+const FAKE_CLAUDE = new URL("../scripts/fake-claude.mjs", import.meta.url).pathname;
+
+test("a steerable run takes the prompt as its first user message and a steer message as a further one before its result", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, transcriptAfter: true, steer: true,
+    hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };
+  const acks: number[] = [];
+  let attached = false;
+  // The heartbeats hand over one message after the spawn, as a reply would.
+  const beat = {
+    gone: new AbortController().signal, running() {}, progress() {},
+    onSteer(fn: (m: H.SteerMessage) => void) { attached = true; setTimeout(() => fn({ seq: 1, text: "The PR has a new head: review that one.", by: "bob" }), 100); return () => { attached = false; }; },
+    ack(seq: number) { acks.push(seq); },
+  };
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_STEER_WAIT: "1" } as Record<string, string> }, b, beat, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.equal(r.code, 0, r.stderr);
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok);
+  const report = JSON.parse(reply.text) as { promptChars: number; steered: string[] };
+  assert.equal(report.promptChars, b.stdin.length, "the prompt came as the first user message");
+  assert.deepEqual(report.steered, ["The PR has a new head: review that one."]);
+  assert.deepEqual(acks, [1]);
+  assert.ok(!attached, "the run's end detaches it from the heartbeats");
+  const events = [...r.events.head, ...r.events.tail].map((l) => (JSON.parse(l) as { event: { type: string; steer?: { seq: number; by: string } } }).event);
+  const steered = events.findIndex((e) => e.type === "user" && e.steer?.by === "bob");
+  const result = events.findIndex((e) => e.type === "result");
+  assert.ok(steered >= 0 && steered < result, "the transcript shows the steer message, with its sender, before the result");
+});
+
+test("a steer message the harness's stdin did not take is neither acknowledged nor recorded, and stays with the heartbeats", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, transcriptAfter: true, steer: true,
+    hints: { claude: { args: ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose"] } } };
+  const acks: number[] = [], taken: boolean[] = [];
+  // The harness does not start: the message handed over right after the spawn finds no process to write to.
+  const beat = {
+    gone: new AbortController().signal, running() {}, progress() {},
+    onSteer(fn: (m: H.SteerMessage) => boolean) { taken.push(fn({ seq: 1, text: "too late", by: "bob" })); return () => {}; },
+    ack(seq: number) { acks.push(seq); },
+  };
+  const r = await helper.harness({ cmd: "/nonexistent/claude-for-steer-test", args: [], env: {} }, b, beat, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(taken, [false], "the listener did not take it, so the heartbeats keep it for the next start");
+  assert.deepEqual(acks, []);
+  assert.ok(![...r.events.head, ...r.events.tail].some((l) => l.includes("too late")), "the transcript does not show a message the agent never got");
+});
+
+test("a run that cannot be steered gets its prompt as plain stdin, and only a Claude claim says it steers", async () => {
+  const b: H.TaskBundle = { callId: 1, promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: 10, stdin: "review the PR", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} };
+  const r = await helper.harness({ cmd: process.execPath, args: [FAKE_CLAUDE, "-p"], env: { ...process.env } as Record<string, string> }, b, null, undefined, helper.claudeAdapter, "", null, 30_000);
+  assert.equal((JSON.parse(helper.claudeAdapter.parse(r.stdout, "opus").text) as { promptChars: number }).promptChars, b.stdin.length);
+  assert.deepEqual(helper.claimSteer(helper.claudeAdapter), { steer: true });
+  assert.deepEqual(helper.claimSteer(helper.codexAdapter), {}, "Codex has no way to take input mid-run here");
+  assert.deepEqual(helper.withStreamInput(["-p", "--input-format", "text", "--model", "opus"]), ["-p", "--input-format", "stream-json", "--model", "opus"]);
+});
+
+test("a heartbeat reply's steer messages are new only above the last seen seq", () => {
+  const reply = { ok: true, steer: [{ seq: 2, text: "b", by: "x" }, { seq: 1, text: "a", by: "x" }, { seq: 3, text: "", by: "x" }, { seq: "4", text: "d", by: "x" }] };
+  assert.deepEqual(helper.newSteers(reply, 0).map((m) => m.seq), [1, 2], "oldest first, malformed ones left out");
+  assert.deepEqual(helper.newSteers(reply, 1).map((m) => m.seq), [2]);
+  assert.deepEqual(helper.newSteers({ ok: true }, 0), []);
 });

@@ -978,7 +978,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const b = await remote.bundleOf(db, bearer);
         return b ? reply(200, b) : gone();
       }
-      if (path === ROUTES.heartbeat) return await remote.heartbeat(db, bearer, await readRemoteJson(req)) ? reply(200, { ok: true }) : gone();
+      if (path === ROUTES.heartbeat) {
+        const beat = await remote.leaseHeartbeat(db, bearer, await readRemoteJson(req));
+        return beat ? reply(200, beat) : gone();
+      }
       if (path === ROUTES.release) return await remote.releaseCall(db, bearer, await readRemoteJson(req)) ? reply(200, { ok: true }) : gone();
       if (path === ROUTES.submit) {
         const out = await remote.submitCall(db, bearer, await readRemoteJson(req, SUBMIT_BODY_LIMIT));

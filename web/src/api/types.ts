@@ -897,7 +897,7 @@ export type AgentRunTranscript = {
 export type TranscriptEntry = {
   at: string | null;         // arrival of the event on the Task Runner
   kind: "system" | "user" | "text" | "thinking" | "tool" | "result" | "final" | "event";
-  name?: string;             // tool: the tool's name
+  name?: string;             // tool: the tool's name; user: the sender of a message steered into the running call
   text: string;              // capped; `truncated` counts the characters left out
   truncated?: number;
   isError?: boolean;

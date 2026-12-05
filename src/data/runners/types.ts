@@ -145,7 +145,7 @@ export type LeaseSource = {
   bundle: string; baseStdin: string | null; jobId: number | null; step: string; stage: number; promptId: string; promptVersion: string; askedModel: string; items: ItemRef[];
 };
 /** What a lease records of the claim. */
-export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean };
+export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean; /** The lease can be steered (remote_calls.steer). */ steer?: boolean };
 export type LeaseRequest = {
   id: number; caller: ClaimCaller; claim: LeaseClaim; model: string; now: number;
   /** Leases the calling runner may hold outside the own lane (null: no limit), and its user's interactive-lane leases. A lane lease counts toward no limit but its own. */
