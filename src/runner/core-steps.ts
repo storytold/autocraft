@@ -26,6 +26,7 @@ import { withdrawCall } from "../remote/calls.ts";
 import { takeReplies } from "../data/runners/index.ts";
 import { earlierCallOf, HarnessFault } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
+import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
@@ -301,15 +302,19 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   }
 
   // A run that parked (src/runner/park.ts) stays open: the job parks once every run here settled, and goes on from it when woken.
-  let parked: ParkedError | null = null;
+  // A run whose saved state is newer than this build (NewerStateError) stays open too, and the job is handed over to a newer
+  // worker: that wins over a park, since the resumed job parks again on its own wait.
+  let parked: ParkedError | null = null, newer: NewerStateError | null = null;
   await Promise.all(work.map(async ({ task, run }) => {
     try {
       await execute(db, task, run, deps, clock, log);
     } catch (e) {
       if (e instanceof ParkedError) parked ??= e;
+      else if (e instanceof NewerStateError) newer ??= e;
       else log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }));
+  if (newer) throw newer;
   if (parked) throw parked;
   return { did: work.length + lost };
 }
@@ -350,7 +355,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
-    if (e instanceof ParkedError) throw e;
+    if (e instanceof ParkedError || e instanceof NewerStateError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
