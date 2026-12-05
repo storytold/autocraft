@@ -3,12 +3,12 @@
 // item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
 // MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
 import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
-import { INFRA_BACKOFF_MS, type FindingClass } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
-  "dismiss-review",
+  "dismiss-review", "pr-description",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -82,6 +82,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * and skips a review that no longer requests changes; the write refuses at any other head (src/github/write.ts ghDismissReview).
    */
   | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string }
+  /**
+   * The change to the title or description of one of AutoCraft's own PRs that a fix gave for its description-only `parts`
+   * (TaskResult.description): `edits` replace text of the body. The writer reads the PR live first and edits only a PR whose
+   * author is AutoCraft's; an edit already made counts as made (src/github/write.ts ghEditOwnPr).
+   */
+  | { kind: "pr-description"; parts: number[]; title?: string; edits: DescriptionEdit[] }
 );
 
 export type EffectState = "pending" | "done" | "failed";

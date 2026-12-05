@@ -473,7 +473,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !endsTry(task, event.runId, ctx.newest)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), f?.kind === "pr" && f.github.ownPr === true);
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks. A ci-fix on the moved default branch (`onMain`) counts its own tries
@@ -651,8 +651,9 @@ function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null)
 /**
  * `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress
  * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause). `carry`: the PR is open on the author's fork (carries).
+ * `ownPr`: the PR's GitHub author is AutoCraft (describeEnds).
  */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null): void {
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null, ownPr = false): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
@@ -689,6 +690,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
       if (result.reply) postReply(it, task, result, result.reply);
       takeoverEnds(it, task, result, head);
+      describeEnds(it, task, result, ownPr);
       break;
     }
     case "replied": {
@@ -715,6 +717,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A fix that found its parts already made at this head marks them fixed there, as a push would.
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
+      describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
       // nobody: its dismissal or its question says what it found.
       reviewEnds(row, task, result, false);
@@ -748,6 +751,29 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   }
   // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second.
   if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") fixStops(row, task, { kind: "stalled" });
+}
+
+/**
+ * The end of a fix whose description-only parts gave a change to the PR's title or description (TaskResult.description): on
+ * AutoCraft's own PR (`ownPr`) the change is queued as a `pr-description` effect, made once per task; on any other PR it is
+ * kept on its parts that are not dropped (`Part.suggested`), and the status comment shows it to the author. Parts a maintainer
+ * dropped are left out of both; a change whose parts are all dropped is not made.
+ */
+function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean): void {
+  const d = result.description;
+  if (task.kind !== "fix" || !d || it.row.kind !== "pr") return;
+  const item = it.row.item;
+  // The wording of a part a maintainer dropped while the run went is not made, on either kind of PR.
+  const dropped = new Set(it.row.parts.filter((p) => p.state === "dropped").map((p) => p.n));
+  const parts = d.parts.filter((n) => !dropped.has(n));
+  if (!parts.length) return;
+  if (ownPr) {
+    it.effects.push({ item, as: null, key: `pr-description:${itemId(item)}:${task.id}`, kind: "pr-description", parts, ...(d.title && { title: d.title }), edits: d.edits });
+    return;
+  }
+  const named = new Set(parts);
+  const suggested = { ...(d.title && { title: d.title }), edits: d.edits };
+  it.row.parts = it.row.parts.map((p) => (named.has(p.n) && p.state !== "dropped" ? { ...p, suggested } : p));
 }
 
 /**

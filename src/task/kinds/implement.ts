@@ -21,7 +21,7 @@ import { Client, ONE_QUERY, writeItemNode, type Querier } from "../../mirror.ts"
 import { ownerOf, slugOf } from "../../owners.ts";
 import { reduceItem, type ReduceDeps } from "../../item/reduce.ts";
 import { turnText, upstreamRepinLines } from "./prompt-text.ts";
-import { followUpsOf, unreadQuestionEnd } from "./report.ts";
+import { followUpsOf, plainText, unreadQuestionEnd } from "./report.ts";
 import { INVESTIGATION_TITLE, planContext } from "./plan.ts";
 import { lease } from "../gate.ts";
 
@@ -146,14 +146,6 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
 }
 
 // ---- the pull request ------------------------------------------------------------------------------------------------------
-
-/** Model text AutoCraft authors on GitHub: no mention pings anyone and no reference closes or links another item ("issue 12"). */
-export function plainText(s: string): string {
-  return s
-    .replace(/(?<![\w`])@(?=[A-Za-z0-9])/g, "")
-    .replace(/(?<![A-Za-z0-9])GH-(\d+)(?![A-Za-z0-9])/gi, "issue $1")
-    .replace(/(?<![A-Za-z0-9])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
-}
 
 /** `autocraft/impl-<number>-<slug>`: one branch per issue, so a later try pushes to it and finds its PR. No login is in it. */
 export function implementBranch(number: number, title: string, login: string): string {
