@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
+import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
@@ -49,8 +50,9 @@ export type Finding = { level: "warning" | "error"; code: string | null; message
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
  * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran), "network" when the
  * dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
+ * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf).
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network" } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -152,7 +154,10 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   const t = (await loadTasks(db, [taskId])).get(taskId);
   if (!t) return { kind: "infra-failed", reason: "the lint task is gone" };
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
-  if (t.results.length === 0) return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace" };
+  if (t.results.length === 0) {
+    const source = sourceRefusalOf(t);
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
+  }
   const killed = t.results.find((r) => r.timedOut || r.oomKilled);
   if (killed) return { kind: "infra-failed", reason: `the lint task's ${killed.step} step ${killed.timedOut ? "timed out" : "ran out of memory"}` };
   const failedStep = t.results.find((r) => r.exitCode !== 0);

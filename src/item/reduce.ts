@@ -745,6 +745,9 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     }
     case "nothing-to-do": {
       done("nothing-to-do", result);
+      // A car base that takes no resolution (gone from GitHub, or its source refused): the refusal onto it ends, so the same
+      // conflict does not start again, and the PR goes back to the merge queue, which asks again onto its current base.
+      if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
       // A fix that found its parts already made at this head marks them fixed there, as a push would.
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));

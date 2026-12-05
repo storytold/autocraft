@@ -328,6 +328,12 @@ export type TaskResult = {
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
   /**
+   * `conflict` onto a merge train car's base, outcome `nothing-to-do`: that base cannot take a resolution, because GitHub no longer
+   * has it (`gone`: the car was dissolved and its branch deleted) or the build layer refuses its source (`unbuildable`). The item's
+   * merge refusal onto that base ends, and the merge queue asks again onto its current base when it still needs a resolution.
+   */
+  carBase?: { base: string; why: "gone" | "unbuildable"; detail: string };
+  /**
    * `ci-fix` of a merge train car (TaskTrigger.carFix), outcome `pushed` with no pushed head of the PR: the fix commit on the car's
    * `tip`, on AutoCraft's branch `branch` of `remote` (owner/name) and recorded in car_fixes.
    */
@@ -529,7 +535,7 @@ export type GateStep = (typeof GATE_STEPS)[number];
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
   | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "too-large" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
-  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
+  | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted" | "base-unbuildable";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
 
 /**
@@ -543,7 +549,10 @@ export type GateResult =
   /** `pr`: the pull request the push opened (an `implement` task's own branch). */
   | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
-  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: { layer: InfraLayer; error: string }; cannot?: CannotBlock };
+  | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
+
+/** A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError). */
+export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean } };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app

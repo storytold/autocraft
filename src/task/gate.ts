@@ -13,7 +13,7 @@ import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/ru
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod } from "./build-check.ts";
+import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
@@ -214,7 +214,8 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (e instanceof GateCannot) return { pass: false, step, problems: [], cannot: e.cannot };
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
-    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300) } };
+    const source = e instanceof SourceRefusedError ? { source: e.source } : {};
+    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300), ...source } };
   }
 }
 

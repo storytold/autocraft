@@ -9,7 +9,7 @@ import { prepareEnvironment, type PreparedEnv, type SandboxInfo } from "./enviro
 import { removeContainer, runContainer, type RunOutcome } from "./container.ts";
 import { applyPatch } from "./patch.ts";
 import { discardDir, removeTree, STUCK_PREFIX } from "./rmtree.ts";
-import { downloadAndExtract } from "./tarball.ts";
+import { downloadAndExtract, sourceFailure } from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
@@ -129,8 +129,8 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
       const files = await downloadAndExtract(task.sourceUrl, paths.src, cfg.maxSourceMb * 1024 * 1024, undefined, o.fetchImpl);
       await emit("source", `unpacked ${files} files\n`);
     } catch (e) {
-      await emit("source", `source failed: ${(e as Error).message}\n`);
-      return { results, summary: `source failed: ${(e as Error).message}`.slice(0, 300), cancelled: false };
+      await emit("source", `${sourceFailure(e)}\n`);
+      return { results, summary: sourceFailure(e).slice(0, 300), cancelled: false };
     }
     if (task.patch !== undefined) {
       const err = await applyPatch(task.patch, paths.src, dir);

@@ -33,7 +33,7 @@ import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { checkoutRefs, checkoutsLine, resolveGate } from "./gate.ts";
 import { gateConfigOf } from "./ext-checkouts.ts";
 import { applyPatch } from "./patch.ts";
-import { downloadAndExtract } from "./tarball.ts";
+import { downloadAndExtract, sourceFailure } from "./tarball.ts";
 import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
 const MAX_SOURCE_BYTES = 300 * 1024 * 1024;
@@ -92,7 +92,7 @@ async function sourcePhase(e: PodEnv): Promise<number> {
   try {
     e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, MAX_SOURCE_BYTES, undefined, e.fetchImpl)} files`);
   } catch (err) {
-    return fail(`source failed: ${(err as Error).message}`);
+    return fail(sourceFailure(err));
   }
   if (t.patch !== undefined) {
     const err = await applyPatch(t.patch, src, join(e.work, "scratch"));
