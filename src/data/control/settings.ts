@@ -186,9 +186,9 @@ export const SETTINGS = {
   /** The gate's extra read-only checkouts (src/worker/ext-checkouts.ts); a stored value that does not check counts as none. */
   buildExtCheckouts: reg<ExtCheckout[]>("build_ext_checkouts", "json", [], { owner: "build" }, (r) => { try { return parseExtCheckouts(jsonOf(r ?? "[]")); } catch { return []; } }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
-  /** Whether AutoCraft starts implementing the follow-up issues of regressions and off-purpose defects (src/effects/followups.ts): anything but "off" is on. */
+  /** Whether AutoCraft starts implementing the follow-up issues of classed blocking post-merge findings (regression, off-purpose, security, data loss; src/effects/followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
-  /** The most automatic regression fixes one merged item starts (src/effects/followups.ts onRegression); 0 starts none. */
+  /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
   /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
   flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),

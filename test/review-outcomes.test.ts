@@ -1,19 +1,20 @@
-// What a review's outcome leads to: finding classes, the post-merge pause, a change of any size, and the PR only its author
-// can finish.
+// What a review's outcome leads to: finding classes, no pause of merges after the merge, a change of any size, and the PR only
+// its author can finish.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findingsOf } from "../src/task/kinds/review.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { reviewPrompt } from "../src/task/review/prompts.ts";
 import { PR_DIFF_PATH } from "../src/task/workspace.ts";
-import { liftMergeBreakers, pausingFindings, tripForPostMerge } from "../src/item/merge-breaker.ts";
+import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { classifyPostMerge, type BlockingJudge, type Reading } from "../src/task/review/classify.ts";
 import type { BlockingRead } from "../src/task/review/blocking-ask.ts";
 import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
 import { postMergeEffects } from "../src/effects/followups.ts";
-import { ensureItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, insertEventLine } from "../src/data/item/index.ts";
+import { loadTrips, tripStage } from "../src/data/control/index.ts";
+import { redMainBranch, redMainIntentKey } from "../src/item/red-main.ts";
 import { endRun, insertRun, insertTask, moveTask, triesAt } from "../src/data/task/index.ts";
-import { insertEffects, settleEffect } from "../src/data/effects/index.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
@@ -73,7 +74,7 @@ const deps = (o: Partial<ReviewContextDeps>): ReviewContextDeps => ({
   ...o,
 });
 
-test("a finding's class says whether it blocks and whether it pauses merges after the merge", () => {
+test("a finding's class says whether it blocks", () => {
   const f = findingsOf([
     { title: "Token logged", detail: "d", class: "security", why: "the token is printed" },
     { title: "Drops rows", detail: "d", class: "data-loss" },
@@ -88,65 +89,65 @@ test("a finding's class says whether it blocks and whether it pauses merges afte
   assert.equal(f[0]!.class, "security");
   assert.equal(f[4]!.class, undefined, "a blocking finding without a valid class stays unclassed");
   assert.deepEqual([f[5]!.class, f[6]!.class, f[7]!.class], ["data-loss", "off-purpose", undefined], "class words are read loosely; an unknown one blocks unclassed");
-  // Security, data loss and unclassed pause the repo's merges; a regression is fixed while merges go on.
-  assert.deepEqual(pausingFindings(f).map((p) => p.f.title), ["Token logged", "Drops rows", "Unclassed", "Loose words", "Unknown class"]);
 });
 
-test("a blocking finding no reader could read pauses nothing; one both read and could not class pauses", async () => {
+test("a blocking finding neither reader could class stays blocking with no class; one a reader classes gets the class", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Odd", detail: "d", blocking: true }] } };
   const pm = task({ scope: "post-merge" });
   const judge = (jev: Reading<FindingClass | null>, haiku: Reading<BlockingRead>): BlockingJudge => ({ jev: async () => jev, haiku: async () => haiku });
   const findings = async (j: BlockingJudge) => { const r = await classifyPostMerge(db, pm, end, j); return r.end === "outcome" ? r.result?.findings ?? [] : []; };
-  assert.equal(pausingFindings(await findings(judge("unread", "unread"))).length, 0, "an outage files a plain follow-up");
-  assert.equal(pausingFindings(await findings(judge("unsure", "unread"))).length, 0, "no runner took the call");
-  assert.equal(pausingFindings(await findings({ jev: async () => "unsure", haiku: async () => { throw new Error("runner lost"); } })).length, 0);
-  assert.equal(pausingFindings(await findings(judge("unsure", "unsure"))).length, 1, "both read it and could not class it");
+  const unclassed = (fs: Awaited<ReturnType<typeof findings>>) => fs.length === 1 && fs[0]!.blocking && fs[0]!.class === undefined;
+  assert.ok(unclassed(await findings(judge("unread", "unread"))), "an outage files a plain follow-up");
+  assert.ok(unclassed(await findings(judge("unsure", "unread"))), "no runner took the call");
+  assert.ok(unclassed(await findings({ jev: async () => "unsure", haiku: async () => { throw new Error("runner lost"); } })));
+  assert.ok(unclassed(await findings(judge("unsure", "unsure"))), "both read it and could not class it");
   assert.equal((await findings(judge("security", "unread")))[0]!.class, "security");
   await t.close();
 });
 
-test("a paused repo still merges what ends the pause, and the pause lifts once the follow-up's fix merged", async () => {
+test("a post-merge security finding pauses no merge; a merge breaker of other evidence spares the red-main PR, and post-merge trips are lifted", async () => {
   loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const at = "2026-11-29T08:00:00.000Z";
   await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(at);
   await db.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('demo', 'acme', 'main')").run();
-  const items = [
-    [7, "pr", "MERGED", "Use the new API", "", "[]"], [20, "issue", "OPEN", "Token printed in the log", "", "[]"],
-    [30, "pr", "OPEN", "Stop printing the token", "Fixes #20", "[20]"], [31, "pr", "OPEN", "Add a menu", "", "[]"],
-    [32, "pr", "OPEN", "Revert \"Use the new API\"", "This reverts #7.", "[]"],
-  ] as const;
-  for (const [n, kind, state, title, body, closing] of items) {
-    await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title, body, closing_issues) VALUES ('demo', ?, ?, ?, ?, 'lee', ?, ?, ?)").run(n, kind, state, kind === "pr" ? HEAD : null, title, body, closing);
-    await ensureItemRow(db, { repo: "demo", number: n }, kind, at);
+  const items = [[7, "MERGED", "Use the new API", null], [31, "OPEN", "Add a menu", null], [33, "OPEN", "Fix red main", redMainBranch("demo", HEAD)]] as const;
+  for (const [n, state, title, branch] of items) {
+    await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, author, title, body, closing_issues) VALUES ('demo', ?, 'pr', ?, ?, ?, 'acme/demo', 'lee', ?, '', '[]')")
+      .run(n, state, HEAD, branch ?? "feature", title);
+    await ensureItemRow(db, { repo: "demo", number: n }, "pr", at);
   }
+  // PR 33 is the repo's red-main PR: its branch names a default-branch head and AutoCraft recorded the intent to open it.
+  const red = { repo: "demo", number: 33 };
+  await insertEventLine(db, { item: red, at, kind: "command", actor: null, via: null, data: null, before: null, after: "idle", line: "red main" }, redMainIntentKey(red));
   const merged = { repo: "demo", number: 7 };
   const result: TaskResult = { summary: "s", findings: [{ title: "Token printed in the log", detail: "d", blocking: true, class: "security" }] };
   const review = await insertTask(db, { item: merged, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, at);
   await moveTask(db, review.id, ["queued"], { state: "done", at, outcome: "replied", result });
-  const effects = await postMergeEffects(db, merged, review.id, result);
-  const [id] = await insertEffects(db, effects, at);
-  await tripForPostMerge(db, merged, review.id, result, at, new Set(effects.map((e) => e.key!)));
+  assert.ok((await postMergeEffects(db, merged, review.id, result)).length > 0, "the finding is filed");
   const deps: Partial<FactsDeps> = {
     layerHealthy: async () => true,
     ownDiffs: async () => ({ ok: false, error: "no git in this test" }), readHead: async () => { throw new Error("no CI logs in this test"); },
   };
   const pausedMerge = async (n: number) => (await loadFacts(db, { repo: "demo", number: n }, NOW, deps))!.paused.merge?.ref ?? null;
-  assert.ok(await pausedMerge(31), "another merge of the repo is paused");
-  assert.ok(await pausedMerge(30), "the follow-up issue is not filed yet");
-  assert.equal(await pausedMerge(32), null, "the revert of the paused PR may merge");
-  await settleEffect(db, id!, { state: "done", tries: 1, doneAt: at, result: { number: 20 } });
-  assert.equal(await pausedMerge(30), null, "the PR that closes the follow-up issue may merge");
-  assert.equal(await pausedMerge(20), null, "so may the follow-up issue's own implementation");
-  assert.ok(await pausedMerge(31));
-  assert.deepEqual(await liftMergeBreakers(db, ["demo"]), [], "the follow-up is still open");
-  await db.prepare("UPDATE items SET state = 'MERGED' WHERE repo = 'demo' AND number = 30").run();
-  await db.prepare("UPDATE items SET state = 'CLOSED', state_reason = 'COMPLETED' WHERE repo = 'demo' AND number = 20").run();
-  assert.deepEqual(await liftMergeBreakers(db, ["demo"]), ["merge:demo"]);
-  assert.equal(await pausedMerge(31), null, "merges go on once the fix merged");
+  assert.equal((await loadTrips(db, { active: true })).has("merge:demo"), false, "the security finding trips no merge breaker");
+  assert.equal(await pausedMerge(31), null, "another PR of the repo merges");
+
+  // An operator's pause holds every merge of the repo but the red-main PR's, and the post-merge lift leaves it.
+  await tripStage(db, [{ key: "merge:demo", reason: "merges paused by an operator", evidence: ["operator:op"], at }]);
+  assert.ok(await pausedMerge(31), "a plain PR waits on the pause");
+  assert.equal(await pausedMerge(33), null, "the red-main PR still merges");
+  assert.deepEqual(await liftPostMergeTrips(db), []);
+  assert.ok((await loadTrips(db, { active: true })).has("merge:demo"));
+
+  // A trip left by a post-merge review before findings stopped pausing merges is lifted.
+  await tripStage(db, [{ key: "merge:other", reason: "merges paused: a security finding in other#7", evidence: [`postmerge:other#7@${review.id}`], at }]);
+  assert.deepEqual(await liftPostMergeTrips(db), ["merge:other"]);
+  const active = await loadTrips(db, { active: true });
+  assert.ok(!active.has("merge:other") && active.has("merge:demo"), "only the post-merge trip is lifted");
   await t.close();
 });
 

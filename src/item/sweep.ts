@@ -10,7 +10,7 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
 import { recheckItem, reduceItem, stateOf } from "./reduce.ts";
-import { liftMergeBreakers } from "./merge-breaker.ts";
+import { liftPostMergeTrips } from "./merge-breaker.ts";
 import { currentScope, JobEndedError } from "../runner/job-scope.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
@@ -47,8 +47,8 @@ export type SweepDeps = {
   liveRuns: typeof taskData.liveRuns;
   recheckItem: (db: Db, item: ItemKey, at: string) => ReturnType<typeof recheckItem>;
   mergeCallLive: typeof mergeCallLive;
-  /** Lifts the merge breakers whose causes ended (src/item/merge-breaker.ts): a fix or revert the reducer did not see. */
-  liftMergeBreakers: (db: Db) => Promise<string[]>;
+  /** Lifts the merge breakers left by post-merge reviews, which no longer pause merges (src/item/merge-breaker.ts). */
+  liftPostMergeTrips: (db: Db) => Promise<string[]>;
   /** Open mirror items of tracked repos with no row (I1), at most `limit`. */
   openItemsWithoutRow: typeof itemData.openItemsWithoutRow;
   /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
@@ -64,7 +64,7 @@ export const SWEEP_DEPS: SweepDeps = {
   ensureItemRows: itemData.ensureItemRows, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
   recheckItem: (db, item, at) => recheckItem(db, item, at, "sweep"),
-  mergeCallLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftMergeBreakers: (db) => liftMergeBreakers(db), rowsOffMirror: itemData.rowsOffMirror,
+  mergeCallLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), rowsOffMirror: itemData.rowsOffMirror,
   strandedTasks: taskData.strandedTasks,
   reduceItem: (db, event) => reduceItem(db, event),
 };
@@ -81,7 +81,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
   const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [] };
   // First, so the items a lift resumes are re-run in this pass.
-  await d.liftMergeBreakers(db);
+  await d.liftPostMergeTrips(db);
 
   // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
   // event the mirror shows, applied first so the re-runs below see the result.

@@ -24,7 +24,6 @@ import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
-import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { itemDomain } from "../db/domains.ts";
@@ -78,10 +77,6 @@ export type ReduceDeps = {
   onMainCi: typeof onMainCi;
   followUpEffects: typeof followUpEffects;
   postMergeReviewDue: typeof postMergeReviewDue;
-  /** Trips the repo's merge breaker for a post-merge review's pausing findings (src/item/merge-breaker.ts). */
-  tripForPostMerge: typeof tripForPostMerge;
-  /** Lifts the repo's merge breaker once its causes ended; re-checked when an item of the repo merges or closes. */
-  liftMergeBreakers: typeof liftMergeBreakers;
   emit: typeof emit;
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   /** Sets aside the train's ejection of the PR at its head (Intent.release), when no batch-era batch holds it. */
@@ -119,7 +114,6 @@ export const REDUCE_DEPS: ReduceDeps = {
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, newestRunOf: taskData.newestRunOf, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, headAccepted, droppedPushes, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
-  tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseEjection, readPins, prefetchSensitive, prefetchReads,
@@ -1173,7 +1167,7 @@ const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
 const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
-  "onMainCi", "tripForPostMerge", "liftMergeBreakers", "emit", "releaseEjection", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
+  "onMainCi", "emit", "releaseEjection", "stopTasks", "endItemSessions"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_WRITE);
@@ -1360,9 +1354,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
-      const filed = await postMergeEffects(db, item, task.id, end.result);
-      effects.push(...filed);
-      await d.tripForPostMerge(db, item, task.id, end.result, at, new Set(filed.flatMap((e) => (e.key === null ? [] : [e.key]))));
+      effects.push(...await postMergeEffects(db, item, task.id, end.result));
     }
     let queued = row2.mergeQueued;
     let started = false;
@@ -1431,8 +1423,6 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         if (await d.moveTask(db, t.id, LIVE, { state: "cancelled", at })) cancelled.push(t.id);
       }
       row2 = { ...row2, requests: [] };
-      // A follow-up issue closing as fixed, or a revert merging, may end a pause of the repo's merges.
-      await d.liftMergeBreakers(db, [item.repo]);
     }
     // The branches that held the PR's conflict resolutions and car fixes are AutoCraft's own: they go once the PR ended, and so do
     // its car fixes. Those the car that landed it was built with go to the post-merge review.
