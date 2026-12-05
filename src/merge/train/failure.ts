@@ -600,8 +600,15 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     const why = verdict.why === "known-flake" ? "only known flakes of the repo failed" : verdict.why === "model-flake" ? "a model read judges the failure a flake" : "it holds one PR";
     if (ctx.dryRun) return dry(`rerun the failed jobs of car ${car.branch} once: ${why}`);
     await requeue(ctx, facts.wrong);
-    // GitHub reruns the failed jobs of a run only once it has ended: the runs still going are cancelled, and their jobs rerun too.
-    if (reading.runs.some((r) => r.completedAt === null && !r.cancelled)) await ctx.ci.cancel(car);
+    // GitHub reruns the failed jobs of a run only once it has ended: the runs still going are cancelled, and their jobs are rerun
+    // by a later pass, once the cancel went through (GitHub refuses a rerun while a run is still being cancelled).
+    if (reading.runs.some((r) => r.completedAt === null && !r.cancelled)) {
+      const cancelled = await ctx.ci.cancel(car);
+      await note(cancelled
+        ? `its CI failed (${why}); its runs still going are cancelled, and its failed jobs are rerun once they ended`
+        : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
+      return train;
+    }
     if (!await ctx.ci.rerunFailed(car, verdict.runIds)) {
       await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again`);
       return train;

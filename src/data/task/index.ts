@@ -314,7 +314,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       if (own && releasedAt !== null && ended < releasedAt) releasable.set(key, (releasable.get(key) ?? 0) + 1);
       else if (own) e.own = (e.own ?? 0) + 1;
     } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
-    if (e.lastEndedAt === undefined || ended >= e.lastEndedAt) {
+    // A call given back or a lost report is no end of the task's: the newest end before it still decides the infra hold.
+    if (!givenBack && (e.lastEndedAt === undefined || ended >= e.lastEndedAt)) {
       e.lastEndedAt = ended;
       delete e.lastLayer;
       delete e.lastFault;

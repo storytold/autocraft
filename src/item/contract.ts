@@ -254,7 +254,7 @@ export type BackoffWait =
 /**
  * `ends`: what ends the wait. `check`: the layer's health check passing after the task's last failure, not before `until` (the
  * end of its backoff, infraRetryMs; left out once the wait is planned past it); `deploy`: new code (AutoCraft's own fault, layer
- * `harness`); `time`: a layer with no stored check is tried again at `until`, an hour after the last failure. Without `ends`:
+ * `harness`); `time`: a layer with no stored check is tried again at `until`, the end of its backoff (infraRetryMs). Without `ends`:
  * while the layer's check fails. `until` is in the detail, as a `ci` wait's `reportBy` is: the time-due re-check (waitsDue)
  * re-plans the item then. `volumes`: on the pod or workspace layer, the volume provisioner that creates no volumes (PodFacts.volumes).
  */

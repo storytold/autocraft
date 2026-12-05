@@ -293,8 +293,8 @@ export interface CarCi {
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs; whether GitHub took it. */
   rerunFailed(car: Car, runIds: readonly number[]): Promise<boolean>;
-  /** Cancels the car's runs still going. */
-  cancel(car: Car): Promise<void>;
+  /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
+  cancel(car: Car): Promise<boolean>;
   /** Closes the car's integration PR with a "Closing:" comment naming `reason`, and cancels its runs. */
   close(car: Car, reason: string): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */

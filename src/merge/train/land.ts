@@ -10,7 +10,9 @@ import { ghFastForward, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
+import { t } from "../../i18n/index.ts";
 import { rebuildFrom, stackOf } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
@@ -154,12 +156,39 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
       return await rebuildFrom(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) });
     }
-    for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
-    const r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
+    // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing
+    // waits: a refusal of the app's permissions asks a person, any other failure is tried again by the next pass.
+    const checked = (await mergeCheckOn(ctx.db, repo)) ? { number: plan.kind === "single" ? plan.item.number : topCar.pr?.number ?? topCar.members[topCar.members.length - 1]!.number } : null;
+    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out before a
+    // push that went through puts the check back in progress.
+    const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
+    if (checked) {
+      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });
+      if (!posted.ok) {
+        const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
+        ctx.log(`  ${topCar.branch}: not landed: ${why}`);
+        // GitHub may have taken the success before the failure (its row not saved): it is put back in progress too.
+        await reopen();
+        // A car of one ends as it does on any other way out of its landing; a car's summary only says why it waits.
+        if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
+        else await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+        for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: !posted.denied, main: plan.expected, batch: topCar.id });
+        return train;
+      }
+    }
+    let r: Awaited<ReturnType<typeof ghFastForward>>;
+    try {
+      for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
+      r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
+    } catch (e) {
+      await reopen();
+      throw e;
+    }
     if (r.code !== 0) {
       const why = (r.stderr || r.stdout).replace(/\s+/g, " ").trim().slice(0, 300) || `exit code ${r.code}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
+      await reopen();
       if (plan.kind === "single") await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400), rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH }]);
       else await updateCars(ctx.db, ctx.repo, [{ id: topCar.id, at, set: { summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
       // A push the rules refuse waits for a person; any other refusal (the default branch moved, GitHub or the network) is read

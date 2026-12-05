@@ -672,8 +672,9 @@ function layersOf(kind: TaskKind): InfraLayer[] {
  * Once it passes, a layer with a stored check (Facts.layerChecks) holds the task until both its backoff after the last failure
  * has ended (infraRetryMs, longer for each repeat) and its check passed after that failure (for the workspace and pod layers, a
  * workspace that got ready since also counts, readySince): the layer answers again, so the task runs again with its failure
- * count kept. A layer with no stored check (runner, call, or no checks at all) is tried again INFRA_RECHECK_MS after the last
- * failure (or once a workspace got ready, as above). New code deployed since the last failure tries again at once. A last
+ * count kept. A layer with no stored check (runner, call, or no checks at all) is tried again once the same backoff after the
+ * last failure has ended (or once a workspace got ready, as above). The hold stands only while the newest run end was an infra
+ * failure (Tries.lastLayer set): a stop or an outcome since then clears it. A call given back does not end it. New code deployed since the last failure tries again at once. A last
  * end on AutoCraft's own fault (Tries.lastFault) waits `infra` on `harness` at once while it stands, which only new code (a
  * deploy) clears.
  */
@@ -690,8 +691,10 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
   if (tries?.lastFault) {
     if (f.infra.harness) return infraWait(f, "harness", id, "AutoCraft's own fault; a deploy re-checks it", { ends: "deploy" });
-  } else if (failures >= INFRA_FAILURES_MAX) {
-    const layer = tries?.lastLayer ?? "runner";
+  } else if (failures >= INFRA_FAILURES_MAX && tries && "lastLayer" in tries) {
+    // Only while the newest end was itself an infra failure: a stop or an outcome since says the layer worked (a call given back
+    // is no end, triesAt).
+    const layer = tries.lastLayer ?? "runner";
     if (f.infra[layer]) return infraWait(f, layer, id, "Its health check fails");
     // New code deployed since the last failure tries again at once: the failure may have been its own (owner unknown, a ref it
     // could not fetch). Its tries under the old code still do not count.
@@ -702,7 +705,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
       const error = `${failures} infra failures at this head`;
       const nowMs = Date.parse(f.now), lastMs = Date.parse(last);
       if (!check) {
-        const until = lastMs + INFRA_RECHECK_MS;
+        const until = lastMs + infraRetryMs(failures);
         if (nowMs < until && !readySince(f, layer, last)) return infraWait(f, layer, id, error, { ends: "time", until: iso(until) });
       } else {
         const until = lastMs + infraRetryMs(failures);

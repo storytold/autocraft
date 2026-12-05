@@ -114,7 +114,7 @@ async function workspaceExecs(db: Db): Promise<boolean> {
  * cluster environment and answers a create (an access review for creating pods); GitHub answers an authenticated rate read;
  * the workspace layer runs a command in a ready workspace of a usable session environment; the pod layer has a usable session
  * environment. `runner`, `call`, `lint` and `network` have none: a failure there belongs to one Task Runner, call or log, and
- * its infra wait ends at the hourly re-check (INFRA_RECHECK_MS), which tries the work again.
+ * its infra wait ends by the backoff after the last failure (infraRetryMs: 15, 30, then 60 minutes), which tries the work again.
  */
 const probes = new Map<InfraLayer, LayerProbe>([
   ["database", async (db) => {
@@ -171,7 +171,7 @@ export async function probeLayers(db: Db, layers: readonly InfraLayer[]): Promis
 /**
  * Whether a layer is healthy, for the end of an infra wait: `harness` while no fault of AutoCraft's own stands; any other
  * layer by what its health check found when the item step last ran it. A layer never checked passes: its wait ends by the
- * hourly re-check (and, for the workspace, a ready workspace), which tries the work again.
+ * backoff after the last failure (infraRetryMs; and, for the workspace, a ready workspace), which tries the work again.
  */
 export async function layerHealthy(layer: HealthLayer, db: Db): Promise<boolean> {
   const { harnessHealthy, storedLayerHealthy } = await import("../runner/core-health.ts");

@@ -291,10 +291,11 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
   const carCi = (db: Db, repo: string): CarCi => {
     const stamp = () => clock.now();
     const prKey = (car: Car): ItemKey | null => (car.pr ? { repo, number: car.pr.number } : null);
-    const cancel = async (car: Car): Promise<void> => {
+    const cancel = async (car: Car): Promise<boolean> => {
       const going = latest(car.tip).filter((run) => run.cancelledAt === null && run.jobs.some((j) => gh.jobState(run, j) === "running"));
       gh.cancelRuns(car.tip);
       if (going.length) await recordCarRuns(db, repo, car.id, going.map(carRun));
+      return true;
     };
     return {
       async start(car) {

@@ -1155,11 +1155,21 @@ describe("a task past its infra retries", () => {
     assert.ok(seventh! <= Date.parse(FAILED) + INFRA_RECHECK_MS);
   });
 
-  test("a layer with no check waits the hour, and a failing check holds whatever the time", () => {
-    const runner = hold({ layer: "runner", now: at(INFRA_RECHECK_MS - 60_000) });
+  test("a layer with no check waits the same backoff, and a failing check holds whatever the time", () => {
+    const runner = hold({ layer: "runner", now: at(60_000) });
     assert.ok(runner?.kind === "infra" && runner.ref === "runner" && runner.detail.ends === "time", JSON.stringify(runner));
+    const checked = infraUntil(hold({ now: at(60_000), check: { healthy: true, at: at(30_000) } }));
+    assert.ok(infraUntil(runner) <= checked, "no shorter for a layer with a check");
+    assert.ok(infraUntil(runner) < Date.parse(FAILED) + INFRA_RECHECK_MS, "the fourth failure waits less than the hourly re-check");
     assert.notEqual(hold({ layer: "runner", now: at(INFRA_RECHECK_MS + 60_000) })?.kind, "infra");
     const failing = hold({ now: at(24 * INFRA_RECHECK_MS), check: { healthy: false, at: at(24 * INFRA_RECHECK_MS) }, failing: true });
     assert.ok(failing?.kind === "infra" && failing.ref === "cluster", JSON.stringify(failing));
+  });
+
+  test("a stop or an outcome after the last failure is not held", () => {
+    // The newest end was no infra failure: triesAt leaves no lastLayer.
+    const { lastLayer: _, ...ended } = tries(6).review;
+    const h = queuedHold(task("review", { infraFailures: 6 }), pr({ now: at(60_000), tries: { review: ended } }));
+    assert.ok(h === "harness" || h.kind !== "infra", JSON.stringify(h));
   });
 });

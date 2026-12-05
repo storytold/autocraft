@@ -1,5 +1,5 @@
 // The "AutoCraft merge" check run. In a repo whose merge check is on (repo setting `merge_check`), AutoCraft posts it as success
-// on the exact commit it merges right before its merge call (a PR's head for a direct merge, the batch tip for a batch PR), keeps
+// on the exact commit it lands right before the merge train's fast-forward (a car's tip, or a car of one's PR head), keeps
 // it in progress with the item's place in the queue or its current step while the item is approved for merge, and completes it
 // neutral with the reason once the item leaves the queue. A ruleset that requires the check from the app lets only AutoCraft
 // merge. Every write goes through src/github/write.ts with the app's installation token, which is what a ruleset pins.
@@ -80,7 +80,7 @@ export const DENIED_REASON = `the GitHub App needs the Checks: write permission 
  * the merge call, so a ruleset that requires the check lets exactly that commit merge. Never throws: a failure is returned, and the
  * merge waits for the next try.
  */
-export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge">, exec: Exec, o: { repo: string; number: number; head: string; text: string; details?: Record<string, unknown> }): Promise<CheckPosted> {
+export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; text: string; details?: Record<string, unknown> }): Promise<CheckPosted> {
   try {
     const prev = await loadMergeCheck(db, o.repo, o.number);
     const r = await send(db, w, g, exec, "merge-check", prev, { repo: o.repo, number: o.number, head: o.head, status: "success", text: o.text, final: false }, o.details ?? {});

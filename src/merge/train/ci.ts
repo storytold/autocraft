@@ -18,6 +18,7 @@ import { branchOf, forkOf } from "../../github/fork.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
+import { rateLimited, refusedWrite } from "../../github/unsent.ts";
 import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
@@ -34,6 +35,16 @@ import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailu
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
+/**
+ * GitHub's refusal of a rerun that asking again does not change: the run is too old, or its workflow is gone or disabled. gh's own
+ * "cannot be rerun" stands before any HTTP 403 of the rerun call, a rate limit's too, so it alone says nothing.
+ */
+export const FINAL_RERUN_REFUSAL = /cannot be re-?tried|over a month|too old|workflow file .*(deleted|not found)|workflow is disabled/i;
+/**
+ * How long, from a red car's first failure, a rerun GitHub refused without a final refusal is asked again, pass after pass. Past it
+ * the refusal counts as the rerun used, so the car is split or ejected instead of waiting on a refusal that does not clear.
+ */
+export const RERUN_REFUSED_MAX_MS = 30 * 60_000;
 /** start() refuses with this when a member is no longer open at its car head: the car is rebuilt without it, not retried. */
 export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or turned into a draft";
 /** start() refuses with this when a control ended the car while its PR was being opened; the PR is closed again. */
@@ -411,17 +422,19 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return did;
   }
 
-  async function cancel(car: Car): Promise<void> {
+  /** Whether the car's runs were cancelled (or none was open); false when nothing could be asked of GitHub (no fork, no grant, refused). */
+  async function cancel(car: Car): Promise<boolean> {
     if (car.buildState === "pending" && car.taskId !== null) await cancelTasks(db, { ids: [car.taskId] }, ACTOR);
-    if (!car.fork) return;
+    if (!car.fork) return false;
     const g = await closeOwnGrant(car.repo);
-    if (!g) return;
+    if (!g) return false;
     const c = await ghCancelOwnRuns(w, g, deps.exec, { id: car.id, repo: car.repo, commit_sha: car.tip }, { run: runId(car.repo), batch: car.branch });
-    if ("off" in c) { log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`); return; }
-    if (!c.cancelled.length) return;
+    if ("off" in c) { log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`); return false; }
+    if (!c.cancelled.length) return true;
     log(`  ${car.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
     const known = (await loadCarRuns(db, car.repo, car.createdAt)).filter((r) => r.car === car.id && c.cancelled.includes(r.runId));
     await recordCarRuns(db, car.repo, car.id, known.map(({ car: _car, ...r }) => ({ ...r, cancelled: true })));
+    return true;
   }
 
   return {
@@ -550,14 +563,29 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           return false;
         }
       }
+      // A rerun GitHub surely did not start for some run is no rerun of it: the stamp is taken back, so the next pass asks again (for
+      // every failed run, also when others started). A request that may have gone out (no `sent: false`, no refusal, not the run
+      // read before it) or a refusal GitHub keeps (FINAL_RERUN_REFUSAL) keeps the stamp, and the car is handled as one whose rerun
+      // was used. So does a refusal that went on for RERUN_REFUSED_MAX_MS since the car's first failure: a refusal that never
+      // clears (a deleted run, a missing permission) must not hold the car for good. The first failure's time stays across the
+      // takes-back (the car's `firstFailedAt`, set at the take-back when the car had none).
+      const firstAt = car.firstFailedAt ?? stamp;
+      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, firstFailedAt: firstAt, failedJob: car.failedJob } }]);
+      const expired = Date.parse(stamp) - Date.parse(firstAt) >= RERUN_REFUSED_MAX_MS;
       const g = await carGrant(car);
-      if (!g) return false;
-      let all = true;
+      if (!g) { if (!expired) await back(); return false; }
+      let started = 0, kept = false, again = false;
       for (const id of runIds) {
         const r = await ghRerunMainFailed(w, g, deps.exec, { repo: car.repo, head: car.tip, runId: id }, { batch: car.branch });
-        if (r.code !== 0) { all = false; log(`  ${car.branch}: run ${id} not rerun: ${oneLine(r.stderr || r.stdout, 160)}`); }
+        if (r.code === 0) { started++; continue; }
+        const why = oneLine(r.stderr || r.stdout, 160);
+        const unsent = r.sent === false || refusedWrite(why) || why.startsWith(`run ${id} not rerun:`);
+        if ((FINAL_RERUN_REFUSAL.test(why) && !rateLimited(why)) || !unsent) kept = true;
+        else again = true;
+        log(`  ${car.branch}: run ${id} not rerun: ${why}`);
       }
-      return all;
+      if (again && !kept && !expired) await back();
+      return started === runIds.length;
     },
 
     cancel,

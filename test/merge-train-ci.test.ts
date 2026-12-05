@@ -199,6 +199,50 @@ test("the line a car waits on follows its checks: the first check that reports r
   assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
 });
 
+test("a rerun GitHub did not start gives the rerun back (also when other runs started) unless the refusal is final or has gone on too long", async () => {
+  const RATE = "HTTP 429: API rate limit exceeded";
+  const cases: { name: string; first: string | null; refuse: Record<number, string>; reruns: number; returned: boolean }[] = [
+    { name: "a permission refusal at the first try is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 0, returned: false },
+    { name: "a run that could not be read is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 404: Not Found" }, reruns: 0, returned: false },
+    { name: "one run started and another was rate limited: the refused one is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 2: RATE }, reruns: 0, returned: false },
+    { name: "a final refusal is the rerun used", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old" }, reruns: 1, returned: false },
+    { name: "a refusal that went on past the bound is the rerun used", first: "2026-12-01T08:00:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration" }, reruns: 1, returned: false },
+    { name: "every run started", first: "2026-12-01T10:05:00.000Z", refuse: {}, reruns: 1, returned: true },
+  ];
+  for (const c of cases) {
+    const tip = sha("a"), member = sha("5");
+    const w = await world();
+    const db = w.db;
+    await coreOn(db);
+    await w.pr(5, { head: member });
+    const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+    const by = { login: "op", at: NOW, via: "github" as const };
+    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+    const exec = async (_cmd: string, args: string[]): Promise<ExecResult> => {
+      const read = /actions\/runs\/(\d+)$/.exec(args[1] ?? "");
+      if (read) return { code: 0, stdout: JSON.stringify({ head_sha: tip, run_attempt: 1, status: "completed" }), stderr: "" };
+      if (args[0] === "run" && args[1] === "rerun") {
+        const refused = c.refuse[Number(args[2])];
+        return refused ? { code: 1, stdout: "", stderr: refused } : { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: `unexpected gh ${args.join(" ")}` };
+    };
+    const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
+    const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
+    await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW, firstFailedAt: c.first, failedJob: "test" } }]);
+    const before = (await loadCars(db, [car!.id])).get(car!.id)!;
+    const took = await githubCarCi(db, deps).rerunFailed(before, [1, 2]);
+    const after = (await loadCars(db, [car!.id])).get(car!.id)!;
+    assert.equal(took, c.returned, c.name);
+    assert.equal(after.ciReruns, c.reruns, c.name);
+    if (!c.reruns) {
+      assert.equal(after.ciRerunAt, null, `${c.name}: the stamp is taken back`);
+      assert.equal(after.firstFailedAt, c.first, `${c.name}: the failure the bound counts from stays`);
+    }
+    await db.close();
+  }
+});
+
 test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved once per tip, then left to a person", async () => {
   const tip = sha("a"), member = sha("5");
   const w = await world();
