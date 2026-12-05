@@ -285,7 +285,7 @@ describe("runner", () => {
     assert.equal((await check()).state, "ok");
     // A job whose end could not be recorded when its process exited.
     const left = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-other", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
-    (r as unknown as { unrecorded: Map<number, object> }).unrecorded.set(left, { e: { code: 0, signal: null, spawnError: null }, epoch: 0 });
+    (r as unknown as { host: { unrecorded: Map<number, object> } }).host.unrecorded.set(left, { e: { code: 0, signal: null, spawnError: null }, epoch: 0 });
     const broken = t.mock.method(db, "seqs", async () => { throw new Error("no such column"); });
     try {
       await requestCancel(db, job.id, "boss");
