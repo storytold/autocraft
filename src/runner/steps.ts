@@ -240,7 +240,7 @@ export const STEPS: StepDef[] = [
   {
     name: "main-ci",
     title: "Read CI on the default branches",
-    description: "Reads the head commit and the checks of the default branch of every synced repo from GitHub in one query, and stores the state of each: green, red, optional failing, running or no CI. Writes nothing to GitHub.",
+    description: "Reads the head commit and the checks of the default branch of every synced repo from GitHub in one query, and stores the state of each: green, red, optional failing, running, superseded or no CI. Writes nothing to GitHub.",
     stage: runStage("main-ci"),
     requires: "operator",
     params: [{ name: "repo", label: "Repo", kind: "repo", help: "every synced repo when empty" }],
