@@ -32,8 +32,8 @@ export const COMPARE_CAP = 2_000_000;
 
 /**
  * How a comparison reads the logs at a head: AutoCraft CI's whole log comes from its build (build_task_logs), not from the check's
- * output, which holds only the failed step's tail. Its build stops at the first failed step, so the read names that step; a check
- * whose run AutoCraft does not know cannot be compared.
+ * output, which holds only the failed step's tail. Its build runs nothing after a failed step (or after the parallel run it is
+ * in), so the read names the first failed step in plan order; a check whose run AutoCraft does not know cannot be compared.
  */
 function compareRead(db: Db, repo: string, head: string): CompareRead {
   return {
@@ -348,8 +348,8 @@ function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; c
  * logs have stayed unread past UNREAD_BOUND_MS since the first unread read; one GitHub no longer serves, one that names nothing or
  * one over the comparison's limit makes it new (with `byName`, it is compared by its name instead). A check that several runs
  * carry is read from one of them (src/task/ci-logs.ts oneRunPerName); when that run passed, the check fails nothing here. A check
- * whose build stops at its first failed step (AutoCraft CI) never ran the steps after it, so its failures count only at a
- * default-branch head where the same check stopped at the same step. `targets` are a red-main PR's target failures (design 4.4):
+ * whose build stops after a failure (AutoCraft CI: no step after the failed one, or after its parallel run) never ran the later
+ * steps, so its failures count only at a default-branch head where the same check stopped at the same step. `targets` are a red-main PR's target failures (design 4.4):
  * they count as red, never as not new.
  *
  * The CI's base: for a batch PR `at.base`, or the default branch's current head. For a PR (`at.base` null) each check's own run

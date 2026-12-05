@@ -27,7 +27,7 @@ import { envVar } from "../env.ts";
 import { knownOwner } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
-import { CI_CHECK_NAME, CI_RERUN_ID, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID, failedSteps, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
 import { ciPlanOf, ciScriptsOf, setCiScripts } from "./scripts.ts";
 import { extraScriptsText } from "../worker/node.ts";
 
@@ -277,11 +277,12 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
 }
 
 /**
- * The check's output at the end of task `t`, with the failed step's log tail. With its run `r`, a step that timed out or ran out
+ * The check's output at the end of task `t`, with the failed steps' log tails. With its run `r`, a step that timed out or ran out
  * of memory reads the run's reruns at its head (finalOutput); without it only the conclusion can differ, which the run's row keeps.
  */
 async function finalOf(db: Db, t: TaskRecord, r?: CiRunRow): Promise<FinalOutput> {
-  const bad = t.results.find((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled);
+  const failed = failedSteps(t.results);
+  const bad = failed[0];
   const tail = bad ? (await loadLogTails(db, [{ id: t.id, step: bad.step }], { maxBytes: FAILED_TAIL_BYTES })).get(t.id)?.text ?? "" : "";
   // Each step's log comes from its own chunks (build_task_logs.step); only the end of each can reach the check's text.
   const logs = await Promise.all(t.results.map(async (x) => ({ step: x.step, text: x.step === bad?.step ? tail : (await loadLogTails(db, [{ id: t.id, step: x.step }], { maxBytes: STEP_LOG_BYTES })).get(t.id)?.text ?? "" })));

@@ -17,8 +17,8 @@ export type FailedCheck = {
   /** A PR head's comparison reading only: the check's workflow run (src/mainci/no-new.ts readHead). */
   run?: { attempt: number; createdAt: string } | null;
   /**
-   * A comparison's reading of a check whose build stops at its first failed step (AutoCraft CI, CompareRead.ownLog): the step it
-   * stopped at. The steps after it never ran, so the check proves nothing about them.
+   * A comparison's reading of a check whose build stops after a failure (AutoCraft CI, CompareRead.ownLog): the step it stopped
+   * at, its first failed one in plan order. No step after it, or after its parallel run, ran, so the check proves nothing about them.
    */
   stoppedAt?: string;
   /** A comparison's reading only: why the check cannot be compared, when its log says so before any parse. */
