@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -339,14 +339,17 @@ export function nextPr(f: PrFacts): Next {
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
+  // CI held with no check running past its settle bound goes on with the stored checks, and every step from here says so.
+  const late = settledLate(f);
+  if (late) f = late.facts;
   const ci = f.ci;
   // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so its car tests the PR on
   // the current one instead (19). Its own red CI starts no CI fix; a failure in the car does (18a). A resolved PR's own CI still
   // has to pass, except a fork's with no CI at its head (GitHub runs none on a conflicting PR): its car's own run tests the exact
   // commit that lands.
-  const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
+  const forkUnrun = resolved && f.github.fork && noCheckReported(ci);
   const own = forkUnrun ? null : ownCi(f, ownSide);
-  if (own) return own;
+  if (own) return late ? { ...own, why: `${late.why}; ${own.why}` } : own;
   // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
   // the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head onto the commit before its
   // merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the approval and the accepted
@@ -426,7 +429,26 @@ export function nextPr(f: PrFacts): Next {
     : ci.state === "red" && (ci.fromDefault || ci.onDefault?.newer)
       ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
     : "CI is green: the next car";
-  return { type: "merge", head, hold: mergeHold(f), why };
+  return { type: "merge", head, hold: mergeHold(f), why: late ? `${late.why}; ${why}` : why };
+}
+
+/**
+ * CiFacts.held past its bound: the facts with CI settled on the stored checks, and the reason. Fork runs that still wait are left
+ * unapproved (their approval was sent, or they appeared after it), and approved runs that never reported are not waited for.
+ */
+function settledLate(f: PrFacts): { facts: PrFacts; why: string } | null {
+  const h = f.ci.held;
+  const head = short(f.github.head);
+  // Stuck checks the repo does not require were left out by the facts; the ones it requires take the report bound (unreported).
+  const s = f.ci.stuck;
+  const left = s?.names.filter((n) => !s.required.includes(n)) ?? [];
+  const out = left.length ? `${left.join(", ")} stayed pending at ${head} past the settle bound and ${left.length > 1 ? "are" : "is"} not required: left out` : null;
+  if (!h || f.ci.running > 0 || Date.parse(f.now) < Date.parse(h.since) + h.boundMs) return out ? { facts: f, why: out } : null;
+  if (!f.ci.forkRunsAwaiting && f.ci.state !== "pending") return out ? { facts: f, why: out } : null;
+  const hours = Math.round(h.boundMs / 360_000) / 10;
+  const what = f.ci.forkRunsAwaiting ? "fork runs still wait for approval" : "approved runs have not reported";
+  const why = `No check ran at ${head} for ${hours} h after CI last started there and ${what}: AutoCraft goes on with the stored checks (${h.state})`;
+  return { facts: { ...f, ci: { ...f.ci, state: h.state, forkRunsAwaiting: false, held: undefined } }, why: out ? `${out}; ${why}` : why };
 }
 
 /** Checks 14–18: the PR's own CI at its head. `ownSide`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
@@ -437,14 +459,14 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   if (ci.forkRunsAwaiting) {
     if (ci.forkApprovalRefused) return githubWait(f, { what: "refused", subject: "fork-runs", reason: ci.forkApprovalRefused.reason }, "GitHub refused the fork-run approval at this head");
     if (ci.touchesWorkflows) return githubWait(f, { what: "refused", subject: "fork-runs", reason: "Commits change workflow files: a person approves the fork runs on GitHub" }, "Fork runs wait; commits touch .github/");
-    const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}`, kind: "approve-runs", head };
+    const approve: Effect = { item: f.item, as: runsAs(f.row), key: `approve-runs:${itemId(f.item)}:${head}${ci.forkRunsSig ? `:${ci.forkRunsSig}` : ""}`, kind: "approve-runs", head };
     return wait(ciWait(f), [approve], "Fork runs wait for approval at an accepted head");
   }
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
   if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
   if (ci.state === "pending" || ci.state === "unreported") {
-    if (ci.total === 0 && !ci.build) return unreported(f);
+    if (noCheckReported(ci)) return unreported(f);
     return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
   }
   // GitHub marks CI red when one job fails, while others still run: it serves no log of a run in progress and refuses to rerun it,
@@ -889,7 +911,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until the head moves, AutoCraft CI there reports or is run again by other means, or an answer reset the tries after it was asked.
         case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
-        case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
+        case "ci-silent": return f.github.head === c.head && noCheckReported(f.ci);
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
@@ -1420,7 +1442,10 @@ function reviewHold(f: PrFacts): Next | null {
 
 function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "build"> = {}): Wait {
   const ref = refs.head(f.github.head);
-  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...extra } };
+  const h = f.ci.held;
+  const settle = h ? { settleBy: iso(Date.parse(h.since) + h.boundMs) } : {};
+  const stuck = f.ci.stuck?.required.length ? { stuck: f.ci.stuck.required } : {};
+  return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...settle, ...stuck, ...extra } };
 }
 
 /** The wait for the default branch whose red head `sha` fails the head's `checks` too (CiFacts.onDefault); its `main-ci` and `main-moved` events re-check it. */
@@ -1455,6 +1480,8 @@ function unreported(f: PrFacts): Next {
   const ci = f.ci, head = f.github.head;
   const bound = ciReportBoundMs(ci.medianMs);
   const minutes = Math.round(bound / 60_000);
+  const stuck = ci.stuck?.required.length ? ci.stuck.required.join(", ") : null;
+  if (stuck) return stuckRequired(f, stuck);
   const answered = f.row.triesSince;
   const last = ci.restart?.last ?? null;
   const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
@@ -1472,6 +1499,22 @@ function unreported(f: PrFacts): Next {
   if (sent) return silent(f, `no check reported within ${minutes} minutes after its workflow runs were restarted`);
   const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
   return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(f.now) + bound) }), [restart], `No check reported at ${short(head)} within ${minutes} minutes: cancel and rerun its workflow runs once`);
+}
+
+/**
+ * Check 15 when required checks stayed pending past the settle bound (CiFacts.stuck): the head's workflow runs are restarted once,
+ * and if they are still stuck past the next settle bound (counted from the restart) only a person can tell why: `cannot`.
+ */
+function stuckRequired(f: PrFacts, stuck: string): Next {
+  const ci = f.ci, head = f.github.head;
+  const answered = f.row.triesSince;
+  const last = ci.restart?.last ?? null;
+  const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
+  if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true }), [], `Restarting the workflow runs at ${short(head)}, where ${stuck} stayed pending past the settle bound`);
+  if (sent?.state === "failed") return silent(f, `${stuck} stayed pending past the settle bound, and the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`);
+  if (sent) return silent(f, `${stuck} stayed pending past the settle bound, also after its workflow runs were restarted`);
+  const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
+  return wait(ciWait(f, undefined, { restart: true }), [restart], `${stuck} stayed pending at ${short(head)} past the settle bound: cancel and rerun its workflow runs once`);
 }
 
 function silent(f: PrFacts, reason: string): Next {

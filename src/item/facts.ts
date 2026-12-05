@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -14,7 +14,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciMedianMsOf, ciP95MsOf, effectsOf, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
@@ -23,7 +23,7 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -37,6 +37,7 @@ import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
+import { GATE_CHECK } from "../task/ci-logs.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
@@ -631,6 +632,21 @@ function ciEffects(effects: readonly EffectRow[], head: string, checksFetchedAt:
     if (x.kind === "approve-runs" && x.head === head && e.state === "failed" && !retired(e)) refused = { at: e.doneAt ?? e.createdAt, reason: e.error ?? "GitHub refused the approval" };
   }
   return { reruns, rerunAfter, rerunInFlight, refused };
+}
+
+/** Effects that start CI at a head: the settle bound of a held reading counts from the latest (CiFacts.held). */
+const CI_STARTS: ReadonlySet<string> = new Set(["approve-runs", "rerun-failed", "restart-ci"]);
+
+/**
+ * The latest thing that started CI at `head`: the head first seen, an approval of its fork runs, or a rerun or restart AutoCraft
+ * sent there. Null when none is known, so no bound applies.
+ */
+function ciStartedAt(head: string, seenAt: string | undefined, approval: RunApproval | undefined, effects: readonly EffectRow[]): string | null {
+  const times: string[] = [];
+  if (seenAt) times.push(seenAt);
+  if (approval?.head === head && approval.approvedAt) times.push(approval.approvedAt);
+  for (const e of effects) if (CI_STARTS.has(e.effect.kind) && "head" in e.effect && e.effect.head === head) times.push(e.doneAt ?? e.createdAt);
+  return times.length ? times.reduce((a, b) => (Date.parse(b) > Date.parse(a) ? b : a)) : null;
 }
 
 /** The `restart-ci` effects at a head (design 5.1): how many were sent, and the newest one the outbox did not skip. */
@@ -1426,6 +1442,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const builds = noCiKeys.length ? await loadStepTasks(db, BUILD_CHECK_STEP, noCiKeys) : new Map<string, TaskRecord[]>();
   const medians = new Map<string, Promise<number | null>>();
   const medianOf = (repo: string): Promise<number | null> => medians.get(repo) ?? medians.set(repo, ciMedianMsOf(db, repo)).get(repo)!;
+  const p95s = new Map<string, Promise<number | null>>();
+  const p95Of = (repo: string): Promise<number | null> => p95s.get(repo) ?? p95s.set(repo, ciP95MsOf(db, repo)).get(repo)!;
+  const required = new Map<string, Promise<Set<string>>>();
+  const requiredOf = (repo: string): Promise<Set<string>> => required.get(repo) ?? required.set(repo, loadRequiredCheckNames(db, repo)).get(repo)!;
 
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
   const tripSet = new Set(trips.keys());
@@ -1576,23 +1596,49 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // Check 14 reads it only for fork runs awaiting approval at an accepted head; elsewhere it is not read from git.
     const touchesWorkflows = !accepted || !fork.awaiting ? !accepted && (files.get(key) ?? []).some((f) => f.path.startsWith(".github/"))
       : await workflowsSinceSeen(deps.ownDiffs, { row, head, baseRef: it.base_ref ?? defaultBranch, edges, tasks }, deferred ? (read) => deps.readLater!(`workflows:${keyOf(k)}@${head}`, read) : undefined);
+    const seenAt = headSeenAt(head, commits.get(key) ?? [], madeHere, row);
+    // Runs a person must approve (a refused approval, workflow changes) are a question, never settled by time. A rerun in flight
+    // is not held: its effect ends it, and the facts read from a red head (noNewFailures) are read only once it ended.
+    const personApproves = !!(refusedRun ?? fork.denied) || (fork.awaiting && touchesWorkflows);
+    const since = raw && sum === raw && !personApproves && (sum.running > 0 || fork.awaiting || sum.state === "pending") ? ciStartedAt(head, seenAt, approval, effects) : null;
+    const boundMs = since ? ciSettleBoundMs(await p95Of(k.repo)) : 0;
+    // A check still pending past the settle bound is stuck and no longer counts as running: a required or gate check among them
+    // means CI did not report at the head, and any other (a third-party app's status) is left out.
+    let stuck: CiFacts["stuck"];
+    if (since && atHead && sum.running > 0 && nowMs >= Date.parse(since) + boundMs) {
+      const isOptional = optionalMatcher(optionalOf(k.repo));
+      const names = [...new Set(parseStoredChecks(atHead.checks).filter((c) => c.state === "pending" && !isOptional(c.name)).map((c) => c.name))];
+      const req = await requiredOf(k.repo);
+      stuck = { names, required: names.filter((n) => GATE_CHECK.test(n) || req.has(n)) };
+    }
+    const settledSum = (approvedRunsPending: boolean): typeof sum => {
+      if (!atHead) return ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: null });
+      const left = stuck ? parseStoredChecks(atHead.checks).filter((c) => !(c.state === "pending" && stuck!.names.includes(c.name))) : parseStoredChecks(atHead.checks);
+      const s = ciSummary({ head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending, stored: { head, overall: stuck ? "none" : atHead.overall, checks: left } });
+      return stuck?.required.length && s.state !== "red" ? { ...s, state: "unreported" } : s;
+    };
+    const ciSum = stuck ? settledSum(!!approval?.approved.length) : sum;
+    const held = since ? { held: { state: settledSum(false).state, since, boundMs } } : {};
     const ci: CiFacts = {
-      ...sum,
+      ...ciSum,
+      ...held,
+      ...(stuck ? { stuck } : {}),
       rerunsAtHead: reruns,
       ...(rerunAfter.length ? { rerunAfter } : {}),
       ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
-      noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
+      noNewFailures: ciSum.state !== "red" ? true : build ? false : ciSum.running > 0 ? "unknown" : await noNew(db, k.repo, head, ciSum.failing, ciSum.failingChecks, redMain, deps.readHead, deferred ? {
         given: deps.headRead,
-        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead)),
+        missed: () => deps.readLater!(`logs:${headReadKey(k.repo, head)}`, () => noNew(db, k.repo, head, ciSum.failing, ciSum.failingChecks, redMain, deps.readHead)),
       } : {}),
-      ...(build ? {} : await triageAt(db, k.repo, sum, (files.get(key) ?? []).map((f) => f.path))),
+      ...(build ? {} : await triageAt(db, k.repo, ciSum, (files.get(key) ?? []).map((f) => f.path))),
       forkRunsAwaiting: fork.awaiting,
+      ...(fork.awaiting && approval ? { forkRunsSig: runsSig(approval.runs) } : {}),
       forkApprovalRefused: refusedRun ?? fork.denied,
       touchesWorkflows,
-      seenAt: headSeenAt(head, commits.get(key) ?? [], madeHere, row),
-      medianMs: sum.total === 0 && (sum.state === "pending" || sum.state === "unreported") ? await medianOf(k.repo) : null,
+      seenAt,
+      medianMs: noCheckReported(ciSum) ? await medianOf(k.repo) : null,
       restart: restartAt(effects, head),
       ...(build ? { build } : {}),
     };

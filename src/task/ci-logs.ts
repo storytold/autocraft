@@ -39,7 +39,8 @@ const PASSED = new Set(["success", "neutral", "skipped"]);
 /** Colour codes, raw or in the caret notation (`^[[1m`) some job logs carry them in. */
 const ANSI = /(?:\u001b|\^\[)\[[0-9;?]*[A-Za-z]/g;
 const STAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z ?/;
-const GATE = /gate/i;
+/** The suite's gate workflow names its checks with "gate": a gate check is one the repo's CI must report. */
+export const GATE_CHECK = /gate/i;
 
 type CheckRuns = { check_runs?: { id?: number; name?: string; status?: string; conclusion?: string | null; details_url?: string | null; started_at?: string | null; completed_at?: string | null; output?: CheckOutput | null }[] };
 /** A check run's own output: what a check that no workflow runs (AutoCraft CI, src/autoci) says about its failure. */
@@ -64,8 +65,8 @@ export function failedRuns(reply: CheckRuns, optional: string[] = [], every = fa
   const failed = all.filter((c) => c.status === "completed" && FAILED.has(c.conclusion ?? "") && !isOptional(c.name ?? "?"))
     .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null, output: c.output ?? null }));
   if (every) return { runs: failed, gates: "none" };
-  const gate = failed.filter((c) => GATE.test(c.name));
-  const gateChecks = all.filter((c) => GATE.test(c.name ?? ""));
+  const gate = failed.filter((c) => GATE_CHECK.test(c.name));
+  const gateChecks = all.filter((c) => GATE_CHECK.test(c.name ?? ""));
   const gates = gate.length || !gateChecks.length ? "none"
     : gateChecks.every((c) => c.status === "completed" && ["success", "skipped", "neutral"].includes(c.conclusion ?? "")) ? "passed" : "running";
   return { runs: gate.length ? gate : failed, gates };

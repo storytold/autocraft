@@ -187,12 +187,15 @@ function waitSaid(wait: Wait): Said {
             : said(t("Waiting for CI on {car} ({running} of {total} checks running); ends when the checks settle.", { car: carName(d), running: d.running, total: d.total }), t("Waiting for CI on {car}", { car: carName(d) }))
           : d.build
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
-            : d.total === 0 && d.restart
+            : d.stuck?.length
+              ? said(t("Waiting for CI on {head}: {checks} stayed pending past the settle bound, so AutoCraft restarts the head's workflow runs; ends when they report or the head changes.", { head, checks: d.stuck.join(", ") }), t("Waiting for CI on {head}: {checks} stayed pending", { head, checks: plain(d.stuck.join(", ")) }))
+            : (d.total === 0 || d.reportBy) && d.restart
               ? said(t("Waiting for CI on {head} to report after AutoCraft restarted its runs; ends when a check reports or the head changes.", { head }), t("Waiting for CI on {head} to report after AutoCraft restarted its runs", { head }))
-              : d.total === 0
+              : d.total === 0 || d.reportBy
                 ? said(t("Waiting for CI on {head} to report; ends when the checks settle or the head changes.", { head }), t("Waiting for CI on {head} to report", { head }))
                 : said(t("Waiting for CI on {head} ({running} of {total} checks running); ends when the checks settle or the head changes.", { head, running: d.running, total: d.total }), t("Waiting for CI on {head}", { head }));
-      return d.reruns ? said(`${subject.line} ${t("Rerun {n}.", { n: d.reruns })}`, subject.head) : subject;
+      const settles = d.settleBy && !d.reportBy && !d.stuck?.length ? said(`${subject.line} ${t("At {until} AutoCraft goes on with the checks it has.", { until: when(d.settleBy) })}`, subject.head) : subject;
+      return d.reruns ? said(`${settles.line} ${t("Rerun {n}.", { n: d.reruns })}`, settles.head) : settles;
     }
     case "runner": {
       const d = wait.detail;

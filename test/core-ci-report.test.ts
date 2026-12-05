@@ -174,3 +174,86 @@ test("a repo with no CI: AutoCraft's build and test is the head's check, and the
   assert.equal((await waitsDue(db, at(20), { after: at(10) })).length, 0);
   assert.deepEqual(await waitsDue(db, at(31), { after: at(20) }), [item]);
 });
+
+test("a CI wait with no check running settles on the stored checks: fork runs left waiting, a resolved fork whose checks all skipped", async () => {
+  // A fork's head whose checks all passed, while a run that appeared after AutoCraft's approval still waits for one.
+  const green = { state: "pending" as const, total: 10, running: 0, forkRunsAwaiting: true, forkRunsSig: 41, held: { state: "green" as const, since: at(0), boundMs: 2 * 3_600_000 } };
+  const fork = { github: { ...pr(at(0), {}).github, fork: true } };
+  const before = waitOf(next({ ...pr(at(30), green), ...fork }));
+  assert.equal(before.wait.kind, "ci");
+  // The approval of runs that wait after an earlier one is a new write, and the wait names when it settles; the timer brings it back then.
+  assert.ok(before.effects.some((e) => e.kind === "approve-runs" && e.key?.endsWith(":41")));
+  const settleBy = (before.wait.detail as { settleBy?: string }).settleBy;
+  assert.ok(settleBy && Date.parse(settleBy) > Date.parse(at(30)));
+  const after = next({ ...pr(new Date(Date.parse(settleBy) + 60_000).toISOString(), green), ...fork });
+  assert.equal(after.type, "merge", after.why);
+  assert.match(after.why, /stored checks/);
+  // Red stored checks go to the CI fix, as when CI settles.
+  const red = next({ ...pr(at(200), { ...green, held: { ...green.held, state: "red" }, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], noNewFailures: false }), ...fork });
+  assert.ok(red.type === "start-task" && red.task.kind === "ci-fix", red.why);
+  // A check still running keeps the wait.
+  assert.equal(next({ ...pr(at(200), { ...green, running: 1 }), ...fork }).type, "wait");
+
+  // A conflicting fork whose conflict AutoCraft resolved on its side: GitHub runs no workflow there and shows its one check skipped.
+  const resolved: Partial<PrFacts> = {
+    github: { ...fork.github, maintainerCanModify: false },
+    landing: { to: "own-side", why: "edits-off", resolution: { commit: "c".repeat(40), base: "d".repeat(40), at: at(5) } },
+    merge: { ...pr(at(0), {}).merge, mergeable: "conflicting" },
+  };
+  const car = next({ ...pr(at(10), { state: "unreported", total: 1 }), ...resolved });
+  assert.equal(car.type, "merge", car.why);
+
+  // The timer re-plans a wait at its settle bound with no checks event.
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "ci-settle-")), "t.db"));
+  await db.run(db.k.insertInto("item_state").values({
+    repo: REPO, number: 7, kind: "pr", state: "waiting", goal: "merge", wait_kind: "ci", wait_ref: `head:${HEAD}`, wait_since: at(0),
+    wait_detail: JSON.stringify({ head: HEAD, running: 0, total: 10, settleBy: at(120) }), updated_at: at(0),
+  }));
+  assert.equal((await waitsDue(db, at(100), { after: at(90) })).length, 0);
+  assert.deepEqual(await waitsDue(db, at(121), { after: at(100) }), [{ repo: REPO, number: 7 }]);
+});
+
+test("a check pending past the settle bound stops counting as running: one not required is left out, a required one is not reported", async () => {
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { saveChecks } = await import("../src/github/pr-checks.ts");
+  const db = await connectDb(":memory:");
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('${REPO}', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('${REPO}', 5, 'pr', 'OPEN', '${HEAD}', 'five', 'acme/${REPO}', '');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('${REPO}', 6, 'pr', 'OPEN', '${HEAD}', 'six', 'acme/${REPO}', '');
+    INSERT INTO merge_car_checks (repo, batch_id, name, role, status) VALUES ('${REPO}', 1, 'unit tests', 'required', 'completed');`);
+  const stuckAt = async (number: number, pending: string) => {
+    const item = { repo: REPO, number };
+    await ensureItemRow(db, item, "pr", at(0));
+    const r = (await loadItemRow(db, item))!;
+    const wait = { kind: "ci" as const, ref: `head:${HEAD}` as const, since: at(0), detail: { head: HEAD, running: 1, total: 2 } };
+    await writeItemRow(db, { ...r, state: "waiting", goal: "merge", approved: MIRA, started: MIRA, wait }, r.version);
+    await saveChecks(db, [{ repo: REPO, number, head_oid: HEAD, state: "OPEN", is_draft: false, overall: "pending", checks: [{ name: "build", state: "success" }, { name: pending, state: "pending" }], mergeable: "MERGEABLE", maintainer_can_modify: true }], at(0));
+    const ci = async (now: string) => { const f = await loadFacts(db, item, now); assert.ok(f?.kind === "pr"); return f.ci; };
+    return { before: await ci(at(60)), after: await ci(at(180)) };
+  };
+
+  // A third-party app's status left pending: the wait names when it settles, and past the bound the other checks decide.
+  const app = await stuckAt(5, "CodeRabbit");
+  assert.equal(app.before.running, 1);
+  assert.equal(app.before.stuck, undefined);
+  assert.ok((waitOf(next(pr(at(60), app.before))).wait.detail as { settleBy?: string }).settleBy);
+  assert.deepEqual(app.after.stuck, { names: ["CodeRabbit"], required: [] });
+  assert.equal(app.after.running, 0);
+  const merged = next(pr(at(180), app.after));
+  assert.equal(merged.type, "merge", merged.why);
+  assert.match(merged.why, /CodeRabbit/);
+
+  // A check the default branch's rules require: the head counts as not reported, its runs are restarted once, and the wait names it.
+  const req = await stuckAt(6, "unit tests");
+  assert.deepEqual(req.after.stuck, { names: ["unit tests"], required: ["unit tests"] });
+  assert.equal(req.after.state, "unreported");
+  const restarted = waitOf(next(pr(at(180), req.after)));
+  assert.ok(restarted.effects.some((e) => e.kind === "restart-ci"));
+  assert.deepEqual((restarted.wait.detail as { stuck?: string[] }).stuck, ["unit tests"]);
+  // Still stuck past the next bound after the restart: only a person can tell why.
+  const asked = askOf(next(pr(at(400), { ...req.after, restart: restart("done", at(190), 1) })));
+  assert.equal(asked.kind, "cannot");
+  assert.match(asked.text, /unit tests/);
+});

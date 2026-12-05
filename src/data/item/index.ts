@@ -12,7 +12,7 @@ import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
-export { ciMedianMsOf, medianMs } from "./ci-duration.ts";
+export { ciMedianMsOf, ciP95MsOf, medianMs } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
@@ -416,7 +416,7 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at their detail's
  * `until` (the end of a task's backoff, when it has one) and at each INFRA_RECHECK_MS mark after their `wait_since`, `github`
  * waits on an autorepin's upstream at their start and each UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound
- * (`reportBy`, CORE_TIMERS "CI report bound"), and `github` waits on a changes-requested review at its takeover (`takeoverAt`,
+ * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), and `github` waits on a changes-requested review at its takeover (`takeoverAt`,
  * CORE_TIMERS "Review takeover"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
@@ -454,10 +454,9 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
     }
     const ci = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "ci"));
     for (const r of ci) {
-      const by = parse<{ reportBy?: unknown }>(r.wait_detail as string | null, {}).reportBy;
-      if (typeof by !== "string") continue;
-      const at = Date.parse(by);
-      if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
+      const d = parse<{ reportBy?: unknown; settleBy?: unknown }>(r.wait_detail as string | null, {});
+      const due = [d.reportBy, d.settleBy].some((by) => typeof by === "string" && Date.parse(by) > afterMs && Date.parse(by) <= nowMs);
+      if (due) out.push({ repo: r.repo, number: Number(r.number) });
     }
   }
   return o?.limit === undefined ? out : out.slice(0, o.limit);
