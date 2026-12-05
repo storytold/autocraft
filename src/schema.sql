@@ -2247,7 +2247,7 @@ INSERT OR IGNORE INTO settings (key, value) VALUES ('postmerge_since', strftime(
 INSERT OR IGNORE INTO settings (key, value) VALUES ('postmerge_unscoped_since', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 
 -- CI on the default branch of every synced repo, one row per head commit seen. Written by the main-ci step.
--- state: green | red | optional | running | none (src/mainci/classify.ts).
+-- state: green | red | optional | running | superseded | none (src/mainci/classify.ts).
 CREATE TABLE IF NOT EXISTS main_ci (
   repo TEXT NOT NULL,
   head_sha TEXT NOT NULL,
