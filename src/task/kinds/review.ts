@@ -152,6 +152,15 @@ function recommendationOf(v: unknown, repo: string, scope: ReviewScope): TaskRes
   return commands?.length && words ? { text: words, commands } : undefined;
 }
 
+/** The commands a recommendation gave, quoted for a failure's reason (": `…`"), or nothing when it gave none. */
+function unreadCommands(v: unknown): string {
+  const o = v as Record<string, unknown> | null;
+  const c = o && typeof o === "object" ? o.commands ?? o.command : undefined;
+  const s = Array.isArray(c) ? c.filter((x) => typeof x === "string").join(", ") : typeof c === "string" ? c : "";
+  const one = s.replace(/\s+/g, " ").replace(/`/g, "'").trim();
+  return one ? `: \`${one.length > 200 ? `${one.slice(0, 200)}…` : one}\`` : "";
+}
+
 /** Commands of an issue review's recommendation that start work on the issue. */
 const ISSUE_WORK: ReadonlySet<Command["word"]> = new Set(["implement", "plan"]);
 /** Commands that say not to work on an issue now: beside work in one recommendation, a yes could not run both. */
@@ -263,8 +272,9 @@ export function reviewPost(task: Task, r: TaskResult): string {
 /**
  * The run's end from the session's report. A review never pushes. `nothing-to-do` is read as a reply (a review that found
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
- * say whether the commits are accepted, a decision without a readable question, or an issue review whose recommendation names
- * work beside a backlog, ask-author, hold or release, fails the try.
+ * say whether the commits are accepted, a decision without a readable question, an issue review with no recommendation whose
+ * text and commands read, or an issue review whose recommendation names work beside a backlog, ask-author, hold or release,
+ * fails the try.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -283,6 +293,14 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
+    // An issue review whose recommendation does not read would come back as a question nobody needs (`review and implement`
+    // would stop at it); a fresh review is tried instead.
+    if (scope === "issue" && !rec && report.outcome !== "needs-decision") {
+      const o = raw.recommendation as Record<string, unknown> | null;
+      const read = o && typeof o === "object" ? commandsFrom(o.commands ?? o.command, repo) : null;
+      if (read && issueDecision(read).length) return failed("an issue review's recommendation had no text", result);
+      return failed(`an issue review gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
+    }
     const mixed = scope === "issue" && rec ? mixedIssueDecision(rec.commands) : null;
     if (mixed) return failed(`an issue review recommended both implementing and ${mixed}`, result);
     if (rec) result.recommendation = rec;
