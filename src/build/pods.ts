@@ -299,7 +299,7 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
  * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than (a pod that
  * shrank its request because its node had no room for more).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; lane?: BuildLane };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; /** When the pod's deadline passes at the latest, in epoch seconds: warm steps bound themselves to it. */ endsAt?: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; lane?: BuildLane };
 
 /** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
 export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
@@ -930,7 +930,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     const env = ci
       ? {
         ...gateEnv, ...(cached(step) ? sccacheEnv(cacheUrl!, cacheVersion!, writing) : {}),
-        ...(writing ? { CARGO_NET_OFFLINE: "true", ...(prepared.warmCommand ? { AUTOCRAFT_WARM_COMMAND: prepared.warmCommand } : {}) } : {}),
+        ...(writing ? { CARGO_NET_OFFLINE: "true", ...(c.endsAt ? { AUTOCRAFT_POD_ENDS_AT: String(c.endsAt) } : {}), ...(prepared.warmCommand ? { AUTOCRAFT_WARM_COMMAND: prepared.warmCommand } : {}) } : {}),
       }
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
