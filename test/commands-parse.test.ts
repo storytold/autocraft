@@ -4,6 +4,7 @@ import { dropsWords } from "../src/commands/plan.ts";
 import { classifyText } from "../src/commands/classify.ts";
 import { parse, statedWeight } from "../src/commands/parse.ts";
 import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
+import { commandsFrom } from "../src/task/kinds/review.ts";
 
 const words = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.map((x) => x.word) : [p.kind]);
 const fixText = (p: Parsed): string | undefined => {
@@ -46,17 +47,30 @@ test("only a message that is commands in the registry's words is an exact match;
   assert.deepEqual(words(parse("fix the UV seam normals, drop export dialog, then merge", { titles: true })), ["fix", "drop", "merge"]);
 });
 
-test("after a command word's colon, a clause that puts the merge off keeps the work from merging, and any other clause about the process runs nothing", () => {
-  for (const wait of ["we'll merge it later", "wait for me before merging", "keep it open", "hold the merge until the release", "let me look before it goes in", "I'll review before merge"]) {
-    const p = parse(`fix-up: rename the helper, ${wait}`);
-    assert.deepEqual(words(p), ["fix-up", "fix", "no-merge"], wait);
-    assert.ok(fixText(p)?.includes(wait), `${wait}: the instructions stay as written`);
+test("after a work command's colon, the tail is instructions verbatim (command and timing words are not scanned)", () => {
+  for (const tail of [
+    "we'll merge it later",
+    "wait for me before merging",
+    "keep it open",
+    "hold the merge until the release",
+    "let me look before it goes in",
+    "I'll review before merge",
+    "then merge",
+    "merge once CI is green",
+    "don't wait for me",
+    "ping me when it's done",
+  ]) {
+    const p = parse(`fix-up: rename the helper, ${tail}`);
+    assert.deepEqual(words(p), ["fix-up", "fix"], tail);
+    assert.equal(fixText(p), `rename the helper, ${tail}`, `${tail}: the instructions stay as written`);
   }
-  assert.deepEqual(words(parse("implement: store it per document, we'll merge it later")), ["implement", "fix", "no-merge"]);
-  for (const unclear of ["then merge", "merge once CI is green", "don't wait for me", "ping me when it's done"]) {
-    assert.equal(parse(`fix-up: rename the helper, ${unclear}`).kind, "ambiguous", unclear);
-  }
-  assert.equal(parse("fix-up and merge: rename the helper, keep it open").kind, "ambiguous", "a merge before the colon and a wait after it contradict");
+  const impl = parse("implement: store it per document, we'll merge it later");
+  assert.deepEqual(words(impl), ["implement", "fix"]);
+  assert.equal(fixText(impl), "store it per document, we'll merge it later");
+  // A merge before the colon is a head command; the tail is still instructions.
+  const both = parse("fix-up and merge: rename the helper, keep it open");
+  assert.deepEqual(words(both), ["fix-up", "merge", "fix"]);
+  assert.equal(fixText(both), "rename the helper, keep it open");
   // Clauses about the code pass, whatever command words they use.
   for (const code of ["merge main first", "merge the two layers", "close the dialog", "merge them into one entry"]) {
     assert.deepEqual(words(parse(`fix-up: rename the helper, ${code}`)), ["fix-up", "fix"], code);
@@ -74,10 +88,13 @@ test("instructions that open with merging the default branch run the command, in
     assert.deepEqual(words(p), [sent.slice(0, sent.indexOf(":")), "fix"], sent);
     assert.equal(fixText(p), sent.slice(sent.indexOf(":") + 1).trim(), `${sent}: the instructions stay as written`);
   }
-  // A merge of the pull request after a condition word is still a wait.
-  assert.deepEqual(words(parse("fix-up: rename the helper, hold it until after merging the PR")), ["fix-up", "fix", "no-merge"]);
-  // Only the before/until/till/after alternative catches this one; no hold word is in it.
-  assert.deepEqual(words(parse("fix-up: rename the helper, only after merging the PR")), ["fix-up", "fix", "no-merge"]);
+  // Condition words in work instructions are kept as instructions (verbatim).
+  const hold = parse("fix-up: rename the helper, hold it until after merging the PR");
+  assert.deepEqual(words(hold), ["fix-up", "fix"]);
+  assert.equal(fixText(hold), "rename the helper, hold it until after merging the PR");
+  const onlyAfter = parse("fix-up: rename the helper, only after merging the PR");
+  assert.deepEqual(words(onlyAfter), ["fix-up", "fix"]);
+  assert.equal(fixText(onlyAfter), "rename the helper, only after merging the PR");
 });
 
 test("`do after merging main, …` runs as a do task with the instructions as sent", () => {
@@ -100,7 +117,7 @@ test("politeness around a whole command keeps it an exact match; a leading no or
   for (const not of ["no, merge", "merge for now", "no, yes", "merge this one please", "thanks"]) assert.equal(parse(not).kind, "ambiguous", not);
 });
 
-test("work and merge before a colon keep the instructions whole, doubt words and all; a lone merge's colon still hands doubt to the router", () => {
+test("work before a colon keeps the tail as verbatim instructions; a lone merge's colon still hands doubt to the router", () => {
   const text = "Keep read_item as written, but don't change the tests. Make search_items run on the server query if the page allows.";
   for (const [head, work] of [["fix-up and merge", "fix-up"], ["review and merge", "review"], ["implement and merge", "implement"], ["review and implement", "review"]] as const) {
     const p = parse(`${head}: ${text}`);
@@ -110,17 +127,23 @@ test("work and merge before a colon keep the instructions whole, doubt words and
   }
   assert.ok(words(parse(`fix-up and merge: ${text}`)).includes("merge"));
   assert.equal(parse("merge: but don't change the tests").kind, "ambiguous");
-  assert.equal(parse("fix-up and merge: actually, cancel that").kind, "ambiguous");
+  const takeBack = parse("fix-up and merge: actually, cancel that");
+  assert.deepEqual(words(takeBack), ["fix-up", "merge", "fix"]);
+  assert.equal(fixText(takeBack), "actually, cancel that");
 });
 
 test("after a merge's colon, words that doubt or take it back leave the message to the router, and a bare yes or thanks adds nothing", () => {
   for (const back of ["actually, don't — CI is flaky", "hmm, no", "cancel that", "wrong PR sorry", "not this one", "rename `cancel` first, but wait"]) {
     assert.equal(parse(`merge: ${back}`).kind, "ambiguous", back);
   }
-  // A branch named after merge's colon may mean update, and an update's take-back is no instruction.
-  for (const branch of ["merge: main", "merge: master", "merge: the default branch", "merge: main and rework the builds", "merge main: cancel that"]) {
+  // A branch named after a bare merge colon may mean update.
+  for (const branch of ["merge: main", "merge: master", "merge: the default branch", "merge: main and rework the builds"]) {
     assert.equal(parse(branch).kind, "ambiguous", branch);
   }
+  // A work command's colon keeps the tail as instructions, even when it reads like a take-back.
+  const update = parse("merge main: cancel that");
+  assert.deepEqual(words(update), ["update", "fix"]);
+  assert.equal(fixText(update), "cancel that");
   for (const empty of ["ok", "thanks", "ok, thanks"]) assert.deepEqual(words(parse(`merge: ${empty}`)), ["merge"], empty);
   // Inline code is the person's words about the code.
   assert.deepEqual(words(parse("fix-up and merge: rename `dont_wait` to `eager`")), ["fix-up", "merge", "fix"]);
@@ -156,7 +179,9 @@ test("a first sentence that is only an entry command opens its instructions; yes
   assert.equal(parse("Sure. Fix the typo").kind, "ambiguous");
   // A review or a plan comes back anyway: asking it to tell the person something is what it reports.
   assert.deepEqual(words(parse("plan: how would we support PDF/A? Tell me which modules change.")), ["plan", "fix"]);
-  assert.deepEqual(words(parse("fix-up: rename the helper and tell me when it's done")), ["ambiguous"]);
+  const tell = parse("fix-up: rename the helper and tell me when it's done");
+  assert.deepEqual(words(tell), ["fix-up", "fix"]);
+  assert.equal(fixText(tell), "rename the helper and tell me when it's done");
   const yesBut = parse("yes but drop 3");
   assert.deepEqual(yesBut.kind === "commands" && { words: words(yesBut), yes: yesBut.yes }, { words: ["drop"], yes: true });
   assert.equal(parse("yes but leave the merge to me").kind, "ambiguous");
@@ -212,4 +237,23 @@ test("an after clause at the end of goal work names the items it waits for, and 
   // Anything else is the router's: a condition, a repo written without its owner, no goal work beside it, a model's own words.
   for (const text of ["merge after CI", "merge after repo#12", "urgent after #3", "hold after #3", "yes after #3"]) assert.equal(parse(text).kind, "ambiguous", text);
   assert.equal(after(parse("review and merge after #3", { titles: true })), undefined);
+});
+
+test("work-colon instructions are not scanned for command words (issue #986)", () => {
+  const rows = [
+    ["implement: fix the reader, then merge", ["implement", "fix"], "fix the reader, then merge"],
+    ["implement: candidates are merged PRs into the default branch", ["implement", "fix"], "candidates are merged PRs into the default branch"],
+    ["implement: hold the lock while reading", ["implement", "fix"], "hold the lock while reading"],
+    ["implement and merge: ... never as no check reported", ["implement", "merge", "fix"], "... never as no check reported"],
+    ["implement and merge: ... then moves on once its checks read green", ["implement", "merge", "fix"], "... then moves on once its checks read green"],
+    ["implement: add a grooming step for open issues", ["implement", "fix"], "add a grooming step for open issues"],
+  ] as const;
+  for (const [text, ws, tail] of rows) {
+    const p = parse(text, { repo: "autocraft", titles: true });
+    assert.deepEqual(words(p), ws, text);
+    assert.equal(fixText(p), tail, text);
+  }
+  const rec = commandsFrom("implement: fix the reader, then merge", "autocraft");
+  assert.deepEqual(rec?.map((c) => c.word), ["implement"]);
+  assert.equal((rec?.[0] as { instructions?: string } | undefined)?.instructions, "fix the reader, then merge");
 });

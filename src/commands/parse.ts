@@ -228,16 +228,19 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   }
   // A tail that is only a yes or thanks adds no instructions.
   if (r.parts.length && !r.items.length && !r.yes && emptyTail(tail)) return { kind: "commands", items: [], parts: withWeight(r.parts, r.weight) };
+  // A work command's colon: everything after it is the instructions, unread.
+  const works = r.parts.some((p) => p.word !== "merge" && p.word !== "close" && ENTRY.has(p.word));
+  if (works && !r.items.length && !r.yes) {
+    // A bare `fix:` is the instructions alone; any other head keeps its commands.
+    const heads = norm(head) === "fix" ? [] : r.parts;
+    const fix: CommandPart = { word: "fix", part: tail.slice(0, COMMAND_TEXT_MAX), text: tail.slice(0, COMMAND_TEXT_MAX), colon: true };
+    return { kind: "commands", items: [], parts: withWeight([...heads, fix], r.weight) };
+  }
   // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router.
   const plainTail = tail.replace(/`[^`\n]*`/g, " ");
   const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
-  // With work before the merge ("fix-up and merge: ..."), the tail is that work's instructions and may say "don't", "but", "if";
-  // only a leading refusal (instructionTail) or a take-back leaves it to the router.
-  const works = r.parts.some((p) => p.word !== "merge" && p.word !== "close" && ENTRY.has(p.word));
-  if (final && (TAKES_BACK.test(plainTail) || (!works && (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail))))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  if (final && (TAKES_BACK.test(plainTail) || (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail)))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
-  // An update's instructions run as a change: words that take it back ("merge main: cancel that") leave it to the router too.
-  if (r.parts.some((p) => p.word === "update") && TAKES_BACK.test(plainTail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
   // clause about the process.
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
