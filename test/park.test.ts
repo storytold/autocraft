@@ -595,6 +595,35 @@ for (const how of ["park", "restart"] as const) {
   });
 }
 
+test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace", async () => {
+  const s = await setup(false);
+  const { liveRunLanes } = await import("../src/data/task/index.ts");
+  const { noteRun, savePassRecord } = await import("../src/data/task/sessions.ts");
+  const { loadRouteView } = await import("../src/runner/core-route.ts");
+  const call = async (state: string) => String((await s.db.get(s.db.k.insertInto("remote_calls").values({
+    step: "review", stage: 1, prompt_id: "task.review", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state,
+    since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
+  }).returning("id")))!.id);
+  const slots = async () => ({ calling: (await liveRunLanes(s.db, Date.now())).map((l) => l.calling), pending: (await loadRouteView(s.db, Date.now())).pending.get("bob") ?? 0 });
+  // The workspace is ready and the run has made no main call: before its passes it is about to call.
+  await noteRun(s.db, s.run.id, { workspaceId: "1" });
+  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
+  // Its pass calls are leased (counted among the leases) or done: it holds none of bob's free slots.
+  const leased = await call("leased"), done = await call("done");
+  const calls: Record<string, { call: string; login?: string }> = { a: { call: leased, login: "bob" }, b: { call: done } };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  // A pass call still queued on bob's runner holds one.
+  calls.c = { call: await call("queued") };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
+  // Queued on another login's runner, it is not bob's.
+  calls.c.login = "eve";
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  await s.t.close();
+});
+
 test("in the worker pool a parked job ends in its worker beside a sibling that runs on; the reply wakes it and its resumed run in a worker takes the call's reply", async () => {
   const s = await setup(true);
   await saveSettings(s.db, [{ key: "runner_pool_steps", value: "task,test-park-sibling" }], "test");

@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -585,22 +585,41 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * The runs claimed and not ended: their login, what decides where they run (src/runner/core-route.ts runLane), and `calling`: the
  * run is about to take one of its runner's call slots, as its current call is queued and not yet leased, its workspace is ready
  * and it has made no call yet, or it was claimed within FIRST_CALL_WAIT_MS and has neither (so one routing pass after another does
- * not bind the same room again while its pod starts). A run whose call is leased (counted among the leases), whose pod is slow to
- * start, or that works between calls (a build, a check, a push) is not calling.
+ * not bind the same room again while its pod starts). A run in its passes (no main call, and a pass record that names calls) is
+ * calling only while one of its pass calls is queued on its own login: a leased pass call is counted among the leases, a finished
+ * one takes no slot, and one queued on another login is not this login's. The workspace rule applies only to a run with neither a
+ * main call nor pass calls. A run whose call is leased (counted among the leases), whose pod is slow to start, or that works
+ * between calls (a build, a check, a push) is not calling.
  */
 export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at"])
+    .select((eb) => ["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
+      // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
+      eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  const callIds = [...new Set(rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])))];
-  const queued = new Set(callIds.length
-    ? (await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", callIds, "bigint")).where("state", "=", "queued"))).map((c) => Number(c.id))
-    : []);
-  return rows.map((r) => ({
-    login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
-    calling: r.call_id ? queued.has(Number(r.call_id)) : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
-  }));
+  // Each run's pass calls (task_runs.pass_record), with the login each was placed on; only runs with no main call read them.
+  const passCalls = rows.map((r) => {
+    if (r.call_id) return [];
+    const calls = parse<Partial<PassRecord> | null>(r.pass_record as string | null, null)?.calls;
+    return calls && typeof calls === "object"
+      ? Object.values(calls).flatMap((c) => (c && typeof c.call === "string" && /^\d{1,15}$/.test(c.call) ? [{ id: Number(c.call), login: c.login ?? null }] : []))
+      : [];
+  });
+  const callIds = [...new Set([...rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])), ...passCalls.flatMap((cs) => cs.map((c) => c.id))])];
+  const queued = new Set<number>();
+  for (const part of kx.chunks(callIds)) {
+    for (const c of await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", part, "bigint")).where("state", "=", "queued"))) queued.add(Number(c.id));
+  }
+  return rows.map((r, i) => {
+    const own = (r.login as string).toLowerCase(), passes = passCalls[i]!;
+    return {
+      login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
+      calling: r.call_id ? queued.has(Number(r.call_id))
+        : passes.length ? passes.some((c) => queued.has(c.id) && (c.login === null || c.login.toLowerCase() === own))
+        : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
+    };
+  });
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a

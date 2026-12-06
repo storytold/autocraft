@@ -50,9 +50,10 @@ export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, strin
 
 /**
  * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
- * yet leased, whose workspace is ready before its first call, or claimed in the last few minutes with neither (liveRunLanes `calling`). Max calls at once bounds model calls: a
- * leased call counts among the leases, and a run that waits for its workspace or works between calls (a build, a check, a push)
- * takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
+ * yet leased, whose workspace is ready before its first call, or claimed in the last few minutes with neither (liveRunLanes `calling`).
+ * A run in its passes holds a slot of its login only while one of its pass calls is still queued there. Max calls at once bounds
+ * model calls: a leased call, main or pass, counts among the leases, and a run that waits for its workspace, works between calls
+ * (a build, a check, a push) or whose pass calls are all leased or finished takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
  * and takes no slot.
  */
 export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
