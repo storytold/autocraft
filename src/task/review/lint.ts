@@ -3,8 +3,13 @@
 // page shows) may not name the reference folder, the maintainers'
 // documents or a reference page, quote the repo's reference documentation, repeat an owner statement the prompt showed, or (for a
 // repo with reference documentation) refer to outside documentation, which Jev and then Haiku judge. Problems go back to the
-// session as one fix turn; what is left after it is removed from the report (src/task/session.ts).
+// session as one fix turn; what is left after it is removed from the report (src/task/session.ts). A finding's file and line
+// must be a line of a file at a head the review read: one that is not goes back with the texts, and a location the fix turn
+// left is removed, so a follow-up issue never points at a place that does not exist (src/effects/followups.ts).
 import type { Db } from "../../db/index.ts";
+import { loadSteerRecord } from "../../data/task/index.ts";
+import { exec, fixupDir, Git } from "../../github/git.ts";
+import { knownOwner } from "../../owners.ts";
 import { defaultSemanticDeps, referenceProblems, statementProblems, type PublicText, type SemanticDeps } from "../../reference-lint.ts";
 import { referenceDir } from "../../reference.ts";
 import type { SessionReport, Task, TextProblem } from "../contract.ts";
@@ -36,27 +41,94 @@ export function reportTexts(report: SessionReport): PublicText[] {
   return out;
 }
 
-export type ReviewLintDeps = { dir(repo: string): string | undefined; semantic(db: Db, ref: string, login: string | null): SemanticDeps };
+export type ReviewLintDeps = {
+  dir(repo: string): string | undefined;
+  semantic(db: Db, ref: string, login: string | null): SemanticDeps;
+  /** The heads the review read: the task's head and, for a review steered to later pushes, the heads of those pushes. */
+  heads(db: Db, task: Task, runId: number | undefined): Promise<string[]>;
+  /**
+   * The most lines `path` has at any of `heads`, so a line any head has counts; null when every head was read and none has it;
+   * undefined when it cannot be told (a head or the file at one cannot be read), so the location is not refused.
+   */
+  lines(repo: string, heads: readonly string[], path: string): Promise<number | null | undefined>;
+};
+
+const lineCount = (text: string): number => (text === "" ? 0 : text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length);
+
+/** A finding's file as findingsOf (src/task/kinds/review.ts) keeps it: whitespace collapsed, at most 300 characters, no leading /work/src/ or ./. */
+export const findingPath = (v: unknown): string =>
+  (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 300) : "").replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
+
 export const reviewLintDeps: ReviewLintDeps = {
   dir: referenceDir,
   semantic: (db, ref, login) => defaultSemanticDeps(db, ref, login ? { fallbackLogin: login } : {}),
+  async heads(db, task, runId) {
+    const steer = runId === undefined ? null : await loadSteerRecord(db, runId).catch(() => null);
+    return [...new Set([task.headAtStart, ...(steer?.earlier ?? []), steer?.to].filter((h): h is string => !!h))];
+  },
+  async lines(repo, heads, path) {
+    const owner = knownOwner(repo);
+    if (!owner || !heads.length) return undefined;
+    try {
+      const g = new Git(exec, fixupDir(), repo);
+      await g.init();
+      let most: number | null = null;
+      for (const head of heads) {
+        if (!(await g.fetchCommit(owner, repo, head))) return undefined;
+        const t = await g.git(["ls-tree", head, "--", path]);
+        if (t.code !== 0) return undefined;
+        if (!t.stdout.trim()) continue;
+        const f = await g.file(head, path);
+        if (!f.ok) return undefined;
+        most = Math.max(most ?? 0, lineCount(f.content));
+      }
+      return most;
+    } catch {
+      return undefined;
+    }
+  },
 };
 
+/** The findings whose file, or line, is not in the tree at the heads the review read: field `findings.N.file`. */
+export async function locationProblems(task: Task, report: SessionReport, heads: readonly string[], d: Pick<ReviewLintDeps, "lines">): Promise<TextProblem[]> {
+  const findings = list((report as SessionReport & Raw).findings);
+  if (!heads.length || !findings.length) return [];
+  const counts = new Map<string, Promise<number | null | undefined>>();
+  const count = (path: string) => counts.get(path) ?? counts.set(path, d.lines(task.item.repo, heads, path)).get(path)!;
+  const at = heads.map((h) => h.slice(0, 7)).join(" or ");
+  const out: TextProblem[] = [];
+  for (const [i, f] of findings.entries()) {
+    const o = obj(f);
+    // The path checked is the one the item keeps.
+    const file = findingPath(o?.file);
+    if (!file) continue;
+    const line = typeof o?.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
+    const n = await count(file);
+    if (n === undefined) continue;
+    const where = line ? `${file}:${line}` : file;
+    if (n === null || (line !== undefined && line > n)) {
+      out.push({ field: `findings.${i}.file`, text: where, message: `${where} does not exist at ${at}${n !== null ? ` (the file has ${n} lines)` : ""}. Name a file and line that exist there, or leave out file and line.` });
+    }
+  }
+  return out;
+}
+
 /** The problems of a review report's public texts; the model checks (Jev, Haiku) only for a repo with reference documentation; Haiku on a shared Task Runner first, else on the session runner's user's (`login`). */
-export async function lintReview(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null }, d: ReviewLintDeps = reviewLintDeps): Promise<TextProblem[]> {
+export async function lintReview(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null; runId?: number }, d: ReviewLintDeps = reviewLintDeps): Promise<TextProblem[]> {
+  const places = await locationProblems(task, report, await d.heads(db, task, o.runId), d);
   const texts = reportTexts(report);
-  if (!texts.length) return [];
+  if (!texts.length) return places;
   // Conflict reasons are shown to staff only, never posted, so they may name what a statement said.
   const own = statementProblems(texts.filter((t) => !t.field.startsWith("conflicts.")), o.statements.map((text) => ({ text })));
   const dir = d.dir(task.item.repo);
   const ref = await referenceProblems(texts, dir, dir ? d.semantic(db, `${task.item.repo}#${task.item.number}`, o.login) : undefined, { stage: o.stage, otherProblems: own.length });
   const seen = new Set<string>();
-  return [...ref, ...own].filter((p) => !seen.has(p.field) && !!seen.add(p.field)).map((p) => ({ field: p.field, message: p.message, text: p.text ?? "" }));
+  return [...ref, ...own, ...places].filter((p) => !seen.has(p.field) && !!seen.add(p.field)).map((p) => ({ field: p.field, message: p.message, text: p.text ?? "" }));
 }
 
 /**
  * The report without the texts the fix turn left: a summary or a finding's detail is emptied, a finding whose title is refused is
- * dropped, a recommendation keeps its commands as its text, an option or a conflict is dropped, and a question's text is emptied,
+ * dropped, a finding whose location is refused keeps its text without file and line, a recommendation keeps its commands as its text, an option or a conflict is dropped, and a question's text is emptied,
  * so the review kind fails the try as one with no readable question.
  */
 export function stripReview(report: SessionReport, problems: TextProblem[]): SessionReport {
@@ -68,7 +140,10 @@ export function stripReview(report: SessionReport, problems: TextProblem[]): Ses
     r.findings = (r.findings as unknown[]).flatMap((f, i) => {
       const x = obj(f);
       if (!x || bad.has(`findings.${i}.title`)) return [];
-      return [bad.has(`findings.${i}.detail`) ? { ...x, detail: "" } : x];
+      const kept = bad.has(`findings.${i}.detail`) ? { ...x, detail: "" } : x;
+      if (!bad.has(`findings.${i}.file`)) return [kept];
+      const { file: _file, line: _line, ...unplaced } = kept;
+      return [unplaced];
     }) as SessionReport["findings"];
   }
   const rec = obj(r.recommendation);

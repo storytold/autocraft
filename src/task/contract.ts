@@ -774,7 +774,7 @@ export type KindModule = {
    * The lint of the texts a report would post: problems go back to the session as one fix turn (`stage` first), and what the fix
    * turn left (`stage` fix) is removed with `strip`.
    */
-  lint?(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null }): Promise<TextProblem[]>;
+  lint?(db: Db, task: Task, report: SessionReport, o: { stage: "first" | "fix"; statements: string[]; login: string | null; runId?: number }): Promise<TextProblem[]>;
   /** The report without the texts of `problems`. */
   strip?(report: SessionReport, problems: TextProblem[]): SessionReport;
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
@@ -838,7 +838,8 @@ export type PassRecord = { plan: unknown; calls: Record<string, { call: string; 
  * record is the one place that survives a park or restart): `informed`, a call took the record's note in its prompt; `untaken`, a
  * call ran past the record with no note and was not steered.
  */
-export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
+/** `earlier`: the heads earlier steers of the run sent the review to, kept when a later push replaces the record, as the review may have read them. */
+export type ReviewSteer = { from: string; to: string; at: number; calls: { id: number; seq: number }[]; missed: number[]; earlier?: string[]; done?: true; unchanged?: true; untaken?: true; informed?: true };
 
 /** The report a session returns (design 3.1). */
 /** A car triage session's verdict (TaskResult.carTriage). */
