@@ -15,7 +15,7 @@ The stages, in order:
 2. Classify: Gives each open item one type label and two flags (security, needs decision). Jev goes first and Haiku gives a second opinion where Jev is unsure. The classification feeds the automatic merge rule.
 3. Priority: Gives each open item a level from P0 to P4, then orders the merge queue and the waiting tasks by a work rank.
 4. Duplicates: Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group. A duplicate is a signal on the items; it closes nothing and never holds a started item.
-5. Label: Writes each settled type label and flag to GitHub in repos whose switch is on. A label a person set is never changed.
+5. Label: Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed.
 6. Item work: Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.
 7. Status comments: Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.
 8. Nightly checks and self-evaluation: Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later.
@@ -123,11 +123,12 @@ One key per open item decides what the pipeline works on next, for issues and PR
 
 ## Label
 
-Writes each settled type label and flag to GitHub. No model.
+Writes each settled type label and flag, and the priority label of pull requests, to GitHub. No model.
 
-- Only settled types are labelled. A label a person set is never changed: items with a different type label are skipped and reported.
+- Only settled types are labelled. A label a person set is never changed: an item with a different type label gets no type label or flags and is reported, though a pull request still gets its priority label.
+- Pull requests also get a priority label for their level: critical, high, normal, low or wishlist for P0 to P4. It waits until the security flag is decided, which raises it one step whether or not the type is settled. A quiet security fix gets no priority label until it is no longer quiet. Only a rating of the current text counts, and the label is added only when the pull request has no priority label yet and no pass added one before. Issues get none.
 - Needs the repo to be On, or the item started by a person. Otherwise the stage only plans.
-- Writes in batches; label changes create no content and are not paced. A re-run skips items already labelled. Each batch first reads the live state of its items; an item that is no longer open is skipped, counted and its mirror row updated.
+- Writes in batches; label changes create no content and are not paced. A re-run skips items already labelled, and a label a pass added is not added again after a person removes it. Just before each batch's write, each item's planned labels must all still be due, or the item is skipped. Each batch first reads the live state of its items; an item that is no longer open is skipped, counted and its mirror row updated.
 
 ## Starting and answering
 
@@ -588,7 +589,7 @@ Each write of automatic work (on items nobody started) needs the repo to be On (
 
 | Action | By | Condition |
 |---|---|---|
-| Type labels and flags | Label | Repo On, or the item started by a person |
+| Type, flag and priority labels | Label | Repo On, or the item started by a person |
 | Push a fix, CI fix, conflict resolution or base update | A task, through the gate | The item's goal was set by a person or the automatic rule; the head is accepted |
 | Approve a contributor's held CI runs | Item work (effect) | A person started or approved the item, at an accepted head |
 | Rerun failed jobs | Item work (effect) | Red CI with a transient signature, up to two reruns at a head; an `AutoCraft CI` check that ended without a verdict, also after each backoff past those two |
