@@ -14,7 +14,7 @@ import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive, sourceBytes } from "../build/workspace-launch.ts";
-import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
+import { isSourceTooLargeText, parseSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
   type WorkspaceStateName,
@@ -97,7 +97,8 @@ export async function sessionEnv(db: Db): Promise<string> {
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
  * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet. A source over the repo's
  * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
- * refused it: no other workspace is made for it.
+ * refused it: no other workspace is made for it. When this process cannot measure the source, the size the seed's refusal gives
+ * decides; only a refused size that fits the current limit is an infra failure.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv, run: RunWorkspace = {}): Promise<WorkspaceRef> {
   const at = seed.ref;
@@ -109,16 +110,18 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const measure = e.sourceBytes ?? sourceBytes;
   // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
   // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed).
-  const sizeCheck = async (o: { failed?: true } = {}): Promise<void> => {
+  // True when the source was measured and fits, false when it could not be measured.
+  const sizeCheck = async (o: { failed?: true } = {}): Promise<boolean> => {
     let bytes: number;
     try {
       bytes = await measure(repo, at);
     } catch (err) {
       e.log(`item session ${session.id}: the source at ${short(at)} could not be measured${o.failed ? "" : "; the seed checks it"}: ${(err as Error).message}`);
-      return;
+      return false;
     }
     const limit = await sourceLimit(db, repo);
     if (bytes > limit.bytes) throw new SourceTooLargeError(repo, at, bytes, limit);
+    return true;
   };
   let made = false;
   const make = async (why: string | null): Promise<number> => {
@@ -166,8 +169,14 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     await stop();
     if ("lost" in ready) {
       // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure): measured
-      // again, it is the size's end while the source is still over the limit.
-      if (made && isSourceTooLargeText(ready.lost)) await sizeCheck({ failed: true });
+      // again, it is the size's end while the source is still over the limit. When this process cannot measure it, the seed's
+      // refusal decides: the size it gives ends the run while it is over the current limit. Only a size that fits the limit now
+      // (raised meanwhile) is a failure of the workspace layer.
+      if (made && isSourceTooLargeText(ready.lost) && !await sizeCheck({ failed: true })) {
+        const refused = parseSourceTooLargeText(ready.lost);
+        const limit = await sourceLimit(db, repo);
+        if (refused && refused.bytes > limit.bytes) throw new SourceTooLargeError(repo, at, refused.bytes, limit);
+      }
       if (made) throw new InfraError("workspace", ready.lost);
       own = false;
       id = await make(ready.lost);

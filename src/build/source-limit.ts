@@ -41,6 +41,20 @@ export const sourceTooLargeText = (repo: string, sha: string, bytes: number, lim
 /** Whether an error text (a failed workspace's) is a source size refusal (sourceTooLargeText). */
 export const isSourceTooLargeText = (text: string): boolean => /, over the [\d.]+ MiB source size limit \(setting source_max_mib/.test(text);
 
+/**
+ * The refused size and the setting read back out of a source size refusal (sourceTooLargeText), wherever it sits in a longer
+ * error (a failed workspace's "Seeding failed: …"). The size is the text's figure, rounded up to 0.1 MiB, so it never reads as at
+ * or under the limit it was refused against. The setting is null when the text was cut before its end; null when it holds no
+ * refusal.
+ */
+export function parseSourceTooLargeText(text: string): { bytes: number; setting: string | null } | null {
+  const m = /is ([\d.]+) MiB, over the [\d.]+ MiB source size limit \(setting (?:(source_max_mib[^)\s]*)\))?/.exec(text);
+  if (!m) return null;
+  const size = Number(m[1]);
+  if (!Number.isFinite(size)) return null;
+  return { bytes: Math.round(size * MIB), setting: m[2] ?? null };
+}
+
 /** The repo's source size limit: its own `source_max_mib:<repo>`, else the instance's `source_max_mib`. */
 export async function sourceLimit(db: Db, repo: string): Promise<SourceLimit> {
   const own = settingKey(REPO_SETTINGS.sourceMaxMib.name, repo);
