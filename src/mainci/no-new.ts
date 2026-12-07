@@ -16,6 +16,7 @@ import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
 import { loadCiStop } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
+import { MAIN_REREAD } from "../db/node-test-reads.ts";
 import type { FailingTest } from "../item/contract.ts";
 
 /**
@@ -124,7 +125,10 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
   if (reading.kind === "unread" && stored?.state === "read") return { keys: stored.keys };
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
-    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
+    // A head marked to be read again (src/db/node-test-reads.ts) keeps its mark and drop time while its log cannot be read for a
+    // passing reason, so the poll takes it again and the comparison keeps measuring its wait from the drop.
+    const rereading = !reading.permanent && stored?.state === "unread" && stored.reason === MAIN_REREAD;
+    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: rereading ? MAIN_REREAD : why, readAt: rereading ? stored.readAt : at });
     return { why: `main's failure log: ${why}`, permanent: reading.permanent };
   }
   const keys = reading.kind === "failure" ? headFailures(reading.failure) : { ...(stored?.state === "read" ? stored.keys : {}) };
@@ -209,7 +213,9 @@ async function setAt(db: Db, repo: string, sha: string, now: number): Promise<Se
   const stored = await loadMainFailures(db, repo, head?.head_sha ?? sha);
   if (stored?.state === "read") return failureIds(stored.keys);
   if (stored?.state === "gone") return new Set();
-  const since = Date.parse(head?.state_changed_at ?? stored?.readAt ?? "");
+  // A read from before the node:test parser, dropped once (src/db/node-test-reads.ts): it waits for the poll to read the head
+  // again from the drop on, not from when the head turned red.
+  const since = Date.parse(stored?.state === "unread" && stored.reason === MAIN_REREAD ? stored.readAt : head?.state_changed_at ?? stored?.readAt ?? "");
   return Number.isFinite(since) && now - since >= UNREAD_BOUND_MS ? "late" : "unknown";
 }
 
