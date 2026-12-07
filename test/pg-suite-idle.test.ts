@@ -14,8 +14,10 @@ test("a test's database survives a moment in which its event loop is empty", { s
   const db = await connectDb(":memory:");
   try {
     await db.script("CREATE TABLE idle_probe (v TEXT NOT NULL); INSERT INTO idle_probe (v) VALUES ('kept');");
-    // Nothing holds the loop open while this waits: the timer is unref'd and the other promise has no handle.
-    await Promise.race([new Promise<void>((r) => setTimeout(r, 0).unref()), new Promise<never>(() => {})]);
+    // Nothing holds the loop open while this waits: the timer is unref'd and the other promise has no handle. Its delay is
+    // well above 0: a timer already due when the loop runs timers fires in that same iteration, so the loop never empties
+    // and 'beforeExit' would not fire.
+    await Promise.race([new Promise<void>((r) => setTimeout(r, 100).unref()), new Promise<never>(() => {})]);
     // Without this the race never emptied the loop, and the test would pass without testing anything.
     assert.ok(emptied, "'beforeExit' did not fire during the race: something held the event loop open");
     // A ref'd wait, long enough for a drop started in that moment to finish, so a regression fails every time.
