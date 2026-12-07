@@ -16,7 +16,7 @@ import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
-import { lintReview, stripReview } from "../review/lint.ts";
+import { findingPath, lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
@@ -77,7 +77,7 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     if (!o || typeof o !== "object") continue;
     const title = text(o.title, TITLE_CHARS);
     if (!title) continue;
-    const file = text(o.file, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
+    const file = findingPath(o.file);
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     const named = classOf(o.class);
     // A finding with a blocking class stays blocking: its placement is dropped.
