@@ -344,6 +344,8 @@ export class Runner {
       if (!hosting) {
         // Nothing of its own to cancel or stop. Pool workers started under `runner` still run and host workspaces: they are checked.
         this.host.checkPool();
+        // A final log from before the switch to job workers may still need a retry.
+        beside.push(this.host.copyRunningLogs());
       } else if (wave) {
         await section("running", async () => {
           await this.host.checkRunning(wave.jobs.running);
@@ -906,6 +908,8 @@ export class Runner {
   /** `limits`: the settings the job's deadlines follow, as the tick read them; `pooled`: it runs in the worker pool. */
   private async start(q: QueuedJob, step: StepDef, steps: Map<string, StepDef>, cap: number, cursor: LogCursor | undefined, limits: DeadlineLimits, pooled: boolean): Promise<{ pid: number | null } | null> {
     const id = q.id, stepName = step.name;
+    // endJob can queue a resume before the previous run's final copy and cleanup have finished.
+    if (this.running.has(id)) return null;
     const pool = pooled ? this.host.workerPool() : null;
     if (pool && pool.room() <= 0) return null;
     const deadlineMin = this.host.deadline(stepName, q.limit ?? undefined, limits);

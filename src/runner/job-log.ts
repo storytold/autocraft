@@ -7,9 +7,11 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Db } from "../db/index.ts";
-import { addLogChunks, dropLogChunks, loadLogTail, pruneLogChunks, type LogCursor } from "../data/jobs/index.ts";
+import { addLogChunks, dropLogChunks, jobsWrite, loadJobs, loadLogTail, pruneLogChunks, type LogCursor } from "../data/jobs/index.ts";
 import { scrub } from "./scrub.ts";
 import { nextTurn } from "../loop-sections.ts";
+import { FencedError } from "../db/fence.ts";
+import { JobScope, type JobLease } from "./job-scope.ts";
 import { envVar } from "../env.ts";
 
 /** The directory of the jobs' log files (AUTOCRAFT_RUNNER_LOGS). */
@@ -117,8 +119,9 @@ export class JobLogCopy {
 /**
  * Copies the new lines of `copies` in one INSERT (and, for the jobs past the cap, one DELETE), after the copies queued
  * before it. `final` copies everything now, partial last lines too, whatever the time since the last copy.
+ * A final copy's `hold` fences its writes to that claim, including after its job parked or ended.
  */
-export function copyLogs(db: Db, copies: JobLogCopy[], final = false): Promise<void> {
+export function copyLogs(db: Db, copies: JobLogCopy[], final = false, hold?: JobLease & { id: number }): Promise<void> {
   const run = queue.then(async () => {
     const nowMs = Date.now();
     // Reading and scrubbing the new text of every running job can take long: the event loop turns between jobs every TURN_MS.
@@ -133,25 +136,39 @@ export function copyLogs(db: Db, copies: JobLogCopy[], final = false): Promise<v
       }
     }
     if (!chunks.length) return;
+    // Enter the transaction only inside this queue, after file reads: a caller holding it while waiting for the queue
+    // could deadlock with an earlier copy. The queue domain guards SQLite's check and write; JobScope also takes the
+    // existing Postgres job fence, which claims take exclusively. Neither an INSERT nor a prune may outlive its claim.
+    const write = async (fn: () => Promise<void>): Promise<void> => {
+      if (!hold) return await fn();
+      await new JobScope(hold.id, () => {}, hold).run(() => jobsWrite(db, async () => {
+        const row = (await loadJobs(db, [hold.id])).get(hold.id);
+        if (!row || Number(row.hold_epoch) !== hold.epoch || (row.held_by !== null && row.held_by !== hold.holder)) throw new FencedError(`job ${hold.id}: its log belongs to an earlier claim`);
+        await fn();
+      }));
+    };
     let stored = chunks;
-    try {
-      await addLogChunks(db, chunks.map(({ n }) => n));
-    } catch (e) {
-      // One bad row must not block the others: write each job's chunk on its own.
-      if (chunks.length < 2) throw e;
-      stored = [];
-      for (const c of chunks) {
-        try {
-          await addLogChunks(db, [c.n]);
-          stored.push(c);
-        } catch (err) {
-          console.error(`job log copy failed for job ${c.copy.job}: ${(err as Error).message}`);
+    await write(async () => {
+      try {
+        await addLogChunks(db, chunks.map(({ n }) => n));
+      } catch (e) {
+        // One bad row must not block the others: write each job's chunk on its own.
+        if (chunks.length < 2) throw e;
+        stored = [];
+        for (const c of chunks) {
+          try {
+            await addLogChunks(db, [c.n]);
+            stored.push(c);
+          } catch (err) {
+            console.error(`job log copy failed for job ${c.copy.job}: ${(err as Error).message}`);
+          }
         }
+        if (!stored.length) throw e;
       }
-      if (!stored.length) throw e;
-    }
+    });
+    // Advance only after the INSERT commits; a later prune failure must not roll back bytes this cursor already passed.
     const drops = stored.flatMap(({ copy, n }) => { const upTo = copy.wrote(n); return upTo ? [{ job: copy.job, upTo }] : []; });
-    if (drops.length) await dropLogChunks(db, drops);
+    if (drops.length) await write(async () => { await dropLogChunks(db, drops); });
   });
   queue = run.catch(() => { /* the caller sees the failure; the next copy reads the lines again */ });
   return run;

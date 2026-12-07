@@ -3,13 +3,14 @@
 // this process beside its other jobs (a job worker's, src/jobworker/main.ts: src/runner/job-run.ts), with output to a per-job
 // log file. The host renews the jobs' leases, stops a job past its deadline, without progress or whose cancel was requested,
 // copies the jobs' logs and records each end (endJob). Claiming a job is the caller's (src/runner/runner.ts, src/jobworker/main.ts).
-import { copyLogs, type JobLogCopy } from "./job-log.ts";
+import { copyLogs, JobLogCopy } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, statSync, closeSync, openSync, readFileSync } from "node:fs";
 import { niceChild } from "./nice.ts";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbEnv } from "../db/open.ts";
+import { isFenced } from "../db/fence.ts";
 import { now } from "./jobs.ts";
 import { endJob } from "./lifecycle.ts";
 import { holderId } from "../build/holder.ts";
@@ -18,7 +19,7 @@ import { JOB_LEASE_ENV, leaseEnvValue, type JobLease } from "./job-scope.ts";
 import { JOB_DEADLINE_ENV, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
-import { JOB_HOLD_MS, loadRunningStates, markDeadlineStops, renewJobHolds, takenFrom, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { JOB_HOLD_MS, loadJobs, loadLogCursors, loadRunningStates, markDeadlineStops, renewJobHolds, takenFrom, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { forwardListens, forwardsListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
@@ -63,6 +64,9 @@ type JobProc = { pid: number | undefined; mode: JobMode; term(): void; kill(): v
 
 type Running = { proc: JobProc; /** The claim number of the job's lease (src/data/jobs/leases.ts). */ epoch: number; /** Its lease went to another process: it is stopped, and its end is not recorded. */ lost: boolean; /** Its process has ended: its end and log are being recorded; its lease is still renewed, but an answer for it is ignored. */ ended: boolean; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
 
+/** One cursor across consecutive local claims. Each final copy has its own mark, so an older attempt cannot clear a newer one. */
+type OwnedLog = { copy: JobLogCopy; pending: object | null; terminal: boolean; epoch: number };
+
 /** The error of a job the runner stopped for running past its step's limit. */
 export const deadlineError = (min: number): string => `stopped: ran past ${min} min`;
 export const noProgressError = (min: number): string => `stopped: no progress for ${min} min`;
@@ -90,6 +94,8 @@ export class JobHost {
   readonly running = new Map<number, Running>();
   /** Ended jobs whose end could not be recorded, with the claim number of their lease: every tick records them again, so their rows reach a final state. */
   readonly unrecorded = new Map<number, { e: PoolEnd; epoch: number }>();
+  /** Final copies survive their job; queued and parked jobs keep the same cursor when they resume. */
+  private readonly logOwners = new Map<number, OwnedLog>();
   /** This process as the holder of its jobs' leases (src/build/holder.ts). */
   readonly holder: string;
   /** Renews the leases of the running jobs every third of JOB_HOLD_MS, from the first start until the stop. */
@@ -168,9 +174,44 @@ export class JobHost {
     await this.copyRunningLogs();
   }
 
-  /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
+  /** Running logs in one write, plus each ended job's pending final copy. Pending copies hold no process slot. */
   async copyRunningLogs(): Promise<void> {
-    await section("logs", () => copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
+    await section("logs", () => Promise.all([
+      copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy)).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`)),
+      ...[...this.logOwners].filter(([id, owner]) => owner.pending && !this.running.has(id)).map(([id, owner]) => this.copyFinalLog(id, owner)),
+    ]));
+    await this.pruneLogOwners().catch((e: Error) => this.o.log(`job log cursors not pruned: ${e.message}`));
+  }
+
+  /** One job at a time: a batched copy may resolve after storing only some of its jobs. */
+  private async copyFinalLog(id: number, owner: OwnedLog): Promise<void> {
+    const pending = owner.pending, epoch = owner.epoch;
+    if (!pending) return;
+    try {
+      await copyLogs(this.db, [owner.copy], true, { id, holder: this.holder, epoch });
+      if (owner.pending === pending && owner.epoch === epoch) owner.pending = null;
+    } catch (e) {
+      if (isFenced(e)) {
+        // A newer claim owns the log now. A retry of the previous local claim must not discard this host's newer cursor.
+        if (this.logOwners.get(id) === owner && owner.epoch === epoch) this.logOwners.delete(id);
+        return;
+      }
+      this.o.log(`job ${id}: log not stored: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * Keep resumable cursors even after their copy succeeds: the next claim may already hold an older database snapshot.
+   * endJob tells us ordinary terminal ends; only settled resumable owners need a read (a parked job may be cancelled elsewhere).
+   * Job workers have no runner live-job snapshot, so read just this host's owners, never every live job.
+   */
+  private async pruneLogOwners(): Promise<void> {
+    const settled = [...this.logOwners].filter(([id, owner]) => !owner.pending && !this.mine(id));
+    const rows = await loadJobs(this.db, settled.filter(([, owner]) => !owner.terminal).map(([id]) => id));
+    for (const [id, owner] of settled) {
+      const state = rows.get(id)?.state;
+      if (this.logOwners.get(id) === owner && !owner.pending && !this.mine(id) && (owner.terminal || (state !== "queued" && state !== "waiting" && state !== "running"))) this.logOwners.delete(id);
+    }
   }
 
   async checkRunning(states: RunningState[]): Promise<void> {
@@ -239,12 +280,30 @@ export class JobHost {
 
   /**
    * The process of a job this process claimed (claimJob, with `logPath` and the claim number `epoch`); null when the pool has no
-   * worker for it. `logCopy` copies its log from `logPath`; `deadlineMin`: its deadline (see `deadline`); `limits`: the settings
+   * worker for it. `initialLogCopy` copies its log from `logPath` unless this host already owns its cursor; `deadlineMin`: its deadline (see `deadline`); `limits`: the settings
    * the job's deadlines follow, as the tick read them; `mode`: where it runs (JobMode).
    */
-  async start(q: Pick<QueuedJob, "id">, stepName: string, epoch: number, logPath: string, logCopy: JobLogCopy, deadlineMin: number, limits: DeadlineLimits, mode: JobMode): Promise<{ pid: number | null } | null> {
+  async start(q: Pick<QueuedJob, "id">, stepName: string, epoch: number, logPath: string, initialLogCopy: JobLogCopy, deadlineMin: number, limits: DeadlineLimits, mode: JobMode): Promise<{ pid: number | null } | null> {
     const id = q.id;
     const pool = mode === "pool" ? this.workerPool() : null;
+    const previous = this.logOwners.get(id);
+    let owner = previous?.epoch === epoch - 1 ? previous : undefined;
+    if (!owner) {
+      try {
+        // Another host may have advanced the log after the runner's admission snapshot. Claiming fenced its last write;
+        // only a cursor read after that claim can safely follow it. A first-ever claim has no earlier log to refresh.
+        const copy = epoch > 1 ? JobLogCopy.open(id, logPath, (await loadLogCursors(this.db, [id])).get(id)) : initialLogCopy;
+        owner = { copy, pending: null, terminal: false, epoch };
+      } catch (e) {
+        this.o.log(`job ${id}: log cursor not read: ${(e as Error).message}`);
+        return await this.giveBackStart(id, epoch);
+      }
+    }
+    if (this.stopping) return await this.giveBackStart(id, epoch);
+    const logCopy = owner.copy;
+    owner.terminal = false;
+    owner.epoch = epoch;
+    this.logOwners.set(id, owner);
     this.holdTimer ??= setInterval(() => void this.renew(), JOB_HOLD_MS / 3).unref();
     let ended = (_e: PoolEnd): void => {};
     /** Drops the job without recording its end (an abandoned in-process job). */
@@ -263,9 +322,12 @@ export class JobHost {
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
-          .then(() => copyLogs(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
+          .then(() => {
+            owner.pending = {};
+            return this.copyFinalLog(id, owner);
+          })
           .finally(() => {
-            this.running.delete(id);
+            if (this.running.get(id)?.exited === exited) this.running.delete(id);
             resolve();
           });
       };
@@ -348,7 +410,21 @@ export class JobHost {
    */
   private async finish(id: number, e: PoolEnd, epoch: number): Promise<void> {
     const r = await endJob(this.db, id, e.code, e.signal, e.spawnError, this.stopping || e.graceful, { holder: this.holder, epoch });
+    const owner = this.logOwners.get(id);
+    if (owner?.epoch === epoch && r) owner.terminal = r.state !== "queued" && r.state !== "waiting";
     if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state === "waiting" ? "parked" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
+  }
+
+  /** A claimed job whose cursor could not be read, or whose host stopped before it started, is given back as a graceful stop. */
+  private async giveBackStart(id: number, epoch: number): Promise<null> {
+    const e: PoolEnd = { code: 143, signal: null, spawnError: null, graceful: true };
+    try {
+      await this.finish(id, e, epoch);
+    } catch (err) {
+      this.unrecorded.set(id, { e, epoch });
+      this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
+    }
+    return null;
   }
 
   /** True when it recorded one. */
@@ -358,6 +434,9 @@ export class JobHost {
       try {
         await this.finish(id, e, epoch);
         this.unrecorded.delete(id);
+        // Recording an end can append a resume note after the close callback already copied the log.
+        const owner = this.logOwners.get(id);
+        if (owner?.epoch === epoch) owner.pending = {};
         some = true;
       } catch (err) {
         this.o.log(`job ${id}: end still not recorded: ${(err as Error).message}`);
@@ -403,6 +482,8 @@ export class JobHost {
     clearInterval(timer);
     await this.pool?.close();
     await this.recordEnds();
+    // One best-effort final pass; an unavailable store must not keep shutdown waiting for a successful write.
+    await this.copyRunningLogs();
     this.stopRenewing();
   }
 }
