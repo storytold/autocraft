@@ -299,3 +299,11 @@ test("a head read again whose gate passed and only a non-gate check was cancelle
   const row = (await loadMainCiAt(db, [{ repo: "app", sha: a1 }])).get(`app@${a1}`)!;
   assert.deepEqual([row.state, row.settled_state], ["optional", "optional"], "the gate passed, so the head keeps its result");
 });
+
+test("parseHeads: a cancelled run of a check that has another result is no failure", async () => {
+  const { parseHeads } = await import("../src/mainci/index.ts");
+  const run = (name: string, conclusion: string) => ({ __typename: "CheckRun", name, status: "COMPLETED", conclusion, detailsUrl: null });
+  const head = (nodes: unknown[]) => parseHeads(["R"], { r0: { defaultBranchRef: { name: "main", target: { oid: "abc", statusCheckRollup: { contexts: { nodes } } } } } } as never)[0]!;
+  assert.deepEqual(head([run("windows-core", "CANCELLED"), run("windows-core", "SKIPPED"), run("rust", "SUCCESS")]).checks.map((x) => [x.name, x.state]), [["windows-core", "skipped"], ["rust", "success"]]);
+  assert.equal(head([run("windows-core", "CANCELLED")]).checks[0]!.state, "failure", "a lone cancelled run stays a failure");
+});
