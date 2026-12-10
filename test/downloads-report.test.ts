@@ -12,12 +12,12 @@ const D = 24 * H;
 const asset = (id: number, name: string, n: number) => ({ id, name, download_count: n });
 const release = (id: number, tag: string, published: string, assets: ReturnType<typeof asset>[]): GhRelease =>
   ({ id, tag_name: tag, name: `PhotoCraft ${tag}`, draft: false, prerelease: false, published_at: published, assets });
-const setup = async () => {
+const setup = async (log: (line: string) => void = (l) => { if (!l.includes("repos read")) throw new Error(l); }) => {
   const db = await connectDb(":memory:");
   await putRepos(db, { name: "photocraft", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
   let data: RepoReleases = { stars: 10, releases: [] };
-  const poll = (now: number) => pollReleases(db, async (_o, repo) => (repo === "photocraft" ? data : { stars: 0, releases: [] }), now, (l) => { if (!l.includes("repos read")) throw new Error(l); });
+  const poll = (now: number) => pollReleases(db, async (_o, repo) => (repo === "photocraft" ? data : { stars: 0, releases: [] }), now, log);
   return { db, poll, set: (d: RepoReleases) => { data = d; } };
 };
 const dl = async (db: Db, range: Parameters<typeof downloadsReport>[2], now: number) => await downloadsReport(db, ["photocraft"], range, null, now);
@@ -139,16 +139,26 @@ test("nightly pre-releases are counted apart from releases and do not rename the
   }
 });
 
-test("container image pulls count as Linux Flatpak downloads of the newest release and keep their count when a read fails", async () => {
-  const { db, poll, set } = await setup();
+test("container image pulls count as Linux Flatpak downloads of the newest release and keep their count with a diagnostic when a known image read fails", async () => {
+  const lines: string[] = [];
+  const warnings = () => lines.filter((l) => !l.includes("repos read"));
+  const { db, poll, set } = await setup((l) => lines.push(l));
   const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
   const images = (ghcr: number | null, hub: number | null): RepoReleases["images"] =>
     [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/storytold/photocraft", pulls: hub }];
+  set({ stars: 1, releases: [r1], images: images(null, null) });
+  await poll(T0 - H);
+  assert.deepEqual(warnings(), [], "images with no stored count may never have existed; their first lookup is quiet");
   set({ stars: 1, releases: [r1], images: images(3000, 200) });
-  await poll(T0);
+  const read = await poll(T0);
+  assert.deepEqual(warnings(), [], "successful image reads need no warning");
   assert.equal((await dl(db, "all", T0)).totals.downloads, 3300);
+  lines.length = 0;
   set({ stars: 1, releases: [r1], images: images(3010, null) });
-  await poll(T0 + H);
+  assert.equal(await poll(T0 + H), read, "the image failure stops neither this repo's read nor the rest of the poll");
+  assert.equal(warnings().length, 1, "only the known image whose read failed is reported");
+  assert.match(warnings()[0]!, /docker\.io\/storytold\/photocraft/, "the diagnostic identifies the failed registry image");
+  assert.match(warnings()[0]!, /pulls/i);
   for (const range of ["all", "today"] as const) {
     const r = await dl(db, range, T0 + H);
     const n = range === "all" ? 3310 : 10;
@@ -160,7 +170,8 @@ test("container image pulls count as Linux Flatpak downloads of the newest relea
 });
 
 test("an image whose registry read failed for longer than STALE_MS starts a new baseline while the repo stays read", async () => {
-  const { db, poll, set } = await setup();
+  const lines: string[] = [];
+  const { db, poll, set } = await setup((line) => lines.push(line));
   const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
   const images = (ghcr: number, hub: number | null): RepoReleases["images"] =>
     [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }, { registry: "dockerhub", image: "docker.io/storytold/photocraft", pulls: hub }];
@@ -184,6 +195,9 @@ test("an image whose registry read failed for longer than STALE_MS starts a new 
   await poll(t);
   const next = (await dl(db, "1h", t)).totals.downloads;
   assert.ok(next > 0 && next < 9000 - 200, "the next read records the small rise from the new baseline");
+  const warnings = lines.filter((line) => !line.includes("repos read"));
+  assert.equal(warnings.length, 4, "each failed read of the known image is reported");
+  assert.ok(warnings.every((line) => line.includes("docker.io/storytold/photocraft") && /pulls/i.test(line)), "the diagnostics identify the failed registry image");
 });
 
 test("image pulls are read from the GHCR package page and the Docker Hub API, and a failed read is null", async () => {
