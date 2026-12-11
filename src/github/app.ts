@@ -7,6 +7,7 @@
 // or an error message from here: `convertManifest` hands them straight to the
 // caller that writes them to the secrets file.
 import { createSign } from "node:crypto";
+import { isIP } from "node:net";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { effect } from "../db/effects.ts";
 
@@ -24,19 +25,35 @@ export class AppError extends Error {
 export type AppDeps = { apiBase?: string };
 
 export type Manifest = {
-  name: string; url: string; hook_attributes: { url: string; active: false }; redirect_url: string; setup_url: string; callback_urls: string[];
+  name: string; url: string; hook_attributes?: { url: string; active: false }; redirect_url: string; setup_url: string; callback_urls: string[];
   public: false; default_permissions: Record<string, "read" | "write">; default_events: string[];
 };
 
 /** Names GitHub accepts: at most 34 characters. */
 export const APP_NAME = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,33}$/;
 
+/**
+ * Whether GitHub can reach `baseUrl` from the public Internet, as far as its host tells: not a loopback, private or
+ * link-local address, nor a `localhost` or `.localhost` name. GitHub refuses a manifest whose webhook URL is one of these.
+ */
+export function publicHost(baseUrl: string): boolean {
+  const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) return false;
+  if (isIP(host) === 4) {
+    const [a, b] = host.split(".").map(Number) as [number, number];
+    return !(a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254));
+  }
+  if (isIP(host) === 6) return !(host === "::1" || host === "::" || /^f[cd]/.test(host) || /^fe[89ab]/.test(host) || /^::ffff:(127|10|192\.168)\./.test(host));
+  return true;
+}
+
 export function appManifest(name: string, baseUrl: string): Manifest {
   return {
     name,
     url: REPO_URL,
     // Webhooks start off; an app manager turns them on in the app's settings (docs/operations.md, Webhooks). The URL is the one the server answers.
-    hook_attributes: { url: `${baseUrl}/webhooks/github`, active: false },
+    // GitHub refuses a webhook URL it cannot reach even while off, so a local dashboard registers the app without one.
+    ...(publicHost(baseUrl) && { hook_attributes: { url: `${baseUrl}/webhooks/github`, active: false } }),
     redirect_url: `${baseUrl}/auth/github-app/callback`,
     setup_url: `${baseUrl}/auth/github-app/setup`,
     callback_urls: [`${baseUrl}/auth/callback`, `${baseUrl}/discord/github/callback`],
