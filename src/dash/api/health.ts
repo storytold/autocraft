@@ -40,7 +40,7 @@ export function tripTarget(trip: Pick<TripRow, "stage" | "evidence">, hidden: Hi
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 const areaOf = (id: string): HealthProblem["area"] =>
-  id === "runner" ? "runner" : id.startsWith("deadline:") ? "deadline" : id === "core" ? "liveness" : id.startsWith("worker:") || id === "build-queue" ? "workers" : id === "user-tokens" ? "account" : "sync";
+  id === "runner" ? "runner" : id.startsWith("deadline:") ? "deadline" : id === "core" ? "liveness" : id.startsWith("worker:") || id === "build-queue" || id.startsWith("reference-hashes:") ? "workers" : id === "user-tokens" ? "account" : "sync";
 
 /** Facts several problem lists read, so the Jev outage and the red main branches are read once per request. */
 export type ProblemFacts = { hidden: HiddenRepos; staff: boolean; nowMs: number; facts: Pick<AttentionFacts, "health" | "failedJobs">; ci: MainCiRepoRow[] };
