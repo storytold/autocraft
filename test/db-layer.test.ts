@@ -6,11 +6,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { SCRATCH } from "./scratch.ts";
 import { isBusy } from "../src/db.ts";
 import { countQueries } from "../src/db/counter.ts";
-import type { Db } from "../src/db/index.ts";
-import { closeDb, dbFor, openDb } from "../src/db/open.ts";
+import { dbFor, openDb, type Db } from "./helpers/raw-db.ts";
+import { closeDb } from "../src/db/open.ts";
 import { bindParams, parseParams } from "../src/db/params.ts";
 import { sql } from "../src/db/sql.ts";
-import type { Generated } from "kysely";
+import type { Generated, Kysely } from "kysely";
 
 /** The test table, for Kysely. */
 type T = { t: { id: Generated<number>; v: string | null } };
@@ -61,26 +61,52 @@ test("a nested write joins the outer one and rolls back with it", async () => {
   await assert.rejects(db!.read(() => db!.write(async () => undefined)), /inside db.read/);
 });
 
-test("calls inside db.write run in the transaction, other callers wait for it, and a call left running after it throws", { timeout: 5000 }, async () => {
+test("calls inside db.write run in the transaction, other writers wait for it, and a call left running after it throws", { timeout: 5000 }, async () => {
   const { dbs: [db] } = await handles(1);
-  let outside: number | undefined;
+  let outside = false;
   let stray: Promise<unknown> | undefined;
   let open!: () => void;
   const opened = new Promise<void>((r) => (open = r));
-  // Started outside the transaction, so another async context: it waits for the connection and sees only committed rows.
-  const other = opened.then(async () => (outside = await count(db!)));
+  // Started outside the transaction, so another async context: its write waits for the writer connection.
+  const other = opened.then(async () => {
+    await db!.prepare("INSERT INTO t (v) VALUES ('y')").run();
+    outside = true;
+  });
   await db!.write(async () => {
     await db!.prepare("INSERT INTO t (v) VALUES ('x')").run();
     open();
     await sleep(20);
-    assert.equal(outside, undefined);
+    assert.equal(outside, false);
     // Deeper in this context, across timers, still the transaction (a call routed elsewhere would wait for it forever).
     await sleep(5).then(async () => assert.equal((await db!.all(db!.k.withTables<T>().selectFrom("t").select(sql<number>`count(*)`.as("c"))))[0]?.c, 1));
     stray = sleep(30).then(() => db!.prepare("SELECT 1").get());
   });
   await other;
-  assert.equal(outside, 1);
+  assert.equal(await count(db!), 2);
   await assert.rejects(stray!, /after its transaction ended/);
+});
+
+test("a write that awaits reads another async context started outside it settles, and those reads see only committed rows", { timeout: 5000 }, async () => {
+  const { dbs: [db] } = await handles(1);
+  await db!.prepare("INSERT INTO t (v) VALUES ('before')").run();
+  const t = db!.k.withTables<T>();
+  const rows = () => db!.all(t.selectFrom("t").select("v"));
+  let start!: () => void;
+  // Another async context, as a cache's shared load is: it starts while the write holds the writer connection.
+  const outside = new Promise<void>((r) => (start = r)).then(() => Promise.all([
+    count(db!),
+    rows(),
+    db!.together(() => Promise.all([rows(), rows()])),
+    db!.read(rows),
+  ]));
+  const seen = await db!.write(async () => {
+    await db!.prepare("INSERT INTO t (v) VALUES ('during')").run();
+    start();
+    return await outside;
+  });
+  const [n, plain, [w1, w2], snapshot] = seen;
+  assert.equal(n, 1);
+  for (const r of [plain, w1, w2, snapshot]) assert.deepEqual(r, [{ v: "before" }]);
 });
 
 test("a read snapshot keeps one view while another connection commits", async () => {
@@ -109,6 +135,41 @@ test("the counter totals round trips, rows, result bytes and write-lock time by 
   assert.ok(counts.bytes >= JSON.stringify(rows).length);
   assert.ok(counts.writeLockMs > 0);
   assert.ok([...counts.sites.keys()].some((s) => s.includes("db-layer.test.ts")), [...counts.sites.keys()].join("\n"));
+});
+
+test("shared reads: a repeated select is read once and handed out as copies; a write or the end of the scope forgets it", async () => {
+  const { dbs: [db] } = await handles(1);
+  const k = db!.k as unknown as Kysely<T>;
+  await db!.run(k.insertInto("t").values({ v: "a" }));
+  const read = () => db!.all(k.selectFrom("t").select(["id", "v"]).orderBy("id"));
+  const { counts, stop } = countQueries(db!);
+  const after = await db!.shareReads(async () => {
+    const [x, y] = await Promise.all([read(), read()]);
+    x[0]!.v = "changed";
+    x.push({ id: 0, v: "extra" });
+    assert.deepEqual(await read(), y, "a caller's changes do not reach the others");
+    const trips = counts.roundTrips;
+    await db!.run(k.insertInto("t").values({ v: "b" }));
+    return { trips, rows: await read() };
+  });
+  stop();
+  assert.equal(after.trips, 1);
+  assert.equal(after.rows.length, 2, "the write's row is read");
+  await db!.run(k.insertInto("t").values({ v: "c" }));
+  assert.equal((await db!.shareReads(read)).length, 3, "a new scope reads again");
+});
+
+test("a fresh read inside shared reads sees a row another connection changed", async () => {
+  const { dbs: [db, other] } = await handles(2);
+  const k = db!.k as unknown as Kysely<T>;
+  await db!.run(k.insertInto("t").values({ v: "old" }));
+  const read = async () => (await db!.get(k.selectFrom("t").select("v").where("id", "=", 1)))?.v;
+  const seen = await db!.shareReads(async () => {
+    const before = await read();
+    await other!.prepare("UPDATE t SET v = 'new' WHERE id = 1").run();
+    return [before, await read(), await db!.fresh(read)];
+  });
+  assert.deepEqual(seen, ["old", "old", "new"]);
 });
 
 test("rows are plain objects named by the statement's columns, also after the table gains a column", async () => {

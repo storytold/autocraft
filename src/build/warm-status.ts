@@ -3,6 +3,7 @@
 // rewrites it every 5 minutes while it runs.
 import type { WarmLine } from "../../web/src/api/types.ts";
 import type { ConfigMapApi, KConfigMap } from "./kube-api.ts";
+import type { ToolchainId } from "../warm/toolchain.ts";
 import { STATUS_DATA_KEY, STATUS_LABEL, STATUS_PREFIX, type KeyStatus, type NodeStatus } from "../warm/sync-agent.ts";
 
 export const STATUS_STALE_MS = 15 * 60_000;
@@ -29,6 +30,8 @@ export function parseStatus(cm: KConfigMap): NodeStatus | null {
 export class WarmStatus {
   private statuses: NodeStatus[] = [];
   private readAt = -Infinity;
+  /** When the ConfigMaps were last read successfully; null before. */
+  readOkAt: number | null = null;
   private lastError: string | null = null;
   private readonly api: Pick<ConfigMapApi, "listConfigMaps">;
   private readonly ns: string;
@@ -49,6 +52,7 @@ export class WarmStatus {
     try {
       this.statuses = (await this.api.listConfigMaps(this.ns, `${STATUS_LABEL}=node`)).flatMap((cm) => parseStatus(cm) ?? []);
       this.lastError = null;
+      this.readOkAt = this.now();
     } catch (e) {
       const m = (e as Error).message;
       if (m !== this.lastError) this.log(`warm status: reading ConfigMaps in ${this.ns}: ${m}`);
@@ -58,6 +62,25 @@ export class WarmStatus {
 
   private fresh(): NodeStatus[] {
     return this.statuses.filter((s) => this.now() - s.updated <= STATUS_STALE_MS);
+  }
+
+  /** Every status the last read found, stale ones too, by node name. */
+  all(): NodeStatus[] {
+    return [...this.statuses].sort((a, b) => a.node.localeCompare(b.node));
+  }
+
+  /** The statuses written within `withinMs`, one per node, each marked fresh or not. */
+  recentNodes(withinMs: number): (NodeStatus & { fresh: boolean })[] {
+    return this.statuses.filter((s) => this.now() - s.updated <= withinMs).map((s) => ({ ...s, fresh: this.now() - s.updated <= STATUS_STALE_MS }));
+  }
+
+  /**
+   * The rustc and toolchain key of toolchain image `image`, from any fresh status of a version built with it; null when none
+   * records them (src/warm/toolchain.ts). A digest names one image, so every such version records the same.
+   */
+  toolchainOf(image: string): ToolchainId | null {
+    for (const s of this.fresh()) for (const k of Object.values(s.keys)) if (k.image === image && k.rustc && k.toolchain) return { rustc: k.rustc, toolchain: k.toolchain };
+    return null;
   }
 
   /** Nodes whose fresh status holds `key` (at `commit`, when given), newest version first. */

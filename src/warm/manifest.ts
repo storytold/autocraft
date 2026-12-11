@@ -5,7 +5,8 @@
 // The store is not trusted for content: latest.json is signed (Ed25519), it names the manifest's sha256, and the
 // manifest names every blob's sha256, so whatever is fetched is checked before it is kept.
 import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from "node:crypto";
-import { chmodSync, copyFileSync, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { chmodSync, constants, copyFileSync, createReadStream, createWriteStream, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { chmod, lutimes } from "node:fs/promises";
 import { isAbsolute, join, posix } from "node:path";
 import { Transform } from "node:stream";
@@ -24,11 +25,19 @@ export const CARGO_SUBSET = ["registry/index", "registry/cache", "registry/src",
 /** Paths a walk leaves out unless the exclusions setting says otherwise: incremental state is per-session and large. */
 export const DEFAULT_EXCLUDES = ["target/*/incremental", "target/*/*/incremental"];
 
+/** Written by a restore into the target dir to record what it was built with; a walk never lists it, so it never travels. */
+export const WARM_BASE_MARK = ".autocraft-warm-base.json";
+
 export const MAX_ENTRIES = 2_000_000;
 export const MAX_MANIFEST_BYTES = 1024 ** 3;
 const SHA = /^[0-9a-f]{64}$/;
 const COMMIT = /^[0-9a-f]{7,64}$/;
 const NS = /^(0|[1-9][0-9]{0,20})$/;
+
+/** Warm data holds no secrets and every pod reads it as another uid: files keep their exec bits and gain read for all and lose group/other write. */
+export const readableFileMode = (mode: number): number => (mode | 0o444) & ~0o022;
+/** Directories gain read and search for all. */
+export const readableDirMode = (mode: number): number => (mode | 0o555) & ~0o022;
 
 export type FileEntry = { path: string; type: "file"; mode: number; size: number; mtimeNs: bigint; sha256: string };
 export type DirEntry = { path: string; type: "dir"; mode: number; mtimeNs: bigint };
@@ -45,12 +54,21 @@ export type ManifestHeader = {
   image: string | null;
   /** `rustc -vV` output. */
   rustc: string | null;
+  /** The image's toolchain key (src/warm/toolchain.ts); null or absent when the image declares none or the publisher did not record it. */
+  toolchain?: string | null;
   /** Hash of the build env (gate env, flags) the tree was built with. */
   envHash: string | null;
   /** Paths the build used: cargo fingerprints hold absolute paths, so a consumer must build at the same ones. */
   checkout: string | null;
   targetDir: string;
   cargoHome: string;
+  /** sha256 of the checkout's Cargo.lock; null or absent when it had none or the publisher did not record it. */
+  cargoLock?: string | null;
+  /**
+   * Every unit the target keeps was read by the build at `commit` (the publish's trim ran and attributed every kept unit),
+   * so a consumer may set unchanged sources to an old mtime. Absent or false: a consumer counts every source as changed.
+   */
+  trimmed?: boolean;
   /** Sum of file sizes. */
   bytes: number;
   files: number;
@@ -117,6 +135,21 @@ const validMode = (m: unknown) => Number.isInteger(m) && (m as number) >= 0 && (
 // Walk
 
 /** Compiles exclusion patterns over manifest paths: `*` matches within a segment, `**` any number of segments. */
+/**
+ * Cargo's lock files (`.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) are never published or applied. Cargo
+ * takes flocks on them, and when two names share one inode (empty files de-duplicate to one) it deadlocks on itself.
+ * Cargo recreates them.
+ */
+export const isCargoLock = (path: string): boolean => /^\.cargo-.*lock$/.test(path.slice(path.lastIndexOf("/") + 1));
+
+/** Deletes every cargo lock file under `dir`, so a tree copied from a version that holds linked ones cannot deadlock cargo. */
+export function removeCargoLocks(dir: string): Promise<void> {
+  return new Promise((resolve) => {
+    // Best effort: a failure leaves the files, which only matters for a version published with linked locks.
+    execFile("find", [dir, "-name", ".cargo-*lock", "-type", "f", "-delete"], { timeout: 10 * 60_000 }, () => resolve());
+  });
+}
+
 export function excluder(patterns: string[]): (path: string) => boolean {
   const esc = (s: string) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
   const res = patterns.filter(Boolean).map((p) => new RegExp(`^${p.split("/").map((seg) => (seg === "**" ? "(?:/[^/]+)*" : `/${seg.split("*").map(esc).join("[^/]*")}`)).join("")}$`));
@@ -155,14 +188,20 @@ export async function mapLimit<T, R>(items: readonly T[], n: number, fn: (item: 
 }
 
 export type WalkSource = { target: string; cargoHome: string };
-export type WalkOptions = { exclude?: string[]; concurrency?: number; log?: (s: string) => void };
+export type WalkOptions = {
+  exclude?: string[];
+  /** Manifest paths left out with everything under them (src/warm/trim.ts). */
+  omit?: ReadonlySet<string>;
+  concurrency?: number; log?: (s: string) => void;
+};
 
 /**
  * Lists the warm tree: all of `target` and the CARGO_SUBSET of `cargoHome`, without following links, each file hashed.
  * Sockets, fifos and devices are skipped. Throws on a file name that is not UTF-8 or a file that changes while hashed.
  */
 export async function walkTree(src: WalkSource, opts: WalkOptions = {}): Promise<Entry[]> {
-  const skip = excluder(opts.exclude ?? DEFAULT_EXCLUDES);
+  const excluded = excluder(opts.exclude ?? DEFAULT_EXCLUDES);
+  const skip = (path: string) => path === `target/${WARM_BASE_MARK}` || isCargoLock(path) || !!opts.omit?.has(path) || excluded(path);
   const entries: Entry[] = [];
   const files: { entry: FileEntry; abs: string }[] = [];
   let odd = 0;
@@ -170,9 +209,9 @@ export async function walkTree(src: WalkSource, opts: WalkOptions = {}): Promise
     if (skip(path)) return false;
     const st = lstatSync(abs, { bigint: true });
     const mode = Number(st.mode & 0o777n);
-    if (st.isDirectory()) entries.push({ path, type: "dir", mode, mtimeNs: st.mtimeNs });
+    if (st.isDirectory()) entries.push({ path, type: "dir", mode: readableDirMode(mode), mtimeNs: st.mtimeNs });
     else if (st.isFile()) {
-      const entry: FileEntry = { path, type: "file", mode, size: Number(st.size), mtimeNs: st.mtimeNs, sha256: "" };
+      const entry: FileEntry = { path, type: "file", mode: readableFileMode(mode), size: Number(st.size), mtimeNs: st.mtimeNs, sha256: "" };
       entries.push(entry);
       files.push({ entry, abs });
     } else if (st.isSymbolicLink()) {
@@ -220,7 +259,7 @@ function isDir(p: string): boolean {
 // ---------------------------------------------------------------------------------------------------------------
 // Encoding: zstd of JSON lines, the header first, then one entry per line in path order.
 
-type HeaderLine = { format: string; version: 1; key: string; repo: string; commit: string; stored: number; image: string | null; rustc: string | null; env_hash: string | null; checkout: string | null; target_dir: string; cargo_home: string; bytes: number; files: number };
+type HeaderLine = { format: string; version: 1; key: string; repo: string; commit: string; stored: number; image: string | null; rustc: string | null; toolchain: string | null; env_hash: string | null; checkout: string | null; target_dir: string; cargo_home: string; cargo_lock: string | null; trimmed: boolean; bytes: number; files: number };
 
 export function makeHeader(h: Omit<ManifestHeader, "bytes" | "files">, entries: Entry[]): ManifestHeader {
   let bytes = 0, files = 0;
@@ -232,7 +271,7 @@ export function encodeManifest(m: Manifest): Buffer {
   validateHeader(m.header);
   validateEntries(m.entries);
   const h = m.header;
-  const head: HeaderLine = { format: MANIFEST_FORMAT, version: 1, key: h.key, repo: h.repo, commit: h.commit, stored: h.stored, image: h.image, rustc: h.rustc, env_hash: h.envHash, checkout: h.checkout, target_dir: h.targetDir, cargo_home: h.cargoHome, bytes: h.bytes, files: h.files };
+  const head: HeaderLine = { format: MANIFEST_FORMAT, version: 1, key: h.key, repo: h.repo, commit: h.commit, stored: h.stored, image: h.image, rustc: h.rustc, toolchain: h.toolchain ?? null, env_hash: h.envHash, checkout: h.checkout, target_dir: h.targetDir, cargo_home: h.cargoHome, cargo_lock: h.cargoLock ?? null, trimmed: h.trimmed === true, bytes: h.bytes, files: h.files };
   const lines = [JSON.stringify(head)];
   for (const e of m.entries) {
     const ns = e.mtimeNs.toString();
@@ -246,7 +285,7 @@ export function encodeManifest(m: Manifest): Buffer {
 function validateHeader(h: ManifestHeader): void {
   const optStr = (v: unknown) => v === null || (typeof v === "string" && v.length <= 65536);
   const ok = WARM_KEY.test(h.key) && typeof h.repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(h.repo) && COMMIT.test(h.commit) && Number.isSafeInteger(h.stored) && h.stored > 0
-    && optStr(h.image) && optStr(h.rustc) && optStr(h.envHash) && optStr(h.checkout) && typeof h.targetDir === "string" && typeof h.cargoHome === "string"
+    && optStr(h.image) && optStr(h.rustc) && (h.toolchain == null || /^[0-9a-f]{64}$/.test(h.toolchain)) && (h.cargoLock == null || /^[0-9a-f]{64}$/.test(h.cargoLock)) && optStr(h.envHash) && optStr(h.checkout) && typeof h.targetDir === "string" && typeof h.cargoHome === "string"
     && Number.isSafeInteger(h.bytes) && h.bytes >= 0 && Number.isSafeInteger(h.files) && h.files >= 0;
   if (!ok) throw new ManifestError("manifest header refused");
 }
@@ -271,8 +310,8 @@ export function decodeManifest(buf: Buffer): Manifest {
   const h = parse(lines[0] ?? "", 0);
   if (h.format !== MANIFEST_FORMAT || h.version !== 1) throw new ManifestError("not a v1 warm manifest");
   const header: ManifestHeader = {
-    key: h.key as string, repo: h.repo as string, commit: h.commit as string, stored: h.stored as number, image: (h.image ?? null) as string | null, rustc: (h.rustc ?? null) as string | null,
-    envHash: (h.env_hash ?? null) as string | null, checkout: (h.checkout ?? null) as string | null, targetDir: h.target_dir as string, cargoHome: h.cargo_home as string, bytes: h.bytes as number, files: h.files as number,
+    key: h.key as string, repo: h.repo as string, commit: h.commit as string, stored: h.stored as number, image: (h.image ?? null) as string | null, rustc: (h.rustc ?? null) as string | null, toolchain: (h.toolchain ?? null) as string | null,
+    envHash: (h.env_hash ?? null) as string | null, checkout: (h.checkout ?? null) as string | null, targetDir: h.target_dir as string, cargoHome: h.cargo_home as string, cargoLock: (h.cargo_lock ?? null) as string | null, trimmed: h.trimmed === true, bytes: h.bytes as number, files: h.files as number,
   };
   validateHeader(header);
   if (lines.length - 1 > MAX_ENTRIES) throw new ManifestError(`manifest lists more than ${MAX_ENTRIES} entries`);
@@ -348,14 +387,44 @@ export function verifyLatest(l: Latest, keys: KeyObject[]): boolean {
 
 /** Returns a blob's compressed bytes. The caller caps how much it reads; apply checks size and hash after decompressing. */
 export type BlobSource = (sha256: string, size: number) => Promise<AsyncIterable<Uint8Array>>;
-export type Previous = { manifest: Manifest; roots: Partial<Roots> };
-export type ApplyStats = { files: number; dirs: number; symlinks: number; linked: number; copied: number; fetched: number; fetchedBytes: number; bytes: number };
+/** `uid` and `gid` are the owner the agent wrote the previous tree as (default: this process's). */
+/** `copy`: take files from the previous tree as copies (a reflink where the file system has one), never as hard links. */
+export type Previous = { manifest: Manifest; roots: Partial<Roots>; uid?: number; gid?: number; copy?: boolean };
+
+/**
+ * Whether a file of the previous tree is still as the agent left it: owned by the agent's uid and gid and not writable
+ * by group or others. A kubelet fsGroup relabel changes the group and adds g+rw; a write in place needs write access
+ * the agent's own read-only files deny to other users. ctime is no test: the agent's own unlinks and chmods of other
+ * versions sharing the inode change it.
+ */
+export function reusableFile(st: { mode: bigint; uid: bigint; gid: bigint }, uid: number, gid: number): boolean {
+  return (st.mode & 0o022n) === 0n && Number(st.uid) === uid && Number(st.gid) === gid;
+}
+
+/** `resumed`: files kept from an interrupted apply (ApplyOptions.resume); `cloned`: files copied from a `copy` previous tree. */
+export type ApplyStats = { files: number; dirs: number; symlinks: number; linked: number; copied: number; cloned: number; fetched: number; fetchedBytes: number; bytes: number; resumed: number };
 
 /**
  * `pace` is awaited before each chunk of file content is written (fetched or copied, not hard-linked) with its size in
  * bytes; a rate limiter there throttles the restore's disk writes.
  */
-export type ApplyOptions = { previous?: Previous; concurrency?: number; pace?: (bytes: number) => Promise<void> };
+export type ApplyOptions = {
+  previous?: Previous;
+  concurrency?: number;
+  pace?: (bytes: number) => Promise<void>;
+  /** Called once with the live counters, which the restore keeps updating (`bytes` counts the files started so far). */
+  onStats?: (stats: ApplyStats) => void;
+  /** Stops the restore at the next file and aborts running downloads; what is written stays, for a resume. */
+  signal?: AbortSignal;
+  /**
+   * The roots may hold what an interrupted apply of this manifest left (pruneTo turns the tree of another manifest
+   * into that). A file there is kept when this process owns it, nobody else can write it, and its size, mode and mtime
+   * are the entry's: the apply sets the mtime last, after the content is written and checked, so a half-written file
+   * never passes. With `hash`, its sha256 is checked too, for a tree whose writes may not have reached the disk (the
+   * node rebooted since). Everything else there is replaced.
+   */
+  resume?: { hash: boolean };
+};
 
 /** Fails once more than `max` bytes have passed. */
 function capped(max: number, what: string): Transform {
@@ -390,6 +459,8 @@ export const MTIME_SLACK_NS = 1000n;
  * copied; the rest come from `fetch`. Modes are restored exactly, mtimes as setMtimes describes. Throws on the first
  * failure (BadBlobError for a bad blob) and leaves the partial tree for the caller to remove (clearDir).
  *
+ * A file is linked only if reusableFile holds, so a relabelled or group-writable file is fetched again.
+ *
  * `previous` must be a tree only the sync agent writes and consumers mount read-only: a linked file shares its inode,
  * so anything that can write the previous tree can change the new one. Pass no `previous` otherwise.
  */
@@ -399,37 +470,73 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
   if (!given.length) throw new ManifestError("restore names no root");
   for (const r of given) {
     mkdirSync(roots[r]!, { recursive: true, mode: 0o700 });
-    if (!lstatSync(roots[r]!).isDirectory() || readdirSync(roots[r]!).length) throw new ManifestError(`restore root ${r} is not an empty directory`);
+    if (!lstatSync(roots[r]!).isDirectory() || (!opts.resume && readdirSync(roots[r]!).length)) throw new ManifestError(`restore root ${r} is not an empty directory`);
+    if (opts.resume) chmodSync(roots[r]!, 0o700);
   }
   const rootOf = (p: string) => p.slice(0, p.indexOf("/")) as RootName;
-  const m = { ...full, entries: full.entries.filter((e) => roots[rootOf(e.path)] !== undefined) };
+  // Manifests from before modes were normalized may hold 0640 files: every applied entry is readable to all.
+  const readable = (e: Entry): Entry => (e.type === "file" ? { ...e, mode: readableFileMode(e.mode) } : e.type === "dir" ? { ...e, mode: readableDirMode(e.mode) } : e);
+  const m = { ...full, entries: full.entries.filter((e) => roots[rootOf(e.path)] !== undefined && !isCargoLock(e.path)).map(readable) };
   const abs = (rs: Partial<Roots>, p: string) => join(rs[rootOf(p)]!, p.slice(p.indexOf("/") + 1));
-  const stats: ApplyStats = { files: 0, dirs: 0, symlinks: 0, linked: 0, copied: 0, fetched: 0, fetchedBytes: 0, bytes: 0 };
+  const stats: ApplyStats = { files: 0, dirs: 0, symlinks: 0, linked: 0, copied: 0, cloned: 0, fetched: 0, fetchedBytes: 0, bytes: 0, resumed: 0 };
+  opts.onStats?.(stats);
   const prev = new Map<string, { abs: string; mtimeNs: bigint }[]>();
   if (opts.previous) {
     validateEntries(opts.previous.manifest.entries);
     const pr = opts.previous.roots;
     for (const e of opts.previous.manifest.entries) {
       if (e.type !== "file" || pr[rootOf(e.path)] === undefined) continue;
-      const k = `${e.sha256}:${e.mode}`, v = { abs: abs(pr, e.path), mtimeNs: e.mtimeNs };
+      const k = `${e.sha256}:${readableFileMode(e.mode)}`, v = { abs: abs(pr, e.path), mtimeNs: e.mtimeNs };
       prev.get(k)?.push(v) ?? prev.set(k, [v]);
     }
   }
   const near = (a: bigint, b: bigint) => (a > b ? a - b : b - a) < MTIME_SLACK_NS;
   const dirs = m.entries.filter((e): e is DirEntry => e.type === "dir");
-  for (const d of dirs) mkdirSync(abs(roots, d.path), { mode: 0o700 });
+  for (const d of dirs) {
+    const p = abs(roots, d.path);
+    if (opts.resume) {
+      // A finished apply made its directories read-only; anything else at the path goes.
+      const st = lstatSync(p, { throwIfNoEntry: false });
+      if (st?.isDirectory()) {
+        chmodSync(p, 0o700);
+        continue;
+      }
+      removeTree(p);
+    }
+    mkdirSync(p, { mode: 0o700 });
+  }
   stats.dirs = dirs.length;
+  const uid = process.getuid!(), gid = process.getgid!();
+  /** Whether `dest` is a finished file of an earlier apply (see ApplyOptions.resume); removes it when not. */
+  const kept = async (e: FileEntry, dest: string): Promise<boolean> => {
+    const st = lstatSync(dest, { bigint: true, throwIfNoEntry: false });
+    if (!st) return false;
+    if (st.isFile() && Number(st.size) === e.size && Number(st.mode & 0o777n) === e.mode && near(st.mtimeNs, e.mtimeNs) && reusableFile(st, uid, gid)
+      && (!opts.resume!.hash || (await hashFile(dest)).sha256 === e.sha256)) return true;
+    removeTree(dest);
+    return false;
+  };
 
   const groups = new Map<string, FileEntry[]>();
   for (const e of m.entries) if (e.type === "file") groups.get(e.sha256)?.push(e) ?? groups.set(e.sha256, [e]);
   const times: { abs: string; ns: bigint }[] = [];
-  /** Links `dest` to a previous file with the same content and mode whose mtime, on disk too, is near the entry's. */
+  /**
+   * Links `dest` to a previous file with the same content and mode whose mtime, on disk too, is near the entry's, or with
+   * `previous.copy` copies it (its own inode; the caller sets mode and mtime).
+   */
   const linkFromPrev = (e: FileEntry, dest: string): boolean => {
     for (const c of prev.get(`${e.sha256}:${e.mode}`) ?? []) {
       if (!near(c.mtimeNs, e.mtimeNs)) continue;
       try {
         const st = lstatSync(c.abs, { bigint: true });
-        if (!st.isFile() || Number(st.size) !== e.size || !near(st.mtimeNs, e.mtimeNs) || Number(st.mode & 0o777n) !== e.mode) continue;
+        if (!st.isFile() || Number(st.size) !== e.size || !near(st.mtimeNs, e.mtimeNs) || readableFileMode(Number(st.mode & 0o777n)) !== e.mode) continue;
+        if (!reusableFile(st, opts.previous!.uid ?? process.getuid!(), opts.previous!.gid ?? process.getgid!())) continue;
+        if (opts.previous!.copy) {
+          copyFileSync(c.abs, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+          return true;
+        }
+        // The shared inode may predate the normalization: make it readable for both versions.
+        if ((Number(st.mode & 0o777n) & 0o444) !== 0o444) chmodSync(c.abs, e.mode);
         linkSync(c.abs, dest);
         return true;
       } catch {
@@ -441,36 +548,56 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
   await mapLimit([...groups.values()], opts.concurrency ?? 8, async (group) => {
     let local: FileEntry | undefined;
     for (const e of group) {
+      opts.signal?.throwIfAborted();
       const dest = abs(roots, e.path);
       stats.files++;
       stats.bytes += e.size;
-      if (linkFromPrev(e, dest)) {
+      if (opts.resume && await kept(e, dest)) {
+        stats.resumed++;
+        local ??= e;
+        continue;
+      }
+      if (e.size === 0) {
+        // Every empty file is its own inode: a shared one makes flock-based lock files deadlock.
+        writeFileSync(dest, "", { flag: "wx" });
+        await chmod(dest, e.mode);
+        await setMtimes([{ abs: dest, ns: e.mtimeNs }]);
+        stats.copied++;
+        continue;
+      }
+      const fromPrev = linkFromPrev(e, dest);
+      if (fromPrev && !opts.previous!.copy) {
         stats.linked++;
         local ??= e;
         continue;
       }
-      if (local && local.mode === e.mode && local.mtimeNs === e.mtimeNs) {
+      if (!fromPrev && local && local.mode === e.mode && local.mtimeNs === e.mtimeNs) {
         linkSync(abs(roots, local.path), dest);
         stats.copied++;
         continue;
       }
-      if (local) {
+      if (fromPrev) {
+        stats.cloned++;
+        local ??= e;
+      } else if (local) {
         await opts.pace?.(e.size);
         copyFileSync(abs(roots, local.path), dest);
         stats.copied++;
       } else {
-        await fetchOne(e, dest, fetch, opts.pace);
+        await fetchOne(e, dest, fetch, opts.pace, opts.signal);
         stats.fetched++;
         stats.fetchedBytes += e.size;
         local = e;
       }
       await chmod(dest, e.mode);
-      times.push({ abs: dest, ns: e.mtimeNs });
+      // File times are set at once, so only directories and symlinks wait in `times` (a tree has millions of files).
+      await setMtimes([{ abs: dest, ns: e.mtimeNs }]);
     }
   });
   for (const e of m.entries) {
     if (e.type !== "symlink") continue;
     const dest = abs(roots, e.path);
+    if (opts.resume) removeTree(dest);
     symlinkSync(e.target, dest);
     times.push({ abs: dest, ns: e.mtimeNs });
     stats.symlinks++;
@@ -483,7 +610,7 @@ export async function applyManifest(full: Manifest, roots: Partial<Roots>, fetch
   return stats;
 }
 
-async function fetchOne(e: FileEntry, dest: string, fetch: BlobSource, pace?: (bytes: number) => Promise<void>): Promise<void> {
+async function fetchOne(e: FileEntry, dest: string, fetch: BlobSource, pace?: (bytes: number) => Promise<void>, signal?: AbortSignal): Promise<void> {
   const h = createHash("sha256");
   let n = 0;
   const tap = new Transform({
@@ -495,7 +622,7 @@ async function fetchOne(e: FileEntry, dest: string, fetch: BlobSource, pace?: (b
     },
   });
   try {
-    await pipeline(await fetch(e.sha256, e.size), createZstdDecompress(), capped(e.size, `blob ${e.sha256.slice(0, 12)}`), tap, createWriteStream(dest, { mode: 0o600, flags: "wx" }));
+    await pipeline(await fetch(e.sha256, e.size), createZstdDecompress(), capped(e.size, `blob ${e.sha256.slice(0, 12)}`), tap, createWriteStream(dest, { mode: 0o600, flags: "wx" }), { signal });
   } catch (err) {
     const msg = `blob ${e.sha256.slice(0, 12)} for ${e.path}: ${(err as Error).message}`;
     // Only a copy that is missing, too large or not valid zstd is bad; timeouts, 5xx, dropped connections and a full disk say nothing about the store.
@@ -532,5 +659,38 @@ export function clearDir(dir: string): void {
     const p = join(dir, n);
     if (lstatSync(p).isDirectory()) open(p);
     rmSync(p, { recursive: true, force: true });
+  }
+}
+
+/** Removes whatever is at `p`, read-only directories in it included. */
+export function removeTree(p: string): void {
+  const st = lstatSync(p, { throwIfNoEntry: false });
+  if (!st) return;
+  if (st.isDirectory()) {
+    chmodSync(p, 0o700);
+    clearDir(p);
+  }
+  rmSync(p, { recursive: true, force: true });
+}
+
+/**
+ * Turns a tree that an apply of `old` left under `roots`, finished or not, into one that `applyManifest(next, roots,
+ * { resume })` can continue: a file stays where `next` lists the same content, mode and mtime at its path, a directory
+ * where `next` lists a directory; everything else `old` put there goes (symlinks too: the apply makes them again).
+ */
+export function pruneTo(old: Manifest, next: Manifest, roots: Partial<Roots>): void {
+  validateEntries(old.entries);
+  const rootOf = (p: string) => p.slice(0, p.indexOf("/")) as RootName;
+  const abs = (p: string) => join(roots[rootOf(p)]!, p.slice(p.indexOf("/") + 1));
+  const want = new Map(next.entries.map((e) => [e.path, e]));
+  const olds = old.entries.filter((e) => roots[rootOf(e.path)] !== undefined);
+  // Every directory writable first, so entries in read-only ones can go.
+  for (const r of ROOTS) if (roots[r] !== undefined && lstatSync(roots[r], { throwIfNoEntry: false })?.isDirectory()) chmodSync(roots[r], 0o700);
+  for (const e of olds) if (e.type === "dir" && lstatSync(abs(e.path), { throwIfNoEntry: false })?.isDirectory()) chmodSync(abs(e.path), 0o700);
+  for (const e of olds) {
+    const n = want.get(e.path);
+    const same = e.type === "dir" ? n?.type === "dir"
+      : e.type === "file" && n?.type === "file" && n.sha256 === e.sha256 && n.mtimeNs === e.mtimeNs && readableFileMode(n.mode) === readableFileMode(e.mode);
+    if (!same) removeTree(abs(e.path));
   }
 }

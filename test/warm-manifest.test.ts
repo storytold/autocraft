@@ -2,29 +2,42 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { clearDir, decodeManifest, ManifestError, MTIME_SLACK_NS, signLatest, walkTree, type Entry } from "../src/warm/manifest.ts";
+import { applyManifest, clearDir, decodeManifest, ManifestError, MTIME_SLACK_NS, removeCargoLocks, signLatest, WARM_BASE_MARK, walkTree, type Entry } from "../src/warm/manifest.ts";
 import { WarmStore } from "../src/warm/store-client.ts";
 import { podPhase } from "../src/worker/pod.ts";
 
-/** In-memory WebDAV: PUT needs an existing parent collection (as many servers do), writes need Basic auth. */
-function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { body: Buffer; modified: number }>; puts: string[]; refusedMoves: () => number }> {
+/**
+ * In-memory WebDAV: PUT needs an existing parent collection (as many servers do), writes need Basic auth. Like the cache's
+ * server, a write locks its paths while it runs and another write of a locked path answers 423.
+ */
+function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { body: Buffer; modified: number }>; puts: string[]; refusedMoves: () => number; lockedAnswers: () => number }> {
   const files = new Map<string, { body: Buffer; modified: number }>();
   const dirs = new Set<string>([""]);
   const puts: string[] = [];
-  let refused = 0;
+  const locks = new Set<string>();
+  let refused = 0, locked = 0;
   const auth = `Basic ${Buffer.from("w:secret").toString("base64")}`;
-  const server = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(c as Buffer);
+  const server = createServer((req, res) => void (async () => {
     const path = decodeURIComponent(new URL(req.url!, "http://x").pathname).replace(/^\/+/, "").replace(/\/+$/, "");
     const parent = path.split("/").slice(0, -1).join("/");
-    const send = (code: number, body = "", headers: Record<string, string> = {}) => res.writeHead(code, headers).end(body);
-    if (["PUT", "DELETE", "MKCOL", "MOVE"].includes(req.method!) && req.headers.authorization !== auth) return send(401);
+    const write = ["PUT", "DELETE", "MKCOL", "MOVE"].includes(req.method!);
+    const held = write ? [path, ...(req.method === "MOVE" ? [decodeURIComponent(new URL(String(req.headers.destination)).pathname).replace(/^\/+/, "")] : [])] : [];
+    const busy = held.some((p) => locks.has(p));
+    if (!busy) for (const p of held) locks.add(p);
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const send = (code: number, body = "", headers: Record<string, string> = {}) => {
+      if (!busy) for (const p of held) locks.delete(p);
+      res.writeHead(code, headers).end(body);
+    };
+    if (write && req.headers.authorization !== auth) return send(401);
+    if (busy) return (locked++, send(423));
     if (req.method === "GET" || req.method === "HEAD") {
       const f = files.get(path);
       if (!f) return send(404);
@@ -49,6 +62,8 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
       return send(201);
     }
     if (req.method === "MKCOL") {
+      // The server checks and creates the collection while holding the lock, so parallel creators overlap.
+      await new Promise((r) => setTimeout(r, 10));
       if (dirs.has(path)) return send(405);
       if (!dirs.has(parent)) return send(409);
       dirs.add(path);
@@ -64,8 +79,8 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
       return send(207, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">${rows.join("")}</D:multistatus>`, { "content-type": "application/xml" });
     }
     send(405);
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, puts, refusedMoves: () => refused })));
+  })());
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, puts, refusedMoves: () => refused, lockedAnswers: () => locked })));
 }
 
 /** Sets an exact nanosecond mtime, which Node's utimes cannot. */
@@ -207,7 +222,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   assert.equal(await podPhase("warm-restore", env({ AUTOCRAFT_WARM_TARGET: join(tmp, "r10"), AUTOCRAFT_WARM_VERIFY_KEYS: join(tmp, "ec.pem") })), 1);
 });
 
-test("warm store: two publishers of the same blob both succeed and the blob survives", async (t) => {
+test("warm store: two publishers of the same blob both succeed through the server's locks and the blob survives", async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), "warm-race-"));
   const dav = await fakeDav();
   t.after(() => {
@@ -221,6 +236,7 @@ test("warm store: two publishers of the same blob both succeed and the blob surv
   const [a, b] = await Promise.all([pub("one"), pub("two")]);
   assert.ok(a.uploaded > 0 && b.uploaded > 0, "both found the blobs missing");
   assert.ok(dav.refusedMoves() > 0, "the later move kept the stored blob");
+  assert.ok(dav.lockedAnswers() > 0, "the publishers met the server's locks");
   assert.ok(![...dav.files.keys()].some((p) => p.includes(".tmp-")), "no temporary upload is left");
   for (const key of ["one", "two"]) assert.ok(await store().restore(key, { target: join(tmp, key, "target"), cargo: join(tmp, key, "cargo") }, [publicKey]));
 });
@@ -253,4 +269,172 @@ test("warm manifest: path traversal, absolute paths, escaping links and entries 
     enc(dir("target/a"), { path: "target/a/l", type: "symlink", target: "/etc", mtime_ns: "1" }, file("target/x")),
     enc({ path: "target/l", type: "symlink", target: ".", mtime_ns: "1" }, file("target/l/x")),
   ]) assert.throws(() => decodeManifest(bad), ManifestError);
+});
+
+test("warm restore onto a non-empty target: one built with this image and Cargo.lock is kept, any other is cleared; the marker stays in the target and never travels", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-reuse-"));
+  const dav = await fakeDav();
+  t.after(() => {
+    dav.server.close();
+    chmodSync(join(tmp, "checkout"), 0o755);
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  writeFileSync(join(tmp, "verify.pem"), publicKey.export({ type: "spki", format: "pem" }));
+  const msg = join(tmp, "message");
+  const work = join(tmp, "work");
+  mkdirSync(join(work, "src"), { recursive: true });
+  writeFileSync(join(work, "src/Cargo.lock"), "# lock a");
+  // A marker in the published tree must not be listed, so a restored version never arrives with one.
+  const src = makeTree(join(tmp, "src"));
+  writeFileSync(join(src.target, WARM_BASE_MARK), "{}");
+  assert.ok(!(await walkTree(src)).some((e) => e.path.endsWith(WARM_BASE_MARK)));
+  await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
+    .publish({ key: "photocraft", repo: "storytold/photocraft", commit: "a".repeat(40), image: "rust:1", rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+  // The checkout is read-only, as in the build pod; the target dir is the writable volume inside it.
+  const target = join(tmp, "checkout/target");
+  mkdirSync(join(tmp, "checkout"));
+  const env = (extra: Record<string, string> = {}) => ({
+    AUTOCRAFT_POD_WORK: work, AUTOCRAFT_POD_MESSAGE: msg, AUTOCRAFT_WARM_KEY: "photocraft", AUTOCRAFT_WARM_STORE_URL: dav.url, AUTOCRAFT_WARM_VERIFY_KEYS: join(tmp, "verify.pem"),
+    AUTOCRAFT_WARM_TARGET: target, AUTOCRAFT_WARM_IMAGE: "rust:1", ...extra,
+  });
+  const mark = join(target, WARM_BASE_MARK);
+  mkdirSync(target);
+  chmodSync(join(tmp, "checkout"), 0o555);
+  assert.equal(await podPhase("warm-restore", env()), 0);
+  assert.ok(JSON.parse(readFileSync(msg, "utf8")).warm, "restored from the store");
+  assert.ok(existsSync(mark), "the marker is written inside the target after a successful restore, though its parent is read-only");
+  writeFileSync(join(target, "leftover.o"), "x");
+  assert.equal(await podPhase("warm-restore", env()), 0);
+  assert.match(JSON.parse(readFileSync(msg, "utf8")).summary, /reusing the target/);
+  assert.ok(existsSync(join(target, "leftover.o")), "the same image and Cargo.lock keeps the target");
+  assert.equal(await podPhase("warm-restore", env({ AUTOCRAFT_WARM_IMAGE: "rust:2" })), 0);
+  assert.deepEqual(readdirSync(target), [], "another image clears it, marker included");
+  // A restore that fails half-way leaves no marker on the partial dir.
+  dav.files.clear();
+  assert.equal(await podPhase("warm-restore", env()), 0);
+  assert.ok(!existsSync(mark));
+});
+
+test("warm restore: a producer's checkout gets old mtimes for unchanged files, and the gate's checkouts only under the version's CI env", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-mtimes-"));
+  const dav = await fakeDav();
+  t.after(() => {
+    dav.server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  writeFileSync(join(tmp, "verify.pem"), publicKey.export({ type: "spki", format: "pem" }));
+  const commit = "c".repeat(40);
+  await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
+    .publish({ key: "photocraft", repo: "storytold/photocraft", commit, image: "rust:1", rustc: null, envHash: "env-a", checkout: null, trimmed: true, source: makeTree(join(tmp, "src")), signKey: privateKey });
+  const work = join(tmp, "work");
+  for (const f of ["src/crates/a/lib.rs", "src/crates/b/lib.rs", "ext/craft-fonts/fonts.toml"]) {
+    mkdirSync(join(work, f, ".."), { recursive: true });
+    writeFileSync(join(work, f), "x");
+  }
+  writeFileSync(join(work, "warm-changed.json"), JSON.stringify({ commit, files: ["crates/b/lib.rs"], dirs: ["", "crates", "crates/b"] }));
+  const old = (f: string) => statSync(join(work, f)).mtimeMs < Date.parse("2002-01-01");
+  const restore = (target: string, envHash: string) => podPhase("warm-restore", {
+    AUTOCRAFT_POD_WORK: work, AUTOCRAFT_POD_MESSAGE: join(tmp, "message"), AUTOCRAFT_WARM_KEY: "photocraft", AUTOCRAFT_WARM_STORE_URL: dav.url,
+    AUTOCRAFT_WARM_VERIFY_KEYS: join(tmp, "verify.pem"), AUTOCRAFT_WARM_TARGET: join(tmp, target), AUTOCRAFT_WARM_ENV_HASH: envHash,
+  });
+  assert.equal(await restore("t1", "env-b"), 0);
+  assert.ok(old("src/crates/a/lib.rs") && old("src/crates/a"), "an unchanged file and dir are older than any build");
+  assert.ok(!old("src/crates/b/lib.rs"), "a changed file is not");
+  assert.ok(!old("ext/craft-fonts/fonts.toml"), "under another CI env the gate's checkouts count as changed");
+  assert.equal(await restore("t2", "env-a"), 0);
+  assert.ok(old("ext/craft-fonts/fonts.toml"), "under the version's CI env they do not");
+});
+
+test("warm restore: applied files are readable to other uids, and a hard-linked inode with missing bits is fixed", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-modes-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const body = Buffer.from("rlib bytes");
+  const sha256 = createHash("sha256").update(body).digest("hex");
+  const mtimeNs = 1_700_000_000_000_000_000n;
+  const mk = (mode: number): any => ({
+    header: {},
+    entries: [
+      { path: "target/d", type: "dir", mode: 0o750, mtimeNs },
+      { path: "target/d/lib.rlib", type: "file", mode, size: body.length, mtimeNs, sha256 },
+    ],
+  });
+  const fetch = async () => (async function* () { yield zstdCompressSync(body); })();
+  const mode = (p: string) => statSync(p).mode & 0o777;
+
+  const prevRoot = join(tmp, "prev");
+  await applyManifest(mk(0o640), { target: prevRoot }, fetch);
+  assert.equal(mode(join(prevRoot, "d/lib.rlib")), 0o644);
+  assert.equal(mode(join(prevRoot, "d")) & 0o055, 0o055);
+
+  // A previous version built before normalization: the inode is 0640 and the manifest entry says so.
+  chmodSync(join(prevRoot, "d/lib.rlib"), 0o640);
+  const next = join(tmp, "next");
+  const stats = await applyManifest(mk(0o640), { target: next }, fetch, { previous: { manifest: mk(0o640), roots: { target: prevRoot } } });
+  assert.equal(stats.linked, 1);
+  assert.equal(mode(join(next, "d/lib.rlib")), 0o644);
+  assert.equal(mode(join(prevRoot, "d/lib.rlib")), 0o644);
+});
+
+test("warm cargo locks: never published, empty files get their own inodes, and a restore drops planted locks", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-locks-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const src = join(tmp, "src");
+  mkdirSync(join(src, "debug"), { recursive: true });
+  for (const n of ["a", "b", "c", ".cargo-lock", "debug/.cargo-build-lock", "debug/.cargo-artifact-lock"]) writeFileSync(join(src, n), "");
+  const entries = await walkTree({ target: src, cargoHome: join(tmp, "nohome") });
+  assert.deepEqual(entries.filter((e) => e.type === "file").map((e) => e.path), ["target/a", "target/b", "target/c"]);
+
+  // A manifest published before the fix lists the locks; they are skipped on apply too.
+  const old = entries.concat([{ path: "target/.cargo-lock", type: "file", mode: 0o644, size: 0, mtimeNs: 1n, sha256: createHash("sha256").update("").digest("hex") }]);
+  const dest = join(tmp, "dest");
+  await applyManifest({ header: {} as any, entries: old }, { target: dest }, async () => { throw new Error("no fetch for empty files"); });
+  assert.equal(existsSync(join(dest, ".cargo-lock")), false);
+  const sts = ["a", "b", "c"].map((n) => statSync(join(dest, n)));
+  assert.equal(new Set(sts.map((s) => s.ino)).size, 3);
+  assert.ok(sts.every((s) => s.nlink === 1));
+
+  linkSync(join(dest, "a"), join(dest, ".cargo-lock"));
+  await removeCargoLocks(dest);
+  assert.equal(existsSync(join(dest, ".cargo-lock")), false);
+  assert.equal(existsSync(join(dest, "a")), true);
+});
+
+test("warm link reuse: a group-writable or foreign-group file is fetched again, a clean one with a new ctime is linked", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-reuse-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const mtimeNs = 1_700_000_000_000_000_000n;
+  const bodies = ["clean", "gwrite", "foreign"].map((n) => Buffer.from(`content of ${n}`));
+  const shas = bodies.map((b) => createHash("sha256").update(b).digest("hex"));
+  const manifest: any = {
+    header: {},
+    entries: [
+      { path: "target/d", type: "dir", mode: 0o755, mtimeNs },
+      ...bodies.map((b, i) => ({ path: `target/d/f${i}`, type: "file", mode: 0o644, size: b.length, mtimeNs, sha256: shas[i] })),
+    ],
+  };
+  const fetch = async (sha: string) => (async function* () { yield zstdCompressSync(bodies[shas.indexOf(sha)]); })();
+  const prevRoot = join(tmp, "prev");
+  await applyManifest(manifest, { target: prevRoot }, fetch);
+  chmodSync(join(prevRoot, "d/f1"), 0o664);
+  // The agent's own unlink of another version sharing the inode bumps its ctime; that must not matter.
+  chmodSync(join(prevRoot, "d/f0"), 0o644);
+  const prev = { manifest, roots: { target: prevRoot } };
+  const next = join(tmp, "next");
+  const stats = await applyManifest(manifest, { target: next }, fetch, { previous: { ...prev, gid: process.getgid!() + 1 } });
+  assert.equal(stats.linked, 0, "a file of another group is never a link source");
+  const next2 = join(tmp, "next2");
+  const s2 = await applyManifest(manifest, { target: next2 }, fetch, { previous: prev });
+  assert.equal(s2.linked, 2, "g+w is refused, the other files are linked");
+  assert.equal(statSync(join(next2, "d/f0")).ino, statSync(join(prevRoot, "d/f0")).ino);
+  assert.notEqual(statSync(join(next2, "d/f1")).ino, statSync(join(prevRoot, "d/f1")).ino);
+  // A copy source (a node's warm store under a producer's writable target) never shares an inode.
+  const next3 = join(tmp, "next3");
+  const s3 = await applyManifest(manifest, { target: next3 }, fetch, { previous: { ...prev, copy: true } });
+  assert.equal(s3.cloned, 2, "the clean files come from the previous tree");
+  assert.equal(s3.fetched, 1, "the group-writable one is fetched");
+  assert.notEqual(statSync(join(next3, "d/f0")).ino, statSync(join(prevRoot, "d/f0")).ino);
+  assert.equal(readFileSync(join(next3, "d/f0"), "utf8"), "content of clean");
+  assert.equal(statSync(join(next3, "d/f0"), { bigint: true }).mtimeNs, mtimeNs);
 });

@@ -7,21 +7,22 @@
 import { filterSeq } from "../../async-seq.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { readFileSync } from "node:fs";
-import type { BuildEnv, BuildFeatureState, ScreenshotSetups, BuildFeatures, BuildSummary, BuildTask, BuildTaskDetail, TaskFilter, TaskPage, TaskState } from "../../../web/src/api/types.ts";
-import { absolute, implementationShotPath, SHOT_FILE } from "../../build/artifacts.ts";
+import type { BuildEnv, BuildFeatureState, BuildFeatures, BuildTask, BuildTaskDetail, TaskFilter, TaskPage, TaskState } from "../../../web/src/api/types.ts";
+import { absolute } from "../../build/artifacts.ts";
 import { callRunner, runnerClient, RunnerError } from "../../remote/runner-client.ts";
 import { BuildError, createEnv, listEnvs, rotateKey, updateEnv } from "../../build/envs.ts";
-import { PRIVATE_STEPS, cancelTask, getTaskDetail, listTasks, summary } from "../../build/tasks.ts";
-import { BUILD_FEATURES, REPO_SCOPED, featureStates, isFeature, setFeature } from "../../build/features.ts";
-import { ScreenshotConfigError, deleteConfig, listConfigs, putConfig } from "../../verify/screenshot-config.ts";
+import { PRIVATE_STEPS, cancelTask, getTaskDetail, listTasks } from "../../build/tasks.ts";
+import { BUILD_FEATURES, REPO_SCOPED, featureStates, shownFeatures, isFeature, setFeature, type BuildFeature } from "../../build/features.ts";
 import { audit } from "../audit.ts";
 import { scopeOf, perDayOf, setScope, setPerDay } from "../../prbuild/select.ts";
-import type { PrBuildScope } from "../../../web/src/api/types.ts";
+import type { CacheReport, PrBuildScope } from "../../../web/src/api/types.ts";
+import { cacheReport } from "../../build/caches.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
-import { hiddenRepos, needVisible, visibleRepos } from "./visible.ts";
+import { hiddenRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
-import { isHiddenRepo } from "../../hidden-sql.ts";
+import { isHiddenRepo, loadTrackedRepos } from "../../data/control/index.ts";
+import { loadArtifactFiles } from "../../data/build/index.ts";
 import type { Db } from "../../db/index.ts";
 
 const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
@@ -32,6 +33,9 @@ const wrap = async <T>(f: () => Promise<T | Promise<T>>): Promise<T> => {
     throw e;
   }
 };
+
+/** The warm caches; keys of repositories the reader cannot see are left out. */
+export const caches = async (db: Db, req: Req): Promise<CacheReport> => await cacheReport(db, await hiddenRepos(db, req));
 
 /** Operators see every environment; others only the enabled ones. */
 export const envs = async (db: Db, req: Req): Promise<BuildEnv[]> => (await listEnvs(db)).filter((e) => e.enabled || canSeeInternals(req));
@@ -77,16 +81,16 @@ export const cancel = async (db: Db, req: Req): Promise<BuildTask> => wrap(async
   return await cancelTask(db, req.params.id, req.user.login);
 });
 
-export const buildSummary = async (db: Db, req: Req): Promise<BuildSummary> => await summary(db, await hiddenRepos(db, req), canSeeInternals(req));
-
 async function featuresOf(db: Db, req: Req): Promise<BuildFeatures> {
-  const tracked = new Set((await db.all(db.k.selectFrom("main.tracked_repos").select("name"))).map((r) => r.name));
+  const tracked = await loadTrackedRepos(db);
   const repos = (await visibleRepos(db, req)).filter((r) => tracked.has(r)).sort();
   const shown = new Set(repos);
-  const features: BuildFeatureState[] = (await featureStates(db)).map((s) => ({ ...s, repoScoped: REPO_SCOPED[s.feature], repos: s.repos.filter((r) => shown.has(r)) }));
+  const visible = await shownFeatures(db);
+  const features: BuildFeatureState[] = (await featureStates(db)).map((s) => ({ ...s, repoScoped: REPO_SCOPED[s.feature], shown: visible.includes(s.feature), repos: s.repos.filter((r) => shown.has(r)) }));
   const scopes: Record<string, PrBuildScope> = {};
   for (const r of repos) scopes[r] = await scopeOf(db, r);
-  return { features, repos, prBuilds: { scopes, perDay: await perDayOf(db) } };
+  const manageable = await filterSeq(repos, async (r) => await mayRunRepo(req.user, r));
+  return { features, repos, manageable, prBuilds: { scopes, perDay: await perDayOf(db) } };
 }
 
 export const features = async (db: Db, req: Req): Promise<BuildFeatures> => {
@@ -94,36 +98,45 @@ export const features = async (db: Db, req: Req): Promise<BuildFeatures> => {
   return featuresOf(db, req);
 };
 
+/**
+ * Switches a feature for one repo. A shown feature (shownFeatures) goes to an operator or a maintainer with write access to
+ * the repo; a hidden one, and scan-tests' instance-wide switch, only to an operator.
+ */
+export async function switchFeature(db: Db, req: Req, feature: BuildFeature, on: boolean, repo: unknown): Promise<void> {
+  if (REPO_SCOPED[feature]) {
+    if (typeof repo !== "string" || !repo) throw new HttpError(400, `${feature} is switched per repo: repo is required`);
+    const shown = (await shownFeatures(db)).includes(feature);
+    if (shown ? !await mayRunRepo(req.user, repo) : req.user.role !== "operator") {
+      throw new HttpError(403, shown ? "only an operator, or a maintainer with write access to the repo, switches its build features" : "only an operator switches this build feature");
+    }
+    await trackedRepo(db, repo);
+    await setFeature(db, feature, on, req.user.login, repo);
+    return;
+  }
+  if (repo !== undefined && repo !== null) throw new HttpError(400, `${feature} has no per-repo switch`);
+  if (req.user.role !== "operator") throw new HttpError(403, "only an operator switches this build feature");
+  await setFeature(db, feature, on, req.user.login);
+}
+
 export const postFeature = async (db: Db, req: Req): Promise<BuildFeatures> => {
   const b = (req.json ?? {}) as { feature?: unknown; on?: unknown; repo?: unknown; scope?: unknown; perDay?: unknown };
   if (!isFeature(b.feature)) throw new HttpError(400, `feature must be one of ${BUILD_FEATURES.join(", ")}`);
-  const tracked = async (r: string): Promise<boolean> => !!(await db.get(db.k.selectFrom("main.tracked_repos").select("name").where("name", "=", r)));
-  // Every field is checked before anything is written.
-  if (b.scope !== undefined || b.perDay !== undefined) {
-    if (b.feature !== "pr-builds") throw new HttpError(400, "only pr-builds has a scope and a daily cap");
-    if (b.scope !== undefined && b.scope !== "outside" && b.scope !== "all") throw new HttpError(400, "scope must be outside or all");
-    if (b.scope !== undefined && (typeof b.repo !== "string" || !await tracked(b.repo))) throw new HttpError(400, "repo must be a tracked repo");
-    if (b.perDay !== undefined && (typeof b.perDay !== "number" || !Number.isInteger(b.perDay) || b.perDay < 0 || b.perDay > 1000)) throw new HttpError(400, "perDay must be a whole number from 0 to 1000");
-  }
   if (b.on !== undefined && typeof b.on !== "boolean") throw new HttpError(400, "on must be true or false");
   if (b.on === undefined && b.scope === undefined && b.perDay === undefined) throw new HttpError(400, "on must be true or false");
-  let repo: string | undefined;
-  if (b.on !== undefined && b.repo !== undefined && b.repo !== null) {
-    if (typeof b.repo !== "string" || !await tracked(b.repo)) throw new HttpError(400, "repo must be a tracked repo");
-    if (!REPO_SCOPED[b.feature]) throw new HttpError(400, `${b.feature} has no per-repo switch`);
-    repo = b.repo;
+  // Every field is checked before anything is written.
+  if (b.scope !== undefined || b.perDay !== undefined) {
+    if (req.user.role !== "operator") throw new HttpError(403, "only an operator changes the PR build scope and daily cap");
+    if (b.feature !== "pr-builds") throw new HttpError(400, "only pr-builds has a scope and a daily cap");
+    if (b.scope !== undefined && b.scope !== "outside" && b.scope !== "all") throw new HttpError(400, "scope must be outside or all");
+    if (b.scope !== undefined && typeof b.repo !== "string") throw new HttpError(400, "repo must be a tracked repo");
+    if (b.scope !== undefined) await trackedRepo(db, b.repo as string);
+    if (b.perDay !== undefined && (typeof b.perDay !== "number" || !Number.isInteger(b.perDay) || b.perDay < 0 || b.perDay > 1000)) throw new HttpError(400, "perDay must be a whole number from 0 to 1000");
   }
+  if (typeof b.on === "boolean") await switchFeature(db, req, b.feature, b.on, b.repo);
   if (b.scope !== undefined && await scopeOf(db, b.repo as string) !== b.scope) { await setScope(db, b.repo as string, b.scope as PrBuildScope); await audit(db, req.user.login, "build-feature", "pr-builds", { feature: "pr-builds", scope: b.scope, repo: b.repo }); }
   if (b.perDay !== undefined && await perDayOf(db) !== b.perDay) { await setPerDay(db, b.perDay as number); await audit(db, req.user.login, "build-feature", "pr-builds", { feature: "pr-builds", perDay: b.perDay }); }
-  if (typeof b.on === "boolean") await setFeature(db, b.feature, b.on, req.user.login, repo);
   return featuresOf(db, req);
 };
-
-async function screenshotSetups(db: Db, req: Req): Promise<ScreenshotSetups> {
-  const shown = new Set(await visibleRepos(db, req));
-  const manageable = await filterSeq([...shown].sort(), async (r) => await mayRunRepo(req.user, r));
-  return { setups: (await listConfigs(db)).filter((c) => shown.has(c.repo)).map(({ repo, updatedBy, updatedAt, ...config }) => ({ repo, config, updatedBy, updatedAt })), manageable };
-}
 
 /** An operator, or a maintainer with write access to the repo, changes its build settings. */
 async function needRunRepo(req: Req, repo: string | undefined): Promise<void> {
@@ -131,32 +144,9 @@ async function needRunRepo(req: Req, repo: string | undefined): Promise<void> {
 }
 
 async function trackedRepo(db: Db, repo: string): Promise<string> {
-  if (!await db.get(db.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo))) throw new HttpError(400, "repo must be a tracked repo");
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new HttpError(400, "repo must be a tracked repo");
   return repo;
 }
-
-export const screenshots = async (db: Db, req: Req): Promise<ScreenshotSetups> => {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers read the screenshot setup");
-  return screenshotSetups(db, req);
-};
-
-export const putScreenshots = async (db: Db, req: Req): Promise<ScreenshotSetups> => {
-  await needRunRepo(req, req.params.repo);
-  const repo = await trackedRepo(db, req.params.repo);
-  try {
-    await putConfig(db, req.user.login, repo, req.json);
-  } catch (e) {
-    if (e instanceof ScreenshotConfigError) throw new HttpError(400, e.message);
-    throw e;
-  }
-  return screenshotSetups(db, req);
-};
-
-export const deleteScreenshots = async (db: Db, req: Req): Promise<ScreenshotSetups> => {
-  await needRunRepo(req, req.params.repo);
-  if (!await deleteConfig(db, req.user.login, req.params.repo)) throw new HttpError(404, "no screenshot setup for that repo");
-  return screenshotSetups(db, req);
-};
 
 /** An artifact's bytes: from the artifact directory when it is on this disk, otherwise from the runner, which stored them. */
 async function artifactBytes(db: Db, taskId: number, name: string, login: string): Promise<Buffer> {
@@ -169,41 +159,13 @@ async function artifactBytes(db: Db, taskId: number, name: string, login: string
       throw e;
     }
   }
-  const row = await db.get(db.k.selectFrom("build_artifacts").select("file").where("task_id", "=", taskId).where("name", "=", name));
-  const path = row && absolute(row.file);
+  const file = (await loadArtifactFiles(db, [{ taskId, name }])).get(`${taskId}/${name}`);
+  const path = file && absolute(file);
   if (!path) throw new HttpError(404, "no such artifact");
   try {
     return readFileSync(path);
   } catch {
     throw new HttpError(404, "the artifact file is gone");
-  }
-}
-
-/** A screenshot an implementation session took (src/implement/session.ts storeShot), for operators and maintainers of its repo. */
-export async function implementationShot(db: Db, req: Req): Promise<Res> {
-  try {
-    if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers see implementation screenshots");
-    const id = Number(req.params.id), file = req.params.file ?? "";
-    if (!Number.isSafeInteger(id) || !SHOT_FILE.test(file)) throw new HttpError(404, "no such screenshot");
-    const row = await db.get(db.k.selectFrom("main.implementations").select("repo").where("id", "=", id));
-    if (!row) throw new HttpError(404, "no such screenshot");
-    await needVisible(db, req, row.repo);
-    let data: Buffer;
-    const c = runnerClient();
-    if (c) {
-      try {
-        data = Buffer.from(await (await callRunner(c, "GET", `/internal/implementation-shots/${id}/${file}`, req.user.login)).arrayBuffer());
-      } catch (e) {
-        if (e instanceof RunnerError && e.status === 404) throw new HttpError(404, e.message);
-        throw e;
-      }
-    } else {
-      try { data = readFileSync(implementationShotPath(id, file)); } catch { throw new HttpError(404, "the screenshot file is gone"); }
-    }
-    return { body: data, headers: { "content-type": "image/png", "content-disposition": "inline", "content-security-policy": "sandbox", "cache-control": "private, max-age=3600" } };
-  } catch (e) {
-    if (e instanceof HttpError) return { status: e.status, json: { error: e.message } };
-    throw e;
   }
 }
 

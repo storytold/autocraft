@@ -7,20 +7,21 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
-import { botRefusal, fileAsBot, fileIssue, forgetReporter, type FileHooks } from "../src/discord/file-issue.ts";
+import { botRefusal, creditName, fileAsBot, fileIssue, forgetReporter, type FileHooks } from "../src/discord/file-issue.ts";
 import { setGithubIdentity } from "../src/github/identity.ts";
 import { readReporter } from "../src/discord/reporter.ts";
 import { TokenBox } from "../src/dash/server/crypto.ts";
 import type { Provider, Tokens } from "../src/dash/server/provider.ts";
 import { reporterSignIn } from "../src/dash/server/reporter-signin.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-file-"));
 const db = await connectDb(join(dir, "d.db"));
 after(async () => { await db.close(); rmSync(dir, { recursive: true, force: true }); });
-await db.run(db.k.insertInto("repos").values({ name: "photocraft", visibility: "public" }));
+await putRepos(db, { name: "photocraft", visibility: "public" });
 await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
 
 const box = new TokenBox("s".repeat(40));
@@ -111,7 +112,7 @@ describe("Submit for me", () => {
       judge: hooks.judge, mint: async () => "ghs_install",
       exec: (async (_cmd, args, opts) => { ran.push({ args, input: opts?.input, token: opts?.env?.GH_TOKEN }); return { code: 0, stdout: args[1] === "create" ? "https://github.com/storytold/photocraft/issues/77\n" : "", stderr: "" }; }) as NonNullable<FileHooks["exec"]>,
     };
-    const ask = { ...req, reporter: "rep2", reporterName: "Ana @everyone [x](https://evil.example)", drafted: true };
+    const ask = { ...req, reporter: "rep2", reporterName: "@ana_1", drafted: true };
     assert.equal((await fileAsBot(deps, ask, bot)).status, "refused", "the box account never files for Discord");
     assert.equal(ran.length, 0);
 
@@ -119,8 +120,8 @@ describe("Submit for me", () => {
     assert.equal(await botRefusal(db, "rep2", "photocraft"), null);
     assert.deepEqual(await fileAsBot(deps, ask, bot), { status: "filed", number: 77, url: "https://github.com/storytold/photocraft/issues/77" });
     assert.equal(ran[0]!.token, "ghs_install");
-    assert.match(ran[0]!.input!, /\n\nReported on Discord by Ana everyone x\. Filed by AutoCraft on their behalf\.$/);
-    assert.doesNotMatch(ran[0]!.input!, /@|:\/\//, "no mention or link from the name");
+    assert.match(ran[0]!.input!, /\n\nReported on Discord by `@ana_1`\. Filed by AutoCraft on their behalf\.$/);
+    assert.equal(creditName("Ana @everyone [x](https://evil.example)"), "Ana everyone x", "a free-form name carries no mention or link");
     const a = (await db.get(db.k.selectFrom("audit").select(["details"]).where("action", "=", "discord-issue-bot")))!;
     assert.equal(JSON.parse(a.details!).identity, "app");
 
@@ -129,5 +130,23 @@ describe("Submit for me", () => {
     assert.notEqual(await botRefusal(db, "rep2", "photocraft"), null, "past the limit the draft offers only the GitHub link");
     assert.equal((await fileAsBot(deps, ask, bot)).status, "refused");
     assert.equal(ran.filter((r) => r.args[1] === "create").length, 3);
+  });
+
+  test("an issue found by a second press after the first lost its answer takes one slot, with its number", async () => {
+    await putRepos(db, { name: "wordcraft", visibility: "public" });
+    await db.run(db.k.insertInto("tracked_repos").values({ name: "wordcraft" }).onConflict((oc) => oc.doNothing()));
+    const made: { title: string; body: string; at: string }[] = [];
+    const url = "https://github.com/storytold/wordcraft/issues/5";
+    const bot = { judge: hooks.judge, mint: async () => "ghs_install", exec: (async (_cmd, args, opts) => {
+      if (args[0] === "api") return { code: 0, stdout: made.map((m) => JSON.stringify({ number: 5, url, ...m, by: "craft-bot[bot]", pr: false })).join("\n"), stderr: "" };
+      if (args[1] !== "create") return { code: 0, stdout: "", stderr: "" };
+      made.push({ title: args[args.indexOf("--title") + 1]!, body: opts!.input!, at: new Date().toISOString() });
+      return { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" };
+    }) as NonNullable<FileHooks["exec"]> };
+    const ask = { ...req, repo: "wordcraft", reporter: "rep3", reporterName: "@eve_1", drafted: true };
+    assert.equal((await fileAsBot(deps, ask, bot)).status, "refused");
+    assert.deepEqual(await fileAsBot(deps, ask, bot), { status: "filed", number: 5, url });
+    assert.deepEqual((await db.all(db.k.selectFrom("discord_filed").select("number").where("reporter", "=", "rep3"))).map((r) => Number(r.number)), [5]);
+    assert.equal(made.length, 1);
   });
 });
