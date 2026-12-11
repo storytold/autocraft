@@ -550,6 +550,17 @@ test("saveChecks of many PRs records waiting runs, and a failing query still sto
   const many = Array.from({ length: CHECKS_PER_QUERY + 1 }, (_, i) => 101 + i);
   await assert.rejects(refreshChecks(db, failing as never, "app", many), /GitHub is down/);
   assert.equal((await db.all(db.k.selectFrom("pr_checks").select("number").where("head_oid", "=", "new"))).length, CHECKS_PER_QUERY);
+  // A query GitHub gives up on is asked again in halves until it goes through: every PR is read.
+  const { Transient } = await import("../src/mirror.ts");
+  const heavy = { query: async (q: string) => {
+    const nums = [...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => Number(m[1]));
+    if (nums.length > 8) throw new Transient("gh: HTTP 504");
+    return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: "halved", mergeable: "MERGEABLE", maintainerCanModify: true }])) };
+  } };
+  const read = await refreshChecks(db, heavy as never, "app", many);
+  assert.deepEqual(read.map((r) => r.number).sort((a, b) => a - b), many, "every PR is read once");
+  // One PR GitHub cannot read fails the refresh: there is nothing left to halve.
+  await assert.rejects(refreshChecks(db, { query: async () => { throw new Transient("gh: HTTP 504"); } } as never, "app", [101]), /HTTP 504/);
 });
 
 test("the open-PR references follow an edit of the PR's text, from sync and from any other writer", async () => {

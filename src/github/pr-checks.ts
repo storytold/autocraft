@@ -3,7 +3,8 @@ import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
 import { optionalChecks } from "../optional-checks.ts";
-import type { Querier } from "../mirror.ts";
+import { Transient, type Querier } from "../mirror.ts";
+import { isRateLimited } from "./unsent.ts";
 import { overallsFrom, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
 import { loadPrHeadFailures, loadRunApprovals, recordRuns } from "../data/merge/index.ts";
@@ -252,12 +253,23 @@ export async function refreshChecks(db: Db, client: Querier, repo: string, numbe
   const all: PrChecks[] = [];
   // Rows are stored once BATCH_ROWS are read (and at the end), so the statements per PR stay a fraction of one.
   let unsaved: PrChecks[] = [];
+  // A query GitHub gives up on (a 504, a timeout, too heavy) is asked again in halves, down to one PR, as the mirror's pages are.
+  const read = async (chunk: number[]): Promise<PrChecks[]> => {
+    try {
+      const data = await client.query(checksQuery(chunk), { owner: ownerOf(repo), name: repo });
+      return parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
+    } catch (e) {
+      if (!(e instanceof Transient) || chunk.length < 2 || isRateLimited(e)) throw e;
+      log(`checks: ${repo}: ${e.message}; asking for ${chunk.length} PRs in halves`);
+      const mid = Math.ceil(chunk.length / 2);
+      return [...await read(chunk.slice(0, mid)), ...await read(chunk.slice(mid))];
+    }
+  };
   for (let i = 0; i < list.length; i += CHECKS_PER_QUERY) {
     const chunk = list.slice(i, i + CHECKS_PER_QUERY);
     let rows: PrChecks[];
     try {
-      const data = await client.query(checksQuery(chunk), { owner: ownerOf(repo), name: repo });
-      rows = parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
+      rows = await read(chunk);
     } catch (e) {
       // The rows read before a failed query are stored: a chunk that keeps failing loses only its own rows and the ones after it.
       if (unsaved.length) await saveChecks(db, unsaved).catch((s: unknown) => log(`checks: ${repo}: storing the rows read before the failed query failed: ${String((s as Error).message ?? s)}`));
