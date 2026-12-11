@@ -491,13 +491,17 @@ describe("github app registration", () => {
 describe("github app manifest", () => {
   // GitHub refuses a manifest whose webhook URL it cannot reach, even with the webhook off, so a local dashboard could not register.
   test("a dashboard GitHub cannot reach registers without a webhook; a public one keeps it, off", () => {
-    for (const base of ["http://localhost:8993", "http://127.0.0.1:8994", "http://[::1]:8993", "https://192.168.1.104:8443", "https://10.0.0.5", "http://autocraft.localhost"]) {
+    for (const base of ["http://localhost:8993", "http://127.0.0.1:8994", "http://[::1]:8993", "https://192.168.1.104:8443", "https://10.0.0.5", "http://autocraft.localhost",
+      // The URL parser keeps a terminal dot and writes an IPv4-mapped address in hex.
+      "http://localhost.:8993", "http://autocraft.localhost.", "http://[::ffff:127.0.0.1]:8993", "http://[::ffff:192.168.1.4]"]) {
       const m = appManifest("AutoCraft", base);
       assert.equal(m.hook_attributes, undefined, base);
       assert.ok(m.callback_urls.every((u) => u.startsWith(base)), base);
     }
-    const pub = appManifest("AutoCraft", "https://autocraft.example.com");
-    assert.ok(pub.hook_attributes?.url.startsWith("https://autocraft.example.com/"));
-    assert.equal(pub.hook_attributes?.active, false);
+    for (const base of ["https://autocraft.example.com", "https://autocraft.example.com.", "http://[::ffff:8.8.8.8]"]) {
+      const pub = appManifest("AutoCraft", base);
+      assert.ok(pub.hook_attributes?.url.startsWith(`${base}/`), base);
+      assert.equal(pub.hook_attributes?.active, false, base);
+    }
   });
 });
