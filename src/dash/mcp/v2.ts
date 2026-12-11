@@ -1,7 +1,7 @@
 // The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
 // dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
 // src/workflow.
-import { previewRequest, request, type RequestOptions } from "../../commands/request.ts";
+import { commandBusyLine, gaveUpOnContention, previewRequest, request, type RequestOptions } from "../../commands/request.ts";
 import type { Command, Request, RequestResult } from "../../commands/contract.ts";
 import { entryOfCommand, skillCommands, skillsFor, stepsText, type SkillArgs } from "../../commands/skill.ts";
 import { loadFacts } from "../../item/facts.ts";
@@ -134,7 +134,9 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
       lines.push(await send(db, user, req, ro));
     } catch (e) {
       console.error(`mcp run_skill on ${repo}: ${(e as Error).stack ?? e}`);
-      lines.push(t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
+      lines.push(gaveUpOnContention(e)
+        ? `${repo}: ${commandBusyLine(e)}`
+        : t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
     }
   }
   return { ok: true, text: lines.join("\n") };

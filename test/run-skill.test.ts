@@ -3,13 +3,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
-import { request, type RequestStore } from "../src/commands/request.ts";
+import { commandBusyLine, request, type RequestStore } from "../src/commands/request.ts";
 import type { Facts, ItemEvent, ItemRow, Reduced, View } from "../src/item/contract.ts";
 import { runSkillV2, sendCommandV2 } from "../src/dash/mcp/v2.ts";
 import { skillCommands, skillsFor } from "../src/commands/skill.ts";
 import { commandText } from "../src/item/line.ts";
 import { send } from "../src/dash/api/v2/request.ts";
 import type { Role, User } from "../src/dash/types.ts";
+import { SerializationGaveUp } from "../src/db/write-mode.ts";
 import { coreOn, coreRows } from "./helpers/core.ts";
 import { world as dbWorld } from "./world-db.ts";
 
@@ -161,6 +162,23 @@ test("run_skill on items in several repos goes on after one repo's request fails
     assert.ok(r.ok);
     assert.deepEqual(s.events.filter((e) => e.kind === "command").map((e) => e.item.repo).sort(), ["fontcraft", "photocraft"]);
     assert.match(r.text, /soundcraft: .*may have run/);
+  } finally {
+    console.error = logged;
+  }
+});
+
+test("run_skill on items in several repos answers a repo whose write gave up on contention as busy, not as a server error", async () => {
+  const s = world();
+  s.store.tracked = async () => new Set(["photocraft", "soundcraft"]);
+  const facts = s.store.facts!;
+  s.store.facts = async (db, key, now) => { if (key.repo === "soundcraft") throw new SerializationGaveUp(8, new Error("could not serialize access")); return await facts(db, key, now); };
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    const r = await runSkillV2(null as never, USER, { items: [ITEM, { repo: "soundcraft", number: 4 }], skill: "merge" }, opts(s));
+    assert.ok(r.ok);
+    assert.ok(r.text.includes(`soundcraft: ${commandBusyLine()}`), r.text);
+    assert.doesNotMatch(r.text, /server error/);
   } finally {
     console.error = logged;
   }

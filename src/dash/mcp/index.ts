@@ -2349,7 +2349,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
     if (e instanceof HttpError && e.status === 403 && e.message.startsWith("no write access")) return { text: e.message + PERMISSION_HINT, isError: true };
     if (e instanceof BadArgs || e instanceof HttpError) return { text: e.message, isError: true };
     // A command whose write still gave up on contention after request()'s own retries rolled back: say what was recorded.
-    if (name === "command" && gaveUpOnContention(e)) return { text: commandBusyLine(e), isError: true };
+    if ((name === "command" || name === "run_skill") && gaveUpOnContention(e)) return { text: commandBusyLine(e), isError: true };
     console.error(`mcp tool ${String(name)}: ${(e as Error).stack ?? e}`);
     return { text: "server error; it is logged", isError: true };
   }
