@@ -288,6 +288,28 @@ test("progress stops and ends that found no room are no infrastructure failures"
   assert.deepEqual(keys(noMonitor(), ends("pod", "no room: every build slot is taken")), []);
 });
 
+test("rate-drop:job leaves out jobs ended by a runner stop or build handover, and still reports real failures", async () => {
+  const { NEWER_STATE_FAILED, RUNNER_CRASH_LIMIT, RUNNER_STOPPED } = await import("../src/data/jobs/index.ts");
+  const base: EvalFacts["endedJobs"] = Array.from({ length: 230 }, (_, i) => ({
+    id: i + 1, step: "task", repo: "app", state: "done", error: null, summary: null, items: 1, acted: 1,
+    endedAt: iso(NOW - 2 * H - i * 5 * M),
+  }));
+  const withRecent = (error: string): EvalFacts => ({
+    ...noFacts(),
+    endedJobs: [
+      ...base,
+      ...Array.from({ length: 6 }, (_, i) => ({
+        id: 1000 + i, step: "task", repo: "app", state: "failed", error, summary: null, items: 0, acted: 0,
+        endedAt: iso(NOW - (i + 1) * 5 * M),
+      })),
+    ],
+  });
+  assert.deepEqual(keys(noMonitor(), withRecent(RUNNER_STOPPED)), []);
+  assert.deepEqual(keys(noMonitor(), withRecent(NEWER_STATE_FAILED)), []);
+  assert.deepEqual(keys(noMonitor(), withRecent(RUNNER_CRASH_LIMIT)), ["rate-drop:job:task"]);
+  assert.deepEqual(keys(noMonitor(), withRecent("boom")), ["rate-drop:job:task"]);
+});
+
 test("a timed limit well past its end is a stalled item; one not yet due is not", () => {
   const paused = (until: number) => item(5, { waitKind: "paused", waitRef: "limit:merge", waitUntil: iso(until) });
   assert.deepEqual(keys({ ...noMonitor(), items: [paused(NOW - 2 * H)] }), ["stalled:item:limit"]);
