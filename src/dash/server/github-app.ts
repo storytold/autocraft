@@ -35,7 +35,7 @@ export function githubAppRoutes(config: Config, deps: AppDeps, mint?: (owner: st
       const identity = (r.json as { identity?: unknown } | undefined)?.identity;
       if (identity !== "box" && identity !== "app") return { status: 400, json: { error: "The GitHub identity must be box or app." } };
       try {
-        const changed = await setGithubIdentityChecked(db, r.user.login, identity, { registered: () => !!config.secrets.app, mint });
+        const changed = await setGithubIdentityChecked(db, r.user.login, identity, { registered: () => !!config.secrets.app, boxConfigured: () => !!config.secrets.oauth, mint });
         if (!changed) return { status: 409, json: { error: `The GitHub identity is already ${identity === "app" ? "the GitHub App" : "the box account"}.` } };
       } catch (e) {
         if (e instanceof IdentityRefused) return { status: e.transient ? 503 : 409, json: { error: e.message, repos: e.repos } };
@@ -75,6 +75,7 @@ export function githubAppRoutes(config: Config, deps: AppDeps, mint?: (owner: st
     // Creates a one-time setup link; the URL path is in this answer only.
     method: "POST", pattern: "/api/admin/github-app/links", operator: true,
     handler: async (db, r): Promise<Res> => {
+      if (!config.secrets.oauth) return { status: 409, json: { error: "Organization setup links require an OAuth App." } };
       const org = String((r.json as { org?: unknown } | undefined)?.org ?? "").trim();
       const made = await createLink(db, r.user.login, org);
       return made ? { json: { link: made.link, url: `${config.baseUrl ?? ""}${made.path}` } } : { status: 400, json: { error: "That is not a GitHub organization name." } };

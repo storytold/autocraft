@@ -134,8 +134,9 @@ export class IdentityRefused extends Error {
 
 /** Sets the identity. Switching to `app` needs a registered app and an installation covering every tracked repo. Returns false when nothing changed. */
 export async function setGithubIdentityChecked(
-  db: Db, by: string, value: unknown, deps: { registered: () => boolean; mint?: (owner: string, repo: string) => Promise<string> },
+  db: Db, by: string, value: unknown, deps: { registered: () => boolean; boxConfigured?: () => boolean; mint?: (owner: string, repo: string) => Promise<string> },
 ): Promise<boolean> {
+  if (value === "box" && deps.boxConfigured?.() === false) throw new IdentityRefused("Configure the OAuth App before switching to the box account.", []);
   if (value === "app" && await githubIdentity(db) !== "app") {
     if (!deps.registered()) throw new IdentityRefused("No GitHub App is registered.", []);
     const { uncovered, unconfirmed } = await trackedCoverage(db, deps.mint);
