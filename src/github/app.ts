@@ -7,6 +7,7 @@
 // or an error message from here: `convertManifest` hands them straight to the
 // caller that writes them to the secrets file.
 import { createSign } from "node:crypto";
+import { isIP } from "node:net";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { effect } from "../db/effects.ts";
 
@@ -24,19 +25,42 @@ export class AppError extends Error {
 export type AppDeps = { apiBase?: string };
 
 export type Manifest = {
-  name: string; url: string; hook_attributes: { url: string; active: false }; redirect_url: string; setup_url: string; callback_urls: string[];
+  name: string; url: string; hook_attributes?: { url: string; active: false }; redirect_url: string; setup_url: string; callback_urls: string[];
   public: false; default_permissions: Record<string, "read" | "write">; default_events: string[];
 };
 
 /** Names GitHub accepts: at most 34 characters. */
 export const APP_NAME = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,33}$/;
 
+/**
+ * Whether GitHub can reach `baseUrl` from the public Internet, as far as its host tells: not a loopback, private or
+ * link-local address, nor a `localhost` or `.localhost` name. GitHub refuses a manifest whose webhook URL is one of these.
+ */
+export function publicHost(baseUrl: string): boolean {
+  // The URL parser keeps a name's terminal dot (`localhost.`) and writes an IPv4-mapped address in hex (`::ffff:7f00:1`).
+  const host = new URL(baseUrl).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) return false;
+  if (isIP(host) === 4) return publicV4(host.split(".").map(Number));
+  if (isIP(host) === 6) {
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mapped) { const hi = parseInt(mapped[1]!, 16), lo = parseInt(mapped[2]!, 16); return publicV4([hi >> 8, hi & 255, lo >> 8, lo & 255]); }
+    return !(host === "::1" || host === "::" || /^f[cd]/.test(host) || /^fe[89ab]/.test(host));
+  }
+  return true;
+}
+
+/** An IPv4 address outside the loopback, private, link-local and "this network" ranges. */
+function publicV4([a, b]: number[]): boolean {
+  return !(a === 127 || a === 10 || a === 0 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254));
+}
+
 export function appManifest(name: string, baseUrl: string): Manifest {
   return {
     name,
     url: REPO_URL,
     // Webhooks start off; an app manager turns them on in the app's settings (docs/operations.md, Webhooks). The URL is the one the server answers.
-    hook_attributes: { url: `${baseUrl}/webhooks/github`, active: false },
+    // GitHub refuses a webhook URL it cannot reach even while off, so a local dashboard registers the app without one.
+    ...(publicHost(baseUrl) && { hook_attributes: { url: `${baseUrl}/webhooks/github`, active: false } }),
     redirect_url: `${baseUrl}/auth/github-app/callback`,
     setup_url: `${baseUrl}/auth/github-app/setup`,
     callback_urls: [`${baseUrl}/auth/callback`, `${baseUrl}/discord/github/callback`],

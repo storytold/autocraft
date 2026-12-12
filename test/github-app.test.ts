@@ -13,6 +13,7 @@ import { addLogin } from "../src/access.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { sha256hex, TokenBox } from "../src/dash/server/crypto.ts";
 import { AppKeys } from "../src/github/app-keys.ts";
+import { appManifest } from "../src/github/app.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import type { Route } from "../src/dash/types.ts";
@@ -168,7 +169,9 @@ describe("github app registration", () => {
     const page = await (await boss.post("/auth/github-app/start", { name: "AutoCraft", csrf: await boss.csrf() })).text();
     const state = /settings\/apps\/new\?state=([A-Za-z0-9_-]+)/.exec(page)?.[1];
     assert.ok(state, "the start page posts to GitHub with a state");
-    assert.match(page, /&#34;active&#34;:false/);
+    // A loopback dashboard registers with no webhook at all (GitHub refuses one it cannot reach); a public one keeps it off (manifest test below).
+    assert.doesNotMatch(page, /&#34;active&#34;:true/);
+    assert.doesNotMatch(page, /webhooks\/github/);
     assert.match(page, /&#34;callback_urls&#34;:\[&#34;http:\/\/127\.0\.0\.1:\d+\/auth\/callback&#34;,&#34;http:\/\/127\.0\.0\.1:\d+\/discord\/github\/callback&#34;\]/);
 
     const done = await boss.req(`/auth/github-app/callback?code=good-code&state=${state}`);
@@ -482,5 +485,23 @@ describe("github app registration", () => {
     assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'github-app-remove' AND target = 'autocraft-test'").get() as { n: number }).n, 1);
     assert.ok(!JSON.stringify(await db.all(db.k.selectFrom("audit").select(kx.cols("audit")))).includes(CLIENT_SECRET));
     assert.equal((await boss.json("/api/admin/github-app/remove", {})).status, 409);
+  });
+});
+
+describe("github app manifest", () => {
+  // GitHub refuses a manifest whose webhook URL it cannot reach, even with the webhook off, so a local dashboard could not register.
+  test("a dashboard GitHub cannot reach registers without a webhook; a public one keeps it, off", () => {
+    for (const base of ["http://localhost:8993", "http://127.0.0.1:8994", "http://[::1]:8993", "https://192.168.1.104:8443", "https://10.0.0.5", "http://autocraft.localhost",
+      // The URL parser keeps a terminal dot and writes an IPv4-mapped address in hex.
+      "http://localhost.:8993", "http://autocraft.localhost.", "http://[::ffff:127.0.0.1]:8993", "http://[::ffff:192.168.1.4]"]) {
+      const m = appManifest("AutoCraft", base);
+      assert.equal(m.hook_attributes, undefined, base);
+      assert.ok(m.callback_urls.every((u) => u.startsWith(base)), base);
+    }
+    for (const base of ["https://autocraft.example.com", "https://autocraft.example.com.", "http://[::ffff:8.8.8.8]"]) {
+      const pub = appManifest("AutoCraft", base);
+      assert.ok(pub.hook_attributes?.url.startsWith(`${base}/`), base);
+      assert.equal(pub.hook_attributes?.active, false, base);
+    }
   });
 });
