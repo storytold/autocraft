@@ -500,6 +500,7 @@ test("an installation with only a GitHub App signs in and restarts using its sto
     github_app_client_id: "Iv1.test", github_app_client_secret: CLIENT_SECRET,
   }), { mode: 0o600 });
   const env = dbEnv(database.target, {
+    HOME: process.env.HOME,
     AUTOCRAFT_SECRETS_FILE: file, AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_BASE_URL: "https://dash.example",
   });
   const start = () => startServer({ config: loadConfig(env), db: local, githubApi: `http://127.0.0.1:${(github.address() as AddressInfo).port}` });
