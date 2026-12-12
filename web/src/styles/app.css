@@ -34,6 +34,8 @@
     outline: 2px solid rgb(var(--st-accent-ink-rgb));
     outline-offset: 1px;
   }
+  /* Native select dropdown lists follow the theme. */
+  select option { background-color: var(--st-sunken); color: rgb(var(--st-fg-rgb)); }
   /* ArtCraft: pressable controls get a 3px corner. */
   button,
   select,
