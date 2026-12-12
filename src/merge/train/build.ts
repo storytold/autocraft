@@ -188,12 +188,12 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
           const out = new Set(step.numbers);
           const fresh = layer.filter((pr) => out.has(pr.number) && !skip.has(pr.number));
           // As below: a hook naming only PRs already left out would rebuild the same layer forever.
-          if (!fresh.length) throw new Error(`cannot leave out ${step.numbers.map((n) => `issue ${n}`).join(", ")}`);
+          if (!fresh.length) throw new Error(`the repin of the car on ${short(base)} cannot leave out ${step.numbers.map((n) => `pull request ${n}`).join(", ")}`);
           for (const pr of fresh) { later.push({ number: pr.number, head: pr.head, why: step.why }); skip.add(pr.number); }
         } else {
           // A broken invariant (a hook naming a PR already kept off the pin-only path) would rebuild the same layer forever: fail loudly.
           const fresh = step.numbers.filter((n) => !noPinOnly.has(n));
-          if (!fresh.length) throw new Error(`cannot cover the pins of ${step.numbers.map((n) => `issue ${n}`).join(", ")}`);
+          if (!fresh.length) throw new Error(`the repin of the car on ${short(base)} cannot cover the pins of ${step.numbers.map((n) => `pull request ${n}`).join(", ")}`);
           noPinOnly = new Set([...noPinOnly, ...fresh]);
         }
         cur = base;
