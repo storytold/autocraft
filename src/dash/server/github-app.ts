@@ -12,6 +12,7 @@ import type { Session } from "./sessions.ts";
 import { AppError, APP_NAME, appManifest, appName, convertManifest, installUrl, installations, installationRepos, registrationUrl, settingsUrl, transferUrl, type AppDeps } from "../../github/app.ts";
 import type { Res, Route } from "../types.ts";
 import { envVar } from "../../env.ts";
+import { t } from "../../i18n/index.ts";
 import type { Config } from "./config.ts";
 import { boundAppKeys } from "../../github/app-keys.ts";
 import { githubIdentity, IdentityRefused, setGithubIdentityChecked } from "../../github/identity.ts";
@@ -75,7 +76,7 @@ export function githubAppRoutes(config: Config, deps: AppDeps, mint?: (owner: st
     // Creates a one-time setup link; the URL path is in this answer only.
     method: "POST", pattern: "/api/admin/github-app/links", operator: true,
     handler: async (db, r): Promise<Res> => {
-      if (!config.secrets.oauth) return { status: 409, json: { error: "Organization setup links require an OAuth App." } };
+      if (!config.secrets.oauth) return { status: 409, json: { error: t("Organization setup links require an OAuth App.") } };
       const org = String((r.json as { org?: unknown } | undefined)?.org ?? "").trim();
       const made = await createLink(db, r.user.login, org);
       return made ? { json: { link: made.link, url: `${config.baseUrl ?? ""}${made.path}` } } : { status: 400, json: { error: "That is not a GitHub organization name." } };

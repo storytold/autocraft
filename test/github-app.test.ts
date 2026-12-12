@@ -506,6 +506,7 @@ test("an installation with only a GitHub App signs in and restarts using its sto
   const start = () => startServer({ config: loadConfig(env), db: local, githubApi: `http://127.0.0.1:${(github.address() as AddressInfo).port}` });
   await assert.rejects(start, /autocraft-server identity app/);
   const identity = (value: "box" | "app"): string => execFileSync(process.execPath, ["src/cli.ts", "identity", value], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  assert.match(identity("box"), /already box/);
   assert.match(identity("app"), /identity app/);
   assert.throws(() => identity("box"), /OAuth App/);
 
@@ -544,6 +545,7 @@ test("an installation with only a GitHub App signs in and restarts using its sto
     assert.equal((await signed.json("/api/admin/github-app/identity", { identity: "box" })).status, 409);
     assert.equal((await signed.json("/api/admin/github-app/links", { org: "glasswing" })).status, 409);
     assert.equal((await signed.req("/auth/setup")).status, 503);
+    assert.equal((await signed.req("/auth/github-app/setup?installation_id=7")).headers.get("location"), "/admin/github-app");
   } finally {
     await first.close();
   }

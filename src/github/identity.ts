@@ -15,6 +15,7 @@ import { knownSlugs, rememberSlug } from "./slugs.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { AppNotInstalledError, installationToken, readAppSecrets, RepoNotInInstallationError } from "./install-token.ts";
 import type { Db } from "../db/index.ts";
+import { t } from "../i18n/index.ts";
 
 export type Identity = "app" | `user:${string}`;
 export type GithubIdentity = "box" | "app";
@@ -136,7 +137,10 @@ export class IdentityRefused extends Error {
 export async function setGithubIdentityChecked(
   db: Db, by: string, value: unknown, deps: { registered: () => boolean; boxConfigured?: () => boolean; mint?: (owner: string, repo: string) => Promise<string> },
 ): Promise<boolean> {
-  if (value === "box" && deps.boxConfigured?.() === false) throw new IdentityRefused("Configure the OAuth App before switching to the box account.", []);
+  // Already the box account: nothing changes, so nothing is refused.
+  if (value === "box" && await githubIdentity(db) !== "box" && deps.boxConfigured?.() === false) {
+    throw new IdentityRefused(t("Configure the OAuth App before switching to the box account."), []);
+  }
   if (value === "app" && await githubIdentity(db) !== "app") {
     if (!deps.registered()) throw new IdentityRefused("No GitHub App is registered.", []);
     const { uncovered, unconfirmed } = await trackedCoverage(db, deps.mint);

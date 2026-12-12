@@ -237,9 +237,11 @@ export const commands = {
       if (args[0] === undefined) { console.log(await githubIdentity(db)); return; }
       try {
         const file = envVar("SECRETS_FILE");
+        // Dev auth signs in to the dashboard without an OAuth App; otherwise box sign-in needs the secrets file's OAuth pair.
+        const devAuth = envVar("DEV_AUTH") === "1";
         const changed = await setGithubIdentityChecked(db, "cli", args[0], {
           registered: () => readAppSecrets() !== null,
-          boxConfigured: () => !file || readSecrets(file).oauth !== null,
+          boxConfigured: () => devAuth || (!!file && readSecrets(file).oauth !== null),
         });
         console.log(changed ? `identity ${args[0]} (dashboard sessions end; everyone signs in again)` : `identity was already ${args[0]}`);
       } catch (e) {
