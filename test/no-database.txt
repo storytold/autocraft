@@ -15,6 +15,7 @@ data-layer.test.ts
 discord-perms.test.ts
 downloads-classify.test.ts
 env-crypto.test.ts
+exec-utf8.test.ts
 gql-documents.test.ts
 hardening-visibility.test.ts
 helper-supervision.test.ts
