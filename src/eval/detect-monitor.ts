@@ -4,7 +4,7 @@
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { cancelledRun, isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
-import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
+import { detect, dur, hash8, HOUR, jobStopError, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
 /** The monitor's bounds: floors under the bounds history gives, windows and minimum volumes. */
@@ -322,7 +322,7 @@ function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {
   for (const [kind, rows] of groupBy(f.taskRuns.filter((r) => r.endedAt !== null && !noFailure(r)), (r) => r.kind)) {
     rateDrop(out, `rate-drop:task:${kind}`, `${kind} task runs`, rows.map((r) => ({ id: `run:${r.id}`, at: at(r.endedAt!), ok: r.endKind === "outcome" && r.outcome !== "failed", error: r.error, ref: { repo: r.repo, number: r.number } })), now);
   }
-  for (const [step, rows] of groupBy(f.endedJobs, (j) => j.step)) {
+  for (const [step, rows] of groupBy(f.endedJobs.filter((j) => !(j.state === "failed" && jobStopError(j.error))), (j) => j.step)) {
     rateDrop(out, `rate-drop:job:${step}`, `${step} jobs`, rows.map((j) => ({ id: `job:${j.id}`, at: at(j.endedAt), ok: j.state === "done", error: j.error, ...(j.repo && { repo: j.repo }) })), now);
   }
 }

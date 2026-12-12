@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadEvalCauses, loadEvalFacts, loadMonitorFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
+import { NEWER_STATE_FAILED, RUNNER_CRASH_LIMIT, RUNNER_STOPPED } from "../src/data/jobs/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import { checkGroom, loadGroomFacts } from "../src/eval/groom.ts";
@@ -571,4 +572,24 @@ test("a detector's issue is not quiet while its causes are misread, a new one ga
   const row = (await loadEvalCauses(db)).get("detector:task-start-gap")!;
   assert.ok(row.evidence.every((e) => e.at > iso(later - 5 * H)), "a create tried again gathers nothing from before the deploy");
   assert.ok(!row.summary.includes("task-start-gap:review"));
+});
+
+test("step-failing leaves out jobs ended by a runner stop or build handover, and still counts real failures", () => {
+  const job = (id: number, step: string, error: string): EvalFacts["endedJobs"][number] => ({
+    id, step, repo: "app", state: "failed", error, summary: null, items: 0, acted: 0, endedAt: iso(NOW - (id % 5) * 60_000),
+  });
+  const facts: EvalFacts = {
+    queuedCalls: [], runners: [], liveJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [],
+    endedJobs: [
+      job(1, "task", RUNNER_STOPPED), job(2, "task", RUNNER_STOPPED), job(3, "task", RUNNER_STOPPED),
+      job(4, "eval", NEWER_STATE_FAILED), job(5, "eval", NEWER_STATE_FAILED), job(6, "eval", NEWER_STATE_FAILED),
+      job(7, "embed", RUNNER_CRASH_LIMIT), job(8, "embed", RUNNER_CRASH_LIMIT), job(9, "embed", RUNNER_CRASH_LIMIT),
+      job(10, "rank", "database locked"), job(11, "rank", "database locked"), job(12, "rank", "database locked"),
+    ],
+  };
+  const steps = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 })
+    .filter((g) => g.detector === "step-failing")
+    .map((g) => g.key.split(":")[1])
+    .sort();
+  assert.deepEqual(steps, ["embed", "rank"]);
 });

@@ -2,10 +2,13 @@
 // the cause (never by an item), with their evidence. Pure: the facts come from src/data/eval, the health checks from the caller.
 import { createHash } from "node:crypto";
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
-import { PACED_SUMMARY } from "../data/jobs/index.ts";
+import { NEWER_STATE_FAILED, PACED_SUMMARY, RUNNER_STOPPED } from "../data/jobs/index.ts";
 import { CANCELLED_LAYER, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
+
+/** A job ended by a runner stop or a build handover, which the planner does not count as a failure (src/data/jobs/lanes.ts). */
+export const jobStopError = (error: string | null): boolean => error === RUNNER_STOPPED || error === NEWER_STATE_FAILED;
 
 export const MIN = 60_000;
 export const HOUR = 60 * MIN;
@@ -131,7 +134,7 @@ export function detect(x: DetectInput): Group[] {
     collect(out, key, "jobs-wait-on-calls", { id: `job:${oldest.id}`, at: oldest.requestedAt, note: `${oldest.step} queued ${mins(now - Date.parse(oldest.requestedAt))} min behind them` });
   }
 
-  const failed = f.endedJobs.filter((j) => j.state === "failed" && j.error && Date.parse(j.endedAt) >= day);
+  const failed = f.endedJobs.filter((j) => j.state === "failed" && j.error && !jobStopError(j.error) && Date.parse(j.endedAt) >= day);
   for (const [k, rows] of groupBy(failed, (j) => `${j.step}\u0000${normalizeError(j.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [step, norm] = k.split("\u0000") as [string, string];
