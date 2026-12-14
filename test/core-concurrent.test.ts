@@ -820,7 +820,7 @@ test("calls domains: a submit and a withdrawal of one leased call end it once, a
       await check.prepare("UPDATE remote_calls SET lease_secret_hash = ? WHERE id = ?").run(sha256hex(secret), id);
       const lease: LiveLease = {
         id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, repos: [], root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
-        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000,
+        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000, workspace: false,
       };
       const [a, b] = [workers[round % WORKERS]!, workers[(round + 1) % WORKERS]!];
       const submit = submitLease(a, lease, { reply: "ok", model: "m", usage: null, turns: 1, sessionId: null, tools: [], durationMs: 10 }, CALL_NOW);
@@ -879,7 +879,7 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
 
     // Two landings of one car: the second sees the first's record and writes none.
     const car = Number((await a.prepare("SELECT id FROM merge_batches WHERE repo = ? ORDER BY id LIMIT 1").get(TRAIN_A))!.id);
-    const landing = { repo: TRAIN_A, car, at: TRAIN_AT, mainSha: "m1", runId: "r4", by: "pipeline", members: [{ number: 1, head: "h1", path: "maintainer" as const }] };
+    const landing = { repo: TRAIN_A, car, at: TRAIN_AT, mainSha: "m1", runId: "r4", by: "pipeline", members: [{ number: 1, head: "h1" }] };
     const locks = [itemDomain({ repo: TRAIN_A, number: 1 }), mergeDomain(TRAIN_A)];
     const land1 = holdOpen(a, locks, () => recordCarLanded(a, landing));
     await sleep(100);
@@ -896,13 +896,13 @@ test("merge domain: one repo's car openings and landings run one at a time (dist
     const [car2] = await openBurst(a, [carOf(TRAIN_A, [5])], TRAIN_AT, "r5");
     const otherItem = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 99 })]);
     await sleep(100);
-    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5", path: "rule" }] }), 2_000), "another item's write does not hold the landing");
+    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5" }] }), 2_000), "another item's write does not hold the landing");
     otherItem.release();
     await otherItem.done;
     const [car3] = await openBurst(a, [carOf(TRAIN_A, [6])], TRAIN_AT, "r6");
     const member = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 6 })]);
     await sleep(100);
-    const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6", path: "rule" }] });
+    const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6" }] });
     await waits(land3, 200, "a member's item write holds the landing");
     member.release();
     await Promise.all([member.done, land3]);
@@ -973,7 +973,7 @@ test("item domain: a sync write of an item runs beside another item's held write
   }
 });
 
-test("item domain: a sync write that binds a new author id runs again under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
+test("item domain: a sync write binds a new author id in a write of its own under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   const holds: { release: () => void }[] = [];
   try {

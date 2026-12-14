@@ -5,16 +5,15 @@ import type { Db } from "../db/index.ts";
 import { itemId, type ItemKey, type ItemRow, type PodFacts, type RecheckKey, type Tries, type TriesKey, type Wait } from "./contract.ts";
 import { HARNESS_KINDS, type HealthLayer, type Task, type TaskKind } from "../task/contract.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { loadItemRow } from "../data/item/index.ts";
-import { liveTasksMany, triesAt } from "../data/task/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
+import { liveTasksMany, triesAtMany } from "../data/task/index.ts";
 import { isSessionEnvProblem } from "../build/envs.ts";
-import { loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
+import { loadTrackedRepos, loadTrips, readConfig } from "../data/control/index.ts";
 import { loadEnvs } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { aheadFor, type AheadView } from "../runner/core-route.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
-import { itemRoutes, layerHealthyNow, liveOf, pausesOf, podsOf, sessionEnvironments, workspacePool } from "./facts.ts";
+import { itemRoutes, layerHealthyNow, liveOf, loadPool, pausesOf, podsOf } from "./facts.ts";
 import { runnerWait } from "./next.ts";
 import { redMainHead } from "./red-main.ts";
 
@@ -34,8 +33,7 @@ type Holds = { live: readonly Task[]; pipelineOn: boolean; repoOn: boolean; trip
  * - `infra`: whether the layer's check passes, whether it has a stored check, the newest release of new code, and on the pod and
  *   workspace layers the session environment's stalled volume provisioner and whether the pool is misconfigured; and the holds
  *   next() checks before it (Holds).
- * - `paused`: the pipeline switch, the repo's switch, the active trips, whether the item's author is outside (read for a surge
- *   wait only; null: not read), and whether its branch is a red-main branch.
+ * - `paused`: the pipeline switch, the repo's switch, the active trips, and whether its branch is a red-main branch.
  * - `access`: nothing; no access wait holds (waitHolds).
  */
 export type WaitState =
@@ -43,7 +41,7 @@ export type WaitState =
   | ({ kind: "pod"; pods: PodFacts } & Holds)
   | ({ kind: "runner"; ahead: AheadView; quiet: boolean; redBranch: boolean; pods: PodFacts } & Holds)
   | ({ kind: "infra"; healthy: boolean; checked: boolean; releasedAt: string | null; volumes?: string; misconfigured?: string } & Holds)
-  | { kind: "paused"; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; outside: boolean | null; redBranch: boolean }
+  | { kind: "paused"; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; redBranch: boolean }
   | { kind: "access" };
 
 /** `<repo>#<n>` as an item; null for any other ref (a batch). */
@@ -55,57 +53,100 @@ function itemOfRef(ref: string): ItemKey | null {
 
 const POOL_LAYERS: readonly HealthLayer[] = ["pod", "workspace"];
 
-/** The workspace pool as the facts read it, with the item's own held workspace. */
-async function podsFor(db: Db, item: ItemKey, nowMs: number): Promise<PodFacts> {
-  const envs = await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs, nowMs);
-  return podsOf(envs, { active: pool.active, holds: pool.holders.has(itemId(item)) });
+/**
+ * What the narrow re-checks of one wave read (readWaitState), for the woken items `keyed`: each read is made once, when the first
+ * item that needs it asks, for every item of the wave at once. The pool, the environments, the settings, the trips, the core health
+ * and the routing pass are the same for every item; the live tasks, mirror rows, core rows, tries and quiet marks are read for all
+ * the items in one statement each. A re-check that wakes K items thus reads what it reads for one.
+ */
+export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKey }[], at: string) {
+  const nowMs = Date.parse(at);
+  const items = [...new Map(keyed.map((x) => [itemId(x.item), x.item] as const)).values()];
+  const once = <T>(read: () => Promise<T>): (() => Promise<T>) => {
+    let p: Promise<T> | undefined;
+    return () => (p ??= read());
+  };
+  const others = [...new Map(keyed.flatMap((x) => {
+    const other = x.on.kind === "item" ? itemOfRef(x.on.ref) : null;
+    return other ? [[itemId(other), other] as const] : [];
+  })).values()];
+  const live = once(() => liveTasksMany(db, items));
+  const mirror = once(() => loadItems(db, items, "pr"));
+  const rows = once(() => loadItemRows(db, items));
+  const cfg = once(() => readConfig(db, ["pipeline_enabled"]));
+  const tracked = once(() => loadTrackedRepos(db, [...new Set(items.map((i) => i.repo))]));
+  const trips = once(() => loadTrips(db, { active: true }));
+  const health = once(() => loadCoreHealth(db));
+  const refs = once(() => loadItems(db, others, "ref"));
+  // The tries of every item, from the mirror's heads and the core rows' tries starts, with the newest release of new code.
+  const tries = once(async () => {
+    const [m, r, h] = await Promise.all([mirror(), rows(), health()]);
+    return await triesAtMany(db, items.map((item) => {
+      const row = r.get(itemId(item));
+      return { item, head: row?.kind === "pr" ? m.get(itemId(item))?.head_oid ?? null : null, since: row?.triesSince ?? null };
+    }), h.releasedAt ?? null);
+  });
+  /** The pipeline switch, the item's repo switch and the active trips. */
+  const switches = async (item: ItemKey): Promise<Pick<Holds, "pipelineOn" | "repoOn" | "trips">> => {
+    const [c, t, tr] = await Promise.all([cfg(), tracked(), trips()]);
+    return { pipelineOn: c.pipelineEnabled, repoOn: t.get(item.repo)?.on ?? false, trips: new Set(tr.keys()) };
+  };
+  return {
+    pool: once(() => loadPool(db, nowMs)),
+    envs: once(() => loadEnvs(db, { enabled: true, nowMs })),
+    ahead: once(() => aheadFor(db, nowMs)),
+    quiet: once(() => loadQuiet(db, items.map(itemId))),
+    mirror, health, switches,
+    /** The holds next() checks before the pod and the runner, for the item (Holds). */
+    async holds(item: ItemKey): Promise<Holds> {
+      const id = itemId(item);
+      const [l, sw, rs] = await Promise.all([live(), switches(item), tries()]);
+      return { live: l.get(id) ?? [], ...sw, tries: rs.get(id) ?? {} };
+    },
+    /** The mirror row of `other`, an item a woken item waits on. */
+    async ref(other: ItemKey) {
+      return (await refs()).get(itemId(other));
+    },
+  };
 }
 
-/** The holds next() checks before the pod and the runner, for the item (Holds); `core` when the caller has read the core health. */
-async function readHolds(db: Db, item: ItemKey, nowMs: number, core?: Awaited<ReturnType<typeof loadCoreHealth>>): Promise<Holds> {
-  const id = itemId(item);
-  const [live, mirror, row, cfg, tracked, trips, health] = await Promise.all([
-    liveTasksMany(db, [item]), loadItems(db, [item], "pr"), loadItemRow(db, item), readConfig(db, ["pipeline_enabled"]), loadTrackedRepos(db, [item.repo]),
-    loadTrips(db, { active: true }), core ?? loadCoreHealth(db),
-  ]);
-  const tries = await triesAt(db, item, row?.kind === "pr" ? mirror.get(id)?.head_oid ?? null : null, row?.triesSince ?? null, health.releasedAt ?? null);
-  return { live: live.get(id) ?? [], pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(item.repo)?.on ?? false, trips: new Set(trips.keys()), tries };
+/** What one wave of re-checks woken by their keys reads (waitReads). */
+export type WaitReads = ReturnType<typeof waitReads>;
+
+/** The workspace pool as the facts read it, with the item's own held workspace. */
+async function podsFor(reads: WaitReads, item: ItemKey): Promise<PodFacts> {
+  const { envs, pool } = await reads.pool();
+  return podsOf(envs, { active: pool.active, holds: pool.holders.has(itemId(item)) });
 }
 
 /**
  * Reads what `on`, the key that woke `item`, names (WaitState): a few statements, issued at once so they join the caller's
- * `db.together` wave. Null for a key whose wait always takes the full step (ci, github, author, backoff, a batch item, a build
- * pool, the harness layer).
+ * `db.together` wave; with `reads` (waitReads over the wave's items), what the wave's items share is read once for all of them.
+ * Null for a key whose wait always takes the full step (ci, github, author, backoff, a batch item, a build pool, the harness layer).
  */
-export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: string): Promise<WaitState | null> {
-  const nowMs = Date.parse(at);
+export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: string, reads: WaitReads = waitReads(db, [{ item, on }], at)): Promise<WaitState | null> {
   switch (on.kind) {
     case "item": {
       const other = itemOfRef(on.ref);
       if (!other) return null;
-      const row = (await loadItems(db, [other], "ref")).get(itemId(other));
+      const row = await reads.ref(other);
       return { kind: "item", state: row?.state ?? null };
     }
     case "pod": {
       if (on.ref !== `workspace:${item.repo}`) return null;
-      const [pods, holds] = await Promise.all([podsFor(db, item, nowMs), readHolds(db, item, nowMs)]);
+      const [pods, holds] = await Promise.all([podsFor(reads, item), reads.holds(item)]);
       return { kind: "pod", pods, ...holds };
     }
     case "runner": {
       const id = itemId(item);
-      const [holds, ahead, quiet, mirror, pods] = await Promise.all([
-        readHolds(db, item, nowMs), aheadFor(db, nowMs), loadQuiet(db, [id]), loadItems(db, [item], "pr"), podsFor(db, item, nowMs),
-      ]);
-      return { kind: "runner", ahead, quiet: quiet.size > 0, redBranch: !!redMainHead(mirror.get(id)?.head_ref ?? ""), pods, ...holds };
+      const [holds, ahead, quiet, mirror, pods] = await Promise.all([reads.holds(item), reads.ahead(), reads.quiet(), reads.mirror(), podsFor(reads, item)]);
+      return { kind: "runner", ahead, quiet: quiet.has(id), redBranch: !!redMainHead(mirror.get(id)?.head_ref ?? ""), pods, ...holds };
     }
     case "infra": {
       const layer = on.ref;
       if (layer === "harness") return null;
-      const core = await loadCoreHealth(db);
-      const [healthy, envs, holds] = await Promise.all([
-        layerHealthyNow(layer, db), POOL_LAYERS.includes(layer) ? loadEnvs(db, { enabled: true, nowMs }) : Promise.resolve(null), readHolds(db, item, nowMs, core),
-      ]);
+      const core = await reads.health();
+      const [healthy, envs, holds] = await Promise.all([layerHealthyNow(layer, db), POOL_LAYERS.includes(layer) ? reads.envs() : Promise.resolve(null), reads.holds(item)]);
       const { volumes, misconfigured } = envs ? podsOf(envs) : { volumes: undefined, misconfigured: undefined };
       return {
         kind: "infra", healthy, checked: core.layers[layer] !== undefined, releasedAt: core.releasedAt ?? null,
@@ -113,18 +154,10 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
       };
     }
     case "paused": {
-      const by = on.ref.startsWith("switch:") || on.ref === "surge" || on.ref.startsWith("breaker:");
+      const by = on.ref.startsWith("switch:") || on.ref.startsWith("breaker:");
       if (!by) return null;
-      const surge = on.ref === "surge";
-      const [cfg, tracked, trips, mirror, text, insiders] = await Promise.all([
-        readConfig(db, ["pipeline_enabled"]), loadTrackedRepos(db, [item.repo]), loadTrips(db, { active: true }), loadItems(db, [item], "pr"),
-        surge ? loadItems(db, [item], "text") : Promise.resolve(null), surge ? loadInsiders(db) : Promise.resolve(null),
-      ]);
-      const author = text?.get(itemId(item));
-      return {
-        kind: "paused", pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(item.repo)?.on ?? false, trips: new Set(trips.keys()),
-        outside: insiders ? !!author && isOutsideAuthor(author, insiders) : null, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? ""),
-      };
+      const [sw, mirror] = await Promise.all([reads.switches(item), reads.mirror()]);
+      return { kind: "paused", ...sw, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? "") };
     }
     case "access":
       return { kind: "access" };
@@ -147,8 +180,8 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
  *   provisioner), before its `until` when it names one; a misconfigured session pool's wait while the pool is still misconfigured
  *   the same way; a wait that ends at a time on another layer while that time is ahead, the layer passes and has the same kind of
  *   check, and no new code came since it began. A deploy wait takes the full step. A wait of a task holds only while the task is
- *   queued and no pause, source size or incomplete clone holds it.
- * - paused: the switch, surge or breaker pause covering the wait's step is still the one the wait names.
+ *   queued and no pause, source size, incomplete clone or missing packages holds it.
+ * - paused: the switch or breaker pause covering the wait's step is still the one the wait names.
  * - access: never: no step makes an access wait any more, so the full step leaves it.
  */
 export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null, now: string): boolean {
@@ -198,10 +231,8 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
     case "paused": {
       if (state.kind !== "paused" || state.redBranch) return false;
       const d = w.detail;
-      if ((d.by !== "switch" && d.by !== "surge" && d.by !== "breaker") || d.step === undefined) return false;
-      // The surge comes before a breaker: without the author read, a tripped surge leaves the answer to the full step.
-      if (state.outside === null && d.by !== "switch" && state.trips.has(OUTSIDE_SURGE_KEY)) return false;
-      const pauses = pausesOf({ row, repo: row.item.repo, repoOn: state.repoOn, pipelineOn: state.pipelineOn, outside: state.outside ?? false, trips: state.trips, mergeLimit: null });
+      if ((d.by !== "switch" && d.by !== "breaker") || d.step === undefined) return false;
+      const pauses = pausesOf({ row, repo: row.item.repo, repoOn: state.repoOn, pipelineOn: state.pipelineOn, trips: state.trips, mergeLimit: null });
       const p = pauses[d.step as TaskKind | "merge"];
       return !!p && p.ref === w.ref && p.by === d.by;
     }
@@ -210,17 +241,19 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
   }
 }
 
-/** Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size or an incomplete clone, or either is unknown: a tripped surge (who is outside is not read). */
+/**
+ * Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size, an incomplete clone or packages its
+ * toolchain image lacks.
+ */
 function pausedOrHeld(row: ItemRow, task: Task, h: Holds): boolean {
-  if (h.trips.has(OUTSIDE_SURGE_KEY)) return true;
-  if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, outside: false, trips: h.trips, mergeLimit: null })[task.kind]) return true;
-  return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone));
+  if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, trips: h.trips, mergeLimit: null })[task.kind]) return true;
+  return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone || t.lastPackages));
 }
 
 /**
  * Whether none of the holds next() (queuedHold) checks before the pod applies to the queued `task`, as far as `h` tells: no pause,
- * source size or incomplete clone (pausedOrHeld), no infra failure or AutoCraft's own fault in its tries, no backoff, and no
- * upstream pull request of an autorepin.
+ * source size, incomplete clone or missing packages (pausedOrHeld), no infra failure or AutoCraft's own fault in its tries, no
+ * backoff, and no upstream pull request of an autorepin.
  */
 function nothingEarlierHolds(row: ItemRow, task: Task, h: Holds, now: string): boolean {
   if (pausedOrHeld(row, task, h)) return false;
@@ -230,7 +263,7 @@ function nothingEarlierHolds(row: ItemRow, task: Task, h: Holds, now: string): b
 }
 
 /** Two waits alike but for their start: kind, ref, time and detail, with absent and undefined fields the same. */
-function sameWaitBody(a: Wait, b: Wait): boolean {
+export function sameWaitBody(a: Wait, b: Wait): boolean {
   const body = (w: Wait) => canonical({ kind: w.kind, ref: w.ref, until: "until" in w ? w.until : undefined, detail: w.detail });
   return body(a) === body(b);
 }

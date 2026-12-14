@@ -1,6 +1,6 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
-import { AUTO_RULE, CI_READ_PER_REPO, delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
+import { CI_READ_PER_REPO, delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
 import type { QueueWait } from "../merge/train/types.ts";
@@ -159,16 +159,6 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
   return { line: t("{what} ({who}); ends when the run finishes.", { what, who }), head: what, pub: task.kind !== "update" && !runner ? t("Queued to start") : what };
 }
 
-/**
- * The queued pushing work a person asked for beside the open question (an `update` leaves the question open), which waits for
- * the answer: the gate pushes nothing while a question is open (src/task/gate.ts itemLease). Null for any other task.
- */
-function askedPush(task: Task | null): string | null {
-  if (!task || task.state !== "queued" || !task.pushes || !task.requestedBy || task.requestedBy.login === AUTO_RULE) return null;
-  const what = task.trigger.update !== undefined ? t("the update") : t("the {task} task", { task: task.kind });
-  return t("{login} asked for {what}; it starts once the question is answered, as AutoCraft pushes nothing while a question is open.", { login: task.requestedBy.login, what });
-}
-
 /** The state sentence of an item, its headline and its public form. */
 export function stateSaid(row: ItemRow, o: { question: Question | null; task: Task | null; runner: string | null; held?: string | null; locale?: string }): Said {
   return inLocale(o.locale, () => {
@@ -193,11 +183,8 @@ function stateDraft(row: ItemRow, o: { question: Question | null; task: Task | n
       return said(t("Working; ends when the current step finishes."), t("Working"));
     case "waiting":
       return row.wait ? waitSaid(row.wait) : said(t("Waiting; ends when its condition clears."), t("Waiting"));
-    case "asking": {
-      const d = o.question ? questionSaid(o.question) : said(t("Needs an answer; ends when a maintainer answers."), t("Needs an answer"));
-      const held = askedPush(o.task);
-      return held ? { ...d, line: `${d.line} ${held}` } : d;
-    }
+    case "asking":
+      return o.question ? questionSaid(o.question) : said(t("Needs an answer; ends when a maintainer answers."), t("Needs an answer"));
     case "parked":
       if (row.parked?.kind === "hold" && row.updateFirst?.why) return said(t("On hold: the work asked for after the update needs its merge, and {why}; ends with the next command.", { why: row.updateFirst.why }), t("On hold"));
       return row.parked?.kind === "backlog"
@@ -223,11 +210,18 @@ function queueSaid(close: QueueWait | undefined): Draft {
   const head = t("Waiting in the landing queue for the next car");
   if (!close) return said(t("Waiting in the landing queue for the next car; ends when a car takes it."), head);
   if (close.kind === "unreadable") {
-    return said(t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) }), t("Waiting in the landing queue: its head could not be read"));
+    const line = close.until
+      ? t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) })
+      : t("Waiting in the landing queue: cars are built without it because {why}; a new head or a new AutoCraft release ends it.", { why: close.why });
+    return said(line, t("Waiting in the landing queue: its head could not be read"));
+  }
+  if (close.kind === "resolution") {
+    return said(t("Waiting in the landing queue: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the landing queue for #{n}'s conflict resolution", { n: close.behind }));
   }
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
-    : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");
+    : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved")
+    : close.kind === "publish" ? t("cars to publish again: a new AutoCraft release, a move of the default branch or a newly queued PR") : t("a running car to finish");
   return close.until
     ? said(t("Waiting in the landing queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
     : said(t("Waiting in the landing queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
@@ -359,8 +353,10 @@ function waitDraft(wait: Wait): Draft {
           const reviewer = d.reviewer ?? t("A reviewer");
           if (d.takeoverAt && d.proof) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
-            return shown(said(t("The check of the changes {reviewer} requested could not run; it runs again at {at}, and AutoCraft dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
-              t("{reviewer} requested changes; AutoCraft checks for them again at {at}", { reviewer, at })));
+            // Publicly without the time, which moves at every retry.
+            return said(t("The check of the changes {reviewer} requested could not run; it runs again at {at}, and AutoCraft dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
+              t("{reviewer} requested changes; AutoCraft checks for them again at {at}", { reviewer, at }),
+              t("{reviewer} requested changes", { reviewer }));
           }
           if (d.takeoverAt) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
@@ -434,7 +430,7 @@ function waitDraft(wait: Wait): Draft {
       const { login, write } = wait.detail;
       return said(t("Waiting for {login} to sign in so the {write} runs as them; ends when they sign in.", { login, write }), t("Waiting for {login} to sign in so the {write} runs as them", { login, write }));
     }
-    // A daily limit, a breaker or the surge breaker is AutoCraft's own quota or safety switch: publicly only "Paused".
+    // A daily limit or a breaker is AutoCraft's own quota or safety switch: publicly only "Paused".
     case "paused": {
       if (wait.detail.by === "limit") {
         const action = refTail(wait.ref);
@@ -461,6 +457,13 @@ function waitDraft(wait: Wait): Draft {
         return said(t("Paused: AutoCraft's clone of the repo lacks {n} objects of {head} ({ids}) that a fresh fetch did not bring; ends when the head moves.", vars),
           t("Paused: AutoCraft's clone lacks objects of {head}", vars), t("Paused: AutoCraft's copy of the source is incomplete"));
       }
+      if (wait.detail.by === "packages") {
+        // Publicly without the image reference: it names AutoCraft's own registry, as the setting of a size limit is its own.
+        const d = wait.detail;
+        const vars = { toolchain: d.toolchain, image: d.image, packages: d.packages.join(", ") + (d.more ? ` (and ${d.more} more)` : "") };
+        return said(t("Paused: the {toolchain} build image ({image}) lacks packages the repo's CI gate installs ({packages}), and build pods cannot install packages; ends when the toolchain's image changes.", vars),
+          t("Paused: the {toolchain} build image lacks {packages}", vars), t("Paused: the build image lacks packages the repo's CI gate installs ({packages})", vars));
+      }
       if (wait.detail.by === "dry-run") {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));
@@ -474,11 +477,8 @@ function waitDraft(wait: Wait): Draft {
         const repo = wait.ref.slice("breaker:merge:".length);
         return said(t("Merges of {repo} are paused by a breaker; ends when a maintainer resumes the merges.", { repo }), t("Merges of {repo} are paused by a breaker", { repo }));
       }
-      if (wait.detail.by === "breaker") {
-        const step = refTail(wait.ref);
-        return said(t("The {step} breaker is open; ends when a maintainer resumes it.", { step }), t("The {step} breaker is open", { step }));
-      }
-      return said(t("The outside-surge breaker is open; ends when an operator resumes it."), t("The outside-surge breaker is open"));
+      const step = refTail(wait.ref);
+      return said(t("The {step} breaker is open; ends when a maintainer resumes it.", { step }), t("The {step} breaker is open", { step }));
     }
     case "backoff": {
       const until = when(wait.until);
@@ -535,6 +535,7 @@ function cannotWhy(rule: string | null): string {
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
     case "lint-timeout": return t("Its lint keeps hitting its time limit");
+    case "stale-lock": return t("Its Cargo.lock is missing or does not match its manifests");
     default: return t("Only a person can do the next step");
   }
 }

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { classify, derive, prNumberOf, type HeadRow, type MainCheck } from "../src/mainci/classify.ts";
 import { mainCiRepos, pollMainCi, redMainHeads, settledMainHeads } from "../src/mainci/index.ts";
 import { loadTrip, loadTrips, tripStage } from "../src/data/control/index.ts";
-import type { Querier } from "../src/mirror.ts";
+import { Transient, type Querier } from "../src/mirror.ts";
 import { loadLatestMainHeads, loadMainCiAt, saveMainHeads } from "../src/data/mirror/mainci.ts";
 import { saveMainFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { mainFailingAt } from "../src/mainci/no-new.ts";
@@ -176,17 +176,16 @@ test("a red main after AutoCraft's merge trips no merge breaker, and the cut-ove
   assert.equal((await mainCiRepos(db)).filter((r) => r.state === "red" && r.culprit?.pr === 7).length, 2);
   assert.deepEqual([...(await loadTrips(db)).keys()], []);
 
-  // Trips the old core left: merges after red mains, a post-merge defect, a push stage everywhere; and the outside-surge breaker.
+  // Trips the old core left: merges after red mains, a post-merge defect, and a push stage everywhere.
   await tripStage(db, [{ key: "merge:app", reason: "main CI of app is red after our merge of #1", evidence: ["main-ci:app#1@e1e1e1e1"], at: t(2) }]);
   await tripStage(db, [{ key: "merge:lib", reason: "the post-merge review of lib#3 found 1 defect", evidence: ["lib#3"], at: t(2) }]);
   await tripStage(db, [{ key: "cifix", reason: "broken pushes in 2 repos", evidence: ["app#2@a2a2a2a2", "svc#4@b4b4b4b4"], at: t(2) }]);
-  await tripStage(db, [{ key: "outside-surge", reason: "too many outside items", evidence: [], at: t(2) }]);
   const { migrate } = await import("../src/item/migrate.ts");
   const keys = (r: { breakers: { key: string }[] }) => r.breakers.map((b) => b.key).sort();
   assert.deepEqual(keys(await migrate(db, { dryRun: true, now: t(3) })), ["cifix", "merge:app", "merge:lib"]);
   assert.equal((await loadTrip(db, "merge:app"))?.active, true, "a dry run retires nothing");
   assert.deepEqual(keys(await migrate(db, { dryRun: false, now: t(3) })), ["cifix", "merge:app", "merge:lib"]);
-  assert.deepEqual([...(await loadTrips(db)).keys()], ["outside-surge"]);
+  assert.deepEqual([...(await loadTrips(db)).keys()], []);
   assert.equal((await loadTrip(db, "merge:lib"))?.clearedBy, "migration");
 });
 
@@ -298,4 +297,36 @@ test("a head read again whose gate passed and only a non-gate check was cancelle
   await pollMainCi(db, client);
   const row = (await loadMainCiAt(db, [{ repo: "app", sha: a1 }])).get(`app@${a1}`)!;
   assert.deepEqual([row.state, row.settled_state], ["optional", "optional"], "the gate passed, so the head keeps its result");
+});
+
+test("a re-read query that fails backs off none of its heads: the next poll asks for them again", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: ago(180), pipeline: 1 }));
+  await putRepos(db, { name: "app", visibility: "public", synced_at: ago(180) });
+  const a1 = "a".repeat(40), b2 = "b".repeat(40);
+  await saveMainHeads(db, [{ repo: "app", sha: a1, branch: "main", state: "running", failing: "[]", checks: "[]", committed_at: ago(30), headline: "Change a" }], ago(20));
+  const tip = { oid: b2, committedDate: ago(10), messageHeadline: "Change b", statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "gate", status: "IN_PROGRESS", conclusion: null, detailsUrl: null }] } } };
+  let asked = 0;
+  let fail = true;
+  const client: Querier = {
+    spent: 0, remaining: null,
+    query: async (q, v) => {
+      const vars = v as Record<string, string>;
+      if (q.includes("defaultBranchRef")) return Object.fromEntries(Object.keys(vars).map((k) => [k.replace("o", "r"), { defaultBranchRef: { name: "main", target: tip } }])) as never;
+      if (q.includes("object(oid:")) {
+        asked++;
+        // A transient failure fails the whole query (src/github/aliased.ts perAlias); a plain one is an answer per head.
+        if (fail) throw new Transient("GitHub is down");
+        return Object.fromEntries(Object.keys(vars).filter((k) => k.startsWith("s")).map((k) => [`a${k.slice(1)}`, { object: null }])) as never;
+      }
+      return {} as never;
+    },
+  };
+  await pollMainCi(db, client);
+  assert.equal(asked, 1);
+  fail = false;
+  await pollMainCi(db, client);
+  assert.equal(asked, 2, "the head of the failed query is asked again at once");
 });

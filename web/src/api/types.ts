@@ -159,7 +159,10 @@ export interface Contributor {
   overrideNote?: string | null;
   overrideBy: string | null;
   overrideAt: string | null;
+  /** Merged PRs a person was behind: merged on GitHub by a person, or by AutoCraft on a person's approval or command. */
   merged: number;
+  /** Merged PRs AutoCraft merged on the automatic merge rule's approval alone: left out of `merged` and the rate. */
+  ruleMerged: number;
   closedUnmerged: number;
   open: number;
   /** merged / (merged + closed unmerged); null with no finished PRs */
@@ -311,6 +314,10 @@ export interface DiscordChannel {
   guildName: string | null;
   name: string | null;
   watched: boolean;
+  /** A review channel: people without write access post their own pull requests and issues there to have them reviewed (threads count under it). */
+  review: boolean;
+  /** `/autocraft runner setup` and `connect` are allowed here: members with an allowed role connect their own restricted Task Runner (threads count under it). */
+  runner: boolean;
   /** Tracked repo whose new-issue page the bot's "File a new issue" button opens; null uses the top search result's repo. */
   defaultRepo: string | null;
   /** Name of the category the channel sits in; null when it has none. The list arrives in Discord's sidebar order. */
@@ -343,6 +350,11 @@ export interface DiscordSetup {
   links: { id: string; login: string; linkedAt: string }[];
   usage: DiscordUsage;
   rolePanel: DiscordRolePanel;
+  /**
+   * Restricted Task Runners: each guild's roles by name (highest first, as Discord orders them), and the roles that allow connecting one
+   * (`allowed`). With no runner channel or no allowed role, nobody can connect one.
+   */
+  runnerRoles: { guildId: string; roles: { id: string; name: string }[]; allowed: string[] }[];
 }
 
 /** The contributor role panel: the channel its Verify button is posted in and the role it gives (null when off). `posted` is what the runner last did there. */
@@ -1337,7 +1349,7 @@ export type FindingSeverity = "critical" | "high" | "medium" | "low";
 export type FindingState = "new" | "dismissed" | "backlog" | "fixing" | "ready" | "landing" | "landed" | "advisory" | "awaiting-admin" | "published";
 
 /** One of the signed-in user's agent tokens for the MCP Connector; the token itself is shown only when made. `canAnswer`: the token's agent may send commands. */
-export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
 export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */
@@ -1410,17 +1422,17 @@ export interface ItemStatus {
   next: string | null;
   /** When the item entered this state. */
   since: string;
-  /** Held for model work because its author is outside the team: over the daily limit or in a surge. */
+  /** Held for model work because its author is outside the team and over the daily limit. */
   outside?: OutsideHold;
 }
 
 /** Why an outside author's item waits for model work. `limit` is the author's daily limit for the item's kind. */
-export type OutsideHold = { reason: "limit" | "surge"; author: string; kind: "pr" | "issue"; limit: number };
-/** The outside-author protections: the three numbers (0 turns one off) and how many items are held now. */
-export type OutsideState = { prsPerDay: number; issuesPerDay: number; surgePerHour: number; heldByLimit: number; heldBySurge: number; authors: number; /** The surge breaker while it is tripped. */ tripped: { reason: string; since: string } | null };
+export type OutsideHold = { reason: "limit"; author: string; kind: "pr" | "issue"; limit: number };
+/** The outside-author daily budgets (0 turns one off) and how many items are held now. */
+export type OutsideState = { prsPerDay: number; issuesPerDay: number; heldByLimit: number; authors: number };
 /** One item held for its author, in the group row of Needs you. */
-/** One outside author with held items (GET /api/pipeline/outside/held); `surge`: at least one is held by the surge breaker. */
-export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null; surge: boolean };
+/** One outside author with held items (GET /api/pipeline/outside/held). */
+export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null };
 
 /** An author's items in the repos the reader may see (GET /api/authors/<login>). Rejected: pull requests closed without a merge. */
 export interface AuthorStats {

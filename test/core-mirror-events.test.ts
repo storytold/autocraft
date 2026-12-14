@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
-import type { ItemKey, ItemRow } from "../src/item/contract.ts";
+import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { addInbox } from "../src/data/item/inbox.ts";
@@ -83,6 +83,81 @@ test("an event stored with its write is applied after the commit, and one whose 
     assert.equal(await drainInbox(db, at(8)), 1);
     assert.equal((await loadItemRow(db, key(2)))?.state, "closed");
     assert.equal(await stored(), 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a page's events are applied once: a stop before its inbox rows are deleted leaves them to the item step, which applies none again, and an item that fails keeps its rows for a retry while the others apply", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} }, 2: { github: "OPEN", row: {} }, 3: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const inbox = async () => (await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "tries", "event"]).orderBy("id"))).map((r) => ({ tries: Number(r.tries), item: (JSON.parse(r.event) as { item: ItemKey }).item.number }));
+    const lines = async (n: number) => (await q.all(q.k.selectFrom("main.item_events").select(["event_key", "line"]).where("repo", "=", "app").where("number", "=", n).orderBy("id"))).map((r) => `${r.event_key}: ${r.line}`);
+    const page = (n: number, round: string): ItemEvent[] => [
+      { item: key(n), at: at(1), kind: "comment", author: "someone", commentId: `${round}-${n}` },
+      { item: key(n), at: at(1), kind: "head-moved", head: `${round}${n}`.padEnd(40, "c"), own: true, pusher: null },
+    ];
+
+    // The page was stored with its write, and its process stopped after the steps committed, before the rows were deleted.
+    const events = [...page(1, "a"), ...page(2, "a")];
+    await db.write(() => addInbox(db, events, at(1), at(6)));
+    const applied = await reduceBatch(db, [{ item: key(1), events: page(1, "a") }, { item: key(2), events: page(2, "a") }]);
+    assert.deepEqual([...applied.values()], [null, null], "both items applied");
+    const recorded = { 1: await lines(1), 2: await lines(2) };
+    assert.ok(recorded[1].some((l) => l.startsWith("head:")) && recorded[2].some((l) => l.startsWith("head:")), `each push is recorded: ${recorded[1].join(", ")}`);
+    assert.equal((await inbox()).length, 4, "the rows are left");
+    assert.equal(await drainInbox(db, at(7)), 4, "the item step takes them once their lease ran out");
+    assert.deepEqual({ 1: await lines(1), 2: await lines(2) }, recorded, "and applies none of them again");
+    assert.deepEqual(await inbox(), [], "and deletes them");
+
+    // A page where one item's step fails: its rows wait on the retry series, the other items' are applied and deleted.
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("CREATE TRIGGER fail_3 BEFORE INSERT ON item_events WHEN NEW.number = 3 BEGIN SELECT RAISE(ABORT, 'item 3 refuses its lines'); END");
+    await db.write(() => emit(db, ...page(1, "b"), ...page(3, "b")));
+    assert.deepEqual(await inbox(), [{ tries: 1, item: 3 }, { tries: 1, item: 3 }], "the failed item's rows are kept, each with its try counted");
+    assert.ok((await lines(1)).length > recorded[1].length, "the other item's events were applied");
+    assert.deepEqual(await lines(3), [], "the failed item's none");
+    raw.exec("DROP TRIGGER fail_3");
+    raw.close();
+    // Retries are timed from the clock.
+    assert.equal(await drainInbox(db, new Date(Date.now() + 86_400_000).toISOString()), 2, "the retry applies them");
+    assert.ok((await lines(3)).some((l) => l.startsWith("head:")));
+    assert.deepEqual(await inbox(), []);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a page that fails for a new item leaves no row of it, so its retry still tells it as new", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const rowCount = async () => (await q.all(q.k.selectFrom("main.item_state").select("number").where("number", "=", 1))).length;
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("DELETE FROM item_state WHERE number = 1");
+    const opened: ItemEvent[] = [{ item: key(1), at: at(1), kind: "opened", itemKind: "pr" }];
+
+    // The step fails: the row the page made is taken back with it.
+    raw.exec("CREATE TRIGGER fail_1 BEFORE INSERT ON item_events WHEN NEW.number = 1 BEGIN SELECT RAISE(ABORT, 'item 1 refuses its lines'); END");
+    const failed = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.ok(failed.get("app#1") instanceof Error, "the item failed");
+    assert.equal(await rowCount(), 0, "its row was taken back");
+
+    // The retry makes the row itself, and its first line starts from no state.
+    raw.exec("DROP TRIGGER fail_1");
+    raw.close();
+    const retried = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.equal(retried.get("app#1"), null);
+    const first = await q.get(q.k.selectFrom("main.item_events").select(["state_before", "kind"]).where("number", "=", 1).orderBy("id").limit(1));
+    assert.equal(first?.state_before, null, "the first line starts from no state");
+    assert.equal(first?.kind, "opened");
   } finally {
     await t.close();
   }
@@ -489,6 +564,36 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   assert.deepEqual(r.corrected.map((c) => c.item.number), [3], "and keeps its corrections");
 });
 
+test("the job's time slice ends a page's round: the items it gave no step are neither faults nor re-run, and the next sweep starts at the first of them", async () => {
+  const items = Array.from({ length: 6 }, (_, i) => key(i + 1));
+  const row = (item: ItemKey) => ({ item, state: "asking", wait: null, version: 1 }) as unknown as ItemRow;
+  let late = false;
+  const deps: Partial<SweepDeps> = {
+    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
+    itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
+    loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
+    liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
+    preloadFactsMany: async () => ({ facts: new Map(), pre: {} }) as never,
+    // Items 2, 4 and 6 would write; the slice ends after the round stepped 2.
+    dryRecheck: async (_db, item) => (item.number % 2 ? ({ after: "asking", before: "asking", next: { type: "ask" }, changed: false }) as never : null),
+    recheckRound: async (_db, todo, _at, stop) => {
+      const out = new Map();
+      for (const item of todo) {
+        if (item.number > 2 && stop && (await stop())) break;
+        out.set(`${item.repo}#${item.number}`, { ok: true, reduced: { item, before: "asking", after: "asking", next: { type: "ask" }, changed: false } });
+        late = true;
+      }
+      return out;
+    },
+  };
+  const db = { together: <T>(f: () => Promise<T>) => f() } as unknown as Db;
+  const r = await sweep(db, at(10), deps, { timeUp: async () => late });
+  assert.deepEqual(r.violations.filter((v) => v.invariant === "reduce"), [], "an item the round gave no step is no fault");
+  assert.equal(r.resumeAfter?.number, 3, "the next sweep starts at item 4, the first the round left");
+  assert.equal(r.checked, 3, "items 1 to 3 were re-run");
+});
+
 test("an item whose step throws is reported and skipped: the sweep applies the other mirror ends and re-runs every other item", async () => {
   const items = [key(1), key(2), key(3)];
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
@@ -532,8 +637,8 @@ test("a PR the mirror sees for the first time links the open PRs whose text alre
     await q.run(q.k.insertInto("main.items").values({ repo: "lib", number: 7, kind: "pr", state: "OPEN", title: "PR 7", author: "someone", head_oid: "c".repeat(40), head_ref: "b7", head_repo: `${TEST_OWNER}/lib`, base_ref: "main", created_at: START, updated_at: START }));
     await ensureItemRow(db, { repo: "lib", number: 7 }, "pr", START);
 
-    const { relinkNamers } = await import("../src/deps/links.ts");
-    await db.write(() => relinkNamers(db, [{ repo: "lib", number: 7 }], at(1)));
+    const { relinkAfterMirror } = await import("../src/deps/links.ts");
+    await relinkAfterMirror(db, { relinked: [], firstSeen: [{ repo: "lib", number: 7 }], heads: [], unmerged: [], moved: [] }, at(1));
     const { loadLinks } = await import("../src/data/deps/index.ts");
     const from = (await loadLinks(db, [key(1), key(2)])).from;
     assert.deepEqual(from.get("app#1")?.map((l) => `${l.on.repo}#${l.on.number}:${l.source}`), ["lib#7:body"]);
@@ -595,6 +700,32 @@ test("an issue whose text depends on an open issue waits for it: it starts once 
     // The line leaves 15's text: nothing holds it any more.
     await mirror(15, { body: "No dependency now." }, at(5));
     assert.ok((await live(15)).length > 0, "a dependency removed from the text releases the item");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a search page's reviewer verdict for an item the mirror already holds reaches the core like a full write's", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    // A refusal only a person's review clears: an approval the mirror stores ends it.
+    const refused = { head: "a".repeat(40), at: START, reason: "a required review is missing", canClear: false };
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by, mergeRefused: refused } } });
+    assert.ok((await loadItemRow(db, key(1)))?.mergeRefused, "the refusal is held");
+    const { syncBySearch } = await import("../src/mirror.ts");
+    const { HOME_OWNER_KEY } = await import("../src/owners.ts");
+    await saveSettings(db, [{ key: HOME_OWNER_KEY, value: TEST_OWNER }], "test");
+    await reloadRepoOwners(db);
+    const { saveGates } = await import("../src/data/mirror/checks.ts");
+    const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
+    const opinion = (state: string) => ({ id: "R1", author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: START, submittedAt: START, state });
+    await saveGates(db, [gateRow("app", 1, writerReviews([opinion("CHANGES_REQUESTED")]), at(1))]);
+    // The item is stored at the update time the page shows, so it is held: its row is not written, but its review reading is.
+    const node = { __typename: "PullRequest", repository: { name: "app", owner: { login: TEST_OWNER } }, number: 1, title: "PR 1", updatedAt: START, state: "OPEN", mergeable: null, reviewDecision: null,
+      commits: { nodes: [] }, latestOpinionatedReviews: { totalCount: 1, nodes: [opinion("APPROVED")] } };
+    const c = { spent: 0, remaining: 5000 as number | null, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node] } }; } };
+    await syncBySearch(db, c as never, ["app"], at(-60), at(60).replace(/\.\d+Z$/, "Z"), []);
+    assert.equal((await loadItemRow(db, key(1)))?.mergeRefused, null, "the core heard the approval");
   } finally {
     await t.close();
   }

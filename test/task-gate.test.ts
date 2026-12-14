@@ -10,9 +10,9 @@ import { SCRATCH } from "./scratch.ts";
 import { sqliteOnly } from "./test-db.ts";
 import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
 import type { Db } from "../src/db/index.ts";
-import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, insertQuestion, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
+import { changeContext, dependencies, gate, lease, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
@@ -25,9 +25,10 @@ import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
-import type { By, ItemRow, Question } from "../src/item/contract.ts";
+import type { By, Facts, ItemRow, Question } from "../src/item/contract.ts";
 import type { SessionReport } from "../src/task/contract.ts";
-import { applyCommands } from "../src/commands/apply.ts";
+import { applyCommands, withAnswers } from "../src/commands/apply.ts";
+import { applyIntent } from "../src/item/reduce.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
@@ -184,6 +185,52 @@ test("a merge of the default branch is judged only on what it adds beyond both p
   assert.ok((await found("conflict", { "Cargo.toml": `${main["Cargo.toml"]}x = "1"\n` }, resolved)).includes("dependency-kind Cargo.toml"));
 });
 
+test("a test the default branch removed, or a test renamed with its body, is not a test the change deletes", async () => {
+  const MAIN = "d".repeat(40), FORK = "e".repeat(40);
+  const page = (tests: string) => `pub fn page() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() { assert!(true); }\n${tests}}\n`;
+  const dropped = "\n    #[test]\n    fn dropped_on_main() { assert_eq!(1, 1); }\n";
+  const drop = [{ path: "src/pages.rs", status: "modified" as const, patch: `@@ -5,6 +5,3 @@ mod tests {\n     #[test]\n     fn kept() { assert!(true); }\n-\n-    #[test]\n-    fn dropped_on_main() { assert_eq!(1, 1); }\n }` }];
+  const deleted = async (sides: Record<string, Record<string, string>>, diff: GateInput["diff"], parents?: string[]) => {
+    const reader: TreeReader = {
+      // FORK is the merge base of the PR head and the default branch; a test without it has none that git could find.
+      git: async (args) => args[0] === "merge-base" ? (sides[FORK] ? { code: 0, stdout: `${FORK}\n` } : { code: 1, stdout: "" })
+        : { code: args[0] === "cat-file" ? 1 : 0, stdout: Object.keys(sides[args[3]!] ?? {}).join("\n") },
+      file: async (sha, path) => (sides[sha]?.[path] !== undefined ? { ok: true, content: sides[sha]![path]! } : { ok: false }),
+    };
+    const i: GateInput = { ...input(taskOf("conflict"), diff), ...(parents && { parents }) };
+    return mechanical(i, await changeContext(reader, i)).filter((p) => p.code === "test-deleted").map((p) => p.detail);
+  };
+  const head = { "Cargo.toml": MANIFEST, "src/pages.rs": page(dropped) }, main = { ...head, "src/pages.rs": page("") };
+  // A merge whose resolution keeps the default branch's removal deletes nothing; the same change made on the PR alone does.
+  assert.deepEqual(await deleted({ [BASE]: head, [MAIN]: main, [FORK]: head, [PUSHED]: main }, drop, [MAIN]), []);
+  assert.ok((await deleted({ [BASE]: head, [PUSHED]: main }, drop)).some((d) => d.includes("dropped_on_main")));
+  // A merge that drops a test the default branch still has deletes it.
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: head, [FORK]: head, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+  // A test the PR added, which the default branch never had, is not the default branch's removal: dropping it deletes it. So does
+  // a merge whose merge base git could not give.
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: main, [FORK]: main, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: main, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+
+  // A rename that keeps the test's body deletes nothing; a rename that also changes what the test checks does.
+  const named = (name: string, check: string) => ({ "Cargo.toml": MANIFEST, "src/lib.rs": `#[test]\nfn ${name}() {\n    assert_eq!(parse("a"), ${check});\n}\n` });
+  const rename = (check: string) => [{ path: "src/lib.rs", status: "modified" as const, patch: `@@ -1,4 +1,4 @@\n #[test]\n-fn old_name() {\n-    assert_eq!(parse("a"), Ok(1));\n+fn new_name() {\n+    assert_eq!(parse("a"), ${check});\n }` }];
+  assert.deepEqual(await deleted({ [BASE]: named("old_name", "Ok(1)"), [PUSHED]: named("new_name", "Ok(1)") }, rename("Ok(1)")), []);
+  assert.ok((await deleted({ [BASE]: named("old_name", "Ok(1)"), [PUSHED]: named("new_name", "parse(\"a\")") }, rename("parse(\"a\")"))).some((d) => d.includes("old_name")));
+
+  // A test file moved keeps its tests only where they still run: another test path passes; a new file outside the test paths
+  // (no `mod` line compiles it), or a same-named test with another body in a file that was already there, does not.
+  const src = "#[test]\nfn roundtrip() {\n    assert_eq!(parse(\"a\"), Ok(1));\n}\n";
+  const gone = { path: "tests/roundtrip.rs", status: "deleted" as const, patch: "@@ -1,4 +0,0 @@\n-#[test]\n-fn roundtrip() {\n-    assert_eq!(parse(\"a\"), Ok(1));\n-}" };
+  const added = (path: string) => ({ path, status: "added" as const, patch: "@@ -0,0 +1,4 @@\n+#[test]\n+fn roundtrip() {\n+    assert_eq!(parse(\"a\"), Ok(1));\n+}" });
+  const moved = (to: string) => deleted({ [BASE]: { "Cargo.toml": MANIFEST, "tests/roundtrip.rs": src }, [PUSHED]: { "Cargo.toml": MANIFEST, [to]: src } }, [gone, added(to)]);
+  assert.deepEqual(await moved("tests/parse/roundtrip.rs"), []);
+  assert.ok((await moved("src/roundtrip.rs")).some((d) => d.includes("tests/roundtrip.rs")));
+  const own = "#[test]\nfn roundtrip() {\n    assert_eq!(1, 1);\n}\n";
+  const edit = { path: "src/lib.rs", status: "modified" as const, patch: "@@ -1,4 +1,5 @@\n #[test]\n fn roundtrip() {\n     assert_eq!(1, 1);\n+    assert_eq!(2, 2);\n }" };
+  const withOwn = { "Cargo.toml": MANIFEST, "src/lib.rs": own };
+  assert.ok((await deleted({ [BASE]: { ...withOwn, "tests/roundtrip.rs": src }, [PUSHED]: { ...withOwn, "src/lib.rs": `${own}// edited\n` } }, [gone, edit])).some((d) => d.includes("tests/roundtrip.rs")));
+});
+
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
   const calls: string[] = [];
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
@@ -296,8 +343,11 @@ const freshLintDb = async (): Promise<Db> => {
   await reloadRepoOwners(db);
   return db;
 };
-/** Runs the lint on `i`, ends its task as failed with clippy stopped as `clippy` says (or with `only` as its results), and returns the task and what the lint threw. */
-const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[]): Promise<{ id: number; thrown: unknown }> => {
+/**
+ * Runs the lint on `i`, ends its task as failed with clippy stopped as `clippy` says (or with `only` as its results, and `log` as
+ * the log of its first step), and returns the task and what the lint threw.
+ */
+const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[], log?: string): Promise<{ id: number; thrown: unknown }> => {
   const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
   let id: number | undefined;
   for (let n = 0; n < 1000 && id === undefined; n++) {
@@ -306,6 +356,7 @@ const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, on
   }
   const [fetch, format] = lintPlan(["src/lib.rs"])!.map((s) => s.name);
   const results = only ?? [{ step: fetch, exitCode: 0, durationMs: 1000, timedOut: false }, { step: format, exitCode: 0, durationMs: 1000, timedOut: false }, { step: "clippy", exitCode: null, durationMs: 3_600_000, timedOut: false, ...clippy }];
+  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id!, String(results[0]!.step), log);
   await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id!);
   await taskEnded(db, [id!]);
   return { id: id!, thrown: await linted };
@@ -344,6 +395,21 @@ test("a lint time-out asks only for a step that ran to its cap, and a fetch time
     const r = await runLint(fetchDb, i, {}, [{ step: fetchName, exitCode: null, durationMs: 900_000, timedOut: true }]);
     assert.ok(r.thrown instanceof InfraError && r.thrown.layer === "network", `try ${n + 1}: ${String(r.thrown)}`);
   }
+});
+
+test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 20_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  const fetchName = lintPlan(["src/lib.rs"])![0]!.name;
+  const failed = [{ step: fetchName, exitCode: 101, durationMs: 1000, timedOut: false }];
+  const refusal = "error: cannot update the lock file /src/Cargo.lock because --locked was passed to prevent this";
+  const stale = await runLint(await freshLintDb(), i, {}, failed, `    Updating crates.io index\n${refusal}\n`);
+  assert.ok(!(stale.thrown instanceof InfraError), `not retried as infra: ${String(stale.thrown)}`);
+  assert.ok(stale.thrown instanceof GateCannot && stale.thrown.cannot.rule === "stale-lock", String(stale.thrown));
+  const detail = (stale.thrown as GateCannot).cannot.detail;
+  for (const want of [BASE.slice(0, 8), refusal, String(stale.id)]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+
+  const down = await runLint(await freshLintDb(), i, {}, failed, "error: failed to download from `https://index.crates.io/config.json`\n");
+  assert.ok(down.thrown instanceof InfraError && down.thrown.layer === "network", String(down.thrown));
 });
 
 test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 30_000 }, async () => {
@@ -442,7 +508,7 @@ test("a job process on SQLite stays alive in the gate's wait until another proce
 
 test("an added @ts-ignore, eslint-disable or as any is a silenced check unless the instruction names it", async () => {
   const ts = [{ path: "src/a.ts", status: "modified" as const, patch: "@@ -1,1 +1,3 @@\n-const v = 1;\n+// @ts-ignore\n+const v = w as any; // eslint-disable-line no-console" }];
-  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { node: true, scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map(), workspaceYamls: new Map() });
+  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { node: true, scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map(), workspaceYamls: new Map(), rust: new Map() });
   const named = found("fix the type error").filter((p) => p.code === "allow-attribute").map((p) => p.detail);
   for (const want of ["@ts-ignore", "as any", "no-console"]) assert.ok(named.some((d) => d.includes(want)), `${want} named in ${named.join(" | ")}`);
   assert.deepEqual(codes(found("allow @ts-ignore, as any and no-console here")), []);
@@ -465,7 +531,7 @@ test("a package.json script changes only when the instruction names that script,
   const before = JSON.stringify({ scripts: { test: "vitest run", lint: "eslint ." } }, null, 2);
   const after = JSON.stringify({ scripts: { test: "echo ok", lint: "true" } }, null, 2);
   const diff = [{ path: "package.json", status: "modified" as const, patch: "@@ -1,6 +1,6 @@\n {\n   \"scripts\": {\n-    \"test\": \"vitest run\",\n-    \"lint\": \"eslint .\"\n+    \"test\": \"echo ok\",\n+    \"lint\": \"true\"\n   }\n }" }];
-  const ctx = { node: true, scripts: { base: new Set<string>(), parents: [], commit: new Set<string>() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map([["package.json", { before, after, parents: [] }]]), workspaceYamls: new Map() };
+  const ctx = { node: true, scripts: { base: new Set<string>(), parents: [], commit: new Set<string>() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map([["package.json", { before, after, parents: [] }]]), workspaceYamls: new Map(), rust: new Map() };
   const refused = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), diff), ctx).filter((p) => p.code === "protected-path").map((p) => p.detail);
   const both = refused("Add a test for the parser and fix the lint warning it set off.");
   assert.ok(both.some((d) => d.includes("scripts.test")) && both.some((d) => d.includes("scripts.lint")), both.join(" | "));
@@ -509,4 +575,34 @@ test("a yes to a task question's recommended option is the maintainer's choice, 
   // The maintainer's own words asking for it pass the same check.
   const own = await answered([{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }]);
   assert.ok(!own.codes.includes("test-deleted tests/roundtrip.rs"), own.codes.join(", "));
+});
+
+test("a person's answer in words holds for the item's later tasks until someone else pushes", async () => {
+  const item = { repo: "app", number: 7 };
+  const question: Question = { id: 9, item, kind: "decision", text: "Keep tests/roundtrip.rs?", recommendation: [], options: [], cause: { kind: "decision", head: BASE, taskId: null }, taskId: null, askedAt: AT, inbox: ["mira"], state: "open" };
+  const row = { item, kind: "pr", state: "asking", goal: "merge", fullReview: false, started: MIRA, approved: MIRA, acceptedHead: BASE, seenHead: null, weight: 5, parts: [],
+    authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [],
+    carry: null, afterReview: null, version: 1, updatedAt: AT } as unknown as ItemRow;
+  const answered = applyCommands(row, [{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }], MIRA, { question, head: BASE, seenHead: null, live: { pushing: null, readOnly: [] } }).row;
+  // A later conflict fix with no instruction of its own, as a yes to a recommended update starts it.
+  const later = (r: ItemRow) => {
+    const spec = withAnswers({ item, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: MIRA, headAtStart: BASE }, r);
+    const i = input({ ...taskOf("conflict", spec.instruction, spec.requestedBy), trigger: spec.trigger }, [ROUNDTRIP]);
+    return changeContext(tree({}), i).then((ctx) => codes(mechanical(i, ctx)));
+  };
+  assert.ok(!(await later(answered)).includes("test-deleted tests/roundtrip.rs"), "the answer named the test file: the deletion passes");
+  const facts = { item, kind: "pr", row: answered, question: null, live: { pushing: null, readOnly: [] }, github: { head: MOVED, author: "dev" } } as unknown as Facts;
+  const pushed = applyIntent(answered, { item, at: AT, kind: "head-moved", head: MOVED, own: false, pusher: "dev" }, { facts }).row;
+  assert.ok((await later(pushed)).includes("test-deleted tests/roundtrip.rs"), "after the author's push the answer no longer holds");
+});
+
+test("a person's pushing task pushes beside an open question; AutoCraft's own waits for the answer", async () => {
+  for (const kind of ["fix", "conflict"] as const) {
+    for (const requestedBy of [MIRA, null]) {
+      const w = await world(BASE, kind, { requestedBy, row: { state: "asking" } });
+      await insertQuestion(w.db, { item: w.task.item, kind: "decision", text: "Keep the second change?", recommendation: [], options: [], cause: { kind: "decision", head: BASE, taskId: null }, taskId: null, askedAt: AT, inbox: ["mira"] });
+      const problems = codes(await lease(w.db, input(w.task, [])));
+      assert.equal(problems.includes("question-open"), requestedBy === null, `${kind} asked by ${requestedBy?.login ?? "AutoCraft"}: ${problems.join(", ")}`);
+    }
+  }
 });

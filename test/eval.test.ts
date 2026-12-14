@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
-import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
+import { loadEvalCauses, loadEvalFacts, loadMonitorFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import { checkGroom, loadGroomFacts } from "../src/eval/groom.ts";
@@ -179,6 +179,22 @@ test("the eval facts carry the planned step names of every build in the window, 
   assert.ok(!byId.has(gone), "a build that ended before the window is not read");
 });
 
+test("the monitor reads no run error of a restricted review's call", async () => {
+  const w = current = await (await world()).repo();
+  const now = Date.now();
+  await queueCall(w, 51, now - H);
+  await queueCall(w, 52, now - H);
+  await w.db.run(w.db.k.updateTable("remote_calls").set({ restricted: 1, for_login: "olli" }).where("id", "=", 52));
+  const run = async (callId: number, error: string) => await w.db.run(w.db.k.insertInto("agent_runs").values({
+    step: "fixup", stage: 7, prompt_id: "fixup.patch", prompt_version: "v", provider: "claude", model: "opus", state: "failed",
+    started_at: iso(now - H), ended_at: iso(now - H / 2), error, call_id: callId,
+  }));
+  await run(51, "trusted runner error");
+  await run(52, "restricted runner text");
+  const facts = await loadMonitorFacts(w.db, { nowMs: now });
+  assert.deepEqual(facts.calls.map((c) => c.error), ["trusted runner error"]);
+});
+
 test("a resumed workspace pod is timed from when it was made, a workspace's first pod from the claim", () => {
   const M = 60_000, S = 1000;
   const claimed = NOW - 3 * H;
@@ -198,7 +214,7 @@ test("a resumed workspace pod is timed from when it was made, a workspace's firs
   pod(3, "ws-3-a", claimed + 10 * M, 5, 20);
   const run = (id: number, workspaceId: number): EvalFacts["taskRuns"][number] => ({
     id, taskId: id, kind: "ci-fix", repo: "app", number: id, try: 1, claimedAt: iso(claimed), endedAt: iso(claimed + 2 * H), endKind: "done", outcome: "pushed",
-    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done",
+    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done", moved: false,
   });
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [run(11, 1), run(12, 2), run(13, 3)], firstCalls: [], podPhases: phases };
   const evidence = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "pod-start-slow").flatMap((g) => g.evidence);
@@ -212,7 +228,7 @@ test("a task's start gap leaves out the queue wait for a busy Task Runner", () =
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
   // A conflict task run whose workspace was seeded at `ready`, and its first call.
   const run = (id: number, ready: number, call: Omit<EvalFacts["firstCalls"][number], "id">) => {
-    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running" });
+    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running", moved: false });
     facts.firstCalls.push({ id: 100 + id, ...call });
     facts.podPhases.push(
       { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "created", startedAt: iso(ready - 2 * M), endedAt: null },

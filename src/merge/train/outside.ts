@@ -5,7 +5,7 @@
 // `rebuildUnder` is that rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { loadCars, openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
-import { loadTask } from "../../data/task/index.ts";
+import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -13,11 +13,11 @@ import { ownerOf } from "../../owners.ts";
 import { OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
-import { CAR_FIX_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, NOT_GRANTED } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
-import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
 import type { OutsideSeen } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
@@ -216,6 +216,13 @@ export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[])
   return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
 }
 
+/** Whether a refused car start (`NOT_GRANTED`) is due to a merge pause that started during the pass; logs the wait if so. */
+export async function pausedOnStart(ctx: PassCtx, car: Pick<Car, "branch" | "members">, error: string): Promise<boolean> {
+  if (error !== NOT_GRANTED || !(await pausedMembers(ctx, car.members)).length) return false;
+  ctx.log(`  ${car.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
+  return true;
+}
+
 /**
  * Ends the stack's cars from index `from` up (their integration PRs closed with `why.text`, which cancels their runs, and the rows
  * superseded) and rebuilds their PRs that are still queued at the same head on `base`, one layer per old car, as one layered batch
@@ -294,6 +301,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const resolution = resolutionLookup(ctx.db, repo, ctx.git);
   const fix = carFixLookup(ctx.db, repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
+  const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo), ctx.queue);
   const below = kept.length ? kept[kept.length - 1]! : null;
   const root = kept.length ? kept[0]!.root : base;
   const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));
@@ -302,10 +310,11 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   let tip = base;
   for (const [i, l] of layers.entries()) {
     const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, ...(repin ? { repin } : {}) });
-    for (const e of resolutionEvents(repo, built)) await ctx.emit(e);
-    // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache) leaves the car and
-    // waits in the queue for the next one.
-    for (const x of built.later) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
+    const { asks: ask, waits } = await asks.of(built);
+    for (const e of ask) await ctx.emit(e);
+    // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache), or one whose
+    // resolution waits for another's, leaves the car and waits in the queue for the next one.
+    for (const x of [...built.later, ...waits]) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
     if (!built.merged.length) continue;
     // A risky PR packed alone names why; a one-for-one rebuild of a car of one keeps its parent's reason.
     const same = !o.pack && built.merged.length === 1 && l.parent.members.length === 1 && l.parent.members[0]!.number === built.merged[0]!.number;
@@ -347,8 +356,9 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
 }
 
 /**
- * Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary. The
- * summary a car carries (RebuildOptions.onTop) stays when it starts.
+ * Starts each car's CI (its branch and integration PR); a car whose start failed stays `checking` with the error as its summary,
+ * unless a merge pause started during the pass (`pausedOnStart`), which leaves its summary intact for `startPending`. The summary a
+ * car carries (RebuildOptions.onTop) stays when it starts.
  */
 async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
   const out: Car[] = [];
@@ -358,6 +368,8 @@ async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
     if (r.ok) {
       await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: c.summary }, onlyIf: ACTIVE_BATCH }]);
       out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
+    } else if (await pausedOnStart(ctx, c, r.error)) {
+      out.push(c);
     } else {
       const summary = `CI not started: ${r.error}`.slice(0, 400);
       ctx.log(`  ${c.branch}: ${summary}`);

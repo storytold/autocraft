@@ -33,7 +33,7 @@
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
 import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
-import { loadTask, tasksOf } from "../../data/task/index.ts";
+import { liveOwnSideResolutions, loadTask, tasksOf } from "../../data/task/index.ts";
 import { CAR_FIX_WAIT_MIN_MS, RED_HOLD_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
@@ -48,12 +48,12 @@ import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { movedFrom, movedOnTop, pausedMembers, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { movedFrom, movedOnTop, pausedMembers, pausedOnStart, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
-import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 
 /** A PR of a layer to build, at its head. */
@@ -102,8 +102,11 @@ export const OUTSIDE_NOTE = "its new failures point outside the car";
 
 // ---- the decision (pure) ------------------------------------------------------------
 
-/** The runs a rerun covers: every run of the tip that did not succeed, running ones included (they are cancelled first). */
-const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) => r.conclusion !== "success").map((r) => r.runId);
+/**
+ * The runs a rerun covers: every run of the tip that did not pass, running ones included (they are cancelled first). A run that
+ * passed has no failed job to rerun, and GitHub refuses a rerun of a skipped one (a workflow whose jobs all were skipped).
+ */
+const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) => r.conclusion === null || !PASSED.has(r.conclusion)).map((r) => r.runId);
 
 /**
  * Whether AutoCraft's own CI run at the tip may still replace its failed check there. Each state has its bound, so a run that gets
@@ -396,14 +399,16 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const repin = repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const fix = carFixLookup(ctx.db, ctx.repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
+  const asks = resolutionAsks(ctx.repo, ctx.git, () => liveOwnSideResolutions(ctx.db, ctx.repo), ctx.queue);
   const news: NewCar[] = [];
   const held = new Set<number>();
   let cur = input.base;
   for (const [i, layer] of layers.entries()) {
     if (!layer.length) continue;
     const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution, repin, fix });
-    for (const e of resolutionEvents(ctx.repo, built)) await ctx.emit(e);
-    for (const l of built.later) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
+    const { asks: ask, waits } = await asks.of(built);
+    for (const e of ask) await ctx.emit(e);
+    for (const l of [...built.later, ...waits]) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
     if (!built.merged.length) continue;
     if (built.held) held.add(news.length);
     news.push({
@@ -425,7 +430,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     // Held for its repin: the pass's start step starts it once the repin commit is written.
     const r = held.has(i) ? null : await ctx.ci.start(car);
     if (r?.ok) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
-    else if (r) {
+    else if (r && !await pausedOnStart(ctx, car, r.error)) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: its CI did not start: ${r.error.slice(0, 200)}`);
     }

@@ -3,7 +3,9 @@
 import { t } from "../i18n/index.ts";
 import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
 import { trackedDep } from "../owners.ts";
-import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -169,12 +171,30 @@ function chosen(c: Command): Command {
 /** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
 export const choiceLine = (login: string): string => `${login} chose the recommended option of the open question.`;
 
-/** Task kinds whose decision question a person answers in their own words: the same task runs again with them. */
+/** Task kinds whose decision or failed-twice question a person answers in their own words: the same task runs again with them. */
 export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
 
-/** The task an `answer` to `q` runs again: the task whose end asked it, when it asked a decision and is of ANSWERED_KINDS. */
+/**
+ * The task an `answer` to `q` runs again: the task whose end asked it, when it is of ANSWERED_KINDS and asked a decision or failed
+ * twice (the question names it, Cause `failed-twice` taskId).
+ */
 export function taskAgain(q: Question | null | undefined, asker: Task | null | undefined): Task | null {
-  return q && asker && q.cause.kind === "decision" && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+  return q && asker && (q.cause.kind === "decision" || q.cause.kind === "failed-twice") && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+}
+
+/** Task kinds that carry the item's kept answers (ItemRow.answers): the pushing work. */
+const CARRY_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "do"]);
+
+/**
+ * The spec as a task is made from it: a pushing work task carries the item's kept answers (TaskTrigger.answers), without one its
+ * own instruction holds already (a task run again with that answer, a `do` in the answer's words). A car's CI fix works on other
+ * PRs' code too, so it carries none. Pure; the one place both the session's prompt and the gate get them from.
+ */
+export function withAnswers(spec: TaskSpec, row: Pick<ItemRow, "answers">): TaskSpec {
+  const own = spec.instruction ?? "";
+  const answers = (row.answers ?? []).filter((a) => a.questionId === null || a.questionId !== spec.trigger.questionId).filter((a) => !own.includes(a.words.trim()));
+  if (!spec.pushes || !CARRY_KINDS.has(spec.kind) || spec.trigger.carFix || !answers.length) return spec;
+  return { ...spec, trigger: { ...spec.trigger, answers: answers.map((a) => ({ login: a.login, words: a.words })) } };
 }
 
 /**
@@ -189,12 +209,12 @@ export function answeredInstruction(given: string | null, login: string, words: 
 const withLine = (given: string | null, line: string): string => (given?.trim() ? `${given.trim()}\n\n${line}` : line);
 
 /**
- * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it
- * waited on. An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
+ * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed, the update it
+ * waited on or the answers it carried (withAnswers adds the item's current ones). An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
  * (facts.ts updateHeld).
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
   return kept;
 }
 
@@ -367,8 +387,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
+  // Another person's start takes over the item author's own review start that nobody approved: the author may have started it from a
+  // review channel, where its review runs on their own Task Runner and decides nothing (src/remote/restricted.ts).
+  const lower = (s: string): string => s.toLowerCase();
+  const authorsOwnReview = (): boolean => r.goal === "review" && r.approved === null && r.started !== null && !!o.author && by.login !== AUTO_RULE
+    && lower(r.started.login) === lower(o.author) && lower(by.login) !== lower(o.author);
   const start = (goal: Goal): void => {
-    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
+    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE || authorsOwnReview()) r.started = by;
     r.started = atSeen(r.started);
     r.goal = goal;
     r.afterReview = null;
@@ -381,9 +406,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
   let updates = 0;
-  // Pushing work placed beside a question these commands leave open starts once it is answered: the gate pushes nothing while a
-  // question is open (src/task/gate.ts itemLease).
-  const besideQuestion = o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
+  // Pushing work the automatic rule places beside a question these commands leave open starts once it is answered: the gate
+  // pushes none of AutoCraft's own work while a question is open (src/task/gate.ts itemLease). A person's runs beside it, and
+  // the question is checked against the new head after its push (src/item/next.ts besideQuestion).
+  const besideQuestion = by.login === AUTO_RULE && o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
@@ -403,11 +429,25 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
     c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
-  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string): TaskSpec => ({
+  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
+  /**
+   * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
+   * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
+   * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
+   * `fix` of its own, or the question is a proposal of a person's own words.
+   */
+  const answeredParts = (): TaskTrigger => {
+    const q = o.question;
+    if (!q || q.state !== "open" || q.kind !== "recommendation" || proposalOf(q) || r.kind !== "pr" || !answersQuestion(commands) || list.some((c) => c.word === "fix")) return {};
+    const open = r.parts.filter(isOpen).map((p) => p.n);
+    const named = new Set<number>();
+    for (const c of q.recommendation) if (c.word === "fix") for (const n of c.parts ?? open) if (open.includes(n)) named.add(n);
+    return named.size ? { questionId: q.id, parts: [...named].sort((a, b) => a - b) } : {};
+  };
   /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
@@ -631,7 +671,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
-        const spec = doSpec(words.instruction, c.form, undefined, words.chose);
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? answeredParts() : {});
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -642,8 +682,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The task that asked runs again with the answer; an answer to a question no such task asked is free-form work in its words.
         const again = taskAgain(o.question, o.asker);
         const words = wordsOf(c);
+        // A person's own words stay in force for the item's later work (ItemRow.answers); a chosen option's are a model's.
+        if (!c.chosen && c.instructions.trim() && by.login !== AUTO_RULE) {
+          r.answers = [...(r.answers ?? []), { login: by.login, at: by.at, questionId: o.question?.id ?? null, words: c.instructions.trim() }].slice(-ANSWERS_KEPT);
+        }
         if (!again) {
-          placePushing(doSpec(words.instruction, "push", undefined, words.chose), c.instructions);
+          placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;
         }
         const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
@@ -694,9 +738,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "ask-author":
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
+          // Words over GitHub's comment limit are posted whole in several comments (commentPieces); the mention starts the first.
+          const [body, ...more] = commentPieces(scrub(c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply.")), GITHUB_COMMENT_MAX - 1_000 - o.author.length - 2);
           effects.push({
             item: row.item, as: null, key: `ask-author:${itemId(row.item)}:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
-            body: c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply."),
+            body: body ?? "", ...(more.length && { more }),
           });
         }
         lines.push(t("Asked the author; AutoCraft waits for their push or reply."));

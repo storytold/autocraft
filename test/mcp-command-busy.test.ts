@@ -11,7 +11,7 @@ for (const [name, args] of [["command", { item: "app#1", text: "review and merge
   // Every use of the database gives up as a contended serializable write does.
   const db = new Proxy({}, { get: () => { throw new SerializationGaveUp(8, new Error("could not serialize access due to read/write dependencies among transactions")); } }) as Db;
   const env: McpEnv = {
-    db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0,
+    db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0, commandItems: () => 0,
     user: async () => ({ login: "mira", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
   };
   const warn = console.warn;

@@ -222,6 +222,11 @@ export interface Api {
   discord: {
     setup(): Promise<DiscordSetup>;
     setChannel(channelId: string, watched: boolean): Promise<DiscordSetup>;
+    setChannelReview(channelId: string, review: boolean): Promise<DiscordSetup>;
+    /** Allows or stops `/autocraft runner` (connecting restricted Task Runners) in a channel. */
+    setChannelRunner(channelId: string, runner: boolean): Promise<DiscordSetup>;
+    /** Sets the roles of a server that allow connecting a restricted Task Runner (none: nobody can). */
+    setRunnerRoles(guildId: string, roleIds: string[]): Promise<DiscordSetup>;
     setChannelRepo(channelId: string, repo: string | null): Promise<DiscordSetup>;
     setContact(contact: string): Promise<DiscordSetup>;
     setReact(on: boolean): Promise<DiscordSetup>;
@@ -258,7 +263,7 @@ export interface Api {
     heldAuthors(): Promise<HeldAuthor[]>;
     /** Operator only: lets every item now held for the author through. */
     releaseAuthor(author: string): Promise<{ released: number }>;
-    setOutsideLimits(input: Partial<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>): Promise<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>;
+    setOutsideLimits(input: Partial<Pick<OutsideState, "prsPerDay" | "issuesPerDay">>): Promise<Pick<OutsideState, "prsPerDay" | "issuesPerDay">>;
     /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit, or that ended at the crash limit. */
     ackDeadline(step: string): Promise<{ ok: true }>;
   };

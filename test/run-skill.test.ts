@@ -179,6 +179,22 @@ test("run_skill on items in several repos answers a repo whose write gave up on 
     assert.ok(r.ok);
     assert.ok(r.text.includes(`soundcraft: ${commandBusyLine()}`), r.text);
     assert.doesNotMatch(r.text, /server error/);
+    assert.equal(r.busy, undefined, "one repo recorded its command, so the result is not a total failure");
+  } finally {
+    console.error = logged;
+  }
+});
+
+test("run_skill on items in several repos is an error when every repo gave up on contention", async () => {
+  const s = world();
+  s.store.tracked = async () => new Set(["photocraft", "soundcraft"]);
+  s.store.facts = async () => { throw new SerializationGaveUp(8, new Error("could not serialize access")); };
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    const r = await runSkillV2(null as never, USER, { items: [ITEM, { repo: "soundcraft", number: 4 }], skill: "merge" }, opts(s));
+    assert.ok(r.ok);
+    assert.equal(r.busy, true);
   } finally {
     console.error = logged;
   }

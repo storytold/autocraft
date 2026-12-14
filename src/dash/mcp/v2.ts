@@ -1,7 +1,7 @@
 // The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
 // dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
 // src/workflow.
-import { commandBusyLine, gaveUpOnContention, previewRequest, request, type RequestOptions } from "../../commands/request.ts";
+import { commandBusyLine, gaveUpOnContention, previewRequest, request, type PreviewItem, type RequestOptions } from "../../commands/request.ts";
 import type { Command, Request, RequestResult } from "../../commands/contract.ts";
 import { entryOfCommand, skillCommands, skillsFor, stepsText, type SkillArgs } from "../../commands/skill.ts";
 import { loadFacts } from "../../item/facts.ts";
@@ -68,7 +68,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
   // The head the user sees, to send back with a command on it (Request.head): a start accepts that head.
   const head = v.kind === "pr" ? (await loadItems(db, [item], "pr")).get(itemId(item))?.head_oid ?? null : null;
   const data = { ...viewData(v, staff), head, ...(runners.length && { runners }) };
-  const wait = v.wait ? ` ${v.wait.text}${staff ? ` ${v.wait.order}` : ""}` : "";
+  const wait = v.wait ? ` ${v.wait.text}${staff && v.wait.order ? ` ${v.wait.order}` : ""}` : "";
   if (!staff || !v.task) return { header: `${ref}: ${v.line}${wait}${ask}`, data };
   const tries = await triesOf(db, v.task.id, o.link);
   const live = tries.findLast((x) => x.endedAt === null && x.transcript !== null);
@@ -115,7 +115,7 @@ export async function sendCommandV2(db: Db, user: User, o: { items: ItemKey[]; t
  * items: one request per repo, as an item's own repo completes a short reference in the arguments. `ok: false`: the skill or its
  * arguments are not valid, and nothing was sent. `dryRun`: what it would run, with nothing sent. `head`: as sendCommandV2's.
  */
-export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string; head?: string; dryRun?: boolean } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
+export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string; head?: string; dryRun?: boolean } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string; busy?: true } | { ok: false; line: string }> {
   const byRepo = new Map<string, ItemKey[]>();
   for (const i of o.items) byRepo.set(i.repo, [...(byRepo.get(i.repo) ?? []), i]);
   const reqs: Request[] = [];
@@ -127,19 +127,22 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
   const send = o.dryRun ? agentPreview : agentRequest;
   if (reqs.length === 1) return { ok: true, text: await send(db, user, reqs[0]!, ro) };
   // A repo whose request fails gets its own line and the next repo still runs: the repos before it have applied already.
+  // `busy`: every repo gave up on contention, so nothing was recorded and the result is an error as the one-repo answer is.
   const lines: string[] = [];
+  let busyRepos = 0;
   for (const req of reqs) {
     const repo = (req.on ?? req.items[0]!).repo;
     try {
       lines.push(await send(db, user, req, ro));
     } catch (e) {
       console.error(`mcp run_skill on ${repo}: ${(e as Error).stack ?? e}`);
+      if (gaveUpOnContention(e)) busyRepos++;
       lines.push(gaveUpOnContention(e)
         ? `${repo}: ${commandBusyLine(e)}`
         : t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
     }
   }
-  return { ok: true, text: lines.join("\n") };
+  return { ok: true, text: lines.join("\n"), ...(busyRepos === reqs.length && { busy: true as const }) };
 }
 
 /**
@@ -163,6 +166,18 @@ const approvesMerge = (commands: Command[]): boolean =>
   commands.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge === true));
 
 /**
+ * What `answer: <words>` runs, as a real send decides it per item (taskAgain): the task that asked the open question runs again
+ * with the words, or, when no such task asked, a new task does the work in the words.
+ */
+function answerText(items: PreviewItem[]): string {
+  const again = items.filter((x) => x.ok && x.again === true).length;
+  const fresh = items.filter((x) => x.ok && x.again !== true).length;
+  const same = t("runs the task that asked the open question again, with your words as its instructions in place of the recommendation");
+  const other = t("runs a new task with your words as its instructions, as no task of a kind that runs again asked the open question");
+  return again > 0 && fresh > 0 ? t("{same} on the items a task asked; {other} on the others", { same, other }) : again > 0 ? same : other;
+}
+
+/**
  * A dry run as text: that nothing was sent, the commands in order with who read them and each one's tasks, then each item's
  * line as a real send gives it (no view line: nothing changed). An unclear reading gives the reply a real send gives.
  */
@@ -184,7 +199,8 @@ async function agentPreview(db: Db, user: User, req: Request, ro: RequestOptions
       : t("A real send is refused, so nothing runs. It reads as, in this order: {commands} (read by: {reader}).", { commands: commandsText(commands), reader }),
     ...commands.map((c, i) => {
       const e = entryOfCommand(c);
-      return `${i + 1}. ${commandText(c)}: ${e ? stepsText(e, merging) : t("runs the open question's recommendation, as get_item shows it")}`;
+      const said = e ? stepsText(e, merging) : c.word === "answer" ? answerText(p.items) : t("runs the open question's recommendation, as get_item shows it");
+      return `${i + 1}. ${commandText(c)}: ${said}`;
     }),
     ...(merging ? [t("The merge is approved: the work comes back only at a blocker.")] : []),
     ...p.items.map((x) => `${refOf(x.item)}: ${x.ok ? x.line : t("refused: {line}", { line: x.line })}`),

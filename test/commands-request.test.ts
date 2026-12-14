@@ -73,6 +73,9 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
+  // The set reads and writes readMessage makes, over the stubs above.
+  store.factsOf = async (db, items, now) => new Map(await Promise.all(items.map(async (i) => [`${i.repo}#${i.number}`, (await store.facts!(db, i, now))!] as const)));
+  store.reduceEach = async (db, es) => { for (const e of es) await store.reduce!(db, e); };
   return { store, events, notes, queued, tasks, now: () => state };
 }
 
@@ -461,6 +464,41 @@ test("an answer in words to the question a task asked runs that task again with 
   assert.equal(run.trigger.chose, "Allow the deletion and move the new test into an existing file");
 });
 
+test("an answer in words to a failed-twice question runs the failed task again with the words, with fresh tries", async () => {
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  const asker: Task = {
+    id: 41, item: ITEM, kind: "conflict", scope: null, pushes: true, instruction: "Remove the frame-level test.", trigger: { update: "github:mira:1", replyTo: { via: "github" } },
+    requestedBy: mira, headAtStart: "h1", state: "done", outcome: "failed", result: null, pushedHead: null, tries: 2, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: AT,
+  };
+  const ask = failedTwiceAsk(asker, asker.id, "the gate refused the change twice");
+  const question: Question = { id: 22, item: ITEM, ...ask, options: ask.options ?? [], taskId: asker.id, askedAt: AT, inbox: ["mira"], state: "open" };
+  const words = "Remove the test frame_vertical_layout in tests/frame.rs; main replaced what it covered.";
+  const facts = factsOf(rowOf({ goal: "merge", state: "asking" }), question, asker);
+  const later = "2026-11-29T01:00:00Z";
+  const out = applyIntent(facts.row, { item: ITEM, at: later, kind: "answer", by: { ...mira, at: later }, questionId: 22, text: `answer: ${words}`, commands: [{ word: "answer", instructions: words }] }, { facts });
+  assert.equal(out.refused, null);
+  const run = [...out.tasks, ...out.row.requests][0];
+  assert.equal(run?.kind, "conflict", "the failed conflict fix runs again, not a new do on the unmerged head");
+  assert.ok(run.instruction?.includes("Remove the frame-level test.") && run.instruction.includes(words), "its own instruction, then the answer as written");
+  assert.equal(run.trigger.update, "github:mira:1");
+  assert.equal(out.row.triesSince, later, "the answer starts a fresh count, so the run again is no third try");
+});
+
+test("a task run again with an answer does not keep the answers its earlier run carried", async () => {
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  const asker: Task = {
+    id: 42, item: ITEM, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { answers: [{ login: "mira", words: "Remove the test old_layout." }] },
+    requestedBy: mira, headAtStart: "h1", state: "done", outcome: "failed", result: null, pushedHead: null, tries: 2, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: AT,
+  };
+  const ask = failedTwiceAsk(asker, asker.id, "the gate refused the change twice");
+  const question: Question = { id: 23, item: ITEM, ...ask, options: ask.options ?? [], taskId: asker.id, askedAt: AT, inbox: ["mira"], state: "open" };
+  const facts = factsOf(rowOf({ goal: "merge", state: "asking" }), question, asker);
+  const out = applyIntent(facts.row, { item: ITEM, at: AT, kind: "answer", by: mira, questionId: 23, text: "answer: Keep both.", commands: [{ word: "answer", instructions: "Keep both." }] }, { facts });
+  const run = [...out.tasks, ...out.row.requests][0];
+  assert.equal(run?.kind, "conflict");
+  assert.equal(run.trigger.answers, undefined, "what the item keeps now is added when the task is made, not the old task's copy");
+});
+
 test("a command naming an item the mirror lacks reads it and runs", async () => {
   const w = world(rowOf(), null);
   let read = false;
@@ -794,4 +832,25 @@ test("instructions sent on an issue whose implementation PR is open are planned 
   const onPr = events.find((e) => e.item.number === 31);
   assert.ok(onPr?.kind === "command" && onPr.commands.length === 0 && onPr.handed?.length === 1, `the PR gets the instructions: ${JSON.stringify(events)}`);
   assert.equal(issue.parts.find((p) => p.source === "person")?.handedTo, 31, "the issue's part is handed to the PR");
+});
+
+test("a review-only request runs one plain review without the sender's write access, and nothing else", async () => {
+  const noWrite: Partial<RequestStore> = { refusal: async () => ({ code: "no-write-access", line: "no write access", noWrite: true }) };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "review" }, { word: "merge", fullReview: true }], [{ word: "review", investigate: true }]] as const) {
+    const w = world(rowOf(), null);
+    const r = await send("review", w, { commands: [...commands] }, { reviewOnly: true, store: { ...w.store, ...noWrite } });
+    assert.equal(r.kind, "refused", JSON.stringify(commands));
+    assert.equal(w.events.length, 0);
+  }
+  const w = world(rowOf(), null);
+  const r = await send("review", w, { commands: [{ word: "review" }] }, { reviewOnly: true, store: { ...w.store, ...noWrite } });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual([w.now().row.goal, w.now().row.approved], ["review", null]);
+  // What a maintainer decided stays: an open question, an approval for merge, a hold.
+  for (const [row, q] of [[rowOf({ state: "asking", goal: "review" }), recommendation()], [rowOf({ goal: "merge", approved: { login: "mira", at: AT, via: "github" } }), null]] as const) {
+    const kept = world(row, q);
+    const k = await send("review", kept, { commands: [{ word: "review" }] }, { reviewOnly: true, store: { ...kept.store, ...noWrite } });
+    assert.equal(k.kind, "refused");
+    assert.equal(kept.events.length, 0);
+  }
 });
