@@ -427,7 +427,7 @@ const CLAUDE_USAGE = {
   ],
 };
 
-test("readiness from plan usage: claims only above the reserve in every window, holds on anything unknown or stale, and a local reserve only raises", () => {
+test("readiness from plan usage: claims only above the reserve in every window, holds on anything unknown or stale, and the server's reserve is the only one", () => {
   const now = Date.parse("2026-11-19T20:00:00Z");
   const r20 = { fiveHour: 20, weekly: 20 };
   const claude = helper.parseClaudeUsage(CLAUDE_USAGE, ["opus", "sonnet", "haiku"], now);
@@ -452,9 +452,9 @@ test("readiness from plan usage: claims only above the reserve in every window, 
   assert.equal(!cv.ok && cv.until, 1796000000 * 1000);
   assert.match(held(helper.quotaVerdict(helper.parseCodexRateLimits({ ...codex, ordinaryUsageAllowed: false }, [], now), { fiveHour: 0, weekly: 0 }, now)), /used up/);
   assert.match(held(helper.quotaVerdict(helper.parseCodexRateLimits({ rateLimits: { primary: { usedPercent: 1, windowDurationMins: 60 } } }, [], now), r20, now)), /60-minute/);
-  // The local reserve only raises the server's; before the server answers, the default holds.
-  assert.deepEqual(helper.effectiveReserve({ fiveHour: 30, weekly: 10 }, { fiveHour: 5, weekly: 40 }), { fiveHour: 30, weekly: 40 });
-  assert.deepEqual(helper.effectiveReserve(undefined, { fiveHour: 0, weekly: 0 }), { fiveHour: 20, weekly: 20 });
+  // The server's reserve applies as sent; before the server answers, the default holds.
+  assert.deepEqual(helper.effectiveReserve({ fiveHour: 30, weekly: 10 }), { fiveHour: 30, weekly: 10 });
+  assert.deepEqual(helper.effectiveReserve(undefined), { fiveHour: 20, weekly: 20 });
   // A pause outranks recovered headroom; a park without a trusted time ends with a passing reading taken after it.
   const ok = { ok: true } as const;
   assert.equal(helper.quotaReadiness({ pause: { until: now + 60_000, at: now }, verdict: ok, readingAt: now, now }).readiness, "paused");
@@ -683,6 +683,20 @@ test("a steering run whose harness writes its result only once stdin ends gets s
   assert.ok(reply.ok, reply.error ?? "no reply");
 });
 
+test("a steering run whose turn ends with stop_sequence and whose result waits for stdin to end gets stdin closed and an ok reply", async () => {
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const env = { ...process.env, FAKE_CLAUDE_RESULT_AT_EOF: "1", FAKE_CLAUDE_STOP_REASON: "stop_sequence" } as Record<string, string>;
+  const r = await helper.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+});
+
 test("a steering run whose harness gives no stop_reason and holds its result until stdin ends submits once its turn goes quiet", async () => {
   const h = await scaledHelper("0.1");
   const b = { ...steerBundle(), idleSeconds: 20 };
@@ -729,11 +743,15 @@ test("a quiet text of the main session may end a steering run's turn, and any as
   assert.ok(!helper.claudeSteer.turnBusy(JSON.stringify({ type: "result", subtype: "success", result: "x" })), "a result");
 });
 
-test("only the main session's end_turn ends a steering run's turn", () => {
-  const line = (o: Record<string, unknown>, stop: string) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
-  assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "end_turn")));
-  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: "toolu_1" }, "end_turn")), "a subagent's turn");
+test("only the main session's final stop reasons end a steering run's turn", () => {
+  const line = (o: Record<string, unknown>, stop: string | null) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
+  for (const stop of ["end_turn", "stop_sequence", "max_tokens", "refusal"]) {
+    assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, stop)), `the main session's ${stop}`);
+    assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: "toolu_1" }, stop)), `a subagent's ${stop}`);
+  }
   assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "tool_use")), "a turn that waits on a tool");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "pause_turn")), "a paused turn");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, null)), "no stop reason");
 });
 
 test("a steer message the harness's stdin did not take is neither acknowledged nor recorded, and stays with the heartbeats", async () => {

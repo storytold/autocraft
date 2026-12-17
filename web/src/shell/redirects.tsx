@@ -37,10 +37,10 @@ function ProjectRedirect() {
   return <RedirectTo to="/" search={repo && repo !== ALL ? `?repo=${encodeURIComponent(repo)}` : ""} />;
 }
 
-/** Operators' settings are in Admin, a maintainer's own on Runner; a viewer has none. */
+/** Operators' settings are in Admin, a maintainer's own on Connect; a viewer has none. */
 function SettingsRedirect({ operator }: { operator: string }) {
   const { role } = useUser();
-  return <RedirectTo to={role === "operator" ? operator : role === "maintainer" ? "/runner" : "/"} search="" />;
+  return <RedirectTo to={role === "operator" ? operator : role === "maintainer" ? "/connect" : "/"} search="" />;
 }
 
 const REDIRECTS: [path: string, element: ReactElement][] = [
@@ -57,7 +57,9 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
     [`${p}/:repo/:number/:kind`, <ItemRedirect />],
   ]),
   ...["queue/*", "next", "next/*", "work"].map((p): [string, ReactElement] => [p, <RedirectTo to="/queue" search="" />]),
-  ...["merge-queue", "batches", "batches/*"].map((p): [string, ReactElement] => [p, <RedirectTo to="/merge-train" search="" />]),
+  // The Landing queue page was the Merge train page; its links carry `?repo=`, so they keep their query.
+  ...["merge-train", "merge-train/*"].map((p): [string, ReactElement] => [p, <RedirectTo to="/landing-queue" />]),
+  ...["merge-queue", "batches", "batches/*"].map((p): [string, ReactElement] => [p, <RedirectTo to="/landing-queue" search="" />]),
   ["model-queue", <RedirectTo to="/agents" search="" />],
   ["github-activity", <RedirectTo to="/audit" search="" />],
   ...["now", "activity", "stuck"].map((p): [string, ReactElement] => [p, <RedirectTo to="/" search="" />]),
@@ -68,6 +70,8 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
   ["access", <RedirectTo to="/admin/users" search="" />],
   ["admin/audit", <RedirectTo to="/audit" />],
   ["settings", <SettingsRedirect operator="/admin" />],
+  // `/runner` opens Connect; a login link (`?runner=CODE`) keeps its query.
+  ["runner", <RedirectTo to="/connect" />],
   ["accounts", <SettingsRedirect operator="/admin/inference" />],
 ];
 

@@ -35,15 +35,15 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Merge train, Overview, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
+The rail lists Home, Landing queue, Overview, Items, Work queue, Agents and Stats for everyone; Connect for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
 
-The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue, Merge train and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
+The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue, Landing queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
 ### Home (`/`)
 
 One response, `GET /api/v2/home`, in this order:
 
-- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Runner page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
+- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Connect page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
 - **Needs your answer**: the open questions in the reader's inbox, up to 20, each with its item and state line. The rail's Home entry counts them together with unread notes.
 - **Notes to you**: unread notes written to the reader, with who wrote them and when (shown only when there are some). A note leaves the inbox when the reader opens its item.
 - **Waiting longer than expected**: items whose wait is past its bound, up to 20.
@@ -59,7 +59,7 @@ Whether AutoCraft is healthy or stuck, from one response, `GET /api/v2/overview`
 wide screen). It reads again when its live topics move and every 15 seconds, for the numbers that change only with time. Each number
 links to the list behind it; a part only operators and maintainers may see says so to other readers.
 
-- **Capacity**: the connected Task Runners (links to Runner), their call slots in total, in use now and on average over the last hour
+- **Capacity**: the connected Task Runners (links to Connect), their call slots in total, in use now and on average over the last hour
   and 24 hours (the overlap of the runner model calls with each window), the same per model family the runner reports (Claude,
   Codex); the model calls waiting for a slot and the oldest wait (links to Agents). Runners and slots: operators and maintainers.
 - **Flow of work**: items working, waiting, needing an answer and on hold, each with its oldest item and how many have not changed
@@ -68,7 +68,7 @@ links to the list behind it; a part only operators and maintainers may see says 
 - **Throughput** (last 24 hours): PRs merged by AutoCraft (a person started or approved it) and by hand, per hour as columns and per
   repo (links to Items' merged PRs of the repo); approval to merge p50 and p90; reviews, fix-ups and implementations that ended done
   (links to Agents).
-- **Merge trains**, per repo with a queue (links to its Merge train page): PRs queued, cars in CI and about how many minutes the last has
+- **Landing queues**, per repo with a queue (links to its Landing queue page): PRs queued, cars in CI and about how many minutes the last has
   left, cars rebuilt in 24 hours by reason (default branch moved outside the queue, a PR left, a PR was ejected, no check reported,
   the car below ended), and the car CI jobs and runs still queued more than 10 minutes, each named.
 - **AutoCraft queues**: tasks queued and running (links to Agents), pipeline jobs running against the job ceiling, pending GitHub
@@ -89,7 +89,7 @@ One list over every tracked item of the visible repos, each row with its label a
 - **Search box.** Text with item references in it (`repo#n`, `owner/repo#n`, GitHub issue or pull request links) lists exactly those items, so a pasted list is a filter like any other (its other words are dropped, qualifiers kept); other text lists the items whose title holds it. Pasting never sends a command.
 - **Filters** (a panel, closed by default): Common searches (New, Hot, Discord, Bugs, Ready, Working, Waiting, Duplicates), Repository, Type, Status (the labels) and Sort. Active qualifiers show as removable chips; qualifiers the server did not apply are listed as not applied.
 - **Rows.** The item (`ItemRef`), its facts (asks you, no Task Runner, the label and step, priority, duplicate, size, CI, comments, Discord mentions, the linked item, labels), the state sentence, Delayed when the wait is past its bound, the author and the time. Layout: ui-design.md, Items.
-- **Selection and commands.** People who may send commands tick rows, or "Select all in this result" (across pages). The command box ("Command for selected items") sends the typed words for the ticked items to `POST /api/v2/request`, the same call as every surface, up to 200 items at once; each item gets its own result line. "Review all" and "Merge all" send `review` (an issue's check, a pull request's review) and `merge` (into the merge queue) for the ticked items with one press.
+- **Selection and commands.** People who may send commands tick rows, or "Select all in this result" (across pages). The command box ("Command for selected items") sends the typed words for the ticked items to `POST /api/v2/request`, the same call as every surface, up to 200 items at once; each item gets its own result line. Each item, and 1 for a message with no list, counts against the login's command-item budget of 120 a minute with a burst of 200, shared with the MCP command tools: after a 200-item "Select all", the next send waits about 100 seconds and gets a 429 until then. "Review all" and "Merge all" send `review` (an issue's check, a pull request's review) and `merge` (into the merge queue) for the ticked items with one press.
 - `open=<repo>/<n>` opens the item beside the list; on phones a row opens the item's page.
 
 ### Item (`/items/<repo>/<n>`, and beside the Items list)
@@ -110,11 +110,13 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 
 ### Work queue (`/queue`)
 
-`GET /api/v2/agents` and `GET /api/v2/queue` (for the count line only): **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to the Merge train page. Read only.
+`GET /api/v2/agents` and `GET /api/v2/queue` (for the count line only): **Tasks**, the running and queued tasks. Under them one line counts the PRs queued to merge, says when the next car lands and links to the Landing queue page. Read only.
 
-### Merge train (`/merge-train`)
+### Landing queue (`/landing-queue`)
 
-`GET /api/v2/queue`: when the queued PRs land. The page reads the queue; its one write is Add, below.
+`GET /api/v2/queue`: when the queued PRs land. The page reads the queue; its one write is Add, below. `/merge-train` (with its query, so `?repo=` links keep their repo), `/merge-queue` and `/batches` redirect here; `g m` opens it.
+
+Why this name: the page was called Merge train, but another code host names one of its features "merge trains", and our rules forbid other companies' product and feature names, so the page and the mechanism it shows are described in our own words: each repo's landing queue, whose cars land on the default branch in turn. No trademark register search can be run from here, so a plain description was picked rather than a coined name. Internal names keep `train` (the `merge-train` module and folder, `src/merge/train`, the `train` field of the Overview response, the `train-check:` health check ids and the `merge-train-*` audit actions), since people do not read them.
 
 - **Add** (for whoever runs a repo): a button beside the filters that opens an overlay with one large box to paste PR links or `repo#12` refs into, one or many, split on spaces, commas or lines (`#12` alone when the reader runs one repo). It lists the PRs it read and what it could not; one press sends `merge` for all of them through `POST /api/v2/request`, as a typed command: it approves each merge and queues it, and a PR nobody started goes straight to the merge queue. The reply says what ran, or why nothing did.
 - Filters, kept in the URL: All or Mine (PRs the reader queued or wrote), one repo (`?repo=`), and words in the title, the number or a login.
@@ -155,13 +157,18 @@ Charts are drawn by the app (no chart library) and give their numbers as text be
 
 Linked from Stats. Each tracked repo's default branch (`GET /api/main-ci`): its state, the failing checks, since when it is red, the likely culprit, the head, the update time and what AutoCraft does about it. Chips filter by state and repo (`?state=`, `?repo=`). Read only.
 
-### Runner (`/runner`) and Connect (`/connect`)
+### Connect (`/connect`)
 
-Runner is for operators and maintainers. With no Task Runner it shows the setup guide; otherwise the status of the reader's Task Runners (online, quota used in the 5-hour and weekly windows), the approval of pending Task Runner logins (`?runner=CODE`, the link `autocraft login` prints), **My settings**, Discord linking and agent tokens.
+One page for the reader's credentials, in this order (`/runner` opens it too):
+
+1. **Approve a login**, while a device login waits (`?runner=CODE`, the link `autocraft login` and `autocraft setup` print): the card names what it adds, a CLI login or a Task Runner, with the machine, addresses, label, Agent access and **Can send commands** (off until the approver ticks it).
+2. **Agent and CLI access**: every credential that runs no model calls. Agent tokens (the MCP Connector; New token, Revoke; whether a token sends commands is set when it is made) and CLI logins (`autocraft login`), each with its label, kind, last use and expiry. A CLI login's row has its **Can send commands** switch (and Agent access while that is off) and Revoke. Folds show how to connect an agent and how to log in the CLI. Viewers see their own tokens and make none.
+3. **Task Runners** (optional): credentials that run model calls, logged in with `autocraft setup` (`autocraft login --runner`), restricted ones, and any credential that has reported a runner status. Each row shows readiness, machine, version, quota used in the 5-hour and weekly windows, last seen and busy slots, with Agent access and Can send commands always in view; opened, Max calls at once, Rename, Revoke and its Agents link. With none, the section is the setup steps. **My settings** follows once the reader has a Task Runner.
+4. **Discord**: Link Discord or Unlink, while the server has a Discord bot.
+
+`/connect/setup` is the Setup guide. Viewers see Agent and CLI access only.
 
 **My settings** (`PUT /api/me/settings`) decide what the reader's Task Runner takes: only what they start, or anything they may run (narrowed by repo and task kind); Fix red main on their runner (per repo or all), which lets it take a repo's red-main fixes even when it takes only what they start; the share of the 5-hour and weekly quota to keep; Interactive slots (other users' questions and Discord replies at once; 0 takes none); and whether their runner shows on the shared runner list. Each Task Runner's row sets its own **Max calls at once** (`POST /api/runners/settings`; 1 to 64, 4 until set): the most calls that runner runs together.
-
-Connect (`/connect`, `/connect/setup`) holds the Overview (My settings, Task Runners, MCP Connector) and the Setup guide; viewers see only the MCP Connector.
 
 ### Prompts (`/prompts`)
 
@@ -188,7 +195,7 @@ A repo's page adds its **Repo guidance** (Markdown, one per repo, added to its r
 
 ### Downloads (`/downloads`)
 
-Release downloads, issues, merged pull requests and stars across the tracked apps (`GET /api/downloads?range=&app=`): platforms, processors, formats, versions and release health. The counts are GitHub's release downloads plus the pulls of each app's container image on GHCR (read from the package page, which has no API) and Docker Hub, counted as Linux Flatpak downloads of the app's newest release. Read only.
+Release downloads, issues, merged pull requests and stars across the tracked apps (`GET /api/downloads?range=&app=`): platforms, processors, formats, versions and release health. The counts are GitHub's release downloads plus the pulls of each app's container image on GHCR (read from the package page, which has no API) and Docker Hub, counted as Linux Flatpak downloads of the release that was the app's newest when they were read (pulls carry no version): a newer release counts only the pulls read since it appeared. The pulls of a release that is deleted, drafted or turned into a pre-release move to the app's newest one. While an app has only nightlies, its pulls count as nightly downloads and stay there after a full release appears. Read only.
 
 ### Audit log (`/audit`, operators and maintainers)
 
@@ -199,7 +206,7 @@ The audit log, newest first, filtered by login and action (`GET /api/audit`). A 
 | Page | Holds |
 |---|---|
 | Users and access (`/admin/users`) | The access list (login, role, note; add, remove, change role), agent limits per login (an operator's own limit of a login's live agent workspaces and agent build pods at once, over the instance settings; set and clear), active sessions with revoke, agent tokens |
-| Health (`/admin/health`) | The pipeline switch and every failing check, each with a link to its cause, or Acknowledge for a job past its deadline and a GitHub App installed where it may not be used. `GET /healthz/checks` serves the same checks |
+| Health (`/admin/health`) | The pipeline switch and every failing check, each with a link to its cause, or Acknowledge for a job past its deadline or ended at the crash limit, and for a GitHub App installed where it may not be used. `GET /healthz/checks` serves the same checks |
 | Instance settings (`/admin/settings`) | The global pipeline switch |
 | Inference (`/admin/inference`) | The accepted model families and the lowest effort per tier; Jev |
 | Storage (`/admin/storage`) | Where model-call transcripts are stored: a local directory (one replica only), an S3-compatible bucket, the environment's bucket, or off |
@@ -209,7 +216,7 @@ The audit log, newest first, filtered by login and action (`GET /api/audit`). A 
 
 Two pages outside the rail: **Contributors** (`/contributors`, everyone reads; overrides and the whitelist rule are operators' writes) and **Pipeline** (`/pipeline`: the switch, limits, the job list and sync runs).
 
-Contributors: a table of login, tier (whitelisted / not / override allow / override deny), merged PRs, closed unmerged, open, merge rate, last merge, repos. Filter by repo and tier; sort by any column. Allow / deny / clear buttons with an optional note. The whitelist rule (`settings.whitelist_min_merged`, `settings.whitelist_min_merge_rate`) shown and editable at the top. Notes on overrides are private. A tier belongs to a GitHub account, not to the login string, which can pass to another account: a PR counts for the account id it was opened by, and PRs mirrored without an id count for the account the login's oldest merged or closed PR was by (looked up once; until then they count for nobody). An allow is given to the account that holds the login when it is set; a deny holds for every account under the login, in any letter case. Counts and tier are those of the account the login is bound to; an allow given to another account (or recorded before accounts were stored, with no binding to match) shows as "allow not in effect".
+Contributors: a table of login, tier (whitelisted / not / override allow / override deny), merged PRs, closed unmerged, open, merge rate, last merge, repos. Merged PRs and the rate count only merges a person was behind; the merges AutoCraft made on the automatic merge rule's approval alone are left out of both and shown as a note under the merged count. Filter by repo and tier; sort by any column. Allow / deny / clear buttons with an optional note. The whitelist rule (`settings.whitelist_min_merged`, `settings.whitelist_min_merge_rate`) shown and editable at the top. Notes on overrides are private. A tier belongs to a GitHub account, not to the login string, which can pass to another account: a PR counts for the account id it was opened by, and PRs mirrored without an id count for the account the login's oldest merged or closed PR was by (looked up once; until then they count for nobody). An allow is given to the account that holds the login when it is set; a deny holds for every account under the login, in any letter case. Counts and tier are those of the account the login is bound to; an allow given to another account (or recorded before accounts were stored, with no binding to match) shows as "allow not in effect".
 
 
 `/privacy` and `/terms` are the pages outside sign-in: what the Discord bot reads, what it keeps, what it never keeps, and how to ask for deletion.
@@ -218,7 +225,7 @@ Contributors: a table of login, tier (whitelisted / not / override allow / overr
 
 Pages on using AutoCraft, open to everyone: Get started, Overview, Commands, After a command, Workflows, Examples, Who can do what and Keyboard. The command texts come from the skills registry (`src/skills/registry.ts`), which the parser (through `src/commands/vocab.ts`), Discord help, the agent's tools and the generated commands table in docs/pipeline.md also read.
 
-Short pages on using AutoCraft, open to everyone. The first, **Get started** (`/help/tutorial`), has no prose: under a contents list it has three sections of steps, each a numbered procedure or short bullets with links to its reference page. **Set up**: connecting a Task Runner (Claude or Codex: the Setup guide's `autocraft setup`, which logs it in, then `autocraft harness`, `autocraft doctor`, `autocraft service install`; the My settings that decide what it takes; Rename and Max calls at once on its Connect row; its calls on Agents) and linking Discord (with the Link Discord button). **Work with issues and pull requests**: how AutoCraft works, every command with its one line, answering, where to send commands, asking the model about an item, and following the work (Home, Items qualifiers, Work queue, Agents). The commands are drawn on a code-host thread, a chat channel, the Items command box (ticked rows, the command's words only, one reply line per item) and an item's chat, with replies made by the item core's own parser and confirmation lines (`src/commands/parse.ts`, `src/commands/apply.ts`); the drawn surfaces use the theme's tokens and no other product's logo, colours or wording. **Your own agent**: the MCP Connector. For maintainers and operators, the Task Runner and Discord steps carry a Done or Not done yet mark: a Task Runner of theirs is fresh and ready; their Discord account is linked (left out when the server has no Discord bot). The page ends with a link to the next help page, Overview.
+Short pages on using AutoCraft, open to everyone. The first, **Get started** (`/help/tutorial`), has no prose: under a contents list it has three sections of steps, each a numbered procedure or short bullets with links to its reference page. **Set up**: connecting a Task Runner (Claude or Codex: the Setup guide's `autocraft setup`, which logs it in, then `autocraft harness`, `autocraft doctor`, `autocraft service install`; the My settings that decide what it takes; Rename and Max calls at once on its Connect row; its calls on Agents) and linking Discord (with the Link Discord button). **Work with issues and pull requests**: how AutoCraft works, every command with its one line, answering, where to send commands, asking the model about an item, and following the work (Home, Items qualifiers, Work queue, Agents). The commands are drawn on a code-host thread, a chat channel, the Items command box (ticked rows, the command's words only, one reply line per item) and an item's chat, with replies made by the item core's own parser and confirmation lines (`src/commands/parse.ts`, `src/commands/apply.ts`); the drawn surfaces use the theme's tokens and no other product's logo, colours or wording. **Your own agent**: an agent token (the MCP Connector) or a CLI login, both under Agent and CLI access. For maintainers and operators, the Task Runner and Discord steps carry a Done or Not done yet mark: a Task Runner of theirs is fresh and ready; their Discord account is linked (left out when the server has no Discord bot). The page ends with a link to the next help page, Overview.
 
 While one of those steps is not done, maintainers and operators see a slim bar under the top bar on every page except Get started: "Finish setting up AutoCraft · 1 of 2 done", a Get started link and Dismiss. It appears once the checks have loaded and stays in place across navigation; a live region announces it once. Dismiss moves the focus to the page and hides it for good for that person; a failed write brings it back with the reason (`setupDismissed` in `PUT /api/me/settings`, stored in `user_settings`); Get started stays in Help. Viewers never see it.
 
@@ -263,9 +270,9 @@ Model work runs on the Task Runners of maintainers and operators, on their own s
 | Ask the model about an item (`ask`, or a question in the item's chat) | operator, or a maintainer with write permission on the item's repo; it runs on an opted-in user's Interactive slot, else on their own Task Runner (see Requests run on an opted-in user's inference first) |
 | Make an MCP Connector token | operator or maintainer (audited); anyone lists and revokes their own |
 | Make an MCP Connector token that may send commands | operator or maintainer (audited); lasts 7 days |
-| Approve or deny a Task Runner's login; remove your own Task Runner | operator or maintainer (audited; operator-only audit rows) |
-| Rename a Task Runner (Connect page, the runner's row; 1 to 64 characters) | its owner, or an operator (audited as `runner-rename` with the old and new label; operator-only audit rows) |
-| Set a Task Runner's Max calls at once (Connect page, the runner's row; 1 to 64) | its owner (audited as `max-calls` with the runner's id, the new and old value) |
+| Approve or deny a device login (CLI login or Task Runner); remove your own | operator or maintainer (audited; operator-only audit rows) |
+| Rename a Task Runner (Connect page, its row under Task Runners; 1 to 64 characters) | its owner, or an operator (audited as `runner-rename` with the old and new label; operator-only audit rows) |
+| Set a Task Runner's Max calls at once (Connect page, its row under Task Runners; 1 to 64) | its owner (audited as `max-calls` with the runner's id, the new and old value) |
 | Run on my Task Runner (pick a queued model call, `POST /api/model-queue/:id/pick`) | operator or maintainer; only on a call whose repos they have write permission on; operators clear anyone's pick |
 | Whitelist overrides, whitelist rule, settings | operator |
 | Access list, sessions, access-management audit rows | operator |
@@ -274,7 +281,7 @@ Model work runs on the Task Runners of maintainers and operators, on their own s
 | Per repo (the rule is `mayRunRepo`: an operator, or a maintainer with GitHub write permission on the repo, read live): approve labels, merging, CI runs, comments, pushes, issue fixes and red-main fixes; add or remove optional checks; switch the pipeline; switch its build features; cancel a job or build task of the repo; select its nightly checks and open the issue of a failing one | operator or maintainer with write on the repo; others get 403. The API returns `canManage`, `canSwitch`, `canAct`, `canCancel`, `canSelect`, `canOpenIssue` and `manageable` per repo or row, and the web reads them |
 | Per repo and per item, on a repo the person runs: release one held outside item, edit an area list, start area steps, accept or dismiss area proposals | operator, or maintainer with GitHub write permission on the repo (read live). `mayRunRepo` in `src/dash/repo-access.ts`; `GET /api/me` lists the repos in `runRepos`, and the interface reads it instead of the role |
 | Backlog in bulk without a repo, release all items held for an outside author | operator |
-| Resume a push-breaker trip (fix-up, CI fix, fix issue, merge) | a repo's trip (`<stage>:<repo>`): operator, or a maintainer with GitHub write permission (read live) on that repo; a trip on every repo (`<stage>`) and the outside-surge breaker: operator only (audited, the resume records the login) |
+| Resume a push-breaker trip (fix-up, CI fix, fix issue, merge) | a repo's trip (`<stage>:<repo>`): operator, or a maintainer with GitHub write permission (read live) on that repo; a trip on every repo (`<stage>`): operator only (audited, the resume records the login) |
 
 Roles on the access list: `operator`, `maintainer`, `viewer`. A `viewer` is read-only: every write returns 403 and the interface shows no write controls. A `maintainer` acts on the repos GitHub gives them write permission on, as an operator does.
 

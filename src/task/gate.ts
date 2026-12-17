@@ -8,12 +8,15 @@ import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { headAccepted } from "../item/facts.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { exec, fixupDir, Git, type Exec } from "../github/git.ts";
+import { exec, failReason, fixupDir, Git, GitKilledError, type Exec } from "../github/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
-import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
-import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, SourceRefusedError } from "./build-check.ts";
+import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
+import { slugOf } from "../owners.ts";
+import { NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
+import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
@@ -26,7 +29,9 @@ import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
 import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
-import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError } from "../github/push-error.ts";
+import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError, unreadablePush } from "../github/push-error.ts";
+import { CloneIncompleteError, githubRepairFetch, repairClone, type RepairFetch } from "../build/clone-repair.ts";
+import type { ExecResult } from "../github/exec.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
 
@@ -42,7 +47,8 @@ export type GateDeps = {
   pushCheck(input: GateInput, db: Db): Promise<GateProblem[]>;
   /**
    * The push with the head lease, recorded in own_pushes. A refusal that says the branch moved or cannot take the push is
-   * `ok: false`; GitHub or the network failing for a moment throws InfraError("github").
+   * `ok: false`; GitHub or the network failing for a moment throws InfraError("github"); objects of the commit AutoCraft's clone
+   * cannot read even after its repair throw CloneIncompleteError, which ends the run on the `clone-incomplete` hold.
    */
   /**
    * `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that.
@@ -90,10 +96,72 @@ export const gateDeps: GateDeps = {
   npmLicences: async (input, packages, db) => await npmLicencesOnPod(db, input, packages, await cloneOf(input), licenceAllowed),
 };
 
-/** `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. */
-export type PushDeps = { exec: Exec; root: string; live: Live };
+/**
+ * `live`: GitHub's PR as it is now (head, state), which the grant reads right before the push. `repairFetch`: the clone repair's
+ * fetch after a push git could not read an object for (pushRepairing); GitHub's when absent.
+ */
+export type PushDeps = { exec: Exec; root: string; live: Live; repairFetch?: RepairFetch };
 const realPushDeps = (db: Db): PushDeps => ({ exec, root: fixupDir(), live: liveOf(db, new Client(100)) });
 const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().slice(0, max);
+
+/**
+ * Runs `push` of `commit` from AutoCraft's clone `git` of `repo`. When git could not read an object in the clone (unreadablePush: a
+ * fetch cut off partway left a commit without all its trees), it repairs the clone for each parent of the commit (repairClone
+ * with its history) and pushes once more. The commit itself is not repaired: it was made in the clone, and GitHub does not have
+ * it. Objects a parent still lacks after the repair, a second read error, or parents git cannot list throw CloneIncompleteError
+ * (the run ends on the `clone-incomplete` hold); a parent listing that a signal ended (the time limit) throws GitKilledError, and
+ * a repair whose fetch fails throws InfraError("github"). Any other failure of the repair (git or the disk of AutoCraft's side) is
+ * thrown as it is, as on the seed path. Before the second push `still` reads the task's lease again (the repair can take long):
+ * its refusal is returned as `{ refused }` and nothing more is pushed. Any other result is returned for the caller to read.
+ */
+async function pushRepairing(git: Git, repo: string, commit: string, push: () => Promise<ExecResult>, still: () => Promise<string | null>, fetch?: RepairFetch): Promise<ExecResult | { refused: string }> {
+  const first = await push();
+  if (first.code === 0) return first;
+  const unreadable = unreadablePush(first.stderr);
+  if (!unreadable) return first;
+  const listed = await git.git(["rev-parse", `${commit}^@`]);
+  if (listed.signal) throw new GitKilledError(`git rev-parse failed: ${failReason(listed)}`);
+  if (listed.code !== 0) throw new CloneIncompleteError(repo, commit, [unreadable.object ?? commit], `and git could not list the commit's parents to repair them (${oneLine(failReason(listed), 120)})`);
+  const parents = listed.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f]{40,64}$/.test(l));
+  // The repair's fetch is the network's; any other throw of the repair (git, the disk) is not.
+  const fetchOf = fetch ?? githubRepairFetch;
+  const fetchFailed = new WeakSet<object>();
+  const marked: RepairFetch = async (dir, r, sha) => {
+    try {
+      await fetchOf(dir, r, sha);
+    } catch (e) {
+      if (typeof e === "object" && e !== null) fetchFailed.add(e);
+      throw e;
+    }
+  };
+  for (const parent of parents) {
+    let missing: string[];
+    try {
+      missing = (await repairClone(git, repo, parent, { history: true, fetch: marked })).missing;
+    } catch (e) {
+      if (typeof e === "object" && e !== null && fetchFailed.has(e)) {
+        throw new InfraError("github", oneLine(`the repair of AutoCraft's clone of ${repo} at ${parent.slice(0, 8)} failed: ${String((e as Error)?.message ?? e)}`), { cause: e });
+      }
+      throw e;
+    }
+    if (missing.length) throw new CloneIncompleteError(repo, parent, missing);
+  }
+  const refused = await still();
+  if (refused !== null) return { refused };
+  const again = await push();
+  const unread = again.code === 0 ? null : unreadablePush(again.stderr);
+  if (unread) throw new CloneIncompleteError(repo, commit, [unread.object ?? unreadable.object ?? commit], "and the push could not read it after the repair of its parents");
+  return again;
+}
+
+/** The lease of the task's push read again after a repair: the task still runs, the item is neither held, parked nor closed, and the head is the one it started from (the reason it is not, else null). */
+async function stillLeased(db: Db, input: GateInput, d: PushDeps): Promise<string | null> {
+  const { repo, number } = input.task.item;
+  const late = await lease(db, input);
+  if (late.length) return late.map((p) => p.detail).join("; ");
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  return "refused" in g ? g.refused : null;
+}
 
 /** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
 export const resolutionBranch = (number: number): string => `autocraft/resolved-${number}`;
@@ -111,7 +179,8 @@ export type ResolutionPush = { ok: true; head: string; remote: string; branch: s
  * train car's CI fix (`branch`: carFixBranch): under the task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
  * branch where the batch branches go (the base repository on the app identity, else the pipeline account's fork), never to the
  * PR's branch. It is a repo write for the PR's merge, which needs neither switch when a person started or approved the PR. A
- * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`.
+ * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`. An object AutoCraft's clone cannot
+ * read is repaired once (pushRepairing), and throws CloneIncompleteError when the repair does not help.
  */
 export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db), branch = resolutionBranch(input.task.item.number)): Promise<ResolutionPush> {
   const { repo, number } = input.task.item;
@@ -124,6 +193,7 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   const refused = (stderr: string): ResolutionPush => {
     const f = pushFailure(stderr, `GitHub refused the push of ${branch}`);
     if (f.kind === "retry" || f.kind === "superseded") throw new InfraError("github", oneLine(`the push of ${branch} failed: ${f.reason}`));
+    if (f.kind === "unreadable") return { ok: false, detail: oneLine(`the push of ${branch} failed: ${f.reason}`) };
     return { ok: false, denied: true, detail: oneLine(f.kind === "failed" ? `the push of ${branch} failed: ${stderr}` : f.reason) };
   };
   let remote: string;
@@ -137,7 +207,10 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   }
   const git = new Git(d.exec, d.root, repo);
   await git.init();
-  const r = await pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base });
+  const r = await pushRepairing(git, repo, input.commit,
+    () => pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base }),
+    () => stillLeased(db, input, d), d.repairFetch);
+  if ("refused" in r) return { ok: false, detail: oneLine(`the push of ${branch} was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   return r.code === 0 ? { ok: true, head: input.commit, remote, branch } : refused(r.stderr);
 }
 
@@ -146,7 +219,8 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
  * PR on GitHub at the task's starting head) and with git's lease on that head, through write.ts, which records it in own_pushes.
  * The commit is in AutoCraft's clone, where the harness made it. A branch that moved, or a push GitHub refuses
  * for good (no access to the fork, a workflow file, a protected branch), pushes nothing and says why; a failure that passes is
- * infra on the github layer.
+ * infra on the github layer. An object AutoCraft's clone cannot read is repaired once (pushRepairing), and throws
+ * CloneIncompleteError when the repair does not help.
  */
 export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<{ ok: true; head: string } | { ok: false; detail: string; denied?: true; workflows?: true }> {
   const { repo, number } = input.task.item;
@@ -160,8 +234,11 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   await git.init();
   const w: Writer = { db, login: "core" };
   const changed = input.diff.reduce((n, f) => n + f.patch.split("\n").filter((l) => /^[+-](?![+-]{2} )/.test(l)).length, 0);
-  const r = await pushBranch(w, git, action, g, { remote: row.head_repo, branch: row.head_ref, sha: input.commit },
-    { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed });
+  const target = { remote: row.head_repo, branch: row.head_ref, sha: input.commit };
+  const r = await pushRepairing(git, repo, input.commit,
+    () => pushBranch(w, git, action, g, target, { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed }),
+    () => stillLeased(db, input, d), d.repairFetch);
+  if ("refused" in r) return { ok: false, detail: oneLine(`the push was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   if (r.code === 0) return { ok: true, head: input.commit };
   const f = pushFailure(r.stderr, PUSH_DENIED);
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
@@ -192,7 +269,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     };
     note("lease", await lease(db, input));
     step = "mechanical";
-    const ctx = await changeContext(await deps.tree(input), input, { node: await isNodeRepo(db, input.repo) });
+    const ctx = await changeContext(await deps.tree(input), input, { node: await isNodeRepo(db, input.repo), tracked: await trackedSlugs(db) });
     note("mechanical", mechanical(input, ctx));
     step = "dependencies";
     note("dependencies", await dependencies(input, deps, ctx, db));
@@ -214,8 +291,11 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     if (e instanceof GateCannot) return { pass: false, step, problems: [], cannot: e.cannot };
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
-    const source = e instanceof SourceRefusedError ? { source: e.source } : {};
-    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300), ...source } };
+    const source = e instanceof SourceRefusedError ? { source: e.source } : e instanceof PackagesMissingError ? { packages: e.packages } : {};
+    // A refused source's error has the task's whole summary after its own words (SOURCE_SUMMARY_MAX): the setting at its end
+    // stays. So do the packages a toolchain image lacks.
+    const max = e instanceof SourceRefusedError || e instanceof PackagesMissingError ? 600 : 300;
+    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, max), ...source } };
   }
 }
 
@@ -271,10 +351,11 @@ type ItemLeaseCode = Extract<GateProblemCode, "task-ended" | "item-parked" | "it
 
 /**
  * The item: the task is still running (a hold, a reopen or a replacing command cancels it), the item is neither parked nor
- * closed, no question is open (I4), and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access
- * request() checked) carries its own authority at the head they asked at, which the head lease holds. Any other task needs a
- * goal that a person or the automatic rule set, and a starting head that is the accepted head or reached from it by
- * AutoCraft's own pushes.
+ * closed, and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access request() checked)
+ * carries its own authority at the head they asked at, which the head lease holds, and pushes beside an open question: a
+ * person's command is no blocker to wait on, and next() checks the question against the new head after the push. Any other
+ * task waits while a question is open (I4), and needs a goal that a person or the automatic rule set, and a starting head that
+ * is the accepted head or reached from it by AutoCraft's own pushes.
  */
 export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]> {
   const { task } = input;
@@ -291,10 +372,10 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
   if (row.state === "merged" || row.state === "closed") add("item-closed", `${ref} is ${row.state}`);
   if (row.state === "parked" || row.parked)
     add("item-parked", `${ref} is ${row.parked?.kind === "backlog" ? "in the backlog" : "on hold"}${row.parked ? ` (${row.parked.by})` : ""}`);
-  const question = await openQuestion(db, task.item);
-  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
   const person = task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE;
   if (person) return out;
+  const question = await openQuestion(db, task.item);
+  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
   if (row.goal === null || (row.approved ?? row.started) === null) add("no-goal", `nobody set a goal on ${ref}`);
   if (row.kind === "pr" && !(await headAccepted(db, row, input.base)))
     add("head-not-accepted", `the head ${short(input.base)} is not the accepted head ${short(row.acceptedHead)} or reached from it by AutoCraft's own pushes`);
@@ -324,7 +405,21 @@ export type ChangeContext = {
   packageJsons: Map<string, Manifest | "unreadable">;
   /** Each changed pnpm-workspace.yaml, read as `manifests` are. */
   workspaceYamls: Map<string, Manifest | "unreadable">;
+  /**
+   * Each changed Rust or test file whole, at the base, at the commit, at each of the input's other parents and at the merge base
+   * of the base with each of them (null: no such file there; "unreadable": the clone could not give it, or no merge base could
+   * be found). Read only when the change's hunks lose a test (testLosses): the losses are judged on them (judgeTests).
+   */
+  rust: Map<string, FileSides>;
+  /**
+   * A repin (pinOnlyChange): the change only moves where Cargo manifests pin tracked repos, with the Cargo.lock that follows.
+   * `lockChanged`: the names of the lock's packages it adds or gives another version or source. Null or absent for any other change.
+   */
+  pinOnly?: { lockChanged: string[] } | null;
 };
+
+type Side = string | null | "unreadable";
+type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[] };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
 
@@ -354,7 +449,47 @@ async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
   return new Set([...scripts].filter((p) => files.has(p)));
 }
 
-export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean } = {}): Promise<ChangeContext> {
+/** The tracked repos as `owner/name`, lower case: the upstreams a pin-only change may move. */
+async function trackedSlugs(db: Db): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const name of (await loadTrackedRepos(db)).keys()) {
+    try { out.add(slugOf(name).toLowerCase()); } catch { /* an owner not known yet: no upstream a pin may move */ }
+  }
+  return out;
+}
+
+const CARGO_LOCK = /(^|\/)Cargo\.lock$/;
+
+/**
+ * Whether the change is a repin: a single-parent commit that only modifies Cargo manifests where they pin tracked repos (a
+ * `rev`, or a `branch` made a `rev`; blankTrackedPins gives the same text on both sides) and Cargo.lock files. The lock's
+ * packages it adds or gives another version or source are named for the licence lookup; a tracked repo's own git packages
+ * count as the same when only their rev and commit moved. Null for any other change, or a file it could not read.
+ */
+async function pinOnlyChange(input: GateInput, manifests: Map<string, Manifest | "unreadable">, read: (sha: string, path: string) => Promise<string | undefined>, tracked: ReadonlySet<string>): Promise<{ lockChanged: string[] } | null> {
+  if (input.parents?.length || !input.diff.length) return null;
+  let pins = false;
+  for (const f of input.diff) {
+    if (f.status !== "modified" || f.mode !== undefined || f.binary || f.symlink) return null;
+    if (CARGO_LOCK.test(f.path)) continue;
+    const m = manifests.get(f.path);
+    if (!m || m === "unreadable" || m.before === null || m.after === null) return null;
+    if (blankTrackedPins(m.before, tracked) !== blankTrackedPins(m.after, tracked)) return null;
+    pins = true;
+  }
+  if (!pins) return null;
+  const changed = new Set<string>();
+  for (const f of input.diff) {
+    if (!CARGO_LOCK.test(f.path)) continue;
+    const before = await read(input.base, f.path), after = await read(input.commit, f.path);
+    if (before === undefined || after === undefined) return null;
+    const was = new Set(lockPackageKeys(before, tracked));
+    for (const k of lockPackageKeys(after, tracked)) if (!was.has(k)) changed.add(k.split("\0")[0]!);
+  }
+  return { lockChanged: [...changed].sort() };
+}
+
+export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean; tracked?: ReadonlySet<string> } = {}): Promise<ChangeContext> {
   const node = o.node ?? false;
   const parents = input.parents ?? [];
   const scripts = {
@@ -381,9 +516,132 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
     return out;
   };
   const none = new Map<string, Manifest | "unreadable">();
+  const side = async (sha: string, path: string): Promise<Side> => {
+    const content = await read(sha, path);
+    if (content !== undefined) return content;
+    return (await tree.git(["cat-file", "-e", `${sha}:${path}`])).code === 0 ? "unreadable" : null;
+  };
+  const rust = new Map<string, FileSides>();
+  const l = testLosses(input.diff);
+  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
+    // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
+    const bases = await Promise.all(parents.map(async (q) => {
+      const r = await tree.git(["merge-base", input.base, q]);
+      const sha = r.stdout.trim();
+      return r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+    }));
+    for (const p of new Set(input.diff.flatMap((f) => [f.from, f.path]).filter((x): x is string => !!x && (RUST_FILE.test(x) || TEST_PATH.test(x)))))
+      rust.set(p, {
+        base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))),
+        mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
+      });
+  }
+  const manifests = await sidesOf(MANIFEST);
+  const pinOnly = o.tracked?.size && !node ? await pinOnlyChange(input, manifests, read, o.tracked) : null;
   return {
-    node, scripts, manifests: await sidesOf(MANIFEST), lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
-    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none,
+    pinOnly, node, scripts, manifests, lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
+    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, rust,
+  };
+}
+
+const RUST_FILE = /\.rs$/;
+
+/**
+ * What the change's hunks lose of tests: deleted test files, test configuration attributes it alters, and the test functions
+ * and test modules the hunks show more of before the change than after (counted over every file, so a test moved between files
+ * with its name is not lost).
+ */
+export function testLosses(diff: GateInput["diff"]): { files: string[]; cfgs: { path: string; line: number; text: string; target: string | null }[]; tests: string[]; mods: string[] } {
+  const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
+  const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
+  const files: string[] = [], cfgs: { path: string; line: number; text: string; target: string | null }[] = [];
+  for (const f of diff) {
+    const gone = f.status === "deleted" ? f.path : f.status === "renamed" && f.from && !TEST_PATH.test(f.path) ? f.from : null;
+    if (gone !== null && TEST_PATH.test(gone)) { files.push(gone); continue; }
+    if (!RUST_FILE.test(f.path) && !(f.from && RUST_FILE.test(f.from))) continue;
+    const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
+    count(before, r.testsBefore);
+    count(after, r.testsAfter);
+    count(modsBefore, r.testModsBefore);
+    count(modsAfter, r.testModsAfter);
+    for (const c of r.testCfg) cfgs.push({ path: f.path, ...c });
+  }
+  const lost = (b: Map<string, number>, a: Map<string, number>) => [...b].filter(([n, k]) => k > (a.get(n) ?? 0)).map(([n]) => n);
+  return { files, cfgs, tests: lost(before, after), mods: lost(modsBefore, modsAfter) };
+}
+
+/** The tests a side holds over every file of ChangeContext.rust; null when a file there could not be read. */
+type Whole = { files: Map<string, string>; tests: Map<string, number>; mods: Map<string, number>; bodies: Map<string, string[]>; cfgs: Map<string, string[]> };
+
+function wholeAt(rust: Map<string, FileSides>, pick: (s: FileSides) => Side): Whole | null {
+  const w: Whole = { files: new Map(), tests: new Map(), mods: new Map(), bodies: new Map(), cfgs: new Map() };
+  for (const [path, sides] of rust) {
+    const src = pick(sides);
+    if (src === "unreadable") return null;
+    if (src === null) continue;
+    w.files.set(path, src);
+    if (!RUST_FILE.test(path)) continue;
+    const t: RustTests = rustTests(src, { testFile: TEST_PATH.test(path) });
+    for (const n of t.tests) w.tests.set(n, (w.tests.get(n) ?? 0) + 1);
+    for (const n of t.mods) w.mods.set(n, (w.mods.get(n) ?? 0) + 1);
+    for (const [n, b] of t.bodies) w.bodies.set(n, [...w.bodies.get(n) ?? [], ...b]);
+    w.cfgs.set(path, t.cfgs);
+  }
+  return w;
+}
+
+const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
+
+/**
+ * Which of the hunks' test losses (testLosses) the change itself makes. A merge (the input's other parents) loses only what it
+ * lacks against every parent: a test, test module, test file or test configuration the default branch dropped or
+ * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
+ * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
+ * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
+ * Without the whole files (unreadable), every loss stands.
+ */
+function judgeTests(input: GateInput, ctx: ChangeContext) {
+  const parents = (input.parents ?? []).map((_, i) => wholeAt(ctx.rust, (s) => s.parents[i] ?? "unreadable"));
+  const forks = (input.parents ?? []).map((_, i) => wholeAt(ctx.rust, (s) => s.mergeBases[i] ?? "unreadable"));
+  const base = wholeAt(ctx.rust, (s) => s.base), commit = wholeAt(ctx.rust, (s) => s.commit);
+  /**
+   * A loss stands unless every other parent made it: it lacks what the merge base of the base and that parent had. A test the
+   * pull request added is not in the parent either, but nor was it in the merge base. A parent or merge base that could not be
+   * read excuses nothing.
+   */
+  const everyParent = (lostAgainst: (p: Whole, c: Whole, fork: Whole) => boolean): boolean =>
+    commit === null || parents.every((p, i) => p === null || forks[i] === null || lostAgainst(p, commit, forks[i]!));
+  const n = (m: Map<string, number>, k: string): number => m.get(k) ?? 0;
+  // The tests the change adds, each matched to at most one test it lost.
+  const gained = base && commit ? [...commit.tests].filter(([name, k]) => k > n(base.tests, name)).map(([name]) => name) : [];
+  const renamedTo = (name: string): boolean => {
+    if (!base || !commit) return false;
+    const was = new Set(base.bodies.get(name) ?? []);
+    const i = gained.findIndex((g) => (commit.bodies.get(g) ?? []).some((b) => was.has(b)));
+    if (i < 0) return false;
+    gained.splice(i, 1);
+    return true;
+  };
+  const cfgsOf = (w: Whole, path: string, target: string | null): string =>
+    (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
+  return {
+    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
+    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
+    cfg: (c: { path: string; target: string | null }): boolean =>
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)),
+    file: (path: string): boolean => {
+      if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
+      const was = base?.files.get(path);
+      if (was === undefined || !commit) return true;
+      // Only a file that still runs its tests takes them over: another test path, or a file the base already had (a new file
+      // outside the test paths is not compiled without a `mod` line, so a move there loses the tests).
+      const homes = [...commit.files].filter(([q]) => q !== path && (TEST_PATH.test(q) || base!.files.has(q)));
+      if (homes.some(([q, src]) => !base!.files.has(q) && TEST_PATH.test(q) && normalized(src) === normalized(was))) return false;
+      const held = RUST_FILE.test(path) ? rustTests(was, { testFile: true }) : null;
+      if (!held?.tests.length) return true;
+      const bodies = new Set(homes.filter(([q]) => RUST_FILE.test(q)).flatMap(([q, src]) => [...rustTests(src, { testFile: TEST_PATH.test(q) }).bodies.values()].flat()));
+      return !held.tests.every((t) => (held.bodies.get(t) ?? []).some((b) => bodies.has(b)));
+    },
   };
 }
 
@@ -466,13 +724,15 @@ const fileName = (p: string): string => p.split("/").pop() ?? p;
 export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] {
   const out: GateProblem[] = [];
   const add = (code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}) => out.push(problem("mechanical", code, detail, at));
-  const asks = asked(input.task.instruction);
+  // The answers people gave earlier on the item that the task carries (TaskTrigger.answers) are a person's words, read as the
+  // task's own instruction is, sentence by sentence and name by name.
+  const answered = (input.task.trigger.answers ?? []).map((a) => a.words.trim()).filter(Boolean);
+  const asks = asked([input.task.instruction ?? "", ...answered].filter(Boolean).join("\n\n"));
   // A trust path changes only at a person's word: an instruction AutoCraft wrote from a review may quote the PR's own text.
   const person = input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
-  const pathAsked = (p: string): boolean => person && asks.path(p);
+  const answeredAsks = asked(answered.join("\n\n"));
+  const pathAsked = (p: string): boolean => (person && asks.path(p)) || answeredAsks.path(p);
   const { base: scriptsBase, parents: scriptsParents, commit: scriptsCommit } = ctx.scripts;
-  const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
-  const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
   const parents = input.parents ?? [];
   const sides: [string, BuildScripts][] = [[input.base, scriptsBase], ...parents.map((p, i): [string, BuildScripts] => [p, scriptsParents[i] ?? null]), [input.commit, scriptsCommit]];
   for (const [sha, s] of sides)
@@ -501,15 +761,13 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     if (modeChanged(f)) add("mode-change", `${f.path} gets file mode ${f.mode}`, { path: f.path });
     if (input.quiet && (patchGiveaway(f.patch) || (f.status !== "modified" && nameGiveaway(f.path)))) add("giveaway-wording", QUIET_PATCH_REFUSAL, { path: f.path });
     const gone = f.status === "deleted" ? f.path : f.status === "renamed" && f.from && !TEST_PATH.test(f.path) ? f.from : null;
-    if (gone !== null && TEST_PATH.test(gone)) {
-      if (!asks.deletes(gone, fileName(gone))) add("test-deleted", `the test file ${gone} is deleted`, { path: gone });
-      continue;
-    }
+    if (gone !== null && TEST_PATH.test(gone)) continue;
     const m = ctx.manifests.get(f.path);
     if (m === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     else if (m) {
       const dir = f.path.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
-      const risks = onEverySide(m, (b) => riskChanges(b, m.after, dir));
+      // A repin's manifests change only where they pin tracked repos.
+      const risks = ctx.pinOnly ? [] : onEverySide(m, (b) => riskChanges(b, m.after, dir));
       if (risks === null) add("protected-path", `${f.path} does not parse as a Cargo manifest`, { path: f.path });
       else for (const r of risks) add("protected-path", `${f.path} ${r.slice(0, 200)}: a build-time or source setting`, { path: f.path });
       for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
@@ -529,19 +787,15 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     else if (lock && onEverySide(lock, (b) => npmDependencyChanges(b, lock.after)) === null) add("protected-path", `${f.path} does not parse as a pnpm lockfile`, { path: f.path });
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
     const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
-    count(before, r.testsBefore);
-    count(after, r.testsAfter);
-    count(modsBefore, r.testModsBefore);
-    count(modsAfter, r.testModsAfter);
     for (const s of r.silencing) if (!asks.allow(s.lints)) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches a lint off`, { path: f.path, line: s.line });
     for (const g of r.ignored) if (!asks.ignore(g.test)) add("test-ignored", `${f.path}:${g.line} marks ${g.test ? `test \`${g.test}\`` : "a test"} as ignored`, { path: f.path, line: g.line });
-    for (const c of r.testCfg)
-      if (!asks.cfg(c.target)) add("test-deleted", `${f.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: f.path, line: c.line });
   }
-  for (const [name, n] of before)
-    if (n > (after.get(name) ?? 0) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed, renamed or no longer marked as a test`);
-  for (const [name, n] of modsBefore)
-    if (n > (modsAfter.get(name) ?? 0) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
+  const lost = testLosses(input.diff), judged = judgeTests(input, ctx);
+  for (const p of lost.files) if (judged.file(p) && !asks.deletes(p, fileName(p))) add("test-deleted", `the test file ${p} is deleted`, { path: p });
+  for (const c of lost.cfgs)
+    if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: c.path, line: c.line });
+  for (const name of lost.tests) if (judged.test(name) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed or no longer marked as a test`);
+  for (const name of lost.mods) if (judged.mod(name) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
   return out;
 }
 
@@ -585,7 +839,8 @@ const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-lar
  * the problems of the other steps.
  */
 export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences" | "npmLicences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
-  const changes = input.diff.flatMap((f) => {
+  // A repin changes no dependency of a manifest: the lock's added or changed packages are looked up instead.
+  const changes = ctx.pinOnly ? [] : input.diff.flatMap((f) => {
     const m = ctx.manifests.get(f.path);
     if (!m || m === "unreadable") return [];
     const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
@@ -597,9 +852,10 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
-  if (!changes.length && !npm.length) return [];
+  const locked = ctx.pinOnly?.lockChanged ?? [];
+  if (!changes.length && !npm.length && !locked.length) return [];
   const kind = input.task.kind;
-  if (!DEPENDENCY_KINDS.includes(kind)) {
+  if (!DEPENDENCY_KINDS.includes(kind) && (changes.length || npm.length)) {
     const at = (c: { path: string; line?: number }) => ({ path: c.path, ...(c.line !== undefined && { line: c.line }) });
     return [
       ...changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, at(c))),
@@ -611,7 +867,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     if (l === null) out.push(problem("dependencies", "dependency-licence", `${name} names no licence`));
     else if (!licenceAllowed(l)) out.push(problem("dependencies", "dependency-licence", `${name} is licensed ${l}, which is not on the allowed list`));
   };
-  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
+  const kept = [...new Set([...changes.filter((c) => c.kept).map((c) => c.crate), ...locked])];
   if (kept.length) {
     const licences = await deps.licences(input, kept, db);
     if (!(licences instanceof Map)) return [problem("dependencies", failedCode(licences), licences.failed)];

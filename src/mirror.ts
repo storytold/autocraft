@@ -18,7 +18,7 @@ import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
-import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { coreView, emitMirrorChanges, emitSaved, mirrorBefore } from "./mirror-events.ts";
 import { itemDomain } from "./db/domains.ts";
 import { domainWrite } from "./db/domain-write.ts";
 import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
@@ -27,11 +27,12 @@ import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
+import { CHORE_PREFIX, metered, noteUnits, startPathFlush } from "./db/path-meter.ts";
 import { section } from "./loop-sections.ts";
 import {
-  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, finishSyncRun, listItems, loadItemReads, loadRepos, loadSyncPlan,
-  markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
-  type CommentInsert, type ItemEntry, type ItemRowInput, type SyncPlan, type SyncState,
+  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
+  bindAuthors, loadSyncState, markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
+  type CommentInsert, type ItemEntry, type ItemRowInput, type StoredUpdate, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
 
@@ -120,7 +121,10 @@ export class Client {
 
   /**
    * Whether a call waits out a rate limit (sleeps until the reset). A client that does not wait throws Transient instead:
-   * a job that serves other work must not sleep for up to an hour inside one read.
+   * a job that serves other work must not sleep for up to an hour inside one read. Its rate-limit errors (the reserve, a secondary
+   * limit, an exhausted limit) read as rate limits (`rateLimited`, src/github/unsent.ts), so when they propagate the outbox keeps a
+   * held write pending without counting a try; a caller that catches the error decides for itself. Its other errors (a token that
+   * could not be minted, a timeout, a query that is too heavy) are not rate limits.
    */
   private readonly waits: boolean;
 
@@ -208,8 +212,13 @@ export class Client {
     if (!/^\s*mutation\b/.test(query)) effect("github-read");
     const { env, key } = await this.childEnv(ownerOfVariables(variables)).catch((e) => { throw markUnsent(e); });
     this.useRate(key);
+    // A client that does not wait never reaches the sleep that clears the figure: one whose reset has passed is stale, so it is dropped.
+    if (!this.waits && this.remaining !== null && this.remaining < this.reserve && this.resetAt && this.resetAt.getTime() <= Date.now()) {
+      this.remaining = null;
+      this.resetAt = null;
+    }
     if (this.remaining !== null && this.remaining < this.reserve) {
-      await this.sleepUntilReset(`${this.remaining} points left, reserve ${this.reserve}`);
+      await this.sleepUntilReset(`rate limit reserve: ${this.remaining} points left, reserve ${this.reserve}`);
     }
     const r = await this.run(query, variables, env);
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {
@@ -217,7 +226,8 @@ export class Client {
         console.log("  secondary rate limit: sleeping 90s");
         await sleep(90_000);
       }
-      throw new Transient("secondary");
+      // A client that does not wait has no sleep to back off with: the write pacer pauses a key on this wording (SECONDARY_LIMIT).
+      throw new Transient(this.waits ? "secondary" : "secondary rate limit");
     }
     if (r.errors.some((e: Node) => e.type === "RATE_LIMITED") || (r.failed && r.text.includes("rate limit"))) {
       await this.sleepUntilReset("rate limit exhausted");
@@ -235,9 +245,9 @@ export class Client {
       const typed = r.errors.find((e: Node) => e.type === "FORBIDDEN" || e.type === "NOT_FOUND") ?? r.errors[0];
       throw new GithubError(`graphql error: ${JSON.stringify(r.errors).slice(0, 500)}`, httpStatusOf(r.stderr), typeof typed?.type === "string" ? typed.type : null);
     }
-    // A deleted or transferred item is a NOT_FOUND error beside a null field, and gh exits non-zero; with the repository
-    // present the answer is that null field, which callers handle.
-    const missingOnly = (r.errors.length > 0 && r.errors.every((e: Node) => e.type === "NOT_FOUND") && !!r.data?.repository) || refused !== null;
+    // A deleted or transferred item is a NOT_FOUND error beside a null field, and gh exits non-zero; with the repository (or the
+    // repository owner, for newItemsQuery) present the answer is that null field, which callers handle.
+    const missingOnly = (r.errors.length > 0 && r.errors.every((e: Node) => e.type === "NOT_FOUND") && (!!r.data?.repository || !!r.data?.repositoryOwner)) || refused !== null;
     if (r.failed && !missingOnly) {
       if (/502|503|504|timeout|eof|connection|unexpected end of json/.test(r.text)) throw new Transient(r.stderr.trim().slice(0, 200));
       throw new GithubError(`gh failed: ${r.stderr.trim().slice(0, 500)}`, httpStatusOf(r.stderr), null);
@@ -252,12 +262,16 @@ export class Client {
   }
 }
 
-// Newest first, lazily: stopping early saves requests. Halves the page size on transient errors.
-async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: string, states: string[]): AsyncGenerator<Node[]> {
+// Newest first, lazily: stopping early saves requests. Halves the page size on transient errors. `stop()` is asked before and
+// after each backoff sleep, not before a halving, which costs no wait. Once it is true nothing more is retried: a request's first
+// failure ends the pages, and the error of a request that failed before is thrown.
+async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: string, states: string[], stop?: () => boolean): AsyncGenerator<Node[]> {
   const query = itemsQuery(kind, detail);
   let size = detail === "full" ? FULL_PAGE : LIGHT_PAGE;
   let cursor: string | null = null;
   let failures = 0;
+  // Whether the request under way has failed before.
+  let retried = false;
   for (;;) {
     let data: Node;
     try {
@@ -267,14 +281,21 @@ async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: st
       if (size > MIN_PAGE) {
         size = Math.max(MIN_PAGE, size >> 1);
         console.log(`  ${e.message}: page size ${size}`);
+      } else if (stop?.()) {
+        if (retried) throw e;
+        console.log(`  ${e.message}: past the time budget, not retried`);
+        return;
       } else if (++failures > 6) {
         throw e;
       } else {
         await sleep(Math.min(30_000 * failures, 300_000));
+        if (stop?.()) throw e;
       }
+      retried = true;
       continue;
     }
     failures = 0;
+    retried = false;
     const conn: Node = data.repository[kind === "issue" ? "issues" : "pullRequests"];
     yield conn.nodes;
     if (!conn.pageInfo.hasNextPage) return;
@@ -329,8 +350,7 @@ function baseRow(repo: string, kind: Kind, n: Node, detail: Detail): ItemRowInpu
   });
   if (detail === "full") {
     Object.assign(r, {
-      maintainer_can_modify: Number(n.maintainerCanModify), mergeable: n.mergeable,
-      review_decision: n.reviewDecision, ci_state: n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+      maintainer_can_modify: Number(n.maintainerCanModify), ...volatileOf(n),
     });
   }
   return r;
@@ -358,7 +378,7 @@ function commentRows(repo: string, kind: Kind, n: Node, own: string[]): CommentI
 }
 
 /** One item read: its repo, kind and detail level, and the node GitHub returned. */
-type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When this node's own read started, if not the call's. */ readAt?: string };
+type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When this node's own read started, if not the call's. */ readAt?: string; /** The call's `force`, for this item alone. */ force?: boolean };
 
 /** `force` rewrites an item and its comments even when the row is unchanged (a comment edit leaves the item row as it was). */
 /**
@@ -366,8 +386,18 @@ type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When t
  * read that began before a change never passes for one made after it (src/github/commands.ts compares it with a comment's time).
  */
 async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes: Node[], force = false, readAt: string = iso(new Date()), client?: Querier): Promise<void> {
-  await writeNodes(db, nodes.map((n) => ({ repo, kind, detail, n })), { force, readAt, client });
+  await writeNodes(db, nodes.map((n) => ({ repo, kind, detail, n })), { force, readAt, client, background: true });
 }
+
+/** Options of a mirror write (writeNodes). */
+type WriteOpts = {
+  force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier;
+  /**
+   * The item core applies the write's events after the call returns, and the next such write on the handle waits for that first,
+   * so a sync reads its next page while the core works through the last one, and is never more than one page ahead of it.
+   */
+  background?: boolean;
+};
 
 /**
  * Writes items of any repos, kinds and detail levels in one write transaction. `inside` runs last in that transaction, also
@@ -377,19 +407,19 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
   return section("mirror", () => writeNodesNow(...args));
 }
 
-async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
-  const readAt = opts.readAt ?? iso(new Date());
-  const live = appSlug();
-  if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
-  const own = await mentionNames(db, live);
-  // Rows are built before the write lock. An item read twice keeps its last read (the writer also keeps one entry per item).
-  const entries: ItemEntry[] = section("rows", () => nodes.map((w) => ({
-    repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }),
-  })));
-  if (!entries.length && !opts.inside) return;
-  const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
-  // Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page
-  // carries keeps its stored reading until a targeted read of it (after this write) stores the complete one.
+/** Per handle: the application of the background writes' events so far, which the next one waits for (WriteOpts.background). */
+const applying = new WeakMap<Db, Promise<void>>();
+
+/** Resolves once the item core has applied the events of every background write made so far on this handle. */
+export async function backgroundWritesApplied(db: Db): Promise<void> {
+  await applying.get(db);
+}
+
+/**
+ * Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page
+ * carries keeps its stored reading until a targeted read of it (after the write) stores the complete one.
+ */
+function gatesOf(nodes: readonly NodeWrite[], readAt: string) {
   const truncated: { repo: string; number: number }[] = [];
   const gates = nodes.flatMap((w) => {
     const o = w.kind === "pr" && w.detail === "full" ? w.n.latestOpinionatedReviews : null;
@@ -397,19 +427,69 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?
     if ((o.totalCount ?? 0) > o.nodes.length) { truncated.push({ repo: w.repo, number: w.n.number }); return []; }
     return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
   });
-  // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
+  return { gates, truncated };
+}
+
+/**
+ * Stores the writer opinions of items a page found as the mirror holds them: their rows stay, the opinions are compared and written
+ * like a full write's, and the item core hears a reviewer's changed verdict or the end of failed review reads in the same transaction.
+ */
+async function writeGatesOf(db: Db, nodes: readonly NodeWrite[], readAt: string, client?: Querier): Promise<void> {
+  const { gates, truncated } = gatesOf(nodes, readAt);
+  if (gates.length) {
+    const keys = gates.map((g) => ({ repo: g.repo, number: g.number }));
+    await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", async () => {
+      const before = await mirrorBefore(db, keys, keys);
+      await saveGates(db, gates);
+      await emitMirrorChanges(db, keys, before);
+    });
+  }
+  if (client) for (const t of truncated) await readTruncatedGate(db, client, t.repo, t.number);
+}
+
+async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpts = {}): Promise<void> {
+  const readAt = opts.readAt ?? iso(new Date());
+  const live = appSlug();
+  if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
+  const background = !!opts.background && !db.inTransaction("write");
+  if (background) await applying.get(db);
+  // With the names a comment addresses the pipeline by, the core's rows of these items, read before the write: read in it, every
+  // item-core step on them would conflict with it. So a step that commits between this read and the write is not seen by the
+  // events it hands over (whether the core holds an item, has it closed, or pushed a head itself: mirror-events.ts `changes`);
+  // that is the cost of a write that never conflicts with the item core's steps, taken on purpose.
+  const items = [...new Map(nodes.map((w) => [`${w.repo}#${w.n.number}`, w])).values()];
+  const [own, core] = await db.together(() => Promise.all([mentionNames(db, live),
+    coreView(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), items.filter((w) => w.kind === "pr").map((w) => ({ repo: w.repo, number: w.n.number })))]));
+  // Rows are built before the write lock. An item read twice keeps its last read (the writer also keeps one entry per item).
+  const entries: ItemEntry[] = section("rows", () => nodes.map((w) => ({
+    repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }), ...(w.force && { force: true }),
+  })));
+  if (!entries.length && !opts.inside) return;
+  const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
+  const { gates, truncated } = gatesOf(nodes, readAt);
+  // What the write changed is handed to the item core in its own transaction, as inserts: the events commit with the items.
   // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
-  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
-  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
+  // alongside: the write reads only the page's mirror rows. The new author bindings and the links of other items follow once it
+  // committed, and the queued calls of items it ends are withdrawn in it, by compare-and-sets on their state, as the item core's
+  // steps withdraw theirs.
+  let applied: () => void = () => {};
+  const done = background ? new Promise<void>((r) => { applied = r; }) : null;
   const write = async (): Promise<void> => {
-    const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
-    if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
-    if (gates.length) await saveGates(db, gates);
-    if (opts.inside) await opts.inside();
-    await emitMirrorChanges(db, keys, before);
+    if (entries.length) {
+      const saved = await saveItems(db, entries, { readAt, force: opts.force, gates });
+      // Before the events are applied: a binding decides whether an author is allowed.
+      if (saved.authors.size) db.afterCommit(() => bindAuthors(db, saved.authors));
+      if (opts.inside) await opts.inside();
+      if (core) await emitSaved(db, keys, saved, core);
+    } else if (opts.inside) await opts.inside();
+    if (done) db.afterCommit(applied);
   };
-  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write);
-  else await db.write(write);
+  // Pipelined: the writes whose results nothing reads go with the COMMIT.
+  const o = { pipeline: true, ...(background ? { afterCommit: "background" as const } : {}) };
+  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write, o);
+  else await db.write(write, o);
+  // With the ones stored since this write waited: background writers on a handle overlap (the reconcile and the webhook drain).
+  if (done) applying.set(db, Promise.all([applying.get(db), done]).then(() => undefined));
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -443,42 +523,48 @@ const ownedBy = (n: Node, name: string): boolean => {
 
 const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 
-// Reads a repo's items, newest first, down to `cutoff` (everything when null). Moves no high water.
-async function readRepoSince(db: Db, client: Querier, name: string, cutoff: string | null): Promise<{ count: number; newest: string }> {
+// Reads a repo's items, newest first, down to `cutoff` (everything when null). Moves no high water. Retries after a transient
+// error are held to `pastBudget()` (see fetchPages): the read then ends `stopped`, or throws, with the pages stored so far kept.
+async function readRepoSince(db: Db, client: Querier, name: string, cutoff: string | null, pastBudget?: () => boolean): Promise<{ count: number; newest: string; stopped: boolean }> {
   let newest = "";
   let count = 0;
+  let stopped = false;
+  const stop = pastBudget ? (): boolean => (stopped ||= pastBudget()) : undefined;
   for (const kind of ["issue", "pr"] as const) {
     const passes: [Detail, string[]][] = [["full", ["OPEN"]], ["light", kind === "issue" ? ["CLOSED"] : ["CLOSED", "MERGED"]]];
     for (const [detail, states] of passes) {
       // Each page is stored with the time before its own request: a reading never passes for one made after it.
       let sentAt = iso(new Date());
-      for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states), cutoff)) {
-        await noteMissed(db, nodes.map((n: Node) => ({ repo: name, n })));
-        await writePage(db, name, kind, detail, nodes, false, sentAt, client);
+      for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states, stop), cutoff)) {
+        if (pollSeen) noteMissed(await loadStoredUpdates(db, nodes.map((n: Node) => ({ repo: name, number: n.number }))), nodes.map((n: Node) => ({ repo: name, n })));
+        await pageRound(db, "poll-page", nodes.length, () => writePage(db, name, kind, detail, nodes, false, sentAt, client));
         sentAt = iso(new Date());
         count += nodes.length;
         for (const n of nodes) if (n.updatedAt > newest) newest = n.updatedAt;
       }
+      if (stopped) return { count, newest, stopped };
     }
   }
-  return { count, newest };
+  return { count, newest, stopped };
 }
 
 // high_water (`high` as the run began) is written only when the whole repo finished, so a crash leaves the repo incomplete.
-// `inside` runs in that write.
-async function syncRepo(db: Db, client: Querier, name: string, full: boolean, high: string | null, inside: () => Promise<void>): Promise<number> {
+// `inside` runs in that write. A read stopped at the budget (`pastBudget`, see readRepoSince) is not finished: its stored pages
+// stay, but no high water, synced_at or cursor is written.
+async function syncRepo(db: Db, client: Querier, name: string, full: boolean, high: string | null, inside: () => Promise<void>, pastBudget?: () => boolean): Promise<{ count: number; stopped: boolean }> {
   // synced_at is the start of the sync: every item the sync read is at least as new as it (the pre-approved merge compares it with a push).
   const startedAt = iso(new Date());
   const cutoff = high && !full ? iso(new Date(new Date(high).getTime() - OVERLAP_MS)) : null;
-  const read = await readRepoSince(db, client, name, cutoff);
+  const read = await readRepoSince(db, client, name, cutoff, pastBudget);
   const count = read.count;
+  if (read.stopped) return { count, stopped: true };
   const newest = read.newest > (high ?? "") ? read.newest : (high ?? "");
   // The writer moves the high water only forward: an incremental sync may have moved it further while a full pass ran.
   await db.write(async () => {
     await markReposRead(db, [{ name, syncedAt: startedAt, highWater: newest || null }]);
     await inside();
   });
-  return count;
+  return { count, stopped: false };
 }
 
 // Which repos get their items synced: --repo names (any repo), else every repo
@@ -498,7 +584,7 @@ export function selectSyncRepos(listed: string[], tracked: string[], opts: { onl
 const SEARCH_OVERLAP_MS = 10 * 60 * 1000;
 const CATCHUP_EVERY_MS = 60 * 60 * 1000;
 const CATCHUP_SPAN_MS = 6 * 60 * 60 * 1000;
-// Each tracked repo's open items are listed and reconciled with the mirror once a day (by the runner: reconcileNext).
+// Each tracked repo's open items are listed and reconciled with the mirror once a day (by the bulk lane of the periodic process: reconcileNext).
 export const RECONCILE_EVERY_MS = 24 * 60 * 60 * 1000;
 const SEARCH_PAGE = 20;
 const SEARCH_CAP = 1000;
@@ -520,7 +606,7 @@ const MISS_GRACE_MS = 2 * 60_000;
 export type PollInputs = { webhooks: boolean; unread: boolean; deliveries: { failed: number; covered: boolean } | "error" | null };
 
 /** Why this run polls GitHub, or null when the webhooks bring the changes and the backstop is not due. */
-export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_started_at" | "polled_at" | "poll_missed_at" | "poll_missed">, now: number, o: PollInputs): string | null {
+export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_started_at" | "polled_at" | "poll_missed_at" | "poll_missed" | "deliveries_failed_at">, now: number, o: PollInputs): string | null {
   if (!o.webhooks) return "webhooks are not set up";
   if (o.unread) return "a tracked repo was never read in full";
   if (!state.webhook_at) return "no webhook delivery yet";
@@ -529,6 +615,8 @@ export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_starte
   // Deliveries sent while the receiver was down are lost unless GitHub's list shows them failed.
   if (state.webhook_started_at && state.webhook_started_at > state.polled_at) return "the webhook receiver restarted";
   if (state.poll_missed_at && now - Date.parse(state.poll_missed_at) < MISS_HOLD_MS) return `a poll found changes no webhook brought (${(state.poll_missed ?? "").slice(0, 120)})`;
+  // The runner checks the delivery list too (src/runner/runner.ts deliveryTick): a failure it found counts until the next poll.
+  if (state.deliveries_failed_at && Date.parse(state.deliveries_failed_at) > Date.parse(state.polled_at)) return "a webhook delivery failed since the last poll";
   if (o.deliveries === "error") return "GitHub's list of webhook deliveries could not be read";
   if (o.deliveries?.failed) return `${o.deliveries.failed} webhook deliveries failed`;
   if (o.deliveries && !o.deliveries.covered) return "more webhook deliveries than one check reads";
@@ -538,20 +626,42 @@ export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_starte
 /** The poll in progress counts the changes its reads find that no read since them had brought (noteMissed). */
 let pollSeen: { before: string; count: number; refs: string[] } | null = null;
 
-/** Counts the items of a page that changed before the grace time and were last read before that change. */
-async function noteMissed(db: Db, nodes: { repo: string; n: Node }[]): Promise<void> {
+/**
+ * Counts the items of a page that changed before the grace time where the mirror lacks that change (it stores an older update
+ * time, or not the item) and no webhook queued a re-read of it. A change a webhook brought whose re-read is still queued is not a
+ * miss, nor is one an earlier read stored (a poll that started before the change and read the item after it), nor AutoCraft's
+ * own write recorded with its update time (applyLocal).
+ */
+function noteMissed(stored: Map<string, StoredUpdate>, nodes: { repo: string; n: Node }[]): void {
   const seen = pollSeen;
   if (!seen) return;
   const old = nodes.filter((w) => typeof w.n?.updatedAt === "string" && w.n.updatedAt < seen.before);
-  if (!old.length) return;
-  const reads = await loadItemReads(db, old.map((w) => ({ repo: w.repo, number: w.n.number })));
   for (const w of old) {
     const key = `${w.repo}#${w.n.number}`;
-    const at = reads.get(key);
-    if (at && at >= w.n.updatedAt) continue;
+    const s = stored.get(key);
+    if (s && (s.queued || (s.mirrored && s.updatedAt !== null && s.updatedAt >= w.n.updatedAt))) continue;
     seen.count++;
     if (seen.refs.length < 10) seen.refs.push(key);
   }
+}
+
+/** The volatile columns (VOLATILE_COLUMNS) of an open pull request's full read, as the row writer stores them. */
+const volatileOf = (n: Node): StoredUpdate["volatile"] => ({ ci_state: n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null, mergeable: n.mergeable ?? null, review_decision: n.reviewDecision ?? null });
+
+/**
+ * Whether the mirror already holds what a read of `w` found: the item at this update time or later with no re-read queued for it
+ * (a queued one may stand for a change the item row does not show, such as an edited comment, which only a forced write stores),
+ * the same reaction count, and for an open pull request the same CI state, review decision, mergeable state and
+ * maintainer_can_modify (an UNKNOWN reading keeps a known stored one, as the writer does).
+ */
+function holds(s: StoredUpdate | undefined, w: NodeWrite): boolean {
+  if (!s?.mirrored || s.queued || s.updatedAt === null || typeof w.n?.updatedAt !== "string" || s.updatedAt < w.n.updatedAt) return false;
+  if ((w.n.reactionCount?.totalCount ?? null) !== s.reactions) return false;
+  if (w.kind !== "pr" || w.detail !== "full") return true;
+  const v = volatileOf(w.n);
+  return v.ci_state === s.volatile.ci_state && v.review_decision === s.volatile.review_decision
+    && (v.mergeable === s.volatile.mergeable || (v.mergeable === "UNKNOWN" && s.volatile.mergeable !== null))
+    && (w.n.maintainerCanModify === undefined || w.n.maintainerCanModify === null ? s.maintainerCanModify === null : Number(w.n.maintainerCanModify) === s.maintainerCanModify);
 }
 
 /** Indexes of search results GitHub refused for lack of access, when every error of the answer is one; else null. */
@@ -639,7 +749,7 @@ export type SearchResult = { count: number; newest: string | null; slices: numbe
  * Writes the items in one transaction. When it fails for another reason than the fence, they are written one by one, so every item that
  * can be stored is, and the first error is thrown after.
  */
-async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
+async function writeEach(db: Db, items: NodeWrite[], o: WriteOpts = {}): Promise<void> {
   try {
     await writeNodes(db, items, o);
   } catch (e) {
@@ -647,7 +757,7 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
     console.warn(`  ${items.length} items failed to write in one transaction (${(e as Error).message}): writing them one by one`);
     let first: unknown = null;
     for (const w of items) {
-      try { await writeNodes(db, [w], { readAt: o.readAt, client: o.client }); } catch (e1) {
+      try { await writeNodes(db, [w], { force: o.force, readAt: o.readAt, client: o.client, background: o.background }); } catch (e1) {
         if (isFenced(e1)) throw e1;
         first ??= e1;
         console.warn(`  ${w.repo}#${w.n.number}: not stored: ${(e1 as Error).message}`);
@@ -661,13 +771,16 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
 // Everything updated from `since` to `until`, oldest slice first, each slice in updatedAt order. `newest` is the largest
 // updatedAt returned (tracked repos or not), the next sync's starting point; null when nothing matched.
 // `progress(t)` runs in the write transaction of a page once every item updated before `t` is stored (see pageMark), so
-// a stopped run keeps what it finished. Once `pastBudget()` is true, no further request is sent (the first one always is):
-// the run returns `stopped` and leaves the repos' high water alone.
+// a stopped run keeps what it finished. Once `pastBudget()` is true, no further request is sent (the first one always is): the run
+// returns `stopped` and leaves the repos' high water alone. A request's first transient error is then such a stop too. A search
+// request that had failed before ends the run with its error instead, and a repo read like that is recorded as a failed repo
+// (a repo read halves its page size before it asks the budget, see fetchPages).
 // `trackedOnly`: no org search; every tracked repo is read one by one under its own owner. `newest` is then `until` when every
 // repo was read (or cannot be read at all: not found, no access), not the newest item read: a repo without items has no high water
 // of its own, and only the window from `since` finds what changes in it. With `fromOwnHigh` (the poll, not the catch-up) a repo with
-// a high water of its own is read from there, so a poll stopped at its budget leaves the repos it read in full behind. A rate limit,
-// or three transient errors in a row, ends the run with that error once what the reads found is recorded.
+// a high water of its own is read from there, so a poll stopped at its budget leaves the repos it read in full behind. A repo read
+// that fails on a rate limit, or the third in a row to fail on a transient error, ends the run with that error once what the reads
+// found is recorded.
 export async function syncBySearch(db: Db, client: Querier, tracked: string[], since: string, until: string, closing: (() => Promise<void>)[], o: { progress?: (t: string) => Promise<void>; pastBudget?: () => boolean; trackedOnly?: boolean; fromOwnHigh?: boolean } = {}): Promise<SearchResult> {
   const { progress, pastBudget, trackedOnly, fromOwnHigh } = o;
   const trackedSet = new Set(tracked);
@@ -690,22 +803,40 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     return out.stopped;
   };
 
-  async function page(q: string, cursor: string | null): Promise<Node> {
+  /** A page of the search, or null when its first transient error came past the budget: the run stops instead of retrying. */
+  async function page(q: string, cursor: string | null): Promise<Node | null> {
     sent = true;
+    // Whether this request has failed before.
+    let retried = false;
     for (;;) {
       try {
         return (await client.query(SEARCH_QUERY, { q, first: size, after: cursor })).search;
       } catch (e) {
         if (!(e instanceof Transient)) throw e;
+        // Asked before the halving and before and after each sleep: past the budget, no retry is sent. Only a request's first
+        // failure is a plain stop; a request that failed before ends the run with its error.
+        if (over()) {
+          if (retried) throw e;
+          console.log(`  ${e.message}: past the time budget, not retried`);
+          return null;
+        }
         if (size > MIN_PAGE) size = Math.max(MIN_PAGE, size >> 1);
         else if (++failures > 6) throw e;
-        else await sleep(Math.min(30_000 * failures, 300_000));
+        else {
+          await sleep(Math.min(30_000 * failures, 300_000));
+          if (over()) throw e;
+        }
+        retried = true;
       }
     }
   }
 
   // One write transaction per page; when an item cannot be stored the run fails with the page's mark unrecorded (writeEach).
   async function write(nodes: Node[], mark: string | null): Promise<void> {
+    await pageRound(db, "poll-page", nodes.length, () => writeSearchPage(nodes, mark));
+  }
+
+  async function writeSearchPage(nodes: Node[], mark: string | null): Promise<void> {
     const items: NodeWrite[] = [];
     for (const n of nodes) {
       if (n?.updatedAt && n.updatedAt > (out.newest ?? "")) out.newest = n.updatedAt;
@@ -719,8 +850,24 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     if (!items.length) return;
     out.mark = null;
     const inside = settled && progress ? () => progress(settled) : undefined;
-    await noteMissed(db, items);
-    await writeEach(db, items, { readAt: startedAt, inside, client });
+    const refs = items.map((w) => ({ repo: w.repo, number: w.n.number }));
+    const stored = await loadStoredUpdates(db, refs);
+    noteMissed(stored, items);
+    // An item the mirror holds at this update time (a read since, or AutoCraft's own write recorded with its time) with no re-read
+    // queued is not written again unless a column that changes without the update time did; only its read time moves and its
+    // writer opinions are stored. One with a queued re-read is written with its comments compared, as that re-read would (a
+    // comment edit leaves the item row as it was).
+    const queued = (w: NodeWrite): boolean => stored.get(`${w.repo}#${w.n.number}`)?.queued === true;
+    const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
+    const fresh = items.filter((w) => !held.has(w)).map((w) => (queued(w) ? { ...w, force: true } : w));
+    // The held items' read times first: the progress mark commits with the fresh items' write, and a stop after it must not leave
+    // these items' reads unrecorded behind a mark that moved past them.
+    await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    if (fresh.length) await writeEach(db, fresh, { readAt: startedAt, inside, client, background: true });
+    else if (inside) await db.write(inside);
+    await writeGatesOf(db, [...held], startedAt, client);
+    // The page read these items after the deliveries queued before the run started: their re-reads would read them again.
+    await dropSyncRequestsReadBy(db, items.filter(queued).map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }
@@ -730,6 +877,7 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     const q = `${scope} updated:${iso(from)}..${iso(to)} sort:updated-asc`;
     let askedAt = Date.now();
     let conn = await page(q, null);
+    if (!conn) return;
     const seconds = Math.floor((to.getTime() - from.getTime()) / 1000);
     if (conn.issueCount > SEARCH_CAP && seconds >= 1) {
       const mid = new Date(from.getTime() + Math.floor(seconds / 2) * 1000);
@@ -744,9 +892,11 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
         if (over()) return;
         sent = true;
         try {
-          const r = await readRepoSince(db, client, name, iso(from));
-          await clearRepoFailure(db, name);
+          const r = await readRepoSince(db, client, name, iso(from), pastBudget);
           out.count += r.count;
+          // A read stopped at the budget is not a failure, and not finished either.
+          if (r.stopped) { out.stopped = true; return; }
+          await clearRepoFailure(db, name);
           if (r.newest > (repoNewest.get(name) ?? "")) repoNewest.set(name, r.newest);
           if (r.newest > (out.newest ?? "")) out.newest = r.newest;
         } catch (e) {
@@ -769,7 +919,9 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       for (const t of settledTimes(nodes, settledBefore)) if (t > (prev ?? "")) prev = t;
       if (over()) return;
       askedAt = Date.now();
-      conn = await page(q, conn.pageInfo.endCursor);
+      const next = await page(q, conn.pageInfo.endCursor);
+      if (!next) return;
+      conn = next;
     }
   }
 
@@ -789,7 +941,13 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       // A repo that failed for a while has its own high water behind the window: read from there.
       const hw = rows.get(name)?.high_water;
       const own = hw ? new Date(new Date(hw).getTime() - OVERLAP_MS) : null;
-      const r = await readRepoSince(db, client, name, iso(own && (fromOwnHigh || own < from) ? own : from));
+      const r = await readRepoSince(db, client, name, iso(own && (fromOwnHigh || own < from) ? own : from), pastBudget);
+      // Stopped at the budget: what was stored counts, but the repo is neither read in full nor failed, and an older failure stays.
+      if (r.stopped) {
+        out.count += r.count;
+        out.stopped = true;
+        break;
+      }
       await clearRepoFailure(db, name);
       readInFull.add(name);
       transientRun = 0;
@@ -877,21 +1035,25 @@ export function fullLockPath(): string {
   return join(lockDir(), `sync-full-${dbLockName()}.lock`);
 }
 
-// Wraps a client for a full re-sync, which runs beside the incremental sync and gives way to it:
-// before each request it waits while `busy()` (an incremental sync is running) and, when fewer than
-// `minRemaining` rate-limit points are left, sleeps until the limit resets so the incremental
-// sync keeps a budget.
+// Wraps a client for work that gives way to other work: a full re-sync, which runs beside the incremental sync, and the bulk
+// passes of the periodic process (poll, catch-up, reconcile), which give way to its re-read lane (src/sync/lanes.ts). Before each
+// request it waits while `busy()` (an incremental sync is running, the re-read lane is behind) and, when fewer than `minRemaining`
+// rate-limit points are left, sleeps until the limit resets so the work it gives way to keeps a budget.
 export type LowPriorityOpts = {
-  busy: () => boolean; minRemaining: number; pollMs?: number;
+  busy: () => boolean | Promise<boolean>; minRemaining: number; pollMs?: number;
   wait?: (ms: number) => Promise<void>; pause?: () => Promise<void>;
 };
-export function lowPriority(inner: Client, o: LowPriorityOpts): Querier {
+/** A client that can wait for its rate limit to reset: a mirror Client, or a test's stand-in. */
+export type WaitingQuerier = Querier & { sleepUntilReset(why: string): Promise<void> };
+export function lowPriority(inner: WaitingQuerier, o: LowPriorityOpts): Querier {
   const wait = o.wait ?? ((ms: number) => sleep(ms));
   return {
     get spent() { return inner.spent; },
     get remaining() { return inner.remaining; },
+    get resetAt() { return inner.resetAt ?? null; },
+    ...(inner.repoMovedTo && { repoMovedTo: (owner: string, name: string) => inner.repoMovedTo!(owner, name) }),
     async query(query: string, variables: object): Promise<Node> {
-      while (o.busy()) await wait(o.pollMs ?? 2000);
+      while (await o.busy()) await wait(o.pollMs ?? 2000);
       if (inner.remaining !== null && inner.remaining < o.minRemaining) {
         await (o.pause ?? (() => inner.sleepUntilReset(`${inner.remaining} points left, full re-sync keeps ${o.minRemaining} for the minute sync`)))();
       }
@@ -902,8 +1064,10 @@ export function lowPriority(inner: Client, o: LowPriorityOpts): Querier {
 
 /**
  * `pastBudget`: true once the poll has used its time. It is asked before every GitHub request of the poll but the first of
- * the run, so each run moves the cursor; a poll past its budget stops there, keeps what it stored and leaves the rest to the
- * next run (see runSync).
+ * the run, so each run moves the cursor, and before and after each backoff sleep of a request that failed with a transient
+ * error; a poll past its budget stops there, keeps what it stored and leaves the rest to the next run (see runSync). A request
+ * given up at the budget after it had failed before is an error, not a plain stop. The first repo of a per-repo pass is read
+ * without the budget.
  * `trackedOnly` (AUTOCRAFT_SYNC_TRACKED_ONLY=1): a run without --repo or --all lists and searches no organization; it reads the
  * tracked repos one by one under their recorded owners, for the poll, the catch-up and the metadata refresh alike.
  */
@@ -913,8 +1077,9 @@ type SyncOpts = { only: string[]; all: boolean; full: boolean; perRepo: boolean;
 const trackedOnlyRun = (opts: SyncOpts): boolean => !!opts.trackedOnly && !opts.only.length && !opts.all;
 
 /**
- * How long a poll that runs the chores after it may read before it stops: well under the process limit of
- * deploy/periodic.sh (15 minutes), so the chores still run when a poll is slow.
+ * How long a poll may read before it stops and keeps the rest for the next poll: a `sync` run's poll, well under the time a run
+ * takes to reach its chores, and each poll pass of the periodic process's bulk lane (src/sync/lanes.ts), so the reconcile between
+ * its passes still gets its turn.
  */
 export const POLL_BUDGET_MS = 10 * 60_000;
 
@@ -1052,7 +1217,10 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
 /** Repos the last per-repo pass skipped; the org high water waits for them. */
 let syncFailures = 0;
 
-/** Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos: `stopped`, the rest unread. */
+/**
+ * Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos, or within one after the first at a
+ * transient error it does not retry then: `stopped`, the rest unread.
+ */
 async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: string[], plan: SyncPlan): Promise<{ total: number; stopped: boolean }> {
   // A --repo run reads the metadata of the named repos only.
   const trackedOnly = trackedOnlyRun(opts);
@@ -1072,23 +1240,33 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
   if (after !== null) console.log(`resuming the full re-sync after ${after}: ${todo.length} of ${names.length} repos left`);
   let total = 0;
   let failed = 0;
+  let tried = 0;
   let lastError: unknown;
   let transientRun = 0;
   let stopped = false;
   for (const [i, name] of todo.entries()) {
-    // The first repo is always read, so every run moves on.
+    // The first repo is always read, without the budget, so every run moves on.
     if (i > 0 && opts.pastBudget?.()) {
       stopped = true;
       break;
     }
+    tried++;
     const before = client.spent;
     let count: number;
     try {
-      count = await syncRepo(db, client, name, opts.full, plan.repos.get(name)?.high_water ?? null, async () => {
+      const r = await syncRepo(db, client, name, opts.full, plan.repos.get(name)?.high_water ?? null, async () => {
         if (plan.failing.has(name)) await clearRepoFailure(db, name);
         // The cursor stops at the first failure so the next full run redoes that repo.
         if (resumable && !failed) await saveSyncState(db, { full_sync_cursor: `${scope}|${name}` });
-      });
+      }, i > 0 ? opts.pastBudget : undefined);
+      count = r.count;
+      // Stopped within the repo at the budget: a budget stop, not a failed repo; its high water and the cursor stay.
+      if (r.stopped) {
+        total += count;
+        stopped = true;
+        console.log(`${name}: stopped at the time budget after ${count} items`);
+        break;
+      }
     } catch (e) {
       await failRepo(db, client, name, e);
       failed++;
@@ -1103,8 +1281,8 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
     console.log(`${name}: ${count} items, ${client.spent - before} points used, ${client.remaining} left`);
   }
   if (resumable && !failed && !stopped) await saveSyncState(db, { full_sync_cursor: null });
-  // One broken repo does not fail the run; all of them failing does.
-  if (failed > 0 && failed === todo.length) throw lastError;
+  // One broken repo does not fail the run; every repo it tried failing does, in a pass stopped at the budget too.
+  if (failed > 0 && failed === tried) throw lastError;
   // A repo whose read in the refresh failed counts as a failure of the pass too: the org high water waits for it.
   syncFailures = failed + (trackedOnly ? refreshFailed.filter((f) => !BROKEN_KINDS.includes(f.kind)).length : 0);
   return { total, stopped };
@@ -1123,12 +1301,78 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
+/** The newest issues and pull requests of each repo the new-items check looks at, per kind. */
+const NEW_ITEMS_PER_KIND = 10;
+
+/** The numbers of the newest issues and pull requests of `count` repos of one owner (`$owner`, `$r0` …): one aliased field per repo. */
+export function newItemsQuery(count: number): string {
+  const newest = `(first: ${NEW_ITEMS_PER_KIND}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number createdAt } }`;
+  const vars = Array.from({ length: count }, (_, i) => `, $r${i}: String!`).join("");
+  const repos = Array.from({ length: count }, (_, i) => `    r${i}: repository(name: $r${i}) { issues${newest} pullRequests${newest} }`).join("\n");
+  return `query($owner: String!${vars}) {\n  rateLimit { cost remaining resetAt }\n  repositoryOwner(login: $owner) {\n${repos}\n  }\n}`;
+}
+
+/**
+ * Queues a re-read of each recent issue and pull request of the tracked repos that the mirror lacks, so a new item is read even
+ * when its webhook delivery was lost and the org search does not list it yet (its index lags). Per owner one query for the newest
+ * NEW_ITEMS_PER_KIND of each kind in every repo, then one read of the mirror and one insert; the webhook drain reads items the
+ * mirror lacks first (loadSyncRequests). An owner whose query fails is logged and left for the next check. Returns the refs queued.
+ */
+export async function queueNewItems(db: Db, client: Querier, now: Date = new Date(), log: (line: string) => void = console.log): Promise<string[]> {
+  const byOwner = new Map<string, string[]>();
+  for (const name of await trackedNames(db)) {
+    const owner = knownOwner(name);
+    if (owner) byOwner.set(owner, [...(byOwner.get(owner) ?? []), name]);
+  }
+  const seen: { repo: string; number: number }[] = [];
+  const created = new Map<string, string>();
+  for (const [owner, names] of byOwner) {
+    try {
+      const data = await client.query(newItemsQuery(names.length), { owner, ...Object.fromEntries(names.map((n, i) => [`r${i}`, n])) });
+      names.forEach((repo, i) => {
+        const r = data.repositoryOwner?.[`r${i}`];
+        for (const n of [...(r?.issues?.nodes ?? []), ...(r?.pullRequests?.nodes ?? [])]) {
+          if (typeof n?.number !== "number") continue;
+          seen.push({ repo, number: n.number });
+          if (typeof n.createdAt === "string") created.set(`${repo}#${n.number}`, n.createdAt);
+        }
+      });
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      log(`new items: ${owner} not checked: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+  }
+  const queued = await queueUnmirrored(db, seen, "new-item", iso(now));
+  // The `new-items` round (src/sync/lanes.ts, the re-read lane): each item queued, aged from its creation on GitHub.
+  noteUnits(queued.length, { ages: queued.flatMap((k) => { const at = Date.parse(created.get(k) ?? ""); return Number.isFinite(at) ? [now.getTime() - at] : []; }) });
+  return queued;
+}
+
+/** Stores one page read from GitHub as a round of `path` (src/db/path-meter.ts): `units`, the page's items. */
+async function pageRound(db: Db, path: "poll-page" | "reconcile-page", units: number, store: () => Promise<void>): Promise<void> {
+  await metered(db, path, async () => {
+    await store();
+    noteUnits(units);
+  });
+}
+
 /** Writes one item read by number (a webhook re-read) like the sync does. False for a null, deleted or transferred item: the daily reconcile handles those. */
 /** `readAt`: when the request for `n` was sent (see writePage); default now. */
 export async function writeItemNode(db: Db, repo: string, n: Node | null | undefined, readAt?: Date): Promise<boolean> {
-  if (!n || n.repository?.name !== repo || !ownedBy(n, repo)) return false;
-  await writePage(db, repo, n.__typename === "PullRequest" ? "pr" : "issue", n.state === "OPEN" ? "full" : "light", [n], true, iso(readAt ?? new Date()));
-  return true;
+  return (await writeItemNodes(db, [{ repo, n, readAt: readAt ?? new Date() }])).length === 1;
+}
+
+/**
+ * Writes items read by number (webhook re-reads) in one transaction, each with the time its request was sent; an item that cannot
+ * be stored is written on its own after a failed batch, and the first such error is thrown after the others are stored
+ * (writeEach). Skips a null, deleted or transferred item (writeItemNode). Returns the reads it wrote. `background`: the item core
+ * applies the changes after the call returns (WriteOpts.background).
+ */
+export async function writeItemNodes<R extends { repo: string; n: Node | null | undefined; readAt: Date }>(db: Db, reads: readonly R[], o: { background?: boolean } = {}): Promise<R[]> {
+  const ok = reads.filter((r) => r.n && r.n.repository?.name === r.repo && ownedBy(r.n, r.repo));
+  if (!ok.length) return [];
+  await writeEach(db, ok.map((r) => ({ repo: r.repo, kind: r.n.__typename === "PullRequest" ? "pr" : "issue", detail: r.n.state === "OPEN" ? "full" : "light", n: r.n, readAt: iso(r.readAt) })), { force: true, background: o.background });
+  return ok;
 }
 
 // Lists a repo's open issues and PRs and reconciles the mirror with them. Mirror rows that are
@@ -1140,7 +1384,7 @@ export async function reconcileRepo(db: Db, client: Querier, name: string, now: 
   for (const kind of ["issue", "pr"] as const) {
     let sentAt = iso(new Date());
     for await (const nodes of fetchPages(client, kind, "full", name, ["OPEN"])) {
-      await writePage(db, name, kind, "full", nodes, false, sentAt, client);
+      await pageRound(db, "reconcile-page", nodes.length, () => writePage(db, name, kind, "full", nodes, false, sentAt, client));
       sentAt = iso(new Date());
       for (const n of nodes) listed.add(`${kind}\t${n.number}`);
     }
@@ -1280,8 +1524,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
         const last = plan.state.search_catchup_at;
         // A poll already past its budget leaves the catch-up unrecorded, for the next run.
         if ((!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) && !opts.pastBudget?.()) {
-          // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
-          // following run, which would keep each of them from reaching the chores after the poll.
+          // Recorded before it runs: a catch-up a stop cuts short is not started again by every following run, which would keep
+          // each of them from reaching the chores after the poll.
           await saveSyncState(db, { search_catchup_at: started });
           const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing, { pastBudget: opts.pastBudget, trackedOnly });
           items += c.count;
@@ -1354,7 +1598,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
 
 /**
  * Why this run polls GitHub (pollReason), or null. Reads GitHub's list of the app's webhook deliveries first, which also asks
- * for the failed ones again.
+ * for the failed ones again. The runner checks the list on a loop of its own (src/runner/runner.ts deliveryTick); this check is
+ * the backstop while no runner runs.
  */
 async function whyPoll(db: Db, now = Date.now()): Promise<string | null> {
   const { readAppSecrets } = await import("./github/install-token.ts");
@@ -1374,11 +1619,38 @@ async function whyPoll(db: Db, now = Date.now()): Promise<string | null> {
   return pollReason(plan.state, now, { webhooks, unread, deliveries });
 }
 
-/** How often a mirror run checks whether the default-branch poll is due (src/mainci POLL_EVERY_MS). */
-const MAIN_CI_CHECK_MS = 30_000;
+/** How often a mirror run and the chores lane check whether the default-branch poll is due (src/mainci POLL_EVERY_MS). */
+export const MAIN_CI_CHECK_MS = 30_000;
 
 /** The GitHub rate the sync leaves for everything else: it waits for the reset below this many points; the diff re-reads use the same floor. */
 export const SYNC_RESERVE = 1000;
+
+/**
+ * Seeds a client kept for a process's life with the last sync's rate reading, so its reserve holds from its first read. Below the
+ * reserve nothing is read until the limit resets; the sync's reading is newer than the client's when it is the later one.
+ */
+export async function seedRate<C extends Querier>(db: Db, c: C): Promise<C> {
+  const state = await loadSyncState(db);
+  const seen = state.rate_remaining ?? NaN;
+  const reset = Date.parse(state.rate_reset_at ?? "");
+  if (Number.isFinite(seen) && Number.isFinite(reset) && reset > Date.now()) {
+    c.remaining = c.remaining === null ? seen : Math.min(c.remaining, seen);
+    c.resetAt = new Date(reset);
+  } else if (c.resetAt && c.resetAt.getTime() <= Date.now()) {
+    c.remaining = null;
+    c.resetAt = null;
+  }
+  return c;
+}
+
+/**
+ * One poll pass of the periodic process's bulk lane (src/sync/lanes.ts): a sync run without its chores, under the incremental
+ * sync's lock, which the caller holds. Polls when `reason()` (default: whyPoll) gives a reason, stopping at `pastBudget`.
+ */
+export async function pollPass(db: Db, querier: Querier, o: { pastBudget: () => boolean; reason?: () => Promise<string | null> }): Promise<void> {
+  const opts: SyncOpts = { only: [], all: false, full: false, perRepo: false, trackedOnly: envVar("SYNC_TRACKED_ONLY") === "1", pastBudget: o.pastBudget };
+  await syncPass(db, querier, opts, { reason: o.reason ?? (() => whyPoll(db)), chores: [], stuck: [] });
+}
 
 async function sync(args: string[]): Promise<void> {
   const opts: SyncOpts = { only: [], all: false, full: false, perRepo: false, trackedOnly: envVar("SYNC_TRACKED_ONLY") === "1" };
@@ -1401,19 +1673,27 @@ async function sync(args: string[]): Promise<void> {
     else if (args[i] === "--keep") keep = Number(args[++i]);
     else throw new Error(`unknown argument ${args[i]}\nusage: sync [--repo NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart]`);
   }
-  // A run that also runs the chores gives its poll a time budget from its start, so the chores run within the process limit.
+  // A run that also runs the chores gives its poll a time budget from its start, so the chores run within the process limit,
+  // and its chores one deadline for all of them, so the run ends on its own before the process limit: a chore still running
+  // at the deadline is left behind and stops with the run, as one past its limit always did.
+  let choreDeadline: number | undefined;
   if (!opts.full && !opts.only.length) {
-    const deadline = Date.now() + POLL_BUDGET_MS;
+    const started = Date.now();
+    const deadline = started + POLL_BUDGET_MS;
     opts.pastBudget = () => Date.now() >= deadline;
+    choreDeadline = started + CHORE_DEADLINE_MS;
   }
   const release = acquireLock(opts.full ? fullLockPath() : lockPath());
   if (!release) return;
   // Chores still running past their limit; the process cannot wait for them to end on their own.
   const stuck: string[] = [];
+  let paths: ReturnType<typeof startPathFlush> | null = null;
   try {
-    // The periodic container runs this command in a loop.
+    // The periodic process runs the same passes in its lanes (src/sync/lanes.ts); this command is a run by hand.
     setDbRole("periodic");
     const db = await openDb();
+    // Its paths' minutes (poll pages, delivery checks), written once a minute and at the end of the run.
+    paths = startPathFlush(db, "sync");
     const client = new Client(reserve);
     if (restart) await saveSyncState(db, { full_sync_cursor: null });
     const querier = opts.full ? lowPriority(client, { busy: () => lockHeld(lockPath()), minRemaining: keep }) : client;
@@ -1431,58 +1711,163 @@ async function sync(args: string[]): Promise<void> {
     const mainCiTimer = pollsMainCi ? setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS) : undefined;
     mainCiTimer?.unref();
     const asked = poll || opts.full || opts.all || opts.perRepo || opts.only.length > 0;
-    const chores: Chore[] = [];
-    if (!opts.full && !opts.only.length) {
-      // Files, commits and label events of the items that changed; a failed read leaves them for the next run.
-      chores.push({ name: "activity", run: async () => {
-        const n = await syncActivity(db, querier);
-        if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
-      } });
-      // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts).
-      chores.push({ name: "deps", run: async () => {
-        const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
-        if (n) console.log(`deps: ${n} PR heads read, ${client.remaining} points left`);
-      } });
-    }
-    if (pollsMainCi) chores.push({ name: "main-ci", run: () => mainCi.run() });
-    if (!opts.full && !opts.only.length) {
-      // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
-      chores.push({ name: "releases", run: async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)) });
-      // GitHub App installations on accounts that are not allowed owners.
-      chores.push({ name: "github app: sweep", run: async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db) });
-    }
-    await syncPass(db, querier, opts, { reason: async () => asked ? "asked" : await whyPoll(db), chores, afterPoll: () => clearInterval(mainCiTimer), stuck });
+    // The chores run in every run that is neither --full nor --repo, whether a poll is due or not: the same runs that poll the
+    // default branches (`pollsMainCi`), so main-ci sits in the one list with the others.
+    const chores = !opts.full && !opts.only.length ? syncChores(db, querier, client, mainCi) : [];
+    await syncPass(db, querier, opts, { reason: async () => asked ? "asked" : await whyPoll(db), chores, afterPoll: () => clearInterval(mainCiTimer), stuck, deadline: choreDeadline });
   } finally {
+    await paths?.stop();
     release();
   }
-  await endRun(stuck.length ? 1 : 0);
+  await endRun(stuck.length ? 1 : 0, stuck.length ? paths : null);
 }
 
-/** A chore after the poll: its name in the log, and its work. */
-export type Chore = { name: string; run: () => Promise<void> };
+/** The mode of a run's row when no poll was due: the webhooks keep the mirror current. */
+export const NO_POLL_MODE = "webhooks";
+/** Ends the mode of a poll that stopped at its time budget before it read everything. */
+const POLL_STOPPED = ", stopped at the time budget";
+/** Ends the mode of a poll that finished, with only the hourly catch-up after it cut short at the time budget. */
+const CATCHUP_STOPPED = ", catch-up stopped at the time budget";
+/** Ends the mode of a run without a time budget (`--full`, `--repo`): it never stops at one. */
+const NO_BUDGET = ", no time budget";
+
+/** The mode a poll's row records: the poll's own mode, then whether it stopped at its time budget or had none (`budget` false). */
+export function syncRunMode(mode: string, o: { stopped?: boolean; catchupStopped?: boolean; budget: boolean }): string {
+  if (!o.budget) return `${mode}${NO_BUDGET}`;
+  return o.stopped ? `${mode}${POLL_STOPPED}` : o.catchupStopped ? `${mode}${CATCHUP_STOPPED}` : mode;
+}
+
+/**
+ * A run's row read back (syncRunMode): "stopped" when its poll stopped at the time budget, "finished" when it did not (a
+ * cut-short catch-up included; a poll that left a repo unread or had a failed repo is "finished" too, though it writes no
+ * `polled_at`), null for a run that did not poll under a budget (no poll due, `--full` or `--repo`) or has no mode (failed or
+ * still running).
+ */
+export function pollRunState(mode: string | null): "stopped" | "finished" | null {
+  if (mode === null || mode === NO_POLL_MODE || mode.endsWith(NO_BUDGET)) return null;
+  return mode.endsWith(POLL_STOPPED) ? "stopped" : "finished";
+}
+
+/**
+ * A chore after the poll: its name in the log, and its work. `skipped`, when given, is what the run still waits for when the
+ * chore is skipped for lack of time: a run of its work already in progress, whose writes the end of the run must not cut.
+ */
+export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Promise<void> };
+
+/**
+ * The chores of a sync run that is neither --full nor --repo, whether it polls or not, in the order they run. Building the
+ * list runs nothing. `client` is the one whose rate the log lines report; `mainCi.run()` runs the default-branch poll when it
+ * is due, and `mainCi.idle()` waits for one its timer started. `compact`: also the cached clones' compaction (the periodic
+ * process's chores lane).
+ */
+export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: { run(): Promise<void>; idle(): Promise<void> }, o: { compact?: boolean } = {}): Chore[] {
+  // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads.
+  let activityRead = 0;
+  // Each chore's rounds are a path of their own (`chore:<name>`, src/db/path-meter.ts), its units what it handled. The
+  // default-branch poll meters itself (src/mainci/index.ts pollMainCiIfDue): its timer runs it outside these rounds too.
+  const chore = (name: string, work: () => Promise<number>): Chore => ({ name, run: () => metered(db, `${CHORE_PREFIX}${name}`, async () => void noteUnits(await work())) });
+  return [
+    // The dependency links of mirror writes whose process stopped before it found them (src/deps/links.ts drainRelinkRequests).
+    chore("relinks", async () => {
+      const n = await (await import("./deps/links.ts")).drainRelinkRequests(db);
+      if (n) console.log(`relinks: the links of ${n} items left by a stopped write found again`);
+      return n;
+    }),
+    // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts). First,
+    // because these reads hold up merges, while the activity reads only fill in history.
+    chore("deps", async () => {
+      const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
+      if (n) console.log(`deps: ${n} PR heads read, ${client.remaining} points left`);
+      return n;
+    }),
+    // Files, commits and label events of the items that changed; a failed read leaves them for the next run.
+    chore("activity", async () => {
+      const n = await syncActivity(db, querier);
+      activityRead = n;
+      if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
+      return n;
+    }),
+    // The heads the deps chore could not pick before the activity read stored their file lists (a goal-merge PR that changes a
+    // manifest in a repo whose default branch depends on no tracked repo), read in the same run rather than the next.
+    chore("deps: new heads", async () => {
+      if (!activityRead) return 0;
+      const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
+      if (n) console.log(`deps: ${n} PR heads read after activity, ${client.remaining} points left`);
+      return n;
+    }),
+    { name: "main-ci", run: () => mainCi.run(), skipped: () => mainCi.idle() },
+    // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
+    chore("releases", async () => Number(await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)))),
+    // GitHub App installations on accounts that are not allowed owners.
+    chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
+    // The cached clones' compaction: git's automatic gc is off for them (src/github/compact.ts). Last, as it may run for minutes;
+    // only in the periodic process, whose repack is not left running by a run that ends.
+    ...(o.compact ? [chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l), undefined, { db }))] : []),
+  ];
+}
+
+/**
+ * How long after a sync run starts its chores may still run, so a run by hand ends on its own within 15 minutes, with room for
+ * the end of the run (endRun).
+ */
+export const CHORE_DEADLINE_MS = 14 * 60_000;
+
+/**
+ * The least time a chore gets: one with less left before the run's deadline is skipped and logged, and each chore keeps this
+ * much for every chore after it.
+ */
+export const CHORE_FLOOR_MS = 10_000;
+
+/**
+ * The time a chore keeps, beside the floors, for the chores after it: one cut at its limit hands the run back a little late
+ * (its timer, its log line), and that must not take the floor of the next.
+ */
+const CHORE_LATE_MS = 1_000;
 
 /**
  * One sync run: its row for the Pipeline page (rows older than two days go), the poll when `reason()` gives one, then the
  * chores, each on its own (chore). `afterPoll` runs when the poll ends, whichever way. A poll stopped at its time budget is
- * no error: its row says so in the mode, and the chores still run. Chores still running past their limit go to `stuck`.
+ * no error: its row says so in the mode, and the chores still run. `deadline` (epoch ms, on the clock `now`) is one deadline
+ * for the whole run: each chore waits at most until then less `floorMs` (CHORE_FLOOR_MS) for each chore after it (and at
+ * least the floor, at most CHORE_MS), so a slow chore leaves the ones after it time to start; a chore with less than the floor
+ * left is skipped and logged by name, and its `skipped` work still waited for until the deadline. A chore still running at
+ * its limit is left behind and stops when the run ends, before the process limit would stop it. Without a deadline each chore
+ * gets CHORE_MS. Chores still running past their limit go to `stuck`; skipped ones do not, unless their `skipped` work is.
  */
-export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { reason: () => Promise<string | null>; chores: readonly Chore[]; afterPoll?: () => void; stuck: string[] }): Promise<void> {
+export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { reason: () => Promise<string | null>; chores: readonly Chore[]; afterPoll?: () => void; stuck: string[]; deadline?: number; floorMs?: number; now?: () => number }): Promise<void> {
   const row = await startSyncRun(db, iso(new Date()));
   try {
     const reason = await o.reason();
     if (reason) {
       const { mode, items, stopped, catchupStopped } = await runSync(db, client, opts).finally(() => o.afterPoll?.());
-      const cut = stopped ? `${mode}, stopped at the time budget` : catchupStopped ? `${mode}, catch-up stopped at the time budget` : mode;
+      const cut = syncRunMode(mode, { stopped, catchupStopped, budget: !!opts.pastBudget });
       await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: cut, items });
       const stop = stopped ? "; stopped at the time budget, the next run polls on from the saved high water"
         : catchupStopped ? "; the poll finished, the catch-up was cut short at the time budget and waits for the next hourly one" : "";
       console.log(`sync: mode=${mode} items=${items} points=${client.spent} left=${client.remaining} (${reason})${stop}`);
     } else {
       // The webhooks' re-reads keep the mirror current; the chores below still run on their own schedules.
-      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: "webhooks", items: 0 });
+      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: NO_POLL_MODE, items: 0 });
       console.log("sync: mode=webhooks, no poll due");
     }
-    for (const c of o.chores) await chore(c.name, c.run, o.stuck);
+    const floor = o.floorMs ?? CHORE_FLOOR_MS;
+    const now = o.now ?? Date.now;
+    for (const [i, c] of o.chores.entries()) {
+      if (o.deadline === undefined) {
+        await chore(c.name, c.run, o.stuck);
+        continue;
+      }
+      const left = o.deadline - now();
+      if (left < floor) {
+        console.log(`${c.name}: skipped, ${Math.max(0, Math.floor(left / 1000))} s left before the run's deadline`);
+        // A run of its work already in progress (main-ci's timer) is still waited for, until the deadline.
+        if (c.skipped) await chore(c.name, c.skipped, o.stuck, undefined, Math.max(0, left));
+        continue;
+      }
+      const after = o.chores.length - i - 1;
+      const kept = after ? after * floor + CHORE_LATE_MS : 0;
+      await chore(c.name, c.run, o.stuck, undefined, Math.min(CHORE_MS, Math.max(floor, left - kept)));
+    }
   } catch (e) {
     await finishSyncRun(db, row, { endedAt: iso(new Date()), error: String((e as Error)?.message ?? e).slice(0, 300) });
     throw e;
@@ -1496,21 +1881,27 @@ const CLOSE_MS = 5_000;
  * Ends the sync process once its run is done. Whatever still holds the event loop is logged first: nothing should, so a
  * line here names a handle some code left open. A chore left running past its limit is one of them.
  */
-async function endRun(code: number): Promise<never> {
+async function endRun(code: number, paths: { stop: () => Promise<void> } | null = null): Promise<never> {
   const open = process.getActiveResourcesInfo();
   if (open.length) console.log(`sync: open at the end of the run: ${open.join(", ")}`);
   let t: NodeJS.Timeout | undefined;
-  await Promise.race([closeDb().catch(() => undefined), new Promise((r) => { t = setTimeout(r, CLOSE_MS); })]);
+  // Chores left running past their limit go on recording path rounds: they are written once more, just before the connection
+  // closes. Rounds they end after that are lost with the process.
+  await Promise.race([(async () => { await paths?.stop().catch(() => undefined); await closeDb().catch(() => undefined); })(), new Promise((r) => { t = setTimeout(r, CLOSE_MS); })]);
   clearTimeout(t);
   process.exit(code);
 }
 
-/** Longest a chore after the mirror run may take before the run goes on without it. */
+/**
+ * Longest one chore after the mirror run may take before the run goes on without it. A run with a deadline (syncPass) also
+ * bounds each chore by the time left before it.
+ */
 const CHORE_MS = 15 * 60_000;
 
 /**
  * Runs one chore after the mirror run. Its failure is logged under `name` and does not fail the run; one still running after
- * `ms` is logged with `where` it is and the process's open resources, added to `stuck` and left behind.
+ * `ms` (syncPass passes at most CHORE_MS and the time left before the run's deadline) is logged with `where` it is and
+ * the process's open resources, added to `stuck` and left behind.
  */
 async function chore(name: string, fn: () => Promise<void>, stuck: string[], where?: () => Promise<string>, ms = CHORE_MS): Promise<void> {
   let t: NodeJS.Timeout | undefined;
@@ -1523,7 +1914,7 @@ async function chore(name: string, fn: () => Promise<void>, stuck: string[], whe
     if (await Promise.race([run, late])) return;
     stuck.push(name);
     const place = where ? ` (${await where()})` : "";
-    console.log(`${name}: still running after ${Math.round(ms / 60_000)} min${place}; the run goes on without it; open resources: ${process.getActiveResourcesInfo().join(", ")}`);
+    console.log(`${name}: still running after ${Math.round(ms / 1000)} s${place}; the run goes on without it; open resources: ${process.getActiveResourcesInfo().join(", ")}`);
   } finally {
     clearTimeout(t);
   }

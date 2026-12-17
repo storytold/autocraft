@@ -10,7 +10,8 @@ export type RepinState = "pending" | "done" | "failed";
  * One pin target of a repin: tracked repo `upstream` (`slug`, `owner/name` lower case) moves to `commit` in the manifests of the
  * reader of `ecosystem`; `crates` are the dependencies that use it.
  */
-export type RepinTarget = { ecosystem: string; upstream: string; slug: string; commit: string; crates: string[] };
+/** `branch`: a branch of the upstream whose sources get the commit too (a PR's own repin, never a car's). */
+export type RepinTarget = { ecosystem: string; upstream: string; slug: string; commit: string; crates: string[]; branch?: string };
 
 /** What a repin moves (`targets`), and the car members that change a moved pin (`movers`). */
 export type RepinPlan = { targets: RepinTarget[]; movers: number[] };
@@ -41,11 +42,11 @@ export async function loadCarRepin(db: Db, repo: string, from: string): Promise<
   return rows[0] ? repinOf(rows[0] as Row) : null;
 }
 
-/** The failed repin tries of `repo` since `since`, newest first. 1 statement. */
-export async function loadFailedRepins(db: Db, repo: string, since: string): Promise<CarRepin[]> {
+/** The ended (failed or done) repin tries of `repo` updated since `since`, newest update first. 1 statement. */
+export async function loadEndedRepins(db: Db, repo: string, since: string): Promise<CarRepin[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_car_repins").select([...COLUMNS]).where("repo", "=", repo).where("state", "=", "failed")
-    .where("updated_at", ">=", since).orderBy("id", "desc"), { label: "merge.failedRepins" });
+  const rows = await q.all(q.k.selectFrom("merge_car_repins").select([...COLUMNS]).where("repo", "=", repo).where("state", "in", ["failed", "done"])
+    .where("updated_at", ">=", since).orderBy("updated_at", "desc").orderBy("id", "desc"), { label: "merge.endedRepins" });
   return rows.map((r) => repinOf(r as Row));
 }
 

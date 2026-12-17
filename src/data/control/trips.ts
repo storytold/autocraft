@@ -1,13 +1,10 @@
-// Circuit breakers: the outside-author surge breaker (src/data/intake/writers.ts) trips and an operator resumes it.
+// Circuit breakers: a repo's merge breaker (`merge:<repo>`) and its resume.
 import { breakersChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import type { TripRow } from "./types.ts";
-
-/** The key of the outside-author surge breaker. */
-export const OUTSIDE_SURGE_KEY = "outside-surge";
 
 /** A refused resume; `status` is the HTTP status the dashboard answers with. */
 export class TripError extends Error {
@@ -25,11 +22,18 @@ const evidenceOf = (text: string): string[] => {
 
 async function rows(db: Db, f: { active?: boolean; keys?: string[] }): Promise<Map<string, TripRow>> {
   if (f.keys && !f.keys.length) return new Map();
-  const q = queryDb(db);
-  const found = await q.all(q.k.selectFrom("main.stage_trips").select(["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by"])
+  return tripsOf(await queryDb(db).all(tripsQuery(db, f)));
+}
+
+/** The trips' rows, oldest first: loadTrips's statement, for a reader that runs it inside a larger one. */
+export const tripsQuery = (db: Db, f: { active?: boolean; keys?: string[] }) =>
+  queryDb(db).k.selectFrom("main.stage_trips").select(["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by"])
     .$if(f.active !== undefined, (b) => b.where("active", "=", f.active ? 1 : 0))
-    .$if(!!f.keys, (b) => b.where(kx.inList(db, "stage", f.keys!))).orderBy("tripped_at").orderBy("stage"));
-  return new Map(found.map((r) => [r.stage, { stage: r.stage, active: r.active === 1, reason: r.reason, evidence: evidenceOf(r.evidence), trippedAt: r.tripped_at, clearedAt: r.cleared_at, clearedBy: r.cleared_by }]));
+    .$if(!!f.keys, (b) => b.where(kx.inList(db, "stage", f.keys!))).orderBy("tripped_at").orderBy("stage");
+
+/** The trips of tripsQuery's rows, by breaker. */
+export function tripsOf(found: readonly { stage: string; active: number; reason: string; evidence: string; tripped_at: string; cleared_at: string | null; cleared_by: string | null }[]): Map<string, TripRow> {
+  return new Map(found.map((r) => [r.stage, { stage: r.stage, active: Number(r.active) === 1, reason: r.reason, evidence: evidenceOf(r.evidence), trippedAt: r.tripped_at, clearedAt: r.cleared_at, clearedBy: r.cleared_by }]));
 }
 
 /** Active trips by default (`active: false` gives the cleared ones), oldest first; `keys` limits them to those breakers. */
@@ -134,9 +138,6 @@ export const mergeBreakerRepo = (key: string): string | null => (key.startsWith(
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (key !== OUTSIDE_SURGE_KEY && mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are ${OUTSIDE_SURGE_KEY} and merge:<repo>`);
+  if (mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
   if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
 }
-
-/** Who may resume the outside-author surge breaker: an operator. A repo's merge breaker is per repo (src/dash/repo-access.ts mayRunRepo). */
-export const mayResumeTrip = (user: { role?: string }): boolean => user.role === "operator";
