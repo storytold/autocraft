@@ -1625,7 +1625,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     if (kind.lint && report.outcome !== "failed") {
       const stage = lintAsks ? "fix" : "first";
-      const problems = await kind.lint(db, task, report, { stage, statements: c.input.ownerStatements, login: run.runner?.login ?? null });
+      const problems = await kind.lint(db, task, report, { stage, statements: c.input.ownerStatements, login: run.runner?.login ?? null, runId: run.id });
       if (problems.length && !lintAsks++) {
         followUp(lintMessage(problems), lintMessage(problems, { fresh: true }));
         continue;
