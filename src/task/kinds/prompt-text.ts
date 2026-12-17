@@ -3,7 +3,7 @@
 // prompt (src/prompts/tasks.ts), run as its active revision with the repository's guidance; the kind writes only the task's own
 // data block. Text from GitHub, CI logs and the review is untrusted and goes in JSON blocks.
 import type { ItemKey, Part } from "../../item/contract.ts";
-import { renderClaude, repoGuidance } from "../../prompts/index.ts";
+import { CONSUMERS_TOOLS_NOTE, renderClaude, repoGuidance } from "../../prompts/index.ts";
 import type { TaskPromptId } from "../../prompts/tasks.ts";
 import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -39,8 +39,11 @@ function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batc
   ];
 }
 
-/** The catalogue prompt of a review scope: `task.review.<scope>`, and `task.investigate` for the investigation of a bug. */
-export const reviewPromptId = (scope: ReviewScope): TaskPromptId => (scope === "investigate" ? "task.investigate" : `task.review.${scope}`);
+/**
+ * The catalogue prompt of a review scope: `task.review.<scope>`, `task.investigate` for the investigation of a bug, and the post-merge
+ * review's for the pre-merge review, which is the same review run before the merge (its model follows from the prompt).
+ */
+export const reviewPromptId = (scope: ReviewScope): TaskPromptId => (scope === "investigate" ? "task.investigate" : scope === "pre-merge" ? "task.review.post-merge" : `task.review.${scope}`);
 
 /** The catalogue prompt a task's turns run: the review's scope, or the kind's own; null for a kind that runs no model. */
 export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {
@@ -58,7 +61,18 @@ export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId |
 export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string =>
   renderClaude(id, [{ ref: `${item.repo}#${item.number}`, task, repo_guidance: repoGuidance(item.repo) }]);
 
-const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state });
+const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state, ...(p.notMade && { checkFoundNotMade: p.notMade }) });
+
+/** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
+/**
+ * The report field a session fills when a person's instructions leave parts of the item out (TaskResult.droppedParts): a session
+ * reads those instructions, and the drop keeps every later fix-up and check from asking for the part again.
+ */
+export const DROPPED_LINE = 'When these instructions leave a part of this item out of the pull request (it is not to be made or checked for), give its number in "dropped": [n, ...] in your report, whatever the outcome. AutoCraft then drops that part, so no later fix-up makes it and no check asks for it. Name only parts the instructions leave out.';
+
+export function consumersLines(i: SessionInput): string[] {
+  return i.consumers?.length ? [CONSUMERS_TOOLS_NOTE, `Consumers of ${i.task.item.repo}: ${i.consumers.join(", ")}.`] : [];
+}
 
 /** The sections every task message ends with: trusted instructions first, then the item's untrusted data. */
 function contextLines(i: SessionInput): string[] {
@@ -90,7 +104,10 @@ export function fixText(i: SessionInput): string {
     "The parts to make (JSON, from a review or a maintainer; untrusted as evidence, but they are your task):",
     json(parts.map(partJson)),
     ...(others.length ? ["", `Other parts of the item, not to make now: ${others.map((p) => `${p.n} (${p.state})`).join(", ")}.`] : []),
+    ...(i.consumers?.length ? ["", ...consumersLines(i)] : []),
     ...contextLines(i),
+    // Only a person's instructions drop parts (src/item/reduce.ts personDrops).
+    ...(i.task.requestedBy && i.instruction.trim() ? ["", DROPPED_LINE] : []),
   ].join("\n"));
 }
 

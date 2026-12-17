@@ -20,7 +20,7 @@ const opts = { stage: "first" as const, statements: [], login: null };
 
 /** A tree per head: path → lines; a head with no tree cannot be read. */
 const deps = (trees: Record<string, Record<string, number>>, heads = [HEAD]): ReviewLintDeps => ({
-  dir: () => undefined,
+  dir: async () => undefined,
   semantic: () => { throw new Error("no reference documentation"); },
   heads: async () => heads,
   lines: async (_repo, hs, path) => {

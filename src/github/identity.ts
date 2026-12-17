@@ -15,18 +15,23 @@ import { knownSlugs, rememberSlug } from "./slugs.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { AppNotInstalledError, installationToken, readAppSecrets, RepoNotInInstallationError } from "./install-token.ts";
 import type { Db } from "../db/index.ts";
+import { t } from "../i18n/index.ts";
 
 export type Identity = "app" | `user:${string}`;
 export type GithubIdentity = "box" | "app";
 export const GITHUB_IDENTITIES: readonly GithubIdentity[] = ["box", "app"];
 
-const KEY = "github_identity";
+/** The setting that holds the GitHub identity. */
+export const GITHUB_IDENTITY_KEY = "github_identity";
+const KEY = GITHUB_IDENTITY_KEY;
 
 /** The one instance-wide switch: whose account GitHub writes and dashboard sign-in use. Read at every use, never cached. */
 export async function githubIdentity(db: Db): Promise<GithubIdentity> {
-  const value = await control.setting(db, KEY);
-  return value === "app" ? "app" : "box";
+  return identityOf(await control.setting(db, KEY));
 }
+
+/** The GitHub identity of the stored GITHUB_IDENTITY_KEY value. */
+export const identityOf = (value: string | null | undefined): GithubIdentity => (value === "app" ? "app" : "box");
 
 /**
  * Why `actor` may not act on `repo` in the maintainer workflow (start, answer, approve a merge, stop), or null: an AutoCraft login with
@@ -53,11 +58,17 @@ export async function setGithubIdentity(db: Db, by: string, value: unknown): Pro
   return true;
 }
 
-/** What a write is, for the one question of whose name it goes under. Merges and closes are the ones a person's answer carries out. */
-export type WriteKind = "merge" | "close" | "other";
+/**
+ * What a write is, for the one question of whose name it goes under. Merges and closes are the ones a person's answer carries out;
+ * `own-review` is a review that ran on its author's own restricted Task Runner (src/remote/restricted.ts), posted as that author.
+ */
+export type WriteKind = "merge" | "close" | "own-review" | "other";
 
-/** Only a merge or a close that carries out a person's answer is made as that person; every other write is the app's. */
-export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || kind === "close";
+/**
+ * Only a merge or a close that carries out a person's answer, and a review run on its author's own Task Runner, is made as that
+ * person; every other write is the app's.
+ */
+export const actsAsPerson = (kind: WriteKind): boolean => kind === "merge" || kind === "close" || kind === "own-review";
 
 /** The identity a write of `kind` under grant `g` is made as. */
 export const identityFor = (g: Guarded | Grant | GuardedFiling, kind: WriteKind = "other"): Identity => (actsAsPerson(kind) ? g.as : "app");
@@ -124,8 +135,12 @@ export class IdentityRefused extends Error {
 
 /** Sets the identity. Switching to `app` needs a registered app and an installation covering every tracked repo. Returns false when nothing changed. */
 export async function setGithubIdentityChecked(
-  db: Db, by: string, value: unknown, deps: { registered: () => boolean; mint?: (owner: string, repo: string) => Promise<string> },
+  db: Db, by: string, value: unknown, deps: { registered: () => boolean; boxConfigured?: () => boolean; mint?: (owner: string, repo: string) => Promise<string> },
 ): Promise<boolean> {
+  // Already the box account: nothing changes, so nothing is refused.
+  if (value === "box" && await githubIdentity(db) !== "box" && deps.boxConfigured?.() === false) {
+    throw new IdentityRefused(t("Configure the OAuth App before switching to the box account."), []);
+  }
   if (value === "app" && await githubIdentity(db) !== "app") {
     if (!deps.registered()) throw new IdentityRefused("No GitHub App is registered.", []);
     const { uncovered, unconfirmed } = await trackedCoverage(db, deps.mint);

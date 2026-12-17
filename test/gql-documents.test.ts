@@ -7,8 +7,8 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { assertValidGql } from "./gql.ts";
 import { COMMENTS, COMMON, itemsQuery, PR_EXTRA, PR_FULL } from "../src/mirror.ts";
-import { checksQuery } from "../src/github/pr-checks.ts";
-import { mainCiQuery } from "../src/mainci/index.ts";
+import { checksQuery, headsQuery } from "../src/github/pr-checks.ts";
+import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
@@ -90,7 +90,7 @@ const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_E
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {
   "mirror.ts": (["issue", "pr"] as const).flatMap((k) => (["full", "light"] as const).map((d) => itemsQuery(k, d))),
-  "github/pr-checks.ts": [checksQuery([1, 2, 3])],
+  "github/pr-checks.ts": [checksQuery([1, 2, 3]), headsQuery([1, 2, 3])],
   "mainci/index.ts": [mainCiQuery(["a", "b"])],
   "labels/github.ts": [repoLabelsQuery(), nodeIdsQuery([1, 2])],
   "github/write.ts": [addLabelsMutation(3)],
@@ -100,6 +100,7 @@ const BUILT: Record<string, string[]> = {
   "github/aliased.ts": [
     aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
     aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,
+    aliasedQuery([headField("a", "b", "0123abcd"), headField("a", "c", "4567ef01")]).query,
   ],
 };
 

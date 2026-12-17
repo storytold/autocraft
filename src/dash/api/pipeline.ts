@@ -11,7 +11,7 @@ import { loadLaneState } from "../../data/jobs/index.ts";
 import { loadSteps, type StepDef } from "../../runner/steps.ts";
 import { audit } from "../audit.ts";
 import { outsideState } from "../../outside.ts";
-import { mayResumeTrip, mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
+import { mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { blankIfHidden, hiddenRepos, visibleRepos } from "./visible.ts";
@@ -71,8 +71,8 @@ function wireParams(s: StepDef, repos: string[]): StepParam[] {
       case "repo": return [{ ...base, kind: "repo", options: repos }];
       case "int": return [{ ...base, kind: "int", min: p.min, max: p.max, default: p.default }];
       case "run-id": return [{ ...base, kind: "run-id", default: p.default }];
-      // A commit id is set by the planner, never typed in the form.
-      case "sha": return [];
+      // A commit id and a login are set by the planner, never typed in the form.
+      case "sha": case "login": return [];
     }
   });
 }
@@ -134,7 +134,9 @@ export async function jobs(db: Db, req: Req) {
   const state = req.query.get("state") || undefined;
   if (state && !JOB_STATES.includes(state as JobState)) throw new HttpError(400, "unknown state");
   const hidden = await hiddenRepos(db, req);
-  const list = await listJobs(db, { step: req.query.get("step") || undefined, state: state as JobState | undefined, limit: intQuery(req, "limit"), offset: intQuery(req, "offset") }, hidden);
+  // `db=1`: each job's database statements by call site, for staff.
+  const withDb = req.query.get("db") === "1" && canSeeInternals(req);
+  const list = await listJobs(db, { step: req.query.get("step") || undefined, state: state as JobState | undefined, limit: intQuery(req, "limit"), offset: intQuery(req, "offset") }, hidden, { db: withDb });
   return { ...list, jobs: list.jobs.map(forViewer(req, hidden)) };
 }
 
@@ -215,10 +217,10 @@ export async function putLimit(db: Db, req: Req) {
   return (await pipelineState(db, req)).limits.find((l) => l.step === req.params.step)!;
 }
 
-/** An operator clears a breaker; a maintainer with write permission also their repo's merge breaker. */
+/** An operator, or a maintainer with write permission on its repo, clears a repo's merge breaker. */
 export async function resumeTrip(db: Db, req: Req) {
   const repo = mergeBreakerRepo(req.params.stage);
-  if (!(repo === null ? mayResumeTrip(req.user) : await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
+  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, resumes a merge breaker");
   try {
     await resumeStage(db, req.params.stage, req.user.login);
   } catch (e) {
@@ -240,7 +242,7 @@ export async function resetLimit(db: Db, req: Req) {
   return pipelineState(db, req);
 }
 
-/** An operator acknowledges the deadline stops of a step, which clears their warning in the header. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step, which clears their warning in the header; an eval held by one is queued again. */
 export async function ackStepDeadline(db: Db, req: Req) {
   requireOperator(req);
   const step = req.params.step!;
