@@ -152,6 +152,7 @@ test("codex runs without a shell or --sandbox, reads through the file tools, and
   assert.equal(args.at(-1), "-");
   assert.ok(!args.includes("--ephemeral") && !args.includes("--sandbox") && !args.includes("-s"));
   assert.match(line, /features=\{shell_tool=false, unified_exec=false/);
+  assert.ok(args.includes('approval_policy="never"'), "0.177's exec no longer forces approval never");
   assert.match(line, /permissions=\{autocraft=\{extends=":read-only", filesystem=\{"\/codex-home"="deny"\}\}\}/);
   assert.match(line, /files=\{url="http:\/\/127\.0\.0\.1:4100\/mcp", bearer_token_env_var="AUTOCRAFT_RUNNER_FILES_TOKEN"/);
   assert.match(line, /items=\{url="https:\/\/ac\.example\/mcp\/task\/items", bearer_token_env_var="AUTOCRAFT_RUNNER_LEASE_SECRET", default_tools_approval_mode="approve"/);
@@ -289,7 +290,8 @@ test("a run whose MCP server did not start runs once more, unless the check says
 
 test("only audited Codex versions run, and a tool outside the call's MCP servers and view_image fails the call", () => {
   assert.equal(helper.codexUnaudited("0.170.3"), null);
-  assert.match(helper.codexUnaudited("0.171.0") ?? "", /not a version this helper has audited \(0\.170\.x\)/);
+  assert.equal(helper.codexUnaudited("0.177.4"), null);
+  assert.match(helper.codexUnaudited("0.171.0") ?? "", /not a version this helper has audited \(0\.170\.x, 0\.177\.x\)/);
   assert.match(helper.codexUnaudited("1.0.0-beta") ?? "", /not a version/);
   const servers = ["build", "items"];
   const line = (item: object) => JSON.stringify({ type: "item.started", item: { id: "item_1", ...item } });

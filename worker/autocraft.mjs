@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.7";
+export const HELPER_VERSION = "1.17.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -1198,12 +1198,14 @@ function serveFileTools(mounts) {
 }
 
 // ---------------------------------------------------------------------------
-// The Codex adapter. What it relies on, from the Codex CLI source at tag rust-v0.170.0
-// (github.com/openai/codex, paths under codex-rs/) and its docs (non-interactive mode, auth):
+// The Codex adapter. What it relies on, from the Codex CLI source at tags rust-v0.170.0 and rust-v0.177.4
+// (github.com/openai/codex, paths under codex-rs/; line numbers are 0.170's unless marked 0.177) and its docs
+// (non-interactive mode, auth):
 // - `codex exec` flags --json, --color, --skip-git-repo-check, --ignore-user-config, --ignore-rules, --ephemeral, -C, the
-//   prompt from stdin with `-`, and `exec resume <id>` taking the same flags: exec/src/cli.rs. Exec always runs with the
-//   approval policy "never": exec/src/lib.rs. A resume id that matches no thread starts a new one, so only the thread
-//   UUID the first run reported is passed.
+//   prompt from stdin with `-`, and `exec resume <id>` taking the same flags: exec/src/cli.rs. 0.170's exec always runs
+//   with the approval policy "never" (exec/src/lib.rs:632); 0.177's defaults to on-request (exec/src/lib.rs:666), so the
+//   helper sets approval_policy = "never" and approvals_reviewer = "user" itself. A resume id that matches no thread
+//   starts a new one, so only the thread UUID the first run reported is passed.
 // - JSONL events thread.started {thread_id}, item.started/item.completed {item: agent_message | mcp_tool_call | error |
 //   ...}, turn.completed {usage}, turn.failed {error}, error: exec/src/exec_events.rs. Usage is the thread total;
 //   input_tokens includes cached_input_tokens and output_tokens includes reasoning: exec/src/event_processor_with_jsonl_output.rs,
@@ -1212,7 +1214,10 @@ function serveFileTools(mounts) {
 // - `-c key=value` values are TOML (utils/cli/src/config_override.rs) and keys split at every "." (config/src/overrides.rs):
 //   tables go in as inline tables. Keys used: model, model_reasoning_effort (protocol/src/openai_models.rs),
 //   developer_instructions, project_doc_max_bytes, web_search, agents, features, cli_auth_credentials_store,
-//   shell_environment_policy, default_permissions, permissions, mcp_servers: config/src/config_toml.rs, features/src/lib.rs.
+//   shell_environment_policy, default_permissions, permissions, mcp_servers, approval_policy, approvals_reviewer,
+//   analytics, tools: config/src/config_toml.rs, features/src/lib.rs. 0.170 ignores an unknown feature key; 0.177 refuses
+//   to start on any -c key outside a frozen list (utils/cli/src/legacy_fields.rs, config_override.rs:119), so every key
+//   here must be on that list (features config_tools and model_catalog_lookup are not, and stay at their defaults).
 // - MCP: streamable HTTP servers with url and bearer_token_env_var (an inline bearer_token is refused);
 //   default_tools_approval_mode = "approve" lets exec call their tools under approval "never": config/src/mcp_types.rs,
 //   core/src/mcp_tool_call.rs. The model sees them as mcp__<server>__<tool>: codex-mcp/src/tools.rs.
@@ -1220,13 +1225,14 @@ function serveFileTools(mounts) {
 //   read-only mode grants read on the whole root (protocol/src/permissions.rs:597-604, read_only_file_system_entries),
 //   Codex adds CODEX_HOME to the sandbox policy only on Windows (sandboxing/src/manager.rs:726-760), and nothing in
 //   linux-sandbox/src names CODEX_HOME or auth.json. A permission profile with a "deny" entry would mask it, but when
-//   Codex cannot mount a fresh /proc it silently keeps the outer one (linux-sandbox/src/linux_run_main.rs:395-415,
+//   Codex cannot mount a fresh /proc it silently keeps the outer one (linux-sandbox/src/linux_run_main.rs:395-415, 0.177 :532-571,
 //   run_bwrap_with_proc_fallback), and /proc/<codex pid>/root then reaches CODEX_HOME past the entry. So the shell is
 //   turned off (features shell_tool and unified_exec: core/src/tools/spec_plan.rs:1289-1296, add_shell_tools), with the
 //   other built-in tools that act outside the task (browser, computer use, apps, plugins, hooks, image generation,
-//   subagents, web search), and the model reads through the helper's file tools above, which the codex process reaches
+//   subagents, web search, and in 0.177 sleep, memories, the agent message board, token budget, permission requests,
+//   the deferred executor, multi-environment copy, the clock reminder and request_user_input), and the model reads through the helper's file tools above, which the codex process reaches
 //   over HTTP. What is left reads through Codex's sandbox (view_image: core/src/tools/handlers/view_image.rs), which a
-//   permission profile extending ":read-only" (no writes, no network: protocol/src/models.rs:494-500) with CODEX_HOME
+//   permission profile extending ":read-only" (no writes, no network: protocol/src/models.rs:494-500, 0.177 :489-497) with CODEX_HOME
 //   denied confines: config/src/permissions_toml.rs:113-119, exec/tests/suite/seatbelt.rs:305-311. `--sandbox` is never
 //   passed, as it would replace the profile (config/src/permission_config.rs:46-48). shell_environment_policy sets the
 //   whole environment of any command (protocol/src/shell_environment.rs, populate_env), so no secret from the codex
@@ -1240,9 +1246,14 @@ function serveFileTools(mounts) {
 //   project_doc_max_bytes = 0 turns off AGENTS.md from the working directory (core/src/agents_md.rs); /etc/codex is not
 //   in the sandbox.
 // - Audited versions only. The confinement above rests on the built-in tools of the versions in CODEX_AUDITED; earlier
-//   versions had model-gated file tools (read_file, list_dir, grep_files) that read in the codex process. In 0.170
-//   no such handler exists (core/src/tools/handlers/), and experimental_supported_tools, which comes with the model
-//   catalogue and can't be set by -c, gates only web search's literature search (ext/web-search/src/extension.rs:157-161).
+//   versions had model-gated file tools (read_file, list_dir, grep_files) that read in the codex process. In 0.170 and
+//   0.177 no such handler exists (core/src/tools/handlers/). experimental_supported_tools, which comes with the model
+//   catalogue and can't be set by -c, gates web search's literature search (off with web search: ext/web-search/src/
+//   extension.rs:146 in 0.177), the clock tools (current_time, and sleep, which sleep_tool turns off),
+//   send_message_to_user_async, and in 0.177 request_user_input_async; none of them reads a file or runs a process
+//   (0.177 core/src/tools/spec_plan.rs:1548-1679). The catalogue's tool_mode = "code_mode_only" puts every tool behind
+//   code mode's `exec`, whatever the code_mode features say (0.177 core/src/tools/mod.rs:81-91); `exec` is a freeform
+//   tool, so it is recorded as a custom_tool_call, which the rollout check below refuses.
 //   Any other version is refused, and every run is checked twice: the --json stream stops the run at the first tool
 //   item other than an MCP call to the call's own servers; it does not show every tool (view_image, dynamic and
 //   extension tools map to nothing: exec/src/event_processor_with_jsonl_output.rs:144-324), so after the run the
@@ -1251,7 +1262,7 @@ function serveFileTools(mounts) {
 //   view_image. A missing rollout fails the call too. Either way the reply is not submitted.
 // - view_image stays: with a profile that lacks full read access its reads go through Codex's sandboxed filesystem
 //   helper (exec-server/src/local_file_system.rs:91, file-system/src/lib.rs:395), and bytes that are not an image are
-//   refused before they reach the model (core/src/tools/handlers/view_image.rs:178), so even the /proc fallback above
+//   refused before they reach the model (core/src/tools/handlers/view_image.rs:178, 0.177 :189-190), so even the /proc fallback above
 //   cannot turn it into a text reader.
 // Codex has no turn limit: the bundle's wall-clock limit bounds the call.
 
@@ -1264,7 +1275,7 @@ const FILES_ENV = "AUTOCRAFT_RUNNER_FILES_TOKEN";
 const CODEX_HOME_INSTRUCTIONS = ["AGENTS.md", "AGENTS.override.md", ".env", "config.toml"];
 const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Codex versions (major.minor) whose built-in tools were audited for the confinement above. */
-export const CODEX_AUDITED = ["0.170"];
+export const CODEX_AUDITED = ["0.170", "0.177"];
 /** Rollout item types that are model tool calls (protocol/src/models.rs ResponseItem). */
 const CODEX_CALLS = new Set(["function_call", "custom_tool_call", "local_shell_call", "tool_search_call", "web_search_call", "image_generation_call"]);
 
@@ -1369,7 +1380,8 @@ function filesBelow(dir) {
   return out;
 }
 /** Built-in Codex features turned off: the shell, and every tool that reaches past the task directory or the call's MCP servers. */
-const CODEX_FEATURES_OFF = ["shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "apps", "plugins", "remote_plugin", "tool_suggest", "skill_search", "skill_mcp_dependency_install", "hooks", "image_generation", "multi_agent", "goals", "workspace_dependencies"];
+const CODEX_FEATURES_OFF = ["shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser", "computer_use", "apps", "plugins", "remote_plugin", "tool_suggest", "skill_search", "skill_mcp_dependency_install", "hooks", "image_generation", "multi_agent", "goals", "workspace_dependencies",
+  "multi_agent_v2", "sleep_tool", "memories", "agent_message_board", "agent_message_board_mcp", "token_budget", "request_permissions_tool", "deferred_executor", "multi_env_copy_file", "current_time_reminder", "send_message_to_user_async", "standalone_web_search"];
 
 /** A TOML basic string: JSON's escapes are TOML's, except that TOML also forbids a raw DEL. @param {string} v */
 const toml = (v) => JSON.stringify(v).replace(/\u007f/g, "\\u007F");
@@ -1397,6 +1409,8 @@ export function codexArgs(o) {
   });
   return ["exec", "--json", "--color", "never", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-C", paths.work,
     "-c", `model=${toml(o.model)}`, "-c", `model_reasoning_effort=${toml(o.effort)}`,
+    "-c", 'approval_policy="never"', "-c", 'approvals_reviewer="user"', "-c", "analytics={enabled=false}",
+    "-c", "tools={experimental_request_user_input={enabled=false}}",
     "-c", "project_doc_max_bytes=0", "-c", 'web_search="disabled"', "-c", "agents={enabled=false}", "-c", 'cli_auth_credentials_store="file"',
     "-c", `features={${CODEX_FEATURES_OFF.map((f) => `${f}=false`).join(", ")}}`,
     "-c", `shell_environment_policy={inherit="none", set={PATH="/usr/bin", HOME=${toml(paths.home)}, LANG="C.UTF-8"}}`,
