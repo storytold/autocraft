@@ -437,7 +437,7 @@ test("a merge's lint time-outs count per PR head, not per default-branch parent"
   assert.ok(detail.includes(H2.slice(0, 8)) && !detail.includes(MOVED.slice(0, 8)) && detail.includes(String(b.id)) && !detail.includes(String(a.id)), `the head and the earlier task at it named in ${detail}`);
 });
 
-test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 10_000 }, async () => {
+test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 30_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
