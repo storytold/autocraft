@@ -828,6 +828,15 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
   // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
   ["item_state", "answers", "TEXT"],
+  // The Cloudflare Access service token of an agent credential (src/dash/server/cf-access.ts); token_hash is then sha256 of its
+  // client id. NULL: an older acmcp_/acrun_ bearer token.
+  ["mcp_tokens", "cf_token_id", "TEXT"],
+  // sha256 of that service token's client id, which the Access JWT names. Equal to token_hash once the credential takes only the
+  // service token; a Task Runner moving over from a bearer token keeps its bearer hash in token_hash until its first call with the
+  // service token (src/dash/mcp/tokens.ts upgradeRunner).
+  ["mcp_tokens", "cf_client_hash", "TEXT"],
+  // ms since epoch: when a Task Runner was last given a service token to move to; another is given only UPGRADE_RETRY_MS later.
+  ["mcp_tokens", "cf_offered_at", "INTEGER"],
 ];
 
 const STATE_INDEXES = [
@@ -867,6 +876,8 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
   // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
+  // A credential found by its service token's client id (src/data/access/tokens.ts loadCaller).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_cf_client ON mcp_tokens(cf_client_hash) WHERE cf_client_hash IS NOT NULL",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

@@ -161,6 +161,7 @@ export function createHttpApi(): Api {
       tokens: () => get("/api/mcp/tokens"),
       create: (label, answer = false) => post("/api/mcp/tokens", { label, answer }),
       revoke: (id) => post("/api/mcp/tokens/revoke", { id }),
+      replace: (id) => post("/api/mcp/tokens/replace", { id }),
     },
     runners: {
       list: () => get("/api/runners"),
@@ -168,6 +169,7 @@ export function createHttpApi(): Api {
         if ((e as { status?: number }).status === 404) return null;
         throw e;
       }),
+      add: (label, scopes) => post("/api/runners/add", { label, ...scopes }),
       approve: (code, label, scopes, otherMachine) => post("/api/runners/approve", { code, ...(label !== undefined && { label }), ...scopes, ...(otherMachine && { otherMachine: true }) }),
       deny: (code) => post("/api/runners/deny", { code }),
       revoke: (id) => post("/api/runners/revoke", { id }),
