@@ -71,7 +71,7 @@ The bot's repo select offers every public tracked repo. An operator hides one wi
 
 #### Webhooks
 
-Webhooks bring changes in seconds, and the org-wide poll becomes a backstop (below). Without them the sync polls every minute. Setup, in the app's GitHub settings under General (an app manager does this):
+Webhooks bring changes in seconds, and the org-wide poll becomes a backstop (below). Without them the sync polls every minute. An app registered from a dashboard whose `AUTOCRAFT_BASE_URL` GitHub cannot reach (`localhost`, a loopback, private or link-local address) has no webhook, since GitHub refuses the manifest otherwise; it runs on the poll. Setup, in the app's GitHub settings under General (an app manager does this):
 
 - Webhook: Active. Webhook URL `<AUTOCRAFT_BASE_URL>/webhooks/github`, content type `application/json`, secret: the one GitHub returned when the app was registered from the dashboard (stored with the app's keys in the database). If there is none, set a secret in the app's settings and put the same value as `github_app_webhook_secret` in the secrets file; the dashboard stores it for the registered app at its next start.
 - Permissions (Permissions & events): read access to Issues, Pull requests and Checks. The answer to a command in a comment (below) is a comment by the app under the app identity, which needs write access to Issues and Pull requests; an app registered from the dashboard has both (`appManifest` in `src/github/app.ts`). After raising a permission in the app's settings, the owner of each installation approves it there before it takes effect.
