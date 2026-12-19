@@ -39,6 +39,9 @@ export const exec: Exec = async (cmd, args, opts = {}) => {
 const spawned = (cmd: string, args: string[], opts: ExecOpts, env: NodeJS.ProcessEnv | undefined): Promise<ExecResult> => new Promise((resolve, reject) => {
   const started = Date.now();
   const p = spawn(cmd, args, { cwd: opts.cwd, env, stdio: ["pipe", "pipe", "pipe"], timeout: opts.timeoutMs ?? EXEC_TIMEOUT_MS });
+  // Decode each stream as a whole: a character can be split across two chunks.
+  p.stdout.setEncoding("utf8");
+  p.stderr.setEncoding("utf8");
   let stdout = "", stderr = "";
   p.stdout.on("data", (d) => (stdout += d));
   p.stderr.on("data", (d) => (stderr += d));
