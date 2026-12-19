@@ -4,18 +4,18 @@
 import type { ItemKey } from "../item/contract.ts";
 import { parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { trackedDep } from "../owners.ts";
+import { hostPattern } from "../github/host.ts";
 
 const keyOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
 
 /** Words that say a PR needs another one first; the references right after them are what it waits on. */
 const NEEDS_WORDS = String.raw`depends\s+on|depend\s+on|dependent\s+on|needs|requires|blocked\s+by|built\s+on`;
-const REF_TEXT = String.raw`(?:https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/\d+|(?:[A-Za-z0-9-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*#\d+)`;
+const refText = (): string => String.raw`(?:https:\/\/${hostPattern()}\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/\d+|(?:[A-Za-z0-9-]+\/)?[A-Za-z0-9][A-Za-z0-9._-]*#\d+)`;
 export const NEEDS = new RegExp(String.raw`\b(?:${NEEDS_WORDS})\b`, "i");
 /** Whether a text has a word that says a PR needs another one: only then can it name a dependency (bodyRefs). */
 export const namesDependency = (body: string | null): boolean => !!body && NEEDS.test(body);
 /** A keyword, then at once one reference, or several joined by commas, `and` or `&`. */
-const NEEDS_REFS = new RegExp(String.raw`\b(?:${NEEDS_WORDS})\b:?\s+(${REF_TEXT}(?:\s*(?:,|&|\band\b)\s*${REF_TEXT})*)`, "gi");
-const REF = new RegExp(REF_TEXT, "g");
+const needsRefs = (ref: string): RegExp => new RegExp(String.raw`\b(?:${NEEDS_WORDS})\b:?\s+(${ref}(?:\s*(?:,|&|\band\b)\s*${ref})*)`, "gi");
 
 /** The text a person wrote as their own: HTML comments (templates), fenced and inline code, and quoted lines are left out. */
 export function ownText(body: string): string {
@@ -76,8 +76,9 @@ export const statesDependency = (body: string | null): boolean => !!body && /dep
  */
 export function bodyRefs(body: string, self: string, tracked: readonly string[]): ItemKey[] {
   const out = new Map<string, ItemKey>();
-  for (const m of ownText(body).matchAll(NEEDS_REFS)) {
-    for (const r of m[1]!.matchAll(REF)) {
+  const ref = refText();
+  for (const m of ownText(body).matchAll(needsRefs(ref))) {
+    for (const r of m[1]!.matchAll(new RegExp(ref, "g"))) {
       const ref = parsePrRef(r[0]);
       const k = ref ? trackedDep(tracked, ref) : null;
       if (k && k.repo !== self) out.set(keyOf(k), k);

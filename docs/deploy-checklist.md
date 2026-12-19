@@ -66,6 +66,7 @@ The image sets every path (`/data/...`, `/config/...`). A deployment sets only t
 | `AUTOCRAFT_HEALTH_LISTEN` | no | off | `host:port` of a runner listener that serves only `/healthz` and `/readyz`. |
 | `AUTOCRAFT_NO_SANDBOX` | no | off | `1` says this process never runs a local sandboxed Claude call. Model calls run on Task Runners, which get the checkout as a mount and sandbox the call themselves, so they keep their tools whatever this is set to. |
 | `AUTOCRAFT_REVIEW_BOTS` | no | `coderabbitai,dependabot,renovate` | Logins of review bots whose comments never make a review stale. Set it alike for dashboard, runner and periodic. |
+| `AUTOCRAFT_GITHUB_HOST` | no | `github.com` | A GitHub Enterprise Cloud tenant, `<subdomain>.ghe.com`, instead of github.com; GitHub Enterprise Server is not supported. Set it alike on dashboard, runner and periodic; `GH_TOKEN` is then a token of the tenant (operations.md, GitHub Enterprise Cloud). |
 | `AUTOCRAFT_GITHUB_APP_NAME` | no | `AutoCraft` | Name suggested on the GitHub App registration form. |
 | `AUTOCRAFT_IMAGE_TOKEN_FILE` | no | `gh auth token` | File holding the token the dashboard's image proxy uses for GitHub images. |
 | `AUTOCRAFT_DISCORD_TOKEN_FILE` | no | off | File holding a Discord bot token (mode 600). Setting it on the runner turns on Discord mention counting; it needs the key file too. |
@@ -130,7 +131,7 @@ Tool-using Claude calls run in `bwrap`. Under default container settings it fail
 |---|---|
 | Inbound | The dashboard (3005) over TLS, behind the ingress or proxy, at the public origin. Nothing else. |
 | Inbound, only with separate build boxes | The worker API (8981), over TLS, reachable by those boxes only. Never through the public ingress. |
-| Outbound | GitHub (`github.com`, `api.github.com`, and the hosts for repository and image downloads), Docker Hub (`hub.docker.com`, for image pull counts) and Anthropic (the Claude API). The first use of semantic search also downloads a 34 MB model from Hugging Face; allow it once or pre-seed the cache. |
+| Outbound | GitHub (`github.com`, `api.github.com`, and the hosts for repository and image downloads; on GitHub Enterprise Cloud also `<subdomain>.ghe.com` and its subdomains), Docker Hub (`hub.docker.com`, for image pull counts) and Anthropic (the Claude API). The first use of semantic search also downloads a 34 MB model from Hugging Face; allow it once or pre-seed the cache. |
 
 The proxy must pass `Host`, set `X-Forwarded-For` when `AUTOCRAFT_TRUST_PROXY=1`, and not buffer or time out `GET /api/live` (an event stream) too early.
 

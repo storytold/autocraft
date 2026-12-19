@@ -48,6 +48,7 @@ import { tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
+import { repoGitUrl } from "../github/host.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { eitherSourceSetting } from "../worker/tarball.ts";
 import { loadTrackedRepos, ownPushLanded, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
@@ -402,7 +403,7 @@ export const inputDeps: InputDeps = {
   async defaultHead(_db, repo) {
     const g = new Git(exec, fixupDir(), repo);
     await g.init();
-    const r = await g.git(["ls-remote", `https://github.com/${slugOf(repo)}.git`, "HEAD"]);
+    const r = await g.git(["ls-remote", repoGitUrl(slugOf(repo)), "HEAD"]);
     const sha = r.stdout.split(/\s/)[0] ?? "";
     if (r.code !== 0 || !SHA.test(sha)) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
     return sha;

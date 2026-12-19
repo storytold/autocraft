@@ -5,14 +5,13 @@
 // redirects are followed by hand and re-checked; the bot's token goes only to
 // github.com. Upstream fetches are limited to a few at a time, 5 MB each.
 import { knownOwner } from "../../owners.ts";
-import { readEnv } from "../../github/read.ts";
-import { execFile } from "node:child_process";
+import { readToken } from "../../github/read.ts";
+import { onDotcom } from "../../github/host.ts";
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Semaphore } from "./limits.ts";
 import { envVar } from "../../env.ts";
 import { bodyChunks } from "../../body-chunks.ts";
@@ -25,12 +24,12 @@ const TIMEOUT_MS = 15_000;
 const TOKEN_TTL_MS = 60_000;
 const CACHE_TTL_MS = 7 * 86_400_000;
 const CACHE_MAX_BYTES = 512 * 1024 * 1024;
-const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
 
 // The web renderer (web/src/ui/molecules/Markdown.tsx) keeps a copy of these rules to
-// decide which images to send through the proxy.
-const SOURCES: { host: string; path: RegExp; token?: boolean }[] = [
-  { host: "github.com", path: /^\/user-attachments\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, token: true },
+// decide which images to send through the proxy. A GitHub Enterprise Cloud tenant's attachments are not served: they are never public, and
+// their URL does not say which repo they belong to, so the proxy cannot tell who may see one. They show as links, which the tenant checks.
+const sources = (): { host: string; path: RegExp; token?: boolean }[] => [
+  ...(onDotcom() ? [{ host: "github.com", path: /^\/user-attachments\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, token: true }] : []),
   { host: "private-user-images.githubusercontent.com", path: /^\/./ },
   { host: "user-images.githubusercontent.com", path: /^\/./ },
   { host: "raw.githubusercontent.com", path: /^\/storytold\/./ },
@@ -60,9 +59,9 @@ function check(raw: string, list: { host: string; path: RegExp }[]): URL | null 
 }
 
 /** The URL to fetch if `raw` is an image the proxy serves, else null. */
-export const allowedImage = (raw: string): URL | null => check(raw, SOURCES);
-const allowedRedirect = (raw: string): URL | null => check(raw, [...SOURCES, ...REDIRECT_ONLY]);
-const needsToken = (u: URL) => SOURCES.some((s) => s.token && s.host === u.hostname);
+export const allowedImage = (raw: string): URL | null => check(raw, sources());
+const allowedRedirect = (raw: string): URL | null => check(raw, [...sources(), ...REDIRECT_ONLY]);
+const needsToken = (u: URL) => sources().some((s) => s.token && s.host === u.hostname);
 
 // Served types, by magic bytes. SVG is never served: it is a document that
 // can carry script, and GitHub bodies rarely use it.
@@ -126,18 +125,9 @@ export function imageTokenSource(env: NodeJS.ProcessEnv = process.env, log: (lin
   };
 }
 
-/** Runs `gh auth token` in the repo's directory (the gh wrapper picks the account by directory). */
+/** The read identity's token (readToken): under the app identity an installation token of the image's owner, and the box account's login is not consulted. */
 export async function ghToken(owner?: string): Promise<string | null> {
-  // Under the app identity the proxy fetches with an installation token of the image's owner; the box account's login is not consulted.
-  let env: Awaited<ReturnType<typeof readEnv>>;
-  try { env = await readEnv(owner); } catch (e) { console.log(`image proxy token: ${String((e as Error).message ?? e)}`); return null; }
-  if (env) return env.GH_TOKEN ?? null;
-  return new Promise((resolve) => {
-    execFile("gh", ["auth", "token"], { cwd: REPO_DIR, timeout: 15_000, encoding: "utf8" }, (err, stdout) => {
-      const t = String(stdout ?? "").trim();
-      resolve(err || !/^[\w-]+$/.test(t) ? null : t);
-    });
-  });
+  try { return await readToken(owner); } catch (e) { console.log(`image proxy token: ${String((e as Error).message ?? e)}`); return null; }
 }
 
 export function defaultImageCacheDir(env: NodeJS.ProcessEnv = process.env): string {

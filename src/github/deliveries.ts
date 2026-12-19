@@ -11,7 +11,8 @@
 import type { AppSecrets } from "../dash/server/config.ts";
 import { loadRedeliveries, loadSyncState, noteRedelivery, saveSyncState } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
-import { appJwt, callPage, GITHUB_API } from "./app.ts";
+import { appJwt, callPage } from "./app.ts";
+import { githubApi } from "./host.ts";
 import { redeliverWebhook } from "./write.ts";
 import { metered, noteCount, noteUnits, WEBHOOK_FAILED_PREFIX } from "../db/path-meter.ts";
 
@@ -81,7 +82,7 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
 async function check(db: Db, app: AppSecrets, now: number, deps: DeliveryDeps): Promise<DeliveryCheck> {
   const log = deps.log ?? console.log;
   const list = deps.list ?? (async (cursor: string | null): Promise<DeliveryPage> => {
-    const r = await callPage(GITHUB_API, cursor ?? `/app/hook/deliveries?per_page=${PAGE}`, appJwt(app), parseDeliveries);
+    const r = await callPage(githubApi(), cursor ?? `/app/hook/deliveries?per_page=${PAGE}`, appJwt(app), parseDeliveries);
     return { deliveries: Array.isArray(r.body) ? (r.body as Delivery[]) : [], next: r.next };
   });
   const redeliver = deps.redeliver ?? ((d: Delivery) => redeliverWebhook({ db, login: "webhook-check" }, { app, id: d.id, guid: d.guid, event: d.event }));

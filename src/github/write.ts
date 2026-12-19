@@ -21,7 +21,8 @@ import { byUs, commentMade, issueMade, reviewMade, type GhRead } from "./made.ts
 import { scrub } from "../runner/scrub.ts";
 import { editedBody } from "./edited-body.ts";
 import { knownOwner, ownerOf, slugOf } from "../owners.ts";
-import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
+import { AppError, appJwt, call } from "./app.ts";
+import { githubApi, hostPattern, repoGitUrl } from "./host.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
 import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
@@ -992,7 +993,10 @@ export async function addLabels(w: Writer, q: Querier, repo: string, items: Labe
 
 // ---- gh commands -------------------------------------------------------------
 
-const GH_URL = /https:\/\/github\.com\/\S+/;
+/** A page URL on the GitHub host, as gh prints it. */
+const ghUrl = (): RegExp => new RegExp(String.raw`https:\/\/${hostPattern()}\/\S+`);
+/** An issue's page URL as gh prints it, with its number. */
+const issueUrl = (): RegExp => new RegExp(String.raw`https:\/\/${hostPattern()}\/\S+\/issues\/(\d+)`);
 
 /** The page URL of what a gh write made: the `html_url` of an API answer, else the URL gh printed. */
 const urlOf = (stdout: string): string | undefined => {
@@ -1000,7 +1004,7 @@ const urlOf = (stdout: string): string | undefined => {
     const u = (JSON.parse(stdout) as { html_url?: unknown } | null)?.html_url;
     if (typeof u === "string") return u;
   } catch { /* not JSON */ }
-  return stdout.match(GH_URL)?.[0];
+  return stdout.match(ghUrl())?.[0];
 };
 
 /** The result of a gh write the job made before it resumed: success, with the URL gh printed. */
@@ -1277,7 +1281,7 @@ export async function createIssue(w: Writer, g: Grant, exec: Exec, o: { repo: st
   } catch (e) {
     throw issueErrorOf(e);
   }
-  const url = r.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/);
+  const url = r.stdout.match(issueUrl());
   if (r.code !== 0) throw issueFailed(r);
   if (!url) throw new IssueError(oneLine(r.stderr || r.stdout) || "gh printed no issue URL", false);
   return { number: Number(url[1]), url: url[0] };
@@ -1305,8 +1309,8 @@ export async function createReporterIssue(w: Writer, exec: Exec, o: { repo: stri
   let found: string | undefined;
   try {
     r = await recorded(w, `user:${w.login}`, "discord-issue-open", o.repo, {}, () => exec("gh", ["issue", "create", "--repo", slugOf(o.repo), "--title", o.title, "--body-file", "-"], { input: o.body }),
-      (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
-      (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
+      (x) => { const m = x.stdout.match(issueUrl()); return m ? { url: m[0], number: Number(m[1]) } : {}; },
+      (x) => (x.code === 0 && issueUrl().test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, w.login, o.title, o.body), replay: ghReplay, find: async (since, taken) => {
         const made = await issueMade(ghRead(exec), { repo: o.repo, title: o.title, body: o.body, since, mine: (login) => login?.toLowerCase() === w.login.toLowerCase(), taken });
         if (made) found = since;
@@ -1315,7 +1319,7 @@ export async function createReporterIssue(w: Writer, exec: Exec, o: { repo: stri
   } catch (e) {
     throw issueErrorOf(e);
   }
-  const url = r.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/);
+  const url = r.stdout.match(issueUrl());
   if (r.code !== 0) throw issueFailed(r);
   if (!url) throw new IssueError(oneLine(r.stderr || r.stdout) || "gh printed no issue URL", false);
   return { number: Number(url[1]), url: url[0], ...(found !== undefined && { found }) };
@@ -1353,8 +1357,8 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
   let found: string | undefined;
   try {
     r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.repo}`, "--title", title, "--body-file", "-"], body),
-      (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
-      (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
+      (x) => { const m = x.stdout.match(issueUrl()); return m ? { url: m[0], number: Number(m[1]) } : {}; },
+      (x) => (x.code === 0 && issueUrl().test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, title, body), replay: ghReplay, find: async (since, taken) => {
         const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
         if (made) found = since;
@@ -1363,7 +1367,7 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
   } catch (e) {
     throw issueErrorOf(e);
   }
-  const url = r.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/);
+  const url = r.stdout.match(issueUrl());
   if (r.code !== 0) throw issueFailed(r);
   if (!url) throw new IssueError(oneLine(r.stderr || r.stdout) || "gh printed no issue URL", false);
   return { number: Number(url[1]), url: url[0], ...(found !== undefined && { found }) };
@@ -1653,7 +1657,7 @@ async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, acti
     async () => {
       // Without this row the new head would look like someone else's push, so a push that cannot be recorded is not made.
       if (own) try { await addOwnPush(w.db, own); } catch (e) { throw markUnsent(e); }
-      return await git.git(["push", "--quiet", lease, `https://github.com/${o.remote}.git`, `${o.sha}:refs/heads/${o.branch}`]);
+      return await git.git(["push", "--quiet", lease, repoGitUrl(o.remote), `${o.sha}:refs/heads/${o.branch}`]);
     },
     undefined,
     (r) => (r.code === 0 ? null : oneLine(r.stderr) || `exit code ${r.code}`),
@@ -1703,7 +1707,7 @@ export const httpStatus = (r: ExecResult): number | null => {
  */
 export function grantOrgRole(w: Writer, o: { org: string; user: string; role: { id: number; name: string }; token: string; apiBase?: string }): Promise<void> {
   return recorded(w, `user:${w.login}`, "github-app-manager", o.org, { user: o.user, role: o.role.name, roleId: o.role.id },
-    () => call(o.apiBase ?? GITHUB_API, `/orgs/${encodeURIComponent(o.org)}/organization-roles/users/${encodeURIComponent(o.user)}/${o.role.id}`, o.token, "PUT").then(() => undefined));
+    () => call(o.apiBase ?? githubApi(), `/orgs/${encodeURIComponent(o.org)}/organization-roles/users/${encodeURIComponent(o.user)}/${o.role.id}`, o.token, "PUT").then(() => undefined));
 }
 
 // ---- GitHub App installations ------------------------------------------------
@@ -1718,7 +1722,7 @@ export function removeInstallation(w: Writer, o: { app: Pick<AppSecrets, "client
   const identity = "app";
   const gone = (e: unknown): boolean => { if (e instanceof AppError && e.status === 404) return true; throw e; };
   return recorded(w, identity, "app-install-removed", o.account, { installation: o.installationId, account: o.account, accountId: o.accountId, found: o.found },
-    () => call(o.apiBase ?? GITHUB_API, `/app/installations/${o.installationId}`, appJwt(o.app), "DELETE").then(() => false, gone), (already) => (already ? { already: true } : {}), undefined, undefined, o.account);
+    () => call(o.apiBase ?? githubApi(), `/app/installations/${o.installationId}`, appJwt(o.app), "DELETE").then(() => false, gone), (already) => (already ? { already: true } : {}), undefined, undefined, o.account);
 }
 
 /**
@@ -1728,5 +1732,5 @@ export function removeInstallation(w: Writer, o: { app: Pick<AppSecrets, "client
 export function redeliverWebhook(w: Writer, o: { app: Pick<AppSecrets, "clientId" | "privateKey"> & { owner?: AppOwner | null }; id: string; guid: string; event: string; apiBase?: string }): Promise<void> {
   const identity = "app";
   return recorded(w, identity, "webhook-redeliver", o.guid, { delivery: o.id, event: o.event },
-    () => call(o.apiBase ?? GITHUB_API, `/app/hook/deliveries/${o.id}/attempts`, appJwt(o.app), "POST").then(() => undefined), undefined, undefined, undefined, o.app.owner?.login);
+    () => call(o.apiBase ?? githubApi(), `/app/hook/deliveries/${o.id}/attempts`, appJwt(o.app), "POST").then(() => undefined), undefined, undefined, undefined, o.app.owner?.login);
 }

@@ -19,6 +19,7 @@ import { pipelineActor } from "../github/pipeline-account.ts";
 import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
 import { ownerOf, slugOf } from "../owners.ts";
+import { prUrlPattern } from "../github/host.ts";
 
 type OpenEffect = Extract<Effect, { kind: "open-red-main-pr" }>;
 type CloseEffect = Extract<Effect, { kind: "close-red-main-pr" }>;
@@ -27,8 +28,6 @@ type CloseEffect = Extract<Effect, { kind: "close-red-main-pr" }>;
 const ACTOR = "red-main";
 /** The repo grant's caller: the repo's Fix red main approval is a person's standing instruction, checked by the writers. */
 const BY: By = { operator: ACTOR };
-const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
-
 /** GitHub's side of the two writes. */
 export type RedMainGithub = {
   /**
@@ -120,7 +119,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const find = async (): Promise<RedMainOpened | null> => {
         const r = await run("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", e.branch, "--json", sel.json, "--jq", sel.jq]);
         const url = r.code === 0 ? r.stdout.trim().split("\n")[0] ?? "" : "";
-        const m = PR_URL.exec(url);
+        const m = prUrlPattern().exec(url);
         return m ? { number: Number(m[1]), url } : null;
       };
       const found = await find();
@@ -137,7 +136,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const pr = await ghOpenPr(w(db), g, run, "red-main-pr", { repo, target: `${repo}:${e.branch}`, base: e.base, head: `${owner}:${e.branch}`, title: e.title, body: e.body },
         { by: "fixed" }, { branch: e.branch, head });
       const url = pr.stdout.trim().split("\n").pop() ?? "";
-      const m = PR_URL.exec(url);
+      const m = prUrlPattern().exec(url);
       if (pr.code === 0 && m) return { number: Number(m[1]), url };
       // A create whose answer was lost may have opened it.
       const again = await find();

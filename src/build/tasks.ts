@@ -18,6 +18,7 @@ import { BuildError, envSettings } from "./envs.ts";
 import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
+import { githubCodeload, githubHostField, onDotcom } from "../github/host.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
 import { parseSourceOverLimit, SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
@@ -227,7 +228,7 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
  * worker reads the source from AutoCraft's clone with its key (src/build/clone-source.ts) instead of downloading `sourceUrl`,
  * which is still sent for a worker of an earlier release.
  */
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; githubHost?: string; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -239,7 +240,7 @@ export async function cancelIds(db: Db, envId: string): Promise<number[]> {
   return await loadCancelIds(db, envId, new Date(Date.now() - LOST_AFTER_MS).toISOString());
 }
 
-const sourceUrl = (repo: string, head: string): string => `https://codeload.github.com/${slugOf(repo)}/tar.gz/${head}`;
+const sourceUrl = (repo: string, head: string): string => `${githubCodeload()}/${slugOf(repo)}/tar.gz/${head}`;
 
 /**
  * How a build task of a repo with this stored visibility gets its source: `clone`, from AutoCraft's clone (src/build/clone-source.ts),
@@ -336,7 +337,7 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
       id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }),
-      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
+      sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), ...githubHostField(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
@@ -365,9 +366,11 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
  * size limit, src/build/source-limit.ts) with the setting it comes from, the patch, and each step's name and artifact patterns.
  * `source: "clone"`: the task stage reads the source from AutoCraft's clone with the pod key (src/build/clone-source.ts) and the
  * source stage unpacks it; otherwise the source stage downloads `sourceUrl`.
+ * `baseSha` is what the source stage reads the build gate at. On a tenant it is null: the gate is not supported there, and an image of an
+ * earlier release would ask github.com for it, with the tenant's repo name, before its report shows the wrong host.
  */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; source?: "clone"; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; githubHost?: string; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
@@ -376,7 +379,7 @@ export async function podTask(db: Db, envId: string, id: number): Promise<PodTas
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
   const [limit, clone] = await Promise.all([sourceLimit(db, t.repo), cloneSourceRepos(db, [t.repo])]);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: onDotcom() ? t.baseSha : null, sourceUrl: sourceUrl(t.repo, t.headSha), ...(clone.has(t.repo) && { source: "clone" as const }), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), ...githubHostField(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),

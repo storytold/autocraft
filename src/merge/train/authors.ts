@@ -2,6 +2,7 @@
 // GitHub links the commit to their account. AutoCraft commits it and is its co-author (src/merge/train/build.ts).
 import * as access from "../../data/access/index.ts";
 import type { Db } from "../../db/index.ts";
+import { noreplyEmail } from "../../github/host.ts";
 import type { Waiting } from "./types.ts";
 
 /**
@@ -15,7 +16,7 @@ export async function queueAuthors(db: Db, queue: readonly Waiting[]): Promise<M
   for (const w of queue) {
     const row = w.approver ? rows.get(w.approver.toLowerCase()) : undefined;
     if (!row || row.github_id === null || row.github_id === undefined) continue;
-    out.set(w.item.number, { head: w.head, name: row.login, email: `${Number(row.github_id)}+${row.login}@users.noreply.github.com` });
+    out.set(w.item.number, { head: w.head, name: row.login, email: noreplyEmail(Number(row.github_id), row.login) });
   }
   return out;
 }

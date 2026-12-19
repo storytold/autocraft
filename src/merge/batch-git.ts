@@ -1,12 +1,13 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
 import { failReason, Git, GitKilledError } from "../github/git.ts";
+import { repoGitUrl } from "../github/host.ts";
 
 export class BatchGit extends Git {
   /** Fetches the default branch and returns its head commit. */
   async fetchMain(org: string, repo: string, branch: string): Promise<string> {
     await this.init();
-    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, `+refs/heads/${branch}:refs/batch/main`]);
+    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${org}/${repo}`), `+refs/heads/${branch}:refs/batch/main`]);
     return (await this.must(["rev-parse", "refs/batch/main"])).trim();
   }
 
@@ -49,7 +50,7 @@ export class BatchGit extends Git {
     const have = async () => (await this.git(["cat-file", "-e", `${car.commit_sha}^{commit}`])).code === 0;
     if (await have()) return true;
     if (!car.fork) return false;
-    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${car.fork}.git`, `+refs/heads/${car.branch}:refs/batch/car/${car.id}`]);
+    const r = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(car.fork), `+refs/heads/${car.branch}:refs/batch/car/${car.id}`]);
     return r.code === 0 && await have();
   }
 
@@ -71,7 +72,7 @@ export class BatchGit extends Git {
   async keptCommit(sha: string, remote?: string, branch?: string): Promise<"kept" | "gone" | "unknown"> {
     if (await this.hasCommit(sha)) return "kept";
     if (!remote || !/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(remote)) return "gone";
-    const url = `https://github.com/${remote}.git`;
+    const url = repoGitUrl(remote);
     const f = await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", url, sha]);
     if (await this.hasCommit(sha)) return "kept";
     if (GONE.test(f.stderr)) return "gone";

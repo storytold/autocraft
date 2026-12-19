@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { LABELS } from "./rules.ts";
 import { slugOf } from "../owners.ts";
+import { itemWebUrl } from "../github/host.ts";
 import type { Db } from "../db/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadRunRows } from "../data/triage/index.ts";
@@ -13,7 +14,7 @@ export type Row = {
 
 export const ref = (r: { repo: string; number: number }) => `${r.repo}#${r.number}`;
 export const itemUrl = (r: { repo: string; number: number; kind: string }) =>
-  `https://github.com/${slugOf(r.repo)}/${r.kind === "pr" ? "pull" : "issues"}/${r.number}`;
+  itemWebUrl(slugOf(r.repo), r.kind === "pr" ? "pr" : "issue", r.number);
 
 export async function loadRows(db: Db, runId: string): Promise<Row[]> {
   const verdicts = await loadRunRows(db, runId);

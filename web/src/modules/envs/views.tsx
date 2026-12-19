@@ -13,7 +13,7 @@ import { useUser } from "../../shell/UserContext";
 import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ItemRef } from "../../ui/molecules/ItemRef";
-import { repoSlug } from "../../lib/links";
+import { githubWeb, repoSlug } from "../../lib/links";
 import { cn } from "../../ui/cn";
 import { Block, ConfirmButton, ErrorLine, Page, selectCls, TextInput, useUrlState, useWrite } from "../admin/parts";
 import { useNow } from "../../lib/useNow";
@@ -326,7 +326,7 @@ export function EnvsPanel() {
 
 const duration = (t: BuildTask) => (t.startedAt ? span((t.endedAt ? Date.parse(t.endedAt) : nowMs()) - Date.parse(t.startedAt)) : "–");
 const sha = (t: BuildTask) => (t.batch?.commitSha ?? t.headSha).slice(0, 8);
-const gh = (path: string) => `https://github.com/${path}`;
+const gh = (path: string) => `${githubWeb()}/${path}`;
 const extLink = "text-accent-ink hover:underline";
 
 function CommitLink({ href, sha: full, className }: { href: string | null; sha: string; className?: string }) {

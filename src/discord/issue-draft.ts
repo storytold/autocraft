@@ -1,6 +1,7 @@
 // What the "new issue" helper shows and links: checks on text that came from a person or a model, the fixed draft built
 // from the form alone, and the prefilled GitHub new-issue link. The bot never posts to GitHub.
 import { ISSUE_BODY_CHARS, ISSUE_TITLE_CHARS, type FollowUpId, FOLLOW_UPS } from "./issue-prompt.ts";
+import { hostPattern } from "../github/host.ts";
 
 /** Longest encoded new-issue link: it travels inside a message of at most 2000 characters, next to the draft's title. */
 export const ISSUE_URL_MAX = 1500;
@@ -13,13 +14,15 @@ export type PublicRepo = { owner: string; name: string };
 /** Mentions and HTML are removed, and every link that is not an issue or pull request of a public tracked repo is replaced. */
 export function sanitize(text: string, repos: PublicRepo[]): string {
   const ok = new Set(repos.map((r) => `${r.owner}/${r.name}`.toLowerCase()));
+  const host = hostPattern();
+  const item = new RegExp(String.raw`^https:\/\/${host}\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/\d+\/?$`, "i");
   return text
     .replace(/<!--[\s\S]*?(?:-->|$)/g, "")
     .replace(/<[^>\n]*>/g, "")
-    .replace(/\]\(\s*(?!https:\/\/github\.com\/)[^)]*\)/g, "](link removed)")
+    .replace(new RegExp(String.raw`\]\(\s*(?!https:\/\/${host}\/)[^)]*\)`, "g"), "](link removed)")
     .replace(/@/g, "")
     .replace(/(?:https?:\/\/|www\.)[^\s)\]>]+/gi, (u) => {
-      const m = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(?:issues|pull)\/\d+\/?$/i.exec(u);
+      const m = item.exec(u);
       return m && ok.has(m[1]!.toLowerCase()) ? u : "[link removed]";
     });
 }

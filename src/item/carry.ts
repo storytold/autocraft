@@ -24,6 +24,7 @@ import { pipelineActor } from "../github/pipeline-account.ts";
 import { exec as realExec, failReason, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
 import { ownerOf, slugOf } from "../owners.ts";
+import { prUrlPattern } from "../github/host.ts";
 import { emit } from "./events.ts";
 
 type CarryEffect = Extract<Effect, { kind: "carry-pr" }>;
@@ -260,8 +261,6 @@ export function carryWriters(deps?: Partial<CarryDeps>): Pick<EffectWriters, "ca
 // ---- GitHub ---------------------------------------------------------------------------------------------------------------
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
-const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
-
 /** A failed write: GitHub's refusal is final, anything else is retried by the outbox. */
 function failed(what: string, r: ExecResult): Error {
   const why = `${what}: ${oneLine(r.stderr || r.stdout) || `exit code ${r.code}`}`;
@@ -323,7 +322,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
     if (r.code !== 0) throw new InfraError("github", `${itemId(item)}: the open pull requests of ${branch} could not be listed: ${oneLine(r.stderr || r.stdout)}`);
     return r.stdout.trim().split("\n").flatMap((line) => {
       const [url = "", head = ""] = line.split("\t");
-      const m = PR_URL.exec(url);
+      const m = prUrlPattern().exec(url);
       return m ? [{ pr: { number: Number(m[1]), url }, head }] : [];
     });
   };
@@ -374,7 +373,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const pr = await ghOpenPr(w(db), g, run, "carry-pr", { repo, target: itemId(c.item), base: c.base, head: `${owner}:${c.branch}`, title: c.title, body: c.body },
         { by: "fixed" }, { branch: c.branch, head: c.head, carries: c.item.number });
       const url = pr.stdout.trim().split("\n").pop() ?? "";
-      const m = PR_URL.exec(url);
+      const m = prUrlPattern().exec(url);
       if (pr.code === 0 && m) return { number: Number(m[1]), url };
       // A create whose answer was lost may have opened it.
       const again = (await list(db, c.item, c.branch)).find((p) => p.head === c.head);

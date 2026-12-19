@@ -131,6 +131,8 @@ export interface User {
   writeRepos: RepoName[];
   /** repos the user runs: an operator on every repo, a maintainer where GitHub grants write; per-repo and per-item actions (commands, hold, releases, areas) show for these */
   runRepos: RepoName[];
+  /** the instance's GitHub Enterprise Cloud host (`<subdomain>.ghe.com`); absent: github.com */
+  githubHost?: string;
   /** a maintainer because GitHub grants write on a tracked repo, not added by an operator: no agent tokens, Task Runners or agent build share */
   auto?: boolean;
 }
@@ -1048,6 +1050,7 @@ export type Capabilities = {
   gpu: boolean;
   toolchains: string[];      // e.g. ["rust-stable", "node-24"]
   warmSigner?: boolean;      // holds the warm-snapshot signing key; takes no PR-code tasks
+  taskHost?: boolean;        // the worker works against the GitHub host its task names; absent from an earlier release
   warm?: WarmLine[];         // kubernetes: warm keys the cluster's nodes hold (src/build/warm-status.ts)
   warmErrors?: string[];     // kubernetes: nodes whose warm-sync agent cannot work, as "node: why"
   services?: string[];       // kubernetes: services a step may run beside it ("postgres")

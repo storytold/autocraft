@@ -12,6 +12,7 @@ import { AppError, appManifest, installationAccount, installUrl, registrationUrl
 import { appManagerRole, orgOwnership } from "../../github/org-setup.ts";
 import { grantOrgRole } from "../../github/write.ts";
 import { envVar } from "../../env.ts";
+import { githubWeb } from "../../github/host.ts";
 import type { Res } from "../types.ts";
 import type { Config } from "./config.ts";
 import { randomToken, safeEqual, sha256hex } from "./crypto.ts";
@@ -318,7 +319,7 @@ function page(nonce: string, title: string, body: string): Res {
   return {
     html: plainPage(nonce, title, `<style nonce="${nonce}">${CSS}</style>${body}`),
     headers: {
-      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'`,
+      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action 'self' ${githubWeb()}; base-uri 'none'; frame-ancestors 'none'`,
     },
   };
 }

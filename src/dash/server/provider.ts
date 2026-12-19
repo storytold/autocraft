@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type { Config } from "./config.ts";
 import { pkceChallenge, randomToken, safeEqual } from "./crypto.ts";
 import { knownOwner, ownerOf } from "../../owners.ts";
+import { githubApi, githubWeb, hostPattern } from "../../github/host.ts";
 export type Permission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
 export const WRITE_PERMISSIONS: ReadonlySet<string> = new Set(["admin", "maintain", "write"]);
 
@@ -95,7 +96,7 @@ export class GitHubProvider implements Provider {
     });
     if (selectAccount) q.set("prompt", "select_account");
     if (scopes.length) q.set("scope", scopes.join(" "));
-    return `https://github.com/login/oauth/authorize?${q}`;
+    return `${githubWeb()}/login/oauth/authorize?${q}`;
   }
   async refresh(refreshToken: string): Promise<Tokens | Refused> {
     const body = await this.#token({ grant_type: "refresh_token", refresh_token: refreshToken });
@@ -105,7 +106,7 @@ export class GitHubProvider implements Provider {
     return tokensFrom(await this.#token({ code, redirect_uri: redirectUri, code_verifier: verifier }));
   }
   async #token(params: Record<string, string>): Promise<Record<string, unknown>> {
-    const r = await fetch("https://github.com/login/oauth/access_token", {
+    const r = await fetch(`${githubWeb()}/login/oauth/access_token`, {
       method: "POST",
       headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded", "user-agent": UA },
       body: new URLSearchParams({ client_id: this.#id, client_secret: this.#secret, ...params }),
@@ -122,7 +123,7 @@ export class GitHubProvider implements Provider {
     return this.#deleteApplication("grant", access);
   }
   async #deleteApplication(what: "token" | "grant", access: string): Promise<void> {
-    const r = await fetch(`https://api.github.com/applications/${encodeURIComponent(this.#id)}/${what}`, {
+    const r = await fetch(`${githubApi()}/applications/${encodeURIComponent(this.#id)}/${what}`, {
       method: "DELETE",
       headers: {
         authorization: `Basic ${Buffer.from(`${this.#id}:${this.#secret}`).toString("base64")}`, accept: "application/vnd.github+json",
@@ -167,7 +168,7 @@ export class GitHubProvider implements Provider {
         const name = typeof x.full_name === "string" ? want.get(x.full_name.toLowerCase()) : undefined;
         if (name) out.set(name, permissionOf(x.permissions));
       }
-      const next = /<https:\/\/api\.github\.com(\/[^>]+)>;\s*rel="next"/.exec(r.headers.get("link") ?? "");
+      const next = new RegExp(String.raw`<https://api\.${hostPattern()}(/[^>]+)>;\s*rel="next"`).exec(r.headers.get("link") ?? "");
       path = next ? next[1]! : null;
     }
     for (const repo of repos) {
@@ -186,7 +187,7 @@ export class GitHubProvider implements Provider {
     return out;
   }
   #api(access: string, path: string): Promise<Response> {
-    return fetch(`https://api.github.com${path}`, {
+    return fetch(`${githubApi()}${path}`, {
       headers: {
         authorization: `Bearer ${access}`, accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28", "user-agent": UA,

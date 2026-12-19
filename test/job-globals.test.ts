@@ -146,6 +146,8 @@ const ALLOWED: Record<string, string> = {
   "github/author-permission.ts:autoReviewFailed": PROCESS,
   "github/fetch-lock.ts:released": KEYED,
   "github/fetch-lock.ts:warned": PROCESS,
+  // Set only in build worker processes, from the task their coordinator sends; a job never sets it.
+  "github/host.ts:adopted": SETUP,
   "github/identity.ts:coverageMemo": CACHE,
   "github/identity.ts:botIds": CACHE,
   "github/identity.ts:slugMemo": CACHE,
@@ -263,6 +265,7 @@ const ALLOWED: Record<string, string> = {
   "transcripts/index.ts:storing": PROCESS,
   "worker/environment.ts:building": KEYED,
   "worker/warm.ts:locks": KEYED,
+  "../web/src/lib/links.ts:host": SETUP,
   "../web/src/lib/links.ts:owners": SETUP,
   "access.ts:commands": TABLE,
   "agents/call.ts:units": ALS,

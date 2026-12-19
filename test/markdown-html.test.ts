@@ -2,6 +2,7 @@
 // nothing else gets through.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setGithubHost } from "../web/src/lib/links.ts";
 import { htmlBlock, inlineChildren, proxiedImage, safeUrl, type MdNode } from "../web/src/ui/markdownHtml.ts";
 
 const ALLOWED = new Set(["paragraph", "text", "image", "link", "break", "strong", "emphasis", "inlineCode"]);
@@ -40,6 +41,15 @@ test("a javascript: or foreign src stays a chip or link, never a proxied image",
   }
   const [link] = of(htmlBlock(`<a href="javascript:alert(1)">click</a>`), "link");
   assert.equal(safeUrl(link!.url!), "");
+});
+
+test("a tenant's attachment stays a link, which the tenant checks", () => {
+  setGithubHost("octocorp.ghe.com");
+  try {
+    assert.equal(proxiedImage(IMG.replace("github.com", "octocorp.ghe.com")), null);
+  } finally {
+    setGithubHost(undefined);
+  }
 });
 
 test("inline tags inside a paragraph", () => {

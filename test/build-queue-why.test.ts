@@ -5,7 +5,7 @@ import { afterEach, test } from "node:test";
 import { claimable, claimRefusal, refusalText } from "../src/build/choose.ts";
 import { computeChecks, queueWhyText } from "../src/health-checks.ts";
 import { queueWhy, sortQueued } from "../src/sched/build-queue-why.ts";
-import { noBuildEnv, takesBuilds } from "../src/sched/wait-read.ts";
+import { buildRoom, noBuildEnv, takesBuilds } from "../src/sched/wait-read.ts";
 import { WARM_STEP, type ClaimInputs, type EnvRecord, type TaskRecord } from "../src/data/build/index.ts";
 import type { Config } from "../src/data/control/index.ts";
 import { world, type World } from "./world-db.ts";
@@ -43,6 +43,20 @@ test("an environment's refusal of a task names the rule that refuses it, and the
     assert.equal(claimable(e, t, i, c), r === null, name);
     if (want === null) assert.equal(r, null, name);
     else assert.match(refusalText(r!, t.repo), want, name);
+  }
+});
+
+test("on a GitHub tenant a worker that does not report the task's host takes nothing, and the reason names the host; on github.com it still builds", () => {
+  const old = env(), current = env({ capabilities: { ...caps, taskHost: true } as EnvRecord["capabilities"] });
+  const refusal = (e: EnvRecord) => claimRefusal(e, task(1), inputs(["app#1"]), config());
+  assert.equal(refusal(old), null);
+  process.env.AUTOCRAFT_GITHUB_HOST = "octocorp.ghe.com";
+  try {
+    assert.match(refusalText(refusal(old)!, "app"), /octocorp\.ghe\.com/);
+    assert.equal(refusal(current), null);
+    assert.equal(buildRoom([old]), null, "its slots are no room for builds");
+  } finally {
+    delete process.env.AUTOCRAFT_GITHUB_HOST;
   }
 });
 

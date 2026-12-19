@@ -1,6 +1,6 @@
 // The last pass over every text the self-evaluation posts on the eval repo (a public repository): known logins become a
 // role word (bare, @-mentioned, in code or at a path segment), unknown mentions become "a user", home directories become
-// "~", and e-mail addresses, links to hosts other than github.com, IP addresses, internal names (.local, .internal, .svc),
+// "~", and e-mail addresses, links to hosts other than the GitHub host, IP addresses, internal names (.local, .internal, .svc),
 // Task Runner machines' host names and labels, the server's own host names with their subdomains and private repository
 // names (with suffixes such as .git) are taken out. Applied to the model's fields before the template (so a mention of an unknown login is
 // still recognisable) and to the whole title, body and comment right before they are posted.
@@ -9,6 +9,7 @@ import type { Db } from "../db/index.ts";
 import { loadEvalNames, type EvalLoginRole, type EvalNames } from "../data/eval/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { envVar } from "../env.ts";
+import { isWebHost } from "../github/host.ts";
 import type { EvalFinding } from "./prompt.ts";
 
 export type PublicNames = EvalNames & {
@@ -28,7 +29,6 @@ const OWN_WORDS = new Set([...Object.values(ROLE_WORD), "a user", "a Task Runner
 
 const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const alternation = (xs: Iterable<string>): string => [...new Set(xs)].sort((a, b) => b.length - a.length).map(esc).join("|");
-const GITHUB_HOSTS = new Set(["github.com", "www.github.com"]);
 const URL_RE = /(?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)[^\s<>"'`)\]]+/gi;
 const EMAIL_RE = /(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const IPV4_RE = /(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?![\w.])/g;
@@ -50,7 +50,7 @@ export function publicScrubber(names: PublicNames): Scrub {
   const priv = names.repos.filter((r) => !r.public).map((r) => r.name);
   const pubSlugs = names.repos.filter((r) => r.public && r.owner).map((r) => `${r.owner}/${r.name}`);
   // A host's domain stands for its siblings too: dash.example.dev also covers k8s.example.dev (never fewer than two labels).
-  const hosts = [...new Set(names.hosts.flatMap((h) => { const p = h.split("."); return p.length > 2 ? [h, p.slice(1).join(".")] : [h]; }))].filter((h) => h.length >= 3 && !GITHUB_HOSTS.has(h.toLowerCase()));
+  const hosts = [...new Set(names.hosts.flatMap((h) => { const p = h.split("."); return p.length > 2 ? [h, p.slice(1).join(".")] : [h]; }))].filter((h) => h.length >= 3 && !isWebHost(h));
   const labels = names.labels.filter((l) => nameLike(l) && !hosts.some((h) => h.toLowerCase() === l.toLowerCase()));
   const privRe = priv.length ? new RegExp(`(?<![\\w.-])(?:[A-Za-z0-9-]+/)?(?:${alternation(priv)})(?:\\.[A-Za-z0-9]+)*(?![\\w-])`, "gi") : null;
   const slugRe = pubSlugs.length ? new RegExp(`(?<![\\w./-])[A-Za-z0-9-]+/(${alternation(names.repos.filter((r) => r.public).map((r) => r.name))})(?![\\w-]|\\.\\w)`, "gi") : null;
@@ -61,7 +61,7 @@ export function publicScrubber(names: PublicNames): Scrub {
   const keepUrl = (url: string): boolean => {
     try {
       const u = new URL(/^www\./i.test(url) ? `https://${url}` : url);
-      if (!GITHUB_HOSTS.has(u.hostname.toLowerCase()) || (u.protocol !== "https:" && u.protocol !== "http:")) return false;
+      if (!isWebHost(u.hostname) || (u.protocol !== "https:" && u.protocol !== "http:")) return false;
       return !u.pathname.split("/").some((seg) => role.has(seg.toLowerCase()) || privSet.has(seg.toLowerCase()));
     } catch { return false; }
   };
@@ -113,7 +113,7 @@ export async function loadScrubber(db: Db): Promise<Scrub> {
   const [names, repos] = await Promise.all([loadEvalNames(db), loadRepos(db, { all: true })]);
   return publicScrubber({
     ...names,
-    hosts: [...names.hosts, ...hostsOfEnv(), hostname()].filter((h) => h && !GITHUB_HOSTS.has(h.toLowerCase()) && !/^(?:localhost|127\.0\.0\.1)$/i.test(h)),
+    hosts: [...names.hosts, ...hostsOfEnv(), hostname()].filter((h) => h && !isWebHost(h) && !/^(?:localhost|127\.0\.0\.1)$/i.test(h)),
     repos: [...repos].map(([name, r]) => ({ name, owner: r.owner ?? null, public: r.visibility === "public" })),
   });
 }

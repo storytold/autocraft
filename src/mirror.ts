@@ -14,6 +14,7 @@ import { appSlug } from "./github/identity.ts";
 import { envVar } from "./env.ts";
 import { markUnsent } from "./github/unsent.ts";
 import { AppReadError, ownerOfVariables, readEnv, resolveOwner } from "./github/read.ts";
+import { githubWeb } from "./github/host.ts";
 import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
@@ -325,9 +326,9 @@ function toRow(repo: string, kind: Kind, n: Node, detail: Detail): ItemRowInput 
   return r;
 }
 
-/** True when `nameWithOwner` is the repo of the item at `url` (https://github.com/<owner>/<repo>/...). */
+/** True when `nameWithOwner` is the repo of the item at `url` (https://<GitHub host>/<owner>/<repo>/...). */
 const sameRepo = (nameWithOwner: unknown, url: unknown): boolean =>
-  typeof nameWithOwner === "string" && typeof url === "string" && url.toLowerCase().startsWith(`https://github.com/${nameWithOwner.toLowerCase()}/`);
+  typeof nameWithOwner === "string" && typeof url === "string" && url.toLowerCase().startsWith(`${githubWeb()}/${nameWithOwner.toLowerCase()}/`);
 
 function baseRow(repo: string, kind: Kind, n: Node, detail: Detail): ItemRowInput {
   const r = {} as Record<string, unknown> as ItemRowInput;

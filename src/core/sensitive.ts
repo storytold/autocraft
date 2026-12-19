@@ -8,6 +8,7 @@ import { manifestRiskChanged } from "./cargo-manifest.ts";
 import { lockfileReasons } from "./lockfiles.ts";
 import { sizeReasons } from "./diff-size.ts";
 import { SCRIPT_LIKE, runByWorkflow, runPaths, type WorkflowSteps } from "./workflow-runs.ts";
+import { onDotcom, ownContentHosts } from "../github/host.ts";
 
 export const README_REASON = "changes the README";
 export const BRAND_REASON = "changes brand files";
@@ -16,9 +17,6 @@ export const FILE_KIND_REASON = "changes a submodule, symlink, file mode or bina
 export const UNREADABLE_PATH_REASON = "changes a file whose name the check cannot read";
 export const EXTERNAL_LINK_REASON = "adds a third-party image or link";
 export const EXTRAS_PENDING_REASON = "waiting to read the files the merge rule checks beside the diff";
-
-/** Hosts that do not count as third-party, besides the repo's own org pages on GitHub. */
-const OWN_HOSTS = ["github.com", "www.github.com", "raw.githubusercontent.com"];
 
 const DOC_FILE = /\.(md|markdown|mdx|html?|rst|adoc|txt)$|(^|\/)docs?\//i;
 const README_FILE = /(^|\/)readme[^/]*$/i;
@@ -104,9 +102,9 @@ function thirdParty(target: string, own: Set<string>, org: string): boolean {
   const host = u.hostname.toLowerCase();
   if (!host) return false;
   if (!own.has(host)) return true;
+  if (host.endsWith(".github.io")) return false;
   // On GitHub itself only the repo's own org counts: any other owner's page is a third party.
-  if (host.endsWith("github.com") || host === "raw.githubusercontent.com") return (u.pathname.split("/")[1] ?? "").toLowerCase() !== org.toLowerCase();
-  return false;
+  return (u.pathname.split("/")[1] ?? "").toLowerCase() !== org.toLowerCase();
 }
 
 /** Whether the added lines of a docs section link or load a third-party URL: per line, and in attribute values that span lines. */
@@ -132,7 +130,8 @@ function externalLink(f: FileDiff, own: Set<string>, org: string): boolean {
  * default branch's workflow steps (null or absent: unread). The size and churn limits are diff-size.ts's.
  */
 export function sensitiveReasons(diff: string, org: string, ctx: { files?: Record<string, string>; runs?: WorkflowSteps | null } = {}): string[] {
-  const own = new Set([...OWN_HOSTS, `${org}.github.io`].map((h) => h.toLowerCase()));
+  // Hosts that do not count as third-party: the GitHub host's pages of the repo's own org, and on github.com the org's Pages site.
+  const own = new Set([...ownContentHosts(), ...(onDotcom() ? [`${org}.github.io`] : [])].map((h) => h.toLowerCase()));
   const files = ctx.files ?? {};
   // Files the workflows run; with the workflows unread, every script-like path counts.
   const steps = ctx.runs ?? null, named = steps ? runPaths(steps) : null;

@@ -132,7 +132,7 @@ export type AppOptions = {
   images?: ImageProxy;       // default: fetches with global fetch and the bot's gh token
   live?: LiveOptions;        // GET /api/live timing; defaults suit production
   githubUserId?: (login: string) => Promise<number | null>; // numeric GitHub id of a login for new access entries; default: GitHub's API
-  githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: api.github.com
+  githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: githubApi() (src/github/host.ts)
   vectors?: VectorIndex;     // the item vectors the MCP connector's find_related_items ranks; without them the tool is unavailable. createApp gives them only to the connector: startServer shares them with the default routes (defaultRoutes), a caller with its own routes passes the same index to its apiRoutes
   commandItems?: TokenBucket; // the per-login command-item budget (tests give one that does not refill); default: 120 a minute, burst 200
 };

@@ -1,7 +1,7 @@
 // The PRs a pasted text names, for the box in the Landing queue page's Add overlay (src/modules/maintain/core/AddPr.tsx). No framework
 // imports: the tests load this file directly.
 import { t } from "../../../src/i18n/index.ts";
-import { ownerOfRepo, shortRepo } from "./links.ts";
+import { githubPrLink, ownerOfRepo, shortRepo } from "./links.ts";
 
 export type Pr = { repo: string; number: number };
 
@@ -17,8 +17,8 @@ export function readPrs(text: string, repos: readonly string[], ownerOf: (repo: 
   const prs: Pr[] = [];
   const skipped: string[] = [];
   for (const token of text.split(/[\s,;]+/).filter(Boolean)) {
-    const url = /github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/i.exec(token);
-    const ref = url ? [`${url[1]}/${url[2]}`, url[3]!] : /^(?:([\w.-]+(?:\/[\w.-]+)?)#|#)?(\d+)$/.exec(token)?.slice(1);
+    const link = githubPrLink(token);
+    const ref = link ? [`${link.owner}/${link.repo}`, String(link.number)] : /^(?:([\w.-]+(?:\/[\w.-]+)?)#|#)?(\d+)$/.exec(token)?.slice(1);
     if (!ref) { skipped.push(token); continue; }
     const [name, n] = ref;
     const number = Number(n);

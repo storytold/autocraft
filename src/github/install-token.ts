@@ -5,7 +5,8 @@
 // children get only the 1 h installation token, through their environment.
 import type { AppSecrets } from "../dash/server/config.ts";
 import { openAppKeys, processAppKeys } from "./app-keys.ts";
-import { AppError, appJwt, call, GITHUB_API, type AppDeps } from "./app.ts";
+import { AppError, appJwt, call, type AppDeps } from "./app.ts";
+import { ghHostEnv, githubApi, githubWeb } from "./host.ts";
 
 export class AppNotInstalledError extends Error {
   owner: string;
@@ -45,7 +46,7 @@ export class InstallTokenMinter {
 
   constructor(app: AppSecrets | (() => AppSecrets), deps: MinterDeps = {}) {
     this.app = typeof app === "function" ? app : () => app;
-    this.base = deps.apiBase ?? GITHUB_API;
+    this.base = deps.apiBase ?? githubApi();
     this.now = deps.now ?? Date.now;
   }
 
@@ -188,14 +189,17 @@ export const TOKEN_ENV = "AUTOCRAFT_GIT_TOKEN";
 export const APP_CREDENTIAL_HELPER = `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$${TOKEN_ENV}"; }; f`;
 
 /**
- * git `-c` options that hand the installation token to github.com only: every helper configured before (for any host,
- * the box's own github.com helper among them) is dropped, and the app's helper is set for https://github.com alone.
+ * git `-c` options that hand the installation token to the GitHub host only: every helper configured before (for any host,
+ * the box's own helper for the GitHub host among them) is dropped, and the app's helper is set for that host alone.
  */
-export const APP_CREDENTIAL_ARGS = ["-c", "credential.helper=", "-c", "credential.https://github.com.helper=", "-c", `credential.https://github.com.helper=${APP_CREDENTIAL_HELPER}`];
+export function appCredentialArgs(): string[] {
+  const web = githubWeb();
+  return ["-c", "credential.helper=", "-c", `credential.${web}.helper=`, "-c", `credential.${web}.helper=${APP_CREDENTIAL_HELPER}`];
+}
 
 /** git `-c` options that select the identity's credentials; empty for the box account (the caller's defaults apply). */
 export function identityGitArgs(identity: Identity): string[] {
-  return identity.kind === "app" ? APP_CREDENTIAL_ARGS : [];
+  return identity.kind === "app" ? appCredentialArgs() : [];
 }
 
 /** The environment for a child running git or gh as `identity`. Never mutates `env`. */
@@ -204,6 +208,7 @@ export function withIdentityEnv(identity: Identity, env: Record<string, string |
   for (const [k, v] of Object.entries(env)) if (v !== undefined) out[k] = v;
   if (identity.kind === "box") return out;
   for (const k of ["GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]) delete out[k];
+  Object.assign(out, ghHostEnv());
   out.GH_TOKEN = identity.token;
   out[TOKEN_ENV] = identity.token;
   out.GIT_TERMINAL_PROMPT = "0";

@@ -68,7 +68,8 @@ import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, tak
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
 import { WORKSPACE_APP, WS_CONTAINER, workspaceRequest } from "./workspace-pods.ts";
 import { warmOf } from "./workspace-layout.ts";
-import { byClaimOrder, chooseTasks, claimConfigKeys } from "./choose.ts";
+import { byClaimOrder, chooseTasks, claimConfigKeys, worksOnHost } from "./choose.ts";
+import { DOTCOM, githubHost, onDotcom } from "../github/host.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, type FitTask, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
@@ -1080,7 +1081,7 @@ async function nodeCpuUse(c: CapCtx): Promise<Map<string, number> | null> {
  */
 async function otherEnvMayRun(c: EnvCtx, requires: Requires, by: "nodes" | "quota"): Promise<boolean> {
   return (c.inputs?.otherEnvs ?? []).some((e) => {
-    if (!e.capabilities || !satisfies(e.capabilities, requires)) return false;
+    if (!e.capabilities || !worksOnHost(e) || !satisfies(e.capabilities, requires)) return false;
     if (e.kind !== "kubernetes") return true;
     const s = envSettings(e);
     return by === "nodes" ? s.arch !== c.s.arch : s.namespace !== c.s.namespace;
@@ -1677,6 +1678,9 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
     if (!term || (term.exitCode !== 0 && !term.message?.trim())) return lose(c, run, `The source pod stopped without a report (${term ? term.reason ?? `exit ${term.exitCode}` : podFailure(pod)})`);
     const r = parsePrepared(term.message);
     if (term.exitCode !== 0 || !r.ok) return finish(c, run, r.ok ? `source failed (exit ${term.exitCode})` : r.summary);
+    // An image of an earlier release ignores the host of its task, and reports none. It was given nothing to ask github.com for (podTask).
+    const host = r.prepared.githubHost ?? DOTCOM;
+    if (host !== githubHost()) return finish(c, run, `source: the pod's AutoCraft image (${runImage(c, run)}) works against ${host}, not ${githubHost()}; give the environment a current image and build again`);
     const tc = toolchainOf(c.s, json<Requires>(t.requires, {}).toolchains);
     if (!tc) return finish(c, run, `no toolchain image for ${json<Requires>(t.requires, {}).toolchains?.join(", ") || "this task"}`);
     const kept: Kept = { ...r.prepared, image: tc.image, toolchain: tc.name };
@@ -1847,7 +1851,8 @@ async function createStage(c: EnvCtx, run: Run, given: TaskRow, stage: number): 
   } else if (stage === STAGE_SOURCE) {
     // The source pod lists what changed since the version the node holds now; a later version means touching every file. A
     // warm producer restores the store's newest version, which the newest one any node holds names (the restore checks it).
-    const commit = t.step === WARM_STEP
+    // On a tenant the pod cannot read that list without a token, and an image of an earlier release would ask github.com for it.
+    const commit = !onDotcom() ? null : t.step === WARM_STEP
       ? c.state.warm?.warmNodesFor(warmKeyOf(t.repo))[0]?.commit ?? null
       : (await warmTargetOf(c, t)) !== "none" ? nodeWarm(c, t.repo, run.node)?.commit ?? null : null;
     spec = (ctx) => sourcePod(ctx, runImage(c, run), commit);

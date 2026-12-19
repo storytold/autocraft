@@ -20,6 +20,7 @@ import { Pager } from "../../ui/molecules/Pager";
 import { Select } from "../../ui/atoms/Select";
 import { Th } from "../../ui/atoms/Th";
 import { useUrlState, useWrite } from "../../lib/hooks";
+import { githubWeb } from "../../lib/links";
 
 const PAGE = 50;
 
@@ -175,7 +176,7 @@ function Table({ list, operator, filter, onSort }: { list: ContributorList; oper
           {list.contributors.map((c) => (
             <tr key={c.login} className="border-b border-line last:border-0 hover:bg-ink/[0.03]">
               <td className="px-3 py-1.5">
-                <a href={`https://github.com/${encodeURIComponent(c.login)}`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 font-medium hover:text-accent-ink hover:underline">
+                <a href={`${githubWeb()}/${encodeURIComponent(c.login)}`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 font-medium hover:text-accent-ink hover:underline">
                   <Avatar login={c.login} size={18} />
                   <span className="truncate">{c.login}</span>
                 </a>

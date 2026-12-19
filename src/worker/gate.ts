@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { noCheckouts, parseGateWorkflow, reservedEnv, type CheckoutRef, type ExtCheckout, type GateConfig } from "./ext-checkouts.ts";
+import { githubRaw, onDotcom } from "../github/host.ts";
 // The CI gate of a repo, read from its default branch so a task's environment matches upstream CI
 // on Linux: apt packages, the configured extra checkouts (ext-checkouts.ts), and the gate's extra env.
 // The inputs come from the workflow at the task's BASE commit, never from the PR being tested:
@@ -187,29 +188,29 @@ export function gateEnv(call: GateCall, defaults: Record<string, string>, repo: 
   };
 }
 
-const RAW = "https://raw.githubusercontent.com";
-
 async function getText(url: string, fetchImpl: typeof fetch): Promise<string | null> {
   const res = await fetchImpl(url, { signal: AbortSignal.timeout(30_000), redirect: "error" });
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`${url.replace(RAW, "")}: HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`${url.replace(githubRaw(), "")}: HTTP ${res.status}`);
   const text = await res.text();
-  if (text.length > MAX_YAML_BYTES) throw new Error(`${url.replace(RAW, "")}: file is too large`);
+  if (text.length > MAX_YAML_BYTES) throw new Error(`${url.replace(githubRaw(), "")}: file is too large`);
   return text;
 }
 
 /**
  * The gate environment of `repo` at `sha` (the task's base commit), with every configured checkout's commit, or null when no
  * gate workflow is configured, the repo has no `.github/workflows/ci.yml` or it does not call the gate. A network or HTTP
- * error throws, so a task never runs in a stock environment by accident.
+ * error throws, so a task never runs in a stock environment by accident. On a GitHub Enterprise Cloud tenant it is always null, with
+ * no request: its files cannot be read without a token, so the gate is not supported there.
  */
 export async function resolveGate(repo: string, sha: string, slugOf: (repo: string) => string, config: GateConfig, fetchImpl: typeof fetch = fetch): Promise<GateEnv | null> {
+  if (!onDotcom()) return null;
   const workflow = config.workflow === null ? null : parseGateWorkflow(config.workflow);
   if (!workflow || !/^[A-Za-z0-9._-]{1,100}$/.test(repo) || !SHA.test(sha)) return null;
-  const ci = await getText(`${RAW}/${slugOf(repo)}/${sha}/.github/workflows/ci.yml`, fetchImpl);
+  const ci = await getText(`${githubRaw()}/${slugOf(repo)}/${sha}/.github/workflows/ci.yml`, fetchImpl);
   const call = ci === null ? null : parseGateCall(ci, config.workflow!);
   if (!call) return null;
-  const gate = await getText(`${RAW}/${workflow.owner}/${workflow.repo}/${call.ref}/${workflow.path}`, fetchImpl);
+  const gate = await getText(`${githubRaw()}/${workflow.owner}/${workflow.repo}/${call.ref}/${workflow.path}`, fetchImpl);
   if (gate === null) throw new Error(`the gate workflow ${workflow.owner}/${workflow.repo}/${workflow.path} was not found at ${call.ref}`);
   const g = gateEnv(call, parseGateDefaults(gate), repo, config.checkouts);
   // A commit named in a file comes from the base commit, so a PR cannot make the host download a commit of its choosing.
@@ -217,10 +218,15 @@ export async function resolveGate(repo: string, sha: string, slugOf: (repo: stri
   return { ...g, gateSha256: createHash("sha256").update(gate).digest("hex") };
 }
 
+/** Why a task with base commit `base` has no gate, for its log. */
+export const noGateReason = (base: string | null, config: GateConfig): string =>
+  !onDotcom() ? "the build gate is not supported on a GitHub Enterprise Cloud tenant" : !base ? "no base commit for this task"
+    : config.workflow === null ? "no gate workflow is configured" : "no CI gate for this repo at the base commit";
+
 /** The commit in `file` at `sha` (the task's base commit), or null when the repo has no such file or it is not one commit id. */
 export async function resolveRefFile(repo: string, sha: string, file: string, slugOf: (repo: string) => string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
   if (!/^[A-Za-z0-9._-]{1,100}$/.test(repo) || !SHA.test(sha)) return null;
-  const text = await getText(`${RAW}/${slugOf(repo)}/${sha}/${file}`, fetchImpl);
+  const text = await getText(`${githubRaw()}/${slugOf(repo)}/${sha}/${file}`, fetchImpl);
   const rev = text === null ? "" : text.replace(/\s+/g, "");
   return SHA.test(rev) ? rev : null;
 }

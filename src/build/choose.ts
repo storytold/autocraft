@@ -1,4 +1,5 @@
 // Which queued tasks an environment takes: the rules of the claim over what `loadClaimInputs` read. No statements run here.
+import { githubHost, onDotcom } from "../github/host.ts";
 import type { Capabilities, Requires, TaskStep } from "../../web/src/api/types.ts";
 import type { ClaimInputs, ClaimPick, EnvRecord, TaskRecord } from "../data/build/index.ts";
 import { AUTOCRAFT_CI_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
@@ -100,13 +101,21 @@ export const kubeOf = (env: EnvRecord): KubeSettings | null => (env.kind === "ku
  */
 export type ClaimRefusal =
   | { code: "requirements"; missing: string }
-  | { code: "no-capabilities" | "warm-lane" | "warm-dirs" | "no-mirror" | "signer" | "confidential" | "private" | "no-base" | "untracked" }
+  | { code: "no-capabilities" | "old-worker" | "warm-lane" | "warm-dirs" | "no-mirror" | "signer" | "confidential" | "private" | "no-base" | "untracked" }
   | { code: "feature-off"; feature: string }
   | { code: "out-of-scope"; notStarted: string[] };
+
+/**
+ * Whether an environment's builds work against the instance's GitHub host. On a GitHub Enterprise Cloud tenant a worker of an earlier
+ * release does not: it ignores the host of its task and reads the build gate from github.com. Build pods report the host they
+ * used, which the launcher checks before a step runs (launcher.ts endStage).
+ */
+export const worksOnHost = (env: Pick<EnvRecord, "kind" | "capabilities">): boolean => onDotcom() || env.kind === "kubernetes" || !!env.capabilities?.taskHost;
 
 export function claimRefusal(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): ClaimRefusal | null {
   const caps = env.capabilities;
   if (!caps) return { code: "no-capabilities" };
+  if (!worksOnHost(env)) return { code: "old-worker" };
   const missing = missingOf(caps, t.requires);
   if (missing !== null) return { code: "requirements", missing };
   // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
@@ -142,6 +151,7 @@ export const claimable = (env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInput
 export function refusalText(r: ClaimRefusal, repo: string): string {
   switch (r.code) {
     case "no-capabilities": return t("the environment has not reported what it can run");
+    case "old-worker": return t("the environment's worker is too old for builds on {host}: upgrade and restart it", { host: githubHost() });
     case "requirements": return t("the task needs {missing}, which the environment lacks", { missing: r.missing });
     case "warm-lane": return t("the warm producer and the other environments take only their own kind of build");
     case "warm-dirs": return t("its warm build needs a worker's warm directories, which build pods lack");

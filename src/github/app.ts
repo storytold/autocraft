@@ -9,8 +9,8 @@
 import { createSign } from "node:crypto";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { effect } from "../db/effects.ts";
+import { githubApi, githubWeb } from "./host.ts";
 
-export const GITHUB_API = "https://api.github.com";
 export const REPO_URL = "https://github.com/storytold/autocraft";
 const UA = "autocraft-dashboard";
 
@@ -53,15 +53,15 @@ export function appManifest(name: string, baseUrl: string): Manifest {
 /** The form action that creates the app for a user account, or for an org. */
 export function registrationUrl(state: string, org: string | null): string {
   const path = org ? `/organizations/${encodeURIComponent(org)}/settings/apps/new` : "/settings/apps/new";
-  return `https://github.com${path}?state=${encodeURIComponent(state)}`;
+  return `${githubWeb()}${path}?state=${encodeURIComponent(state)}`;
 }
 
-export const installUrl = (slug: string): string => `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`;
+export const installUrl = (slug: string): string => `${githubWeb()}/apps/${encodeURIComponent(slug)}/installations/new`;
 
 /** The app's settings page on GitHub; organization-owned apps live under the organization. */
 export function settingsUrl(slug: string, owner: AppOwner | null): string {
   const base = owner?.type === "Organization" ? `/organizations/${encodeURIComponent(owner.login)}/settings/apps` : "/settings/apps";
-  return `https://github.com${base}/${encodeURIComponent(slug)}`;
+  return `${githubWeb()}${base}/${encodeURIComponent(slug)}`;
 }
 export const transferUrl = (slug: string, owner: AppOwner | null): string => `${settingsUrl(slug, owner)}/advanced`;
 
@@ -114,7 +114,7 @@ const str = (v: unknown): string | null => (typeof v === "string" && v ? v : nul
 
 /** Exchanges the manifest flow's one-time code for the app's keys. GitHub needs no authentication for it. */
 export async function convertManifest(code: string, deps: AppDeps = {}): Promise<AppSecrets & { name: string | null }> {
-  const j = (await call(deps.apiBase ?? GITHUB_API, `/app-manifests/${encodeURIComponent(code)}/conversions`, null, "POST")) as Record<string, unknown>;
+  const j = (await call(deps.apiBase ?? githubApi(), `/app-manifests/${encodeURIComponent(code)}/conversions`, null, "POST")) as Record<string, unknown>;
   const id = typeof j.id === "number" ? String(j.id) : null;
   const slug = str(j.slug), privateKey = str(j.pem), clientId = str(j.client_id), clientSecret = str(j.client_secret);
   if (!id || !slug || !privateKey || !clientId || !clientSecret) throw new AppError("GitHub's answer to the conversion lacks the app's keys");
@@ -128,14 +128,14 @@ export type Installation = { id: number; owner: string; /** The account's GitHub
 
 /** The app's name as GitHub shows it. */
 export async function appName(app: AppSecrets, deps: AppDeps = {}): Promise<string | null> {
-  return str(((await call(deps.apiBase ?? GITHUB_API, "/app", appJwt(app))) as { name?: unknown }).name);
+  return str(((await call(deps.apiBase ?? githubApi(), "/app", appJwt(app))) as { name?: unknown }).name);
 }
 
 export async function installations(app: AppSecrets, deps: AppDeps = {}): Promise<Installation[]> {
   const jwt = appJwt(app);
   const out: Installation[] = [];
   for (let page = 1; page <= 50; page++) {
-    const list = (await call(deps.apiBase ?? GITHUB_API, `/app/installations?per_page=100&page=${page}`, jwt)) as Array<Record<string, unknown>>;
+    const list = (await call(deps.apiBase ?? githubApi(), `/app/installations?per_page=100&page=${page}`, jwt)) as Array<Record<string, unknown>>;
     for (const i of list) {
       const account = i.account as { login?: unknown; type?: unknown; id?: unknown } | null;
       const owner = str(account?.login);
@@ -155,7 +155,7 @@ export async function accountByLogin(app: AppSecrets, login: string, deps: AppDe
   const all = list ?? await installations(app, deps);
   const hit = all.find((i) => i.owner.toLowerCase() === login.toLowerCase() && i.accountId !== null);
   if (hit) return { id: hit.accountId!, login: hit.owner };
-  const base = deps.apiBase ?? GITHUB_API;
+  const base = deps.apiBase ?? githubApi();
   const token = all[0] ? str(((await call(base, `/app/installations/${all[0].id}/access_tokens`, appJwt(app), "POST")) as { token?: unknown }).token) : null;
   try {
     const u = (await call(base, `/users/${encodeURIComponent(login)}`, token)) as { id?: unknown; login?: unknown };
@@ -169,7 +169,7 @@ export async function accountByLogin(app: AppSecrets, login: string, deps: AppDe
 /** The login of the account an installation belongs to, or null when the app has no such installation. */
 export async function installationAccount(app: AppSecrets, id: number, deps: AppDeps = {}): Promise<string | null> {
   try {
-    const i = (await call(deps.apiBase ?? GITHUB_API, `/app/installations/${id}`, appJwt(app))) as { account?: { login?: unknown } | null };
+    const i = (await call(deps.apiBase ?? githubApi(), `/app/installations/${id}`, appJwt(app))) as { account?: { login?: unknown } | null };
     return str(i.account?.login);
   } catch (e) {
     if (e instanceof AppError && e.status === 404) return null;
@@ -188,7 +188,7 @@ export async function installationFor(app: AppSecrets, owner: string, deps: AppD
  * for writes is a later step. `complete`: throw instead of answering a list cut at that cap.
  */
 export async function installationRepos(app: AppSecrets, installationId: number, deps: AppDeps = {}, complete = false): Promise<string[]> {
-  const base = deps.apiBase ?? GITHUB_API;
+  const base = deps.apiBase ?? githubApi();
   const t = (await call(base, `/app/installations/${installationId}/access_tokens`, appJwt(app), "POST")) as { token?: unknown };
   const token = str(t.token);
   if (!token) throw new AppError("GitHub gave no installation token");

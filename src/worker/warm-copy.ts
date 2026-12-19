@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, constants, copyFileSync, existsSync, lstatSync, lutimesSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { CHANGED_FILE, COPY_MARK_FILE } from "../build/warm-mount.ts";
+import { repoGitUrl } from "../github/host.ts";
 import { readToolchain, toolchainRefusal } from "../warm/toolchain.ts";
 import { clearDir, decodeManifest, isCargoLock, loadEd25519, parseLatest, verifyLatest } from "../warm/manifest.ts";
 
@@ -92,7 +93,7 @@ export async function changedSince(slug: string, commit: string, src: string, sc
   const dir = join(scratch, "warm-git");
   mkdirSync(dir, { recursive: true });
   await git(["init", "-q"], dir);
-  await git(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", `https://github.com/${slug}.git`, commit], dir);
+  await git(["fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", repoGitUrl(slug), commit], dir);
   const tree = parseLsTree(await git(["ls-tree", "-r", "-z", "--full-tree", commit], dir, 256 * 1024 * 1024));
   const present = new Map(walk(src).map((p) => [p, blobId(join(src, p))]));
   return { commit, ...changedFrom(tree, present, (d) => isDir(join(src, d))) };

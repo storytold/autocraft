@@ -288,6 +288,8 @@ export type Prepared = {
   warmCommand?: string | null;
   /** sha256 of the checkout's Cargo.lock (after the patch); null when it has none or the source pod did not report it. */
   cargoLock?: string | null;
+  /** The GitHub host the source pod worked against when it is not github.com; absent too from an image of an earlier release. */
+  githubHost?: string;
 };
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
@@ -316,7 +318,7 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
     !Array.isArray(mounts) || mounts.length > MAX_CHECKOUTS || mounts.some((m) => typeof m.sub !== "string" || !MOUNT_SUB.test(m.sub) || typeof m.target !== "string" || !isMount(m.target)) ||
     !Array.isArray(packages) || packages.length > 100 || packages.some((p) => typeof p !== "string" || !PKG_RE.test(p)) || checkouts === undefined || cacheVersion === undefined || warmCommand === undefined || cargoLock === undefined;
   if (bad) return { ok: false, summary: "source: the source pod's report is not valid" };
-  return { ok: true, prepared: { env: env as Record<string, string>, mounts: mounts as Prepared["mounts"], packages: packages as string[], checkouts: checkouts!, cacheVersion, warmCommand, cargoLock } };
+  return { ok: true, prepared: { env: env as Record<string, string>, mounts: mounts as Prepared["mounts"], packages: packages as string[], checkouts: checkouts!, cacheVersion, warmCommand, cargoLock, ...(typeof o.githubHost === "string" && { githubHost: o.githubHost.slice(0, 100) }) } };
 }
 
 // ---- specs -------------------------------------------------------------------

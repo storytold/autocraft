@@ -1,6 +1,7 @@
 // A login's write permission for helper claims, read through the GitHub App's installation token so that a helper keeps
 // working after the user's dashboard session has ended. One cache per login and repo is shared by all slots and helpers.
-import { AppError, call, GITHUB_API } from "../github/app.ts";
+import { AppError, call } from "../github/app.ts";
+import { githubApi } from "../github/host.ts";
 import { installationToken } from "../github/install-token.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import type { Db } from "../db/index.ts";
@@ -54,7 +55,7 @@ async function lookup(db: Db, login: string, repo: string, deps: PermissionDeps)
     return { kind: "unavailable" };
   }
   try {
-    const r = await call(deps.apiBase ?? GITHUB_API, `/repos/${encodeURIComponent(row.owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`, token) as { permission?: unknown; role_name?: unknown };
+    const r = await call(deps.apiBase ?? githubApi(), `/repos/${encodeURIComponent(row.owner)}/${encodeURIComponent(repo)}/collaborators/${encodeURIComponent(login)}/permission`, token) as { permission?: unknown; role_name?: unknown };
     const role = typeof r.role_name === "string" ? r.role_name : "";
     const permission = WRITE_PERMISSIONS.has(role) ? role : typeof r.permission === "string" ? r.permission : "none";
     await savePermissions(db, [{ login, repo, permission, checkedAt: new Date().toISOString() }]);

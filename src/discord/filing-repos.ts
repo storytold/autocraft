@@ -7,6 +7,7 @@ import { OWNER } from "../owners.ts";
 import { listRepoOwner, ownerAllowed } from "../github/allowed-owners.ts";
 import { appCoverage, githubIdentity } from "../github/identity.ts";
 import { AppReadError, readEnv } from "../github/read.ts";
+import { hostPattern } from "../github/host.ts";
 import { publicRepoNames } from "../public/status.ts";
 import { trackedRepos } from "./store.ts";
 import { loadReleaseAppNames, loadRepos } from "../data/mirror/index.ts";
@@ -62,9 +63,9 @@ export const ghReadRepo: ReadRepo = async (owner, name) => {
   }));
 };
 
-/** `owner/name`, also as a github.com URL. */
+/** `owner/name`, also as a URL on the GitHub host. */
 function parseSlug(input: string): { owner: string; name: string } {
-  const parts = input.trim().replace(/^https:\/\/github\.com\//i, "").replace(/(?:\.git)?\/?$/, "").split("/");
+  const parts = input.trim().replace(new RegExp(String.raw`^https:\/\/${hostPattern()}\/`, "i"), "").replace(/(?:\.git)?\/?$/, "").split("/");
   if (parts.length !== 2 || !OWNER.test(parts[0]!) || !NAME.test(parts[1]!)) throw new FilingRepoError("Give the repo as owner/name.");
   return { owner: parts[0]!, name: parts[1]! };
 }

@@ -12,6 +12,7 @@ import type { Session } from "./sessions.ts";
 import { AppError, APP_NAME, appManifest, appName, convertManifest, installUrl, installations, installationRepos, registrationUrl, settingsUrl, transferUrl, type AppDeps } from "../../github/app.ts";
 import type { Res, Route } from "../types.ts";
 import { envVar } from "../../env.ts";
+import { githubWeb } from "../../github/host.ts";
 import { t } from "../../i18n/index.ts";
 import type { Config } from "./config.ts";
 import { boundAppKeys } from "../../github/app-keys.ts";
@@ -175,7 +176,7 @@ export async function startRegistration(db: Db, config: Config, req: IncomingMes
   return {
     html: plainPage(nonce, "Register the GitHub App", body),
     headers: {
-      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action https://github.com; base-uri 'none'; frame-ancestors 'none'`,
+      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; form-action ${githubWeb()}; base-uri 'none'; frame-ancestors 'none'`,
     },
   };
 }

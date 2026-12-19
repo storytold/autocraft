@@ -19,6 +19,7 @@ import { CALL_GRACE_MS, MAX_CALL_OUTPUT } from "../build/workspaces.ts";
 import { slugsOf } from "../deps/policy.ts";
 import type { DepPin } from "../deps/reader.ts";
 import { parseBranch } from "../github/branch-name.ts";
+import { repoGitUrl } from "../github/host.ts";
 import type { WorkspaceEnv } from "./workspace.ts";
 
 export const UPSTREAM_DIR = "/work/deps";
@@ -142,7 +143,7 @@ export const UPSTREAM_SH = upstreamScript(UPSTREAM_DIR, STAGE);
 
 /** The mirror pod's command for `specs`. */
 export const upstreamCommand = (specs: readonly UpstreamSpec[]): string[] =>
-  ["/bin/sh", "-c", UPSTREAM_SH, "upstreams", ...specs.flatMap((s) => [s.repo, `https://github.com/${s.slug}.git`, s.branch, s.pins.join(",")])];
+  ["/bin/sh", "-c", UPSTREAM_SH, "upstreams", ...specs.flatMap((s) => [s.repo, repoGitUrl(s.slug), s.branch, s.pins.join(",")])];
 
 /** The pod's report per upstream named in `specs`; an upstream without a line, or with one that does not read, holds nothing. */
 export function parseUpstreamLog(log: string, specs: readonly UpstreamSpec[]): Map<string, UpstreamFound> {

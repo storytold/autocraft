@@ -7,7 +7,8 @@
 // on the repo, does not fail: it waits (state waiting-token / waiting-permission, with a plain reason) and runs again after that
 // person signs in or authorizes again, or when someone presses Retry.
 import { statSync } from "node:fs";
-import { AppError, call, GITHUB_API } from "./app.ts";
+import { AppError, call } from "./app.ts";
+import { githubApi } from "./host.ts";
 import { githubIdentity } from "./identity.ts";
 import { openVault, type Vault } from "./vault.ts";
 import { envVar } from "../env.ts";
@@ -46,7 +47,7 @@ export type Waiting = { state: "waiting-token" | "waiting-permission"; reason: s
 export type LaneResult = { lane: Lane } | Waiting | { transient: string };
 
 /** The repo's permission for the token, from GitHub's `permissions` field of the repository. */
-export async function githubPermission(token: string, repo: string, apiBase = GITHUB_API): Promise<Permission> {
+export async function githubPermission(token: string, repo: string, apiBase = githubApi()): Promise<Permission> {
   try {
     const r = (await call(apiBase, `/repos/${slugOf(repo)}`, token)) as { permissions?: { admin?: boolean; maintain?: boolean; push?: boolean } };
     const p = r.permissions;

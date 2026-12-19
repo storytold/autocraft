@@ -1,16 +1,17 @@
 // The text side of a repin: the pull request a command names, the branch after `via`, and the steps a session follows to set a
 // pin (an autorepin's, an implementation's that bumps a pin). Pure.
 import { parseBranch } from "../../github/branch-name.ts";
+import { hostPattern, repoWebUrl } from "../../github/host.ts";
 
 /** A pull request as a command names it: `owner/name#12`, `name#12` (owner null: whichever owner the tracked repo has) or its GitHub URL. */
 export type PrRef = { owner: string | null; name: string; number: number };
 
 const NAME = "[A-Za-z0-9][A-Za-z0-9._-]{0,99}";
 const OWNER = "[A-Za-z0-9][A-Za-z0-9-]{0,38}";
-const REF = new RegExp(`^(?:(?:(${OWNER})/)?(${NAME})#(\\d{1,9})|https://github\\.com/(${OWNER})/(${NAME})/pull/(\\d{1,9})/?)$`);
+const ref = (): RegExp => new RegExp(`^(?:(?:(${OWNER})/)?(${NAME})#(\\d{1,9})|https://${hostPattern()}/(${OWNER})/(${NAME})/pull/(\\d{1,9})/?)$`);
 
 export function parsePrRef(s: string): PrRef | null {
-  const m = REF.exec(s);
+  const m = ref().exec(s);
   if (!m) return null;
   const number = Number(m[3] ?? m[6]);
   return number > 0 ? { owner: m[1] ?? m[4] ?? null, name: (m[2] ?? m[5])!, number } : null;
@@ -43,7 +44,7 @@ export function repinTarget(text: string | null): RepinTarget | "off" | null {
  */
 export function repinSteps(slug: string, commit: string, branch?: string): string[] {
   return [
-    `In every Cargo.toml, set the \`rev\` of each git dependency on https://github.com/${slug} (dependencies of every kind, [workspace.dependencies], [patch]) to ${commit}.`
+    `In every Cargo.toml, set the \`rev\` of each git dependency on ${repoWebUrl(slug)} (dependencies of every kind, [workspace.dependencies], [patch]) to ${commit}.`
       + (branch ? ` A source on ${slug} with \`branch = "${branch}"\` (that pull request's branch) gets \`rev = "${commit}"\` in place of the branch.` : "")
       + ` Leave other sources on ${slug} without a \`rev\` (a branch, a tag) as they are.`,
     "Then rebuild Cargo.lock in the pod so it matches: fetch the dependencies, update only the repinned packages, and build to check the workspace still compiles. Cargo.lock may change only those packages and what the new commit brings with them.",

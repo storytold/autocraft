@@ -1,8 +1,9 @@
-// The Cargo reader: git dependencies on GitHub from the root Cargo.toml (dependencies of every kind and target,
+// The Cargo reader: git dependencies on the GitHub host (src/github/host.ts) from the root Cargo.toml (dependencies of every kind and target,
 // [workspace.dependencies], [patch]) and Cargo.lock (every git package the build resolved, members' manifests included). The
 // merge train's repin also reads members' manifests themselves (cargoTreePins) and moves or blanks their pins.
 // Only the TOML that dependency tables use is read: table headers, `key = "string"` and one-line inline tables.
 import { normalizeRepo } from "../cratemirror/git.ts";
+import { hostPattern } from "../github/host.ts";
 import type { DepPin, DepReader } from "./reader.ts";
 
 const DEP_TABLES = new Set(["dependencies", "dev-dependencies", "build-dependencies"]);
@@ -38,7 +39,7 @@ function fieldsOf(text: string): Fields {
 }
 
 const repoOfUrl = (url: string): string | null => {
-  const m = /^(?:git\+)?https:\/\/github\.com\/([^?#\s]+)/i.exec(url.trim());
+  const m = new RegExp(String.raw`^(?:git\+)?https:\/\/${hostPattern()}\/([^?#\s]+)`, "i").exec(url.trim());
   return m ? normalizeRepo(m[1]!) ?? null : null;
 };
 
@@ -97,14 +98,15 @@ export function manifestPins(text: string): Found[] {
   return out;
 }
 
-/** The GitHub git packages a Cargo.lock resolved: `source = "git+https://github.com/o/r?rev=x#<commit>"`. */
+/** The git packages on the GitHub host a Cargo.lock resolved: `source = "git+https://<host>/o/r?rev=x#<commit>"`. */
 export function lockPins(text: string): (Found & { commit: string })[] {
   const out: (Found & { commit: string })[] = [];
+  const host = hostPattern();
   for (const block of text.split(/^\[\[package\]\]\s*$/m).slice(1)) {
     const name = /^name\s*=\s*"([^"]+)"/m.exec(block)?.[1];
-    const source = /^source\s*=\s*"git\+(https:\/\/github\.com\/[^"]+)"/m.exec(block)?.[1];
+    const source = new RegExp(String.raw`^source\s*=\s*"git\+(https:\/\/${host}\/[^"]+)"`, "m").exec(block)?.[1];
     if (!name || !source) continue;
-    const m = /^https:\/\/github\.com\/([^?#]+)(?:\?([^#]*))?#([0-9a-f]{7,64})$/i.exec(source);
+    const m = new RegExp(String.raw`^https:\/\/${host}\/([^?#]+)(?:\?([^#]*))?#([0-9a-f]{7,64})$`, "i").exec(source);
     const repo = m ? normalizeRepo(m[1]!) : undefined;
     if (!m || !repo) continue;
     const q = new URLSearchParams(m[2] ?? "");

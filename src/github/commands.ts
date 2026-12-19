@@ -28,7 +28,8 @@ import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
 import { ownedBy, ownerOf, slugOf } from "../owners.ts";
 import { appPermission, type AppPermission } from "../remote/permission.ts";
-import { AppError, call, GITHUB_API } from "./app.ts";
+import { AppError, call } from "./app.ts";
+import { githubApi } from "./host.ts";
 import { actRefusal, appSlug, githubIdentity, isOwnLogin, ownLogins } from "./identity.ts";
 import { pipelineLogin } from "./pipeline-account.ts";
 import { commentNames } from "./slugs.ts";
@@ -142,7 +143,7 @@ async function liveWrite(db: Db, r: Row, deps: CommandDeps): Promise<"ok" | "no"
 async function restComment(repo: string, id: number): Promise<CommentNow> {
   const token = await installationToken(ownerOf(repo));
   try {
-    const c = obj(await call(GITHUB_API, `/repos/${slugOf(repo)}/issues/comments/${id}`, token));
+    const c = obj(await call(githubApi(), `/repos/${slugOf(repo)}/issues/comments/${id}`, token));
     return { kind: "ok", authorId: posInt(obj(c.user).id), body: typeof c.body === "string" ? c.body : "" };
   } catch (e) {
     if (e instanceof AppError && (e.status === 404 || e.status === 410)) return { kind: "gone" };

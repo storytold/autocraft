@@ -7,7 +7,8 @@ import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { envVar } from "../env.ts";
-import { APP_CREDENTIAL_ARGS } from "./install-token.ts";
+import { appCredentialArgs } from "./install-token.ts";
+import { repoGitUrl } from "./host.ts";
 import { clearLeftoverLock, FETCH_LOCK, fetchedSince, noteFetched, sweepInterruptedFetch, withFileLock } from "./fetch-lock.ts";
 
 export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
@@ -108,7 +109,7 @@ export class Git {
     const app = opts.app;
     const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
     const go = () => app
-      ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
+      ? this.run("git", [...HARDENING, ...appCredentialArgs(), ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
       : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
     // A command that met a pack the clone's compaction just rolled up and removed is run once more: git looks for packs afresh.
     const run = async () => {
@@ -205,14 +206,14 @@ export class Git {
   /** Fetches the PR's head (`refs/pull/N/head` of the base repo) and returns the commit it points at. */
   async fetchPr(org: string, repo: string, number: number): Promise<string> {
     await this.init();
-    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, `+refs/pull/${number}/head:refs/fixup/pr-${number}`]);
+    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${org}/${repo}`), `+refs/pull/${number}/head:refs/fixup/pr-${number}`]);
     return (await this.must(["rev-parse", `refs/fixup/pr-${number}`])).trim();
   }
 
   /** Fetches `branch` of `org/repo` and reports whether the commit `sha` is now available (it may be older than the branch head). */
   async fetchBranch(org: string, repo: string, branch: string, sha: string): Promise<boolean> {
     await this.init();
-    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, `+refs/heads/${branch}:refs/fixup/main-head`]);
+    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${org}/${repo}`), `+refs/heads/${branch}:refs/fixup/main-head`]);
     const have = (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
     return have;
   }
@@ -228,7 +229,7 @@ export class Git {
     const have = async () => (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
     if (await have()) return true;
     const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
-    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
+    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${org}/${repo}`), spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
     return have();
   }
 
@@ -267,7 +268,7 @@ export class Git {
   /** Fetches the base branch of the base repository and returns its commit. */
   async fetchBase(org: string, repo: string, branch: string, ref = `refs/fixup/base/${branch}`): Promise<string> {
     await this.init();
-    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, `+refs/heads/${branch}:${ref}`]);
+    await this.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${org}/${repo}`), `+refs/heads/${branch}:${ref}`]);
     return (await this.must(["rev-parse", ref])).trim();
   }
 

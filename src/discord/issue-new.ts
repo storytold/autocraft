@@ -28,6 +28,7 @@ import { loadReleaseAppNames, loadRepos } from "../data/mirror/index.ts";
 import { appCovers, botRepo, botRepos, FILING_MAX, type CoverageReading } from "./filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
+import { repoWebUrl } from "../github/host.ts";
 import { attachStoreFromEnv, copyAttachments, MAX_SCREENSHOTS, type AttachStore, type Attachment, type Copied, type Outcome } from "./attachments.ts";
 
 export const ISSUE_CAP_KEY = "discord_issue_daily_usd";
@@ -246,7 +247,7 @@ export class IssueNew {
     if (!repo || !description) return void (await call.edit({ content: "Pick an app and describe the problem. Start again with /autocraft report." }));
     const userKey = keys.hash("author", s.user), channelKey = keys.hash("channel", call.interaction.channel_id ?? "?");
     if (!this.#d.search.allow(userKey, channelKey)) return void (await call.edit({ content: "Too many searches just now. Try again in a minute." }));
-    s.repo = repo.name; s.repoUrl = `https://github.com/${repo.owner}/${repo.name}`;
+    s.repo = repo.name; s.repoUrl = repoWebUrl(`${repo.owner}/${repo.name}`);
     s.description = description; s.title = titleOf(description);
     s.attachments = this.#store ? (call.files().screenshots ?? []).slice(0, MAX_SCREENSHOTS).map((a) => ({ url: a.url, filename: a.filename, contentType: a.content_type ?? "", size: Number(a.size) || 0 })) : [];
     await recordEvent(db, "started", this.#d.log, this.#now());

@@ -18,6 +18,7 @@ import {
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
+import { adoptGithubHost } from "../github/host.ts";
 import { gateConfigOf } from "./ext-checkouts.ts";
 import { LIMITS, type ClaimedTask, type StepResult } from "./types.ts";
 
@@ -174,6 +175,11 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
   try {
     const bad = taskFieldProblem(task);
     if (bad) return { results, summary: `malformed task: ${bad}`, cancelled: false };
+    try {
+      adoptGithubHost(task.githubHost);
+    } catch (e) {
+      return { results, summary: `malformed task: ${(e as Error).message}`.slice(0, 300), cancelled: false };
+    }
     if (task.plan.some((s) => s.postgres)) return { results, summary: "a step needs a Postgres service, which only build pods of a kubernetes environment with a postgres image provide", cancelled: false };
     const old = discardDir(dir);
     if (old) note(old);

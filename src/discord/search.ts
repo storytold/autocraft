@@ -8,6 +8,7 @@ import { loadRepos, loadItems } from "../data/mirror/index.ts";
 import { loadPublicItems } from "../data/views/public-status.ts";
 import type { Db } from "../db/index.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
+import { itemWebUrl } from "../github/host.ts";
 
 const CLOSED_WINDOW_MS = 180 * 86_400_000;
 const MERGED_WINDOW_MS = 7 * 86_400_000;
@@ -117,7 +118,7 @@ export class Search {
     for (const [key, x] of items) {
       const owner = repos.get(x.repo)?.owner;
       if ((x.kind !== "issue" && x.kind !== "pr") || !visible.has(key) || (!x.url && !owner)) continue;
-      facts.set(key, { ...x, url: x.url ?? `https://github.com/${owner!}/${x.repo}/${x.kind === "pr" ? "pull" : "issues"}/${x.number}` });
+      facts.set(key, { ...x, url: x.url ?? itemWebUrl(`${owner!}/${x.repo}`, x.kind === "pr" ? "pr" : "issue", x.number) });
     }
     for (const h of hits) {
       const r = facts.get(`${h.repo}#${h.number}`);

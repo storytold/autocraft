@@ -13,6 +13,7 @@ import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { guardImplementTask } from "../../github/guard.ts";
 import { ownPrSelect } from "../../github/adopt.ts";
+import { hostPattern } from "../../github/host.ts";
 import { branchOf, forkOf, mainHeadOf } from "../../github/fork.ts";
 import { pipelineActor, setPipelineLogin, type Actor, type BotDeps } from "../../github/pipeline-account.ts";
 import { ghOpenPr, pushOwnBranch, type Writer } from "../../github/write.ts";
@@ -233,7 +234,7 @@ export async function openImplementationPr(db: Db, input: GateInput, d: PrDeps =
   const sel = await ownPrSelect(db, repo, [owner], base);
   const found = await d.exec("gh", ["pr", "list", "--repo", slugOf(repo), "--state", "open", "--head", branch, "--json", sel.json, "--jq", sel.jq]);
   if (found.code !== 0) throw github("the open pull requests could not be listed", found);
-  const urlOk = (u: string) => new RegExp(`^https://github\\.com/${slugOf(repo)}/pull/\\d+$`).test(u);
+  const urlOk = (u: string) => new RegExp(`^https://${hostPattern()}/${slugOf(repo)}/pull/\\d+$`).test(u);
   let url = found.stdout.trim().split("\n")[0] ?? "";
   if (!urlOk(url)) {
     const message = await git.git(["show", "-s", "--format=%B", input.commit]);

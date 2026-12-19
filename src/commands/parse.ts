@@ -39,6 +39,7 @@
 import { commentLines } from "../github/comment-lines.ts";
 import { parsePinRef, parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { parseBranch } from "../github/branch-name.ts";
+import { hostPattern } from "../github/host.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
 import { CONDITION, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
 import { commandOf, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
@@ -657,12 +658,12 @@ function validRepin(args: string): boolean {
   return !!parsePrRef(m[1]!) && (m[2] === undefined || !!parseBranch(m[2]));
 }
 
-const URL_RE = /^https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:pull|issues)\/(\d+)(?:[/?#]\S*)?$/i;
+const urlRe = (): RegExp => new RegExp(String.raw`^https?:\/\/${hostPattern()}\/([\w.-]+)\/([\w.-]+)\/(?:pull|issues)\/(\d+)(?:[/?#]\S*)?$`, "i");
 const FULL_RE = /^((?:[\w.-]+\/)?[\w.-]+)#(\d+)$/;
 
 /** The item a token names: a GitHub link or `[owner/]repo#n`; null for anything else. */
 function refOf(tok: string): ItemRef | null {
-  const url = URL_RE.exec(tok);
+  const url = urlRe().exec(tok);
   const full = FULL_RE.exec(tok);
   const ref = url ? { repo: `${url[1]}/${url[2]}`, number: Number(url[3]) } : full ? { repo: full[1]!, number: Number(full[2]) } : null;
   return ref && Number.isSafeInteger(ref.number) && ref.number > 0 ? ref : null;

@@ -39,6 +39,24 @@ test("a signing worker takes no PR-code task, a PR build needs a base commit, an
   assert.deepEqual((await claim(db, "plain", 4)).tasks.map((x) => x.id), [pr]);
 });
 
+test("on a GitHub tenant a claim hands a task only to a worker that said at its start that it works on the task's host", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app", visibility: "private" });
+  await db.prepare("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)").run();
+  const caps = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["rust-stable"] };
+  await createEnv(db, { id: "box", label: "box", kind: "local-sandbox", slots: 4 }, "op");
+  const id = await createTask(db, { repo: "app", plan: rustPlan(), requires: { os: "linux" as const }, step: "verify", headSha: sha("c") });
+  process.env.AUTOCRAFT_GITHUB_HOST = "octocorp.ghe.com";
+  try {
+    await hello(db, "box", { version: "1", capabilities: caps, slots: 4 });
+    assert.deepEqual((await claim(db, "box", 4)).tasks, []);
+    await hello(db, "box", { version: "2", capabilities: { ...caps, taskHost: true }, slots: 4 });
+    assert.deepEqual((await claim(db, "box", 4)).tasks.map((t) => [t.id, t.githubHost]), [[id, "octocorp.ghe.com"]]);
+  } finally {
+    delete process.env.AUTOCRAFT_GITHUB_HOST;
+  }
+});
+
 test("the configured checkouts come from the gate's inputs and from files at the base commit, and the gate cannot set their env", async () => {
   const workflow = "acme/shared/.github/workflows/gate.yml";
   const checkouts = parseExtCheckouts([

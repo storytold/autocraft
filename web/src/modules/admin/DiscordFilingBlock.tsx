@@ -11,6 +11,7 @@ import { Tooltip } from "../../ui/atoms/Tooltip";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
 import { Block } from "../../ui/molecules/Block";
 import { useWrite } from "../../lib/hooks";
+import { githubWeb } from "../../lib/links";
 import { cn } from "../../ui/cn";
 
 /** Public repos of other owners the bot offers without tracking them, each with how it files there now: the list, remove, and an owner/name field to add one. */
@@ -31,7 +32,7 @@ export function DiscordFilingBlock({ repos, onAdd, onRemove }: { repos: DiscordS
           return (
             <li key={slug} className="flex min-h-11 items-center gap-3 border-t border-line px-4 py-1.5 first:border-0">
               <div className="min-w-0 flex-1">
-                <TextLink href={`https://github.com/${slug}`} className="block truncate text-sm">{slug}</TextLink>
+                <TextLink href={`${githubWeb()}/${slug}`} className="block truncate text-sm">{slug}</TextLink>
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="truncate text-2xs text-ink/45">{r.addedBy} · <TimeAgo iso={r.addedAt} /></span>
                   <ModeBadge mode={r.mode} why={r.why} className="sm:hidden" />

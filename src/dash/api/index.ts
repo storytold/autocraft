@@ -48,6 +48,7 @@ import * as v2Github from "./v2/github.ts";
 import * as v2Events from "./v2/events.ts";
 import * as v2Request from "./v2/request.ts";
 import type { Db } from "../../db/index.ts";
+import { githubHostField } from "../../github/host.ts";
 
 export type ApiOptions = {
   // Embeds search queries and items without a stored vector; default: the local model, loaded on first use.
@@ -89,6 +90,7 @@ async function me(db: Db, req: Req): Promise<User> {
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
     runRepos: await runRepos(db, req),
+    ...githubHostField(),
     ...(req.user.auto ? { auto: true } : {}),
   };
 }

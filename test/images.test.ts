@@ -109,6 +109,19 @@ describe("GET /img", () => {
     assert.equal(calls.length, 0);
   });
 
+  test("a tenant's attachment is not served, whoever asks: its URL does not say which repo it belongs to", async () => {
+    process.env.AUTOCRAFT_GITHUB_HOST = "octocorp.ghe.com";
+    try {
+      for (const u of [ASSET.replace("github.com", "octocorp.ghe.com"), ASSET]) {
+        upstream.set(u, {});
+        assert.equal((await img(u)).status, 404, u);
+      }
+      assert.equal(calls.length, 0);
+    } finally {
+      delete process.env.AUTOCRAFT_GITHUB_HOST;
+    }
+  });
+
   test("other hosts, path shapes and schemes are 404 without a fetch", async () => {
     const refused = [
       "https://example.com/a.png",

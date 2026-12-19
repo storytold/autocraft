@@ -6,6 +6,7 @@ import { formButtonId } from "./issue-draft.ts";
 import { trackedRepos } from "./store.ts";
 import type { Db } from "../db/index.ts";
 import { loadChannelDefaults } from "../data/discord/index.ts";
+import { repoWebUrl } from "../github/host.ts";
 
 const TITLE_CHARS = 80;
 /** Discord refuses message content over 2,000 characters; matches that don't fit are left out with their buttons. */
@@ -22,7 +23,7 @@ export async function fileRepoUrl(db: Db, channelId: string | undefined, matches
   const tracked = (await trackedRepos(db)).filter((t) => names.has(t.name));
   const name = (set && names.has(set) ? set : null) ?? (matches[0] && names.has(matches[0].repo) ? matches[0].repo : null) ?? (tracked.length === 1 ? tracked[0]!.name : null);
   const t = tracked.find((x) => x.name === name);
-  return t ? `https://github.com/${t.owner}/${t.name}` : null;
+  return t ? repoWebUrl(`${t.owner}/${t.name}`) : null;
 }
 
 /** Components V2 replaces `content`: a message with this flag is built from components only. */

@@ -40,6 +40,8 @@ import { approvesMerge, describePlan, dropsWords, onlyHolds, planFromReply, plan
 import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, workflowOf, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
 import { candidatesFor, choiceCriteria, groupChoice, jevChoice, planOdds, sameSteps, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
 import type { Risk } from "../skills/registry.ts";
+import { itemLinks } from "../core/item-links.ts";
+import { webHostPattern } from "../github/host.ts";
 
 export { READ_BARS, READ_MARGIN, READ_SECOND_SCORE } from "./read-ask.ts";
 /** The longest a reading may take, from the first call to the score, while the sender waits for the reply (dashboard, agent, Discord). */
@@ -110,7 +112,7 @@ export function refsIn(text: string, repo?: string): ItemRef[] {
   const out: ItemRef[] = [];
   const full = (r: ItemRef): string => (r.repo.includes("/") ? lower(r.repo) : `${lower(knownOwner(r.repo) ?? homeOwner() ?? "")}/${lower(r.repo)}`);
   const add = (r: ItemRef): void => { if (!out.some((o) => o.number === r.number && full(o) === full(r))) out.push(r); };
-  for (const m of text.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) add({ repo: `${m[1]!}/${m[2]!}`, number: Number(m[3]) });
+  for (const l of itemLinks(text, webHostPattern())) add({ repo: `${l.owner}/${l.repo}`, number: l.number });
   for (const m of text.matchAll(/(?<![\w./#-])((?:[\w.-]+\/)?[\w.-]+)#(\d+)(?!\d)/g)) add({ repo: m[1]!, number: Number(m[2]) });
   if (repo) for (const m of text.matchAll(/(?<![\w./#-])#(\d+)(?!\d)/g)) add({ repo, number: Number(m[1]) });
   return out;

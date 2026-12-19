@@ -28,6 +28,7 @@ import {
   SOURCE_REFUSED, type NpmLicenceTarget,
 } from "../worker/node.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
+import { repoGitUrl } from "../github/host.ts";
 
 /**
  * A gate build task that ran no step because the build layer refused its source for good (sourceRefusalOf): the commit the change
@@ -403,7 +404,7 @@ async function buildTest(db: Db, input: GateInput, tree: TreeReader): Promise<Ga
 
 /** The default branch head on GitHub, for a repo whose main CI the mirror has not polled yet. */
 async function remoteHead(tree: TreeReader, repo: string): Promise<string> {
-  const r = await tree.git(["ls-remote", `https://github.com/${slugOf(repo)}.git`, "HEAD"]);
+  const r = await tree.git(["ls-remote", repoGitUrl(slugOf(repo)), "HEAD"]);
   const sha = r.stdout.split(/\s/)[0] ?? "";
   if (r.code !== 0 || !/^[0-9a-f]{40}$/.test(sha)) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
   return sha;

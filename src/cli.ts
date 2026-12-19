@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 // Each module exports commands: { name: { summary, run(args) } }.
 import { openDb } from "./db/open.ts";
+import { applyGithubHost, GithubHostError } from "./github/host.ts";
 type Command = { summary: string; run: (args: string[]) => Promise<void> | void };
 type Module = { commands: Record<string, Command> };
 
 const MODULES = ["./mirror.ts", "./whitelist.ts", "./access.ts", "./trusted.ts", "./repos.ts", "./classify/index.ts", "./labels/index.ts", "./dash/index.ts", "./dash/web-errors-cli.ts", "./runner/index.ts", "./jobworker/index.ts", "./worker/index.ts", "./embed/index.ts", "./agents/index.ts", "./build/cli.ts", "./priority/index.ts", "./dupes/index.ts", "./rank/index.ts", "./merge/check.ts", "./autoci/index.ts", "./merge/cli.ts", "./operator-actions.ts", "./dupes/compare.ts", "./sandbox/workspace.ts", "./itemtools/index.ts", "./areas/index.ts", "./prompts/cli.ts", "./reference.ts", "./mainci/index.ts", "./optional-checks.ts", "./github/app-cli.ts", "./discord/index.ts", "./remote/cli.ts", "./db/cli.ts", "./periodic.ts", "./cratemirror/server.ts", "./warm/cli.ts", "./eval/index.ts", "./item/cli.ts", "./groom/cli.ts"];
 
 async function main(): Promise<void> {
+  try {
+    applyGithubHost();
+  } catch (e) {
+    if (!(e instanceof GithubHostError)) throw e;
+    console.error(`autocraft-server: ${e.message}`);
+    process.exit(2);
+  }
   const commands: Record<string, Command> = {};
   for (const path of MODULES) {
     try {

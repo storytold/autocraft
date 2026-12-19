@@ -1,5 +1,16 @@
 // Readable URLs for items, batches. No framework imports: the server and the tests load this file directly.
 import type { ItemKind } from "../api/types.ts";
+import { itemLinks, type ItemLink } from "../../../src/core/item-links.ts";
+
+// The instance's GitHub host, from `/api/me` (absent there: github.com), set before the app renders.
+let host = "github.com";
+export const setGithubHost = (next: string | undefined): void => { host = next || "github.com"; };
+/** `https://<host>`: GitHub's web pages for this instance. */
+export const githubWeb = (): string => `https://${host}`;
+/** The web host as a regular-expression fragment; on github.com with its www alias. */
+const hostPattern = (): string => (host === "github.com" ? "(?:www\\.)?github\\.com" : host.replace(/\./g, "\\."));
+/** The first pull request link of a token on this instance's GitHub host (src/core/item-links.ts). */
+export const githubPrLink = (token: string): ItemLink | undefined => itemLinks(token, hostPattern()).find((l) => l.kind === "pull");
 
 // Owner of each visible repo, from `/api/repos/owners`, set before the app renders and after a repo is tracked. Repo names are
 // unique across owners. A repo the API names no owner for gets no GitHub link.
@@ -13,7 +24,7 @@ export const repoSlug = (repo: string): string | null => { const o = ownerOfRepo
 /** The issue or PR on GitHub, or null when the repo's owner is not known. Without a known `kind` the issue URL is used; GitHub redirects /issues/N to the PR when N is one. */
 export const githubItemUrl = (repo: string, number: number, kind?: ItemKind | null): string | null => {
   const o = ownerOfRepo(repo);
-  return o === null ? null : `https://github.com/${o}/${encodeURIComponent(shortRepo(repo))}/${kind === "pr" ? "pull" : "issues"}/${number}`;
+  return o === null ? null : `${githubWeb()}/${o}/${encodeURIComponent(shortRepo(repo))}/${kind === "pr" ? "pull" : "issues"}/${number}`;
 };
 
 /** `/items/<repo>/<n>`; the repo is the short name the dashboard shows. */
@@ -28,7 +39,7 @@ export const itemsPath = (q: string, open?: { repo: string; number: number }): s
 /** A GitHub account's profile; an app's `name[bot]` login is the app's page, and a trusted user's `name (trusted)` is name's. */
 export const githubProfileUrl = (raw: string): string => {
   const login = raw.replace(/ \(trusted\)$/, "");
-  return login.endsWith("[bot]") ? `https://github.com/apps/${encodeURIComponent(login.slice(0, -"[bot]".length))}` : `https://github.com/${encodeURIComponent(login)}`;
+  return login.endsWith("[bot]") ? `${githubWeb()}/apps/${encodeURIComponent(login.slice(0, -"[bot]".length))}` : `${githubWeb()}/${encodeURIComponent(login)}`;
 };
 
 /**
@@ -36,7 +47,7 @@ export const githubProfileUrl = (raw: string): string => {
  * so a pasted link searches like a typed ref. Anything else comes back unchanged.
  */
 export function githubUrlToRef(text: string): string {
-  const m = /^\s*(?:https?:\/\/)?(?:www\.)?github\.com\/[^/\s]+\/([^/\s]+)\/(?:pull|issues)\/(\d+)(?:[/?#]\S*)?\s*$/i.exec(text);
+  const m = new RegExp(String.raw`^\s*(?:https?:\/\/)?${hostPattern()}\/[^/\s]+\/([^/\s]+)\/(?:pull|issues)\/(\d+)(?:[/?#]\S*)?\s*$`, "i").exec(text);
   return m ? `${m[1]}#${m[2]}` : text;
 }
 
@@ -51,5 +62,4 @@ export function decisionItem(id: string): { repo: string; number: number } | nul
 
 /** A file at a commit on GitHub, at the given line, or null when the repo's owner is not known. */
 export const githubBlobUrl = (repo: string, sha: string, path: string, line?: number): string | null => ownerOfRepo(repo) === null ? null :
-  `https://github.com/${encodeURIComponent(ownerOfRepo(repo)!)}/${encodeURIComponent(shortRepo(repo))}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;
-
+  `${githubWeb()}/${encodeURIComponent(ownerOfRepo(repo)!)}/${encodeURIComponent(shortRepo(repo))}/blob/${encodeURIComponent(sha)}/${path.split("/").map(encodeURIComponent).join("/")}${line ? `#L${line}` : ""}`;

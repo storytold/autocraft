@@ -7,6 +7,7 @@ import { exec, type Exec } from "./git.ts";
 import type { Db } from "../db/index.ts";
 import * as control from "../data/control/index.ts";
 import { commitIdentity } from "./identity.ts";
+import { noreplyEmail } from "./host.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 
 export type Who = { login: string; nodeId: string; email: string };
@@ -20,7 +21,7 @@ async function lookup(run: Exec): Promise<Who> {
   const u = JSON.parse(r.stdout) as { login?: string; id?: number; node_id?: string };
   if (!u.login || !u.id || !u.node_id) throw new Error("could not read the pipeline's GitHub account");
   if (isBotLogin(u.login)) throw new Error("the pipeline's GitHub account is a bot, not the box account");
-  return { login: u.login, nodeId: u.node_id, email: `${u.id}+${u.login}@users.noreply.github.com` };
+  return { login: u.login, nodeId: u.node_id, email: noreplyEmail(u.id, u.login) };
 }
 
 export const isBotLogin = (login: string): boolean => login.endsWith("[bot]");

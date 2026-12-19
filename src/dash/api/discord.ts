@@ -22,6 +22,7 @@ import type { Req } from "../types.ts";
 import type { Db } from "../../db/index.ts";
 import { interactiveTakers } from "../../health-checks.ts";
 import { removeUnqualified } from "../../remote/restricted.ts";
+import { itemWebUrl } from "../../github/host.ts";
 
 const PRIVACY_PATH = DISCORD_PRIVACY_PATH;
 
@@ -87,7 +88,7 @@ function usageFrom(o: { data: SetupFacts; prompts: Awaited<ReturnType<typeof loa
     prompts: o.prompts.map((p) => ({ prompt: p.prompt, day: { calls: p.dayCalls, usd: p.dayUsd }, week: { calls: p.weekCalls, usd: p.weekUsd } })),
     filed: o.data.recentFiled.map((f) => {
       const owner = o.filingOwner.get(f.repo);
-      return { repo: f.repo, number: f.number, login: f.login, at: f.at, githubUrl: owner ? `https://github.com/${owner}/${f.repo}/issues/${f.number}` : null };
+      return { repo: f.repo, number: f.number, login: f.login, at: f.at, githubUrl: owner ? itemWebUrl(`${owner}/${f.repo}`, "issue", f.number) : null };
     }),
     capacity: o.capacity.applies ? { ready: o.capacity.ready, why: o.capacity.why } : null,
   };

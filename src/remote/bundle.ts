@@ -10,6 +10,7 @@ import { tierOfModel } from "./mode.ts";
 import type { Mount, Tier } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
+import { onDotcom } from "../github/host.ts";
 
 /** The MCP server of a call's reference documentation in the user-local mode, served per lease; there is no /reference mount. */
 export const REFERENCE_SERVER = "reference";
@@ -30,7 +31,8 @@ async function repoMount(db: Db, path: string, repo: string, sha: string, items:
   const mine = items.filter((i) => i.repo === repo).map((i) => ({ repo: i.repo, number: i.number }));
   const [repos, prs] = await db.together(() => Promise.all([loadRepos(db, { names: [repo] }), mine.length ? loadItems(db, mine, "pr") : Promise.resolve(new Map())]));
   const r = repos.get(repo);
-  if (r?.visibility !== "public" || !r.owner) return { kind: "tarball", path, repo, sha };
+  // The helper fetches git mounts from github.com; a tenant's repos always come as tarballs.
+  if (r?.visibility !== "public" || !r.owner || !onDotcom()) return { kind: "tarball", path, repo, sha };
   const pr = mine.find((i) => prs.get(`${i.repo}#${i.number}`)?.head_oid === sha);
   return { kind: "git", path, owner: r.owner, repo, sha, ...(pr && { ref: `refs/pull/${pr.number}/head` }) };
 }

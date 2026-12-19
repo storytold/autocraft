@@ -12,7 +12,8 @@ import * as control from "../data/control/index.ts";
 import type { Grant, Guarded, GuardedFiling } from "./guard.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import { knownSlugs, rememberSlug } from "./slugs.ts";
-import { AppError, call, GITHUB_API } from "./app.ts";
+import { AppError, call } from "./app.ts";
+import { githubApi, noreplyEmail } from "./host.ts";
 import { AppNotInstalledError, installationToken, readAppSecrets, RepoNotInInstallationError } from "./install-token.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
@@ -158,7 +159,7 @@ export type CommitIdentity = { name: string; email: string; login: string };
 const botIds = new Map<string, Promise<number>>();
 
 /** The numeric id of the bot user `<slug>[bot]`, read with `token` (the anonymous rate limit is too small to share); cached per process (a failure is not cached). */
-export function botUserId(slug: string, token: () => Promise<string>, base: string = GITHUB_API): Promise<number> {
+export function botUserId(slug: string, token: () => Promise<string>, base: string = githubApi()): Promise<number> {
   const k = `${base}|${slug}`;
   let p = botIds.get(k);
   if (!p) {
@@ -186,7 +187,7 @@ export async function commitIdentity(
     if (slug) {
       const id = await (deps.botId ?? ((s: string) => botUserId(s, () => installationToken(ownerOf(repo), repo))))(slug);
       const login = `${slug}[bot]`;
-      return { name: login, login, email: `${id}+${login}@users.noreply.github.com` };
+      return { name: login, login, email: noreplyEmail(id, login) };
     }
   }
   const w = await box();

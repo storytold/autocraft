@@ -12,6 +12,7 @@ import { readLive } from "../github/live.ts";
 import { closeItem, ghComment, type Writer } from "../github/write.ts";
 import type { Querier } from "../mirror.ts";
 import { GROOM_MAX_FAILURES } from "./schedule.ts";
+import { hostPattern } from "../github/host.ts";
 
 /** The audit login of the grooming's writes. */
 export const GROOM_ACTOR = "groom";
@@ -87,7 +88,7 @@ export async function actOnVerdict(x: ActCtx, number: number, rows: readonly Gro
       const text = first.verdict === "done" ? doneText(x.branch, keys, first) : partlyText(x.branch, keys, first);
       const r = await ghComment(x.w, x.g, x.exec, GROOM_COMMENT, { repo: x.repo, number, pr: false }, { by: "model", kind: "comment", model: first.model }, text, { groom: rowKeys.join(" "), verdict: first.verdict });
       if (r.code !== 0) throw new Error(oneLine(r.stderr || r.stdout) || `exit code ${r.code}`);
-      await saveGroomActed(x.db, x.repo, number, rowKeys, "commented", r.stdout.match(/https:\/\/github\.com\/\S+/)?.[0] ?? null);
+      await saveGroomActed(x.db, x.repo, number, rowKeys, "commented", r.stdout.match(new RegExp(String.raw`https:\/\/${hostPattern()}\/\S+`))?.[0] ?? null);
       x.log(`  #${number}: commented (${first.verdict})`);
       if (first.verdict === "partly") return "commented";
     }

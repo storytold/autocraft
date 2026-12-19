@@ -32,6 +32,7 @@ import { cloneUpstreams, type UpstreamClones } from "./upstreams.ts";
 import { PARK_RECHECK_MS, parkPoint, wakeKey } from "../runner/park.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import { sessionWorkspaceDomain } from "../db/domains.ts";
+import { repoGitUrl } from "../github/host.ts";
 
 export type Seed = ReturnType<KindModule["seed"]>;
 /**
@@ -462,7 +463,7 @@ export async function hasChange(repo: string, commit: string): Promise<boolean> 
 async function commitOf(g: Git, repo: string, base: string, diff: string, message: string, who: { name: string; email: string }): Promise<{ commit: string } | { unusable: string }> {
   if ((await g.git(["cat-file", "-e", `${base}^{commit}`])).code !== 0) {
     try {
-      await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${base}:refs/item-session/base`]);
+      await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${ownerOf(repo)}/${repo}`), `+${base}:refs/item-session/base`]);
     } catch (e) {
       throw new InfraError("github", (e as Error).message);
     }

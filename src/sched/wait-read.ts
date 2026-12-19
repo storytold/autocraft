@@ -9,7 +9,7 @@ import { loadClaimInputs, loadEnvs, loadWorkspacePass, type ClaimInputs, type En
 import { loadPaceRooms, readConfig, SETTINGS, type Config } from "../data/control/index.ts";
 import { loadWaitRows } from "../data/sched/index.ts";
 import { envSettings, workspaceSlotsOf } from "../build/envs.ts";
-import { claimable, claimConfigKeys, claimRefusal, kubeOf, refusalText } from "../build/choose.ts";
+import { claimable, claimConfigKeys, claimRefusal, kubeOf, refusalText, worksOnHost } from "../build/choose.ts";
 import { itemSessionOf, POD_STATES } from "../build/workspaces.ts";
 import { workspacePool } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
@@ -195,10 +195,10 @@ async function buildQueue(db: Db, envs: readonly EnvRecord[], nowMs: number): Pr
 /**
  * The build slots of the environments that may run a PR build (takesBuilds: enabled, not paused, with capabilities, not the warm
  * producer), and the tasks they run: as src/build/choose.ts rules, not a confidential environment's (no PR code) or one holding
- * the warm-snapshot signing key.
+ * the warm-snapshot signing key, nor a worker's too old for the instance's GitHub host.
  */
 export function buildRoom(envs: readonly EnvRecord[]): BuildRoom | null {
-  const take = envs.filter((e) => takesBuilds(e) && !e.confidential && !e.capabilities?.warmSigner);
+  const take = envs.filter((e) => takesBuilds(e) && !e.confidential && !e.capabilities?.warmSigner && worksOnHost(e));
   return take.length ? { slots: take.reduce((n, e) => n + e.slots, 0), running: take.reduce((n, e) => n + e.running, 0) } : null;
 }
 

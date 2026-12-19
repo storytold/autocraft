@@ -94,6 +94,7 @@ import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
+import { repoGitUrl } from "../github/host.ts";
 import { backgroundRunning, boundCall, callRunning, idleReady, jobKeepsWorkspace, lastActive, resumePending, resumesFor } from "./workspace-idle.ts";
 import { syncAgentBuildSlots } from "./agent-build-slots.ts";
 import { sourceLimit, SourceTooLargeError, type SourceLimit } from "./source-limit.ts";
@@ -1188,7 +1189,7 @@ export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Pr
 
 /** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
 const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
-  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
+  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", repoGitUrl(`${ownerOf(repo)}/${repo}`), `+${sha}:refs/workspace/${ref}`]);
 };
 
 /**

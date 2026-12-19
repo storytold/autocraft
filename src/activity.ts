@@ -3,6 +3,7 @@
 // the last read; the item list sync and the checks poll do not carry it.
 import type { Querier } from "./mirror.ts";
 import { ownerOf } from "./owners.ts";
+import { noreplyDomain } from "./github/host.ts";
 import type { Db } from "./db/index.ts";
 import { listActivityDue, saveActivity, type ActivityAttempt, type ActivityRead } from "./data/mirror/index.ts";
 // Local, as in mirror.ts: importing it from github/pr-checks.ts closes an import cycle through mirror.ts.
@@ -42,11 +43,12 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 type Node = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-/** The logins of a commit's authors (the git author and its Co-authored-by trailers): the account GitHub matched, or the login in a users.noreply.github.com address (`<id>+<login>@` or `<login>@`). */
+/** The logins of a commit's authors (the git author and its Co-authored-by trailers): the account GitHub matched, or the login in a noreply address of the GitHub host (`<id>+<login>@` or `<login>@`). */
 export function commitLogins(authors: Node[]): string[] {
   const out = new Set<string>();
+  const noreply = new RegExp(String.raw`^(?:\d+\+)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))@${noreplyDomain().replace(/\./g, "\\.")}$`, "i");
   for (const a of authors) {
-    const login = a?.user?.login ?? /^(?:\d+\+)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))@users\.noreply\.github\.com$/i.exec(String(a?.email ?? ""))?.[1];
+    const login = a?.user?.login ?? noreply.exec(String(a?.email ?? ""))?.[1];
     if (typeof login === "string" && login) out.add(login);
   }
   return [...out].sort();
