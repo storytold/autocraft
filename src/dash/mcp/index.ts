@@ -326,7 +326,7 @@ export const TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        query: { type: "string", maxLength: 200, description: "The Items search text: words a title contains, item references (repo#12) for exactly those items, and the page's qualifiers such as is:draft or sort:created." },
+        query: { type: "string", maxLength: 200, description: "The Items search text: words a title contains, item references (repo#12) for exactly those items, and the page's qualifiers such as is:draft or sort:created. Close each quoted phrase or value." },
         view: { type: "string", enum: SEARCH_VIEWS, description: "Start from one of the Items page's views: needs (open, asks you), mine, all (open), new, hot, discord, bugs, ready, running, waiting, duplicates." },
         repo: { type: "string", description: "Only this repository, e.g. photocraft." },
         kind: { type: "string", enum: ["issue", "pr"] },
@@ -1765,6 +1765,9 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const query = a.query as string | undefined, view = a.view as string | undefined, kind = a.kind as string | undefined, state = a.state as string | undefined;
   const step = a.step as string | undefined, label = a.label as string | undefined, author = a.author as string | undefined, since = a.since as string | undefined;
   if (query !== undefined && query.length > 200) throw new BadArgs(`"query" is longer than 200 characters`);
+  if (query !== undefined && tokens(query).some((token) => /^-?(?:[A-Za-z-]+:)?"[^"]*$/.test(token))) {
+    throw new BadArgs(`"query" has an unclosed double quote`);
+  }
   if (view !== undefined && !SEARCH_VIEWS.includes(view)) throw new BadArgs(`"view" must be one of ${SEARCH_VIEWS.join(", ")}`);
   if (kind !== undefined && kind !== "issue" && kind !== "pr") throw new BadArgs(`"kind" must be issue or pr`);
   if (state !== undefined && !GITHUB_STATES.includes(state) && !AUTOCRAFT_SEARCH_STATES.includes(state)) throw new BadArgs(`"state" must be one of ${[...GITHUB_STATES, ...AUTOCRAFT_SEARCH_STATES].join(", ")}`);

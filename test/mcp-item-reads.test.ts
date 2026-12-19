@@ -75,6 +75,16 @@ test("search_items lists the tracked items the Items page lists, the author as a
   assert.equal(second.items.some((x) => first.items.some((y) => y.item === x.item)), false);
 });
 
+test("search_items rejects an unclosed quote before adding structured filters", async () => {
+  const filters = { repo: "photocraft", label: "bug", since: "2026-11-02" };
+  for (const query of ['"Sepia looks wrong', 'label:"bug', '-label:"bug']) {
+    const result = await call("search_items", { query, ...filters });
+    assert.equal(result.isError, true, result.text);
+    assert.match(result.text, /"query" has an unclosed double quote/);
+  }
+  assert.deepEqual(refs((await search({ query: 'label:"bug"', repo: filters.repo, since: filters.since })).items), ["photocraft#2"]);
+});
+
 test("search_items with since pages through the recent items only, newest GitHub update first", async () => {
   // Every state row changed at T, so the state-change order would mix the older photocraft#3 and #5 in.
   const first = await search({ since: "2026-11-02", limit: 2 });
