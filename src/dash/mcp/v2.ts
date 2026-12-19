@@ -1,7 +1,7 @@
 // The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
 // dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
 // src/workflow.
-import { previewRequest, request, type PreviewItem, type RequestOptions } from "../../commands/request.ts";
+import { commandBusyLine, gaveUpOnContention, previewRequest, request, type PreviewItem, type RequestOptions } from "../../commands/request.ts";
 import type { Command, Request, RequestResult } from "../../commands/contract.ts";
 import { entryOfCommand, skillCommands, skillsFor, stepsText, type SkillArgs } from "../../commands/skill.ts";
 import { loadFacts } from "../../item/facts.ts";
@@ -114,7 +114,7 @@ export async function sendCommandV2(db: Db, user: User, o: { items: ItemKey[]; t
  * items: one request per repo, as an item's own repo completes a short reference in the arguments. `ok: false`: the skill or its
  * arguments are not valid, and nothing was sent. `dryRun`: what it would run, with nothing sent. `head`: as sendCommandV2's.
  */
-export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string; head?: string; dryRun?: boolean } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
+export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string; head?: string; dryRun?: boolean } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string; busy?: true } | { ok: false; line: string }> {
   const byRepo = new Map<string, ItemKey[]>();
   for (const i of o.items) byRepo.set(i.repo, [...(byRepo.get(i.repo) ?? []), i]);
   const reqs: Request[] = [];
@@ -126,17 +126,22 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
   const send = o.dryRun ? agentPreview : agentRequest;
   if (reqs.length === 1) return { ok: true, text: await send(db, user, reqs[0]!, ro) };
   // A repo whose request fails gets its own line and the next repo still runs: the repos before it have applied already.
+  // `busy`: every repo gave up on contention, so nothing was recorded and the result is an error as the one-repo answer is.
   const lines: string[] = [];
+  let busyRepos = 0;
   for (const req of reqs) {
     const repo = (req.on ?? req.items[0]!).repo;
     try {
       lines.push(await send(db, user, req, ro));
     } catch (e) {
       console.error(`mcp run_skill on ${repo}: ${(e as Error).stack ?? e}`);
-      lines.push(t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
+      if (gaveUpOnContention(e)) busyRepos++;
+      lines.push(gaveUpOnContention(e)
+        ? `${repo}: ${commandBusyLine(e)}`
+        : t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
     }
   }
-  return { ok: true, text: lines.join("\n") };
+  return { ok: true, text: lines.join("\n"), ...(busyRepos === reqs.length && { busy: true as const }) };
 }
 
 /**

@@ -1403,7 +1403,7 @@ async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
     ...(a.dry_run === true ? { dryRun: true } : {}),
   });
   if (!res.ok) throw new BadArgs(res.line);
-  return { text: WRITE_REFUSAL.test(res.text) ? res.text + PERMISSION_HINT : res.text };
+  return { text: WRITE_REFUSAL.test(res.text) ? res.text + PERMISSION_HINT : res.text, ...(res.busy && { isError: true }) };
 }
 
 async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -2409,7 +2409,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
     if (e instanceof HttpError && e.status === 403 && e.message.startsWith("no write access")) return { text: e.message + PERMISSION_HINT, isError: true };
     if (e instanceof BadArgs || e instanceof HttpError) return { text: e.message, isError: true };
     // A command whose write still gave up on contention after request()'s own retries rolled back: say what was recorded.
-    if (name === "command" && gaveUpOnContention(e)) return { text: commandBusyLine(e), isError: true };
+    if ((name === "command" || name === "run_skill") && gaveUpOnContention(e)) return { text: commandBusyLine(e), isError: true };
     console.error(`mcp tool ${String(name)}: ${(e as Error).stack ?? e}`);
     return { text: "server error; it is logged", isError: true };
   }
