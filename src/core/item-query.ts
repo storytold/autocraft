@@ -173,12 +173,12 @@ function value(key: QueryKey, raw: string): string | null {
   }
 }
 
-/** The tokens of `q`: words, `key:value` with quoted values, quoted phrases, each with its leading `-`. */
-export function tokens(q: string): string[] {
+/** Read up to `limit` words, qualifiers, and quoted phrases, including any leading `-`. */
+export function tokens(q: string, limit = MAX_TOKENS): string[] {
   const out: string[] = [];
   const re = /-?(?:[A-Za-z-]+:)?"[^"]*"?|\S+/g;
   const s = q.slice(0, QUERY_MAX);
-  for (let m = re.exec(s); m && out.length < MAX_TOKENS; m = re.exec(s)) out.push(m[0]);
+  for (let m = re.exec(s); m && out.length < limit; m = re.exec(s)) out.push(m[0]);
   return out;
 }
 
@@ -302,8 +302,8 @@ const quoteValue = (v: string) => (/[\s,"]/.test(v) ? `"${v.replace(/"/g, "")}"`
  * `q` with its plain `key` terms replaced by one term of `values` (none: removed). Type and state are written as `is:`;
  * the other words and qualifiers keep their place.
  */
-export function withTerm(q: string, key: QueryKey | "sort", values: readonly string[]): string {
-  const kept = tokens(q).filter((t) => tokenKey(t) !== key);
+export function withTerm(q: string, key: QueryKey | "sort", values: readonly string[], limit = MAX_TOKENS): string {
+  const kept = tokens(q, limit).filter((t) => tokenKey(t) !== key);
   if (values.length) {
     const term = key === "type" || key === "state" ? values.map((v) => `is:${v}`).join(" ") : `${key}:${values.map(quoteValue).join(",")}`;
     // Type and state lead, as GitHub writes them; the rest follow the other qualifiers.

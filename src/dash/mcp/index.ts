@@ -22,7 +22,7 @@ import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
-import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
+import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, QUERY_MAX, STEPS, tokens, withTerm, type QueryKey, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
 import { EXPORT_PAGE, exportPage } from "../api/v2/export.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
@@ -1773,21 +1773,31 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (author !== undefined && !LOGIN.test(author)) throw new BadArgs(`"author" must be a GitHub login`);
   if (since !== undefined && !isDay(since)) throw new BadArgs(`"since" must be a day, YYYY-MM-DD`);
   let q = [PRESETS.find((p) => p.id === view)?.query ?? "", query ?? ""].join(" ").trim();
-  // Each argument replaces the term of its key the view or the query gave.
-  if (a.repo !== undefined) q = withTerm(q, "repo", [a.repo as string]);
-  if (kind !== undefined) q = withTerm(q, "type", [kind]);
-  if (state !== undefined) q = GITHUB_STATES.includes(state) ? withTerm(q, "state", [state]) : withTerm(q, "autocraft", [state]);
-  if (step !== undefined) q = withTerm(q, "step", [step]);
-  if (label !== undefined) q = withTerm(q, "label", [label.trim()]);
-  if (author !== undefined) q = withTerm(q, "author", [author]);
+  const filters: [QueryKey, string | undefined][] = [
+    ["repo", a.repo as string | undefined],
+    ["type", kind],
+    [state !== undefined && GITHUB_STATES.includes(state) ? "state" : "autocraft", state],
+    ["step", step],
+    ["label", label?.trim()],
+    ["author", author],
+  ];
+  const hasFilters = since !== undefined || filters.some(([, value]) => value !== undefined);
+  const limitError = `Search reads at most ${MAX_TOKENS} words and qualifiers. Shorten "query" or use fewer filter arguments.`;
+  if (hasFilters && tokens(q, MAX_TOKENS + 1).length > MAX_TOKENS) throw new BadArgs(limitError);
+
+  // Preserve intermediate terms until every replacement has been applied and the final query can be checked.
+  for (const [key, value] of filters) {
+    if (value !== undefined) q = withTerm(q, key, [value], QUERY_MAX);
+  }
   if (since !== undefined) {
-    // Not withTerm: an `updated:` or `sort:` the grammar rejects stays in q, so notApplied lists it.
-    const kept = tokens(q).filter((tok) => !parseItemQuery(tok).terms.some((x) => x.key === "updated" && !x.not));
+    // Keep the terms the grammar rejects so notApplied can list them.
+    const kept = tokens(q, QUERY_MAX).filter((tok) => !parseItemQuery(tok).terms.some((x) => x.key === "updated" && !x.not));
+    const hasSort = parseItemQuery(kept.join(" ")).sort.given;
     kept.push(`updated:>=${since}`);
-    if (!parseItemQuery(q).sort.given) kept.push("sort:activity");
-    if (kept.length > MAX_TOKENS) throw new BadArgs(`"since" does not fit: a search reads ${MAX_TOKENS} words and qualifiers, and since adds up to 2; shorten "query"`);
+    if (!hasSort) kept.push("sort:activity");
     q = kept.join(" ");
   }
+  if (hasFilters && tokens(q, MAX_TOKENS + 1).length > MAX_TOKENS) throw new BadArgs(limitError);
   spend(env);
   const user = await env.user(false);
   const req = reqOf(user, { query: { q, limit: String((a.limit as number | undefined) ?? 10), cursor: a.cursor as string | undefined } });

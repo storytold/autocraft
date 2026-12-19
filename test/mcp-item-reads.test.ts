@@ -100,6 +100,22 @@ test("search_items with since pages through the recent items only, newest GitHub
   assert.match((await search({ since: "2026-11-02", query: words(38) })).q, /updated:>=2026-11-02 sort:activity$/);
 });
 
+test("search_items refuses filter arguments that exceed the search token limit", async () => {
+  const words = (n: number) => Array<string>(n).fill("a").join(" ");
+  for (const args of [
+    { query: words(40), repo: "photocraft" },
+    { query: words(39), repo: "photocraft", label: "bug" },
+    { query: words(40), kind: "issue" },
+  ]) {
+    const result = await call("search_items", args);
+    assert.equal(result.isError, true, result.text);
+    assert.match(result.text, /40 words and qualifiers/);
+  }
+
+  const fits = await search({ query: `${words(38)} label:old label:other`, repo: "photocraft", label: "bug" });
+  assert.match(fits.q, /repo:photocraft label:bug$/);
+});
+
 test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {
   // The running view is the page's `is:open autocraft:running`: the item under review.
   const running = await search({ view: "running" });
