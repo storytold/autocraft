@@ -7,6 +7,7 @@ import { Badge } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { Input } from "../../ui/atoms/Input";
+import { Select } from "../../ui/atoms/Select";
 import { Switch } from "../../ui/atoms/Switch";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block } from "../../ui/molecules/Block";
@@ -41,6 +42,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const [form, setForm] = useState(false);
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);
+  const [expiresInDays, setExpiresInDays] = useState(90);
   const [made, setMade] = useState<{ id: number; token: string } | null>(null);
   const url = `${location.origin}${data?.path ?? "/mcp"}`;
   const tokens = data?.tokens.filter((x) => x.kind === "connector") ?? [];
@@ -52,10 +54,11 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
     setForm(false);
     setLabel("");
     setAnswer(false);
+    setExpiresInDays(90);
   };
   const create = () =>
     void write.run("create", async () => {
-      const r = await api.mcp.create(label, staff && !!data?.answering && answer);
+      const r = await api.mcp.create(label, staff && !!data?.answering && answer, expiresInDays);
       setMade({ id: r.id, token: r.token });
       close();
     });
@@ -87,10 +90,19 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Label, e.g. laptop")} aria-label={t("Token label")} className="min-w-[12rem] flex-1 sm:max-w-xs" />
           {staff && data?.answering && (
             <span className="flex items-center gap-2 text-sm text-ink/80">
-              <Switch on={answer} onChange={setAnswer} label={t(ANSWER)} />
+              <Switch on={answer} onChange={(on) => { setAnswer(on); setExpiresInDays((d) => (d === 14 || d === 90 ? (on ? 14 : 90) : d)); }} label={t(ANSWER)} />
               {t(ANSWER)}
             </span>
           )}
+          <label className="flex items-center gap-2 text-sm text-ink/80">
+            {t("Expires in")}
+            <Select aria-label={t("Expires in")} value={expiresInDays} onChange={(e) => setExpiresInDays(Number(e.target.value))}>
+              <option value={14}>{t("2 weeks")}</option>
+              <option value={30}>{t("30 days")}</option>
+              <option value={90}>{t("90 days")}</option>
+              <option value={182}>{t("6 months")}</option>
+            </Select>
+          </label>
           <span className="flex gap-2 max-sm:ml-auto">
             <Button type="button" variant="ghost" onClick={close}>
               {t("Cancel")}
@@ -160,7 +172,7 @@ function Snippets({ url, token }: { url: string; token: string }) {
   );
 }
 
-/** An agent token: whether it sends commands is fixed when it is made (a token that does lasts 7 days). */
+/** An agent token: whether it sends commands and how long it lasts are fixed when it is made. */
 function TokenRow({ token: x, fresh, write }: { token: McpToken; fresh: boolean; write: ReturnType<typeof useWrite> }) {
   const api = useApi();
   return (
