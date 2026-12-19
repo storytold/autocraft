@@ -182,23 +182,51 @@ export async function installationFor(app: AppSecrets, owner: string, deps: AppD
   return (await installations(app, deps)).find((i) => i.owner.toLowerCase() === owner.toLowerCase()) ?? null;
 }
 
+export type InstallationRepo = { id: number | null; fullName: string };
+
+/** Mints a short-lived installation token for a single read. */
+export async function installationToken(app: AppSecrets, installationId: number, deps: AppDeps = {}): Promise<string> {
+  const base = deps.apiBase ?? GITHUB_API;
+  const t = (await call(base, `/app/installations/${installationId}/access_tokens`, appJwt(app), "POST")) as { token?: unknown };
+  const token = str(t.token);
+  if (!token) throw new AppError("GitHub gave no installation token");
+  return token;
+}
+
+/** A repository's numeric GitHub id from `/repos/{owner}/{name}` (following rename redirects), or null on 404. */
+export async function repoId(owner: string, name: string, token: string | null, deps: AppDeps = {}): Promise<number | null> {
+  try {
+    const r = (await call(deps.apiBase ?? GITHUB_API, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, token)) as { id?: unknown };
+    return typeof r.id === "number" ? r.id : null;
+  } catch (e) {
+    if (e instanceof AppError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+/**
+ * Repos an installation covers (numeric GitHub repo id and `owner/name`), at most 5,000, with the short-lived token
+ * minted for the read. `complete`: throw instead of answering a list cut at that cap.
+ */
+export async function installationRepoList(app: AppSecrets, installationId: number, deps: AppDeps = {}, complete = false): Promise<{ repos: InstallationRepo[]; token: string }> {
+  const base = deps.apiBase ?? GITHUB_API;
+  const token = await installationToken(app, installationId, deps);
+  const repos: InstallationRepo[] = [];
+  for (let page = 1; page <= 50; page++) {
+    const r = (await call(base, `/installation/repositories?per_page=100&page=${page}`, token)) as { repositories?: Array<{ id?: unknown; full_name?: unknown }> };
+    const batch = (r.repositories ?? []).flatMap((x) => (typeof x.full_name === "string" ? [{ id: typeof x.id === "number" ? x.id : null, fullName: x.full_name }] : []));
+    repos.push(...batch);
+    if (batch.length < 100) return { repos, token };
+  }
+  if (complete) throw new AppError(`installation ${installationId} covers more than ${repos.length} repos; the list was not read in full`);
+  return { repos, token };
+}
+
 /**
  * Names of the repos an installation covers, at most 5,000. It mints a short-lived
  * installation token for this one read and drops it; the cached minter used
  * for writes is a later step. `complete`: throw instead of answering a list cut at that cap.
  */
 export async function installationRepos(app: AppSecrets, installationId: number, deps: AppDeps = {}, complete = false): Promise<string[]> {
-  const base = deps.apiBase ?? GITHUB_API;
-  const t = (await call(base, `/app/installations/${installationId}/access_tokens`, appJwt(app), "POST")) as { token?: unknown };
-  const token = str(t.token);
-  if (!token) throw new AppError("GitHub gave no installation token");
-  const out: string[] = [];
-  for (let page = 1; page <= 50; page++) {
-    const r = (await call(base, `/installation/repositories?per_page=100&page=${page}`, token)) as { repositories?: Array<{ full_name?: unknown }> };
-    const names = (r.repositories ?? []).flatMap((x) => (typeof x.full_name === "string" ? [x.full_name] : []));
-    out.push(...names);
-    if (names.length < 100) return out;
-  }
-  if (complete) throw new AppError(`installation ${installationId} covers more than ${out.length} repos; the list was not read in full`);
-  return out;
+  return (await installationRepoList(app, installationId, deps, complete)).repos.map((r) => r.fullName);
 }
