@@ -120,3 +120,19 @@ test("no finished poll for three backstops warns while repos are tracked", async
     }
   }
 });
+
+test("reference-hashes warnings are filed under the workers area", async () => {
+  const { beatJobWorker } = await import("../src/data/jobs/index.ts");
+  const { THRESHOLDS } = await import("../src/health-checks.ts");
+  const db = await connectDb(":memory:");
+  const now = new Date().toISOString();
+  await beatJobWorker(db, {
+    id: "pod-r:1", version: "1", saved_version: 1, started_at: now, beat_at: now,
+    active: 0, room: 1, rss_mb: 100, lag_ms: 1, draining: false, over_since: null,
+    reference_failing: [{ repo: "photocraft", since: now, failures: THRESHOLDS.referenceRebuildFailures, error: "EACCES" }],
+  });
+  const op = await health(db, req("operator"));
+  const problem = op.problems.find((p) => p.id === "reference-hashes:photocraft");
+  assert.ok(problem, "the reference-hashes warning is listed");
+  assert.equal(problem.area, "workers");
+});
