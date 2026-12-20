@@ -325,6 +325,7 @@ const ALLOWED: Record<string, string> = {
   "task/kinds/update.ts:updateKind": TABLE,
   "task/review/classify.ts:modelBlockingJudge": TABLE,
   "task/review/context.ts:reviewContextDeps": TABLE,
+  "task/review/facts.ts:liveSources": TABLE,
   "task/review/lint.ts:reviewLintDeps": TABLE,
   "task/review/steer.ts:steerReviewDeps": TABLE,
   "task/session.ts:inputDeps": TABLE,

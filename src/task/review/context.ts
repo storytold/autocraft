@@ -23,6 +23,7 @@ import { repoGuidance } from "../../prompts/index.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
 import { shownRef } from "../../owners.ts";
+import { FACTS_PATH, reviewFacts } from "./facts.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -43,6 +44,8 @@ export type ReviewContextDeps = {
   prDiffAt?: (repo: string, number: number, head: string) => Promise<DiffResult>;
   /** A task by id (loadTask when absent): the fix a fix-check reads (TaskTrigger.fixTask). */
   loadTask?: (db: Db, id: number) => Promise<Task | null>;
+  /** The facts file of a full, final or pre-merge review (src/task/review/facts.ts); none when absent or null. */
+  facts?: (db: Db, task: Task) => Promise<string | null>;
 };
 
 /**
@@ -79,7 +82,17 @@ export const reviewContextDeps: ReviewContextDeps = {
   },
   prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
   upstreams: guidedUpstreams,
+  facts: (db, task) => reviewFacts(db, task, async () => {
+    const r = await reviewContextDeps.prDiff(db, task);
+    return r?.ok ? r.text : null;
+  }),
 };
+
+/** The facts of a review that gets them, as the context's facts and its file. */
+async function factsOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Pick<KindContext, "facts" | "files">> {
+  const facts = await deps.facts?.(db, task) ?? null;
+  return facts ? { facts, files: [{ path: FACTS_PATH, text: facts }] } : { files: [] };
+}
 
 const short = (sha: string): string => sha.slice(0, 8);
 /** The delta's changed files, at most INDEX_FILES_MAX of them, with how many more there are. */
@@ -181,8 +194,8 @@ async function carFixesLanded(task: Task, deps: ReviewContextDeps): Promise<Pick
 
 /**
  * The review task's own inputs by scope. What a merge landed, read before the seed (reviewBeforeRun), that cannot be read again
- * here is an infra failure of layer github. A full review
- * and the final check list the upstreams a placement finding may name.
+ * here is an infra failure of layer github. A full review and the final check list the upstreams a placement finding may name;
+ * they and the pre-merge review get the facts AutoCraft computed at the head (src/task/review/facts.ts).
  */
 export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<KindContext> {
   const ref = `${task.item.repo}#${task.item.number}`;
@@ -203,9 +216,10 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
   }
   if (task.scope === "fix-check") return await fixCheckContext(db, task, deps);
   if (task.scope === "full" || task.scope === "final") {
-    const [upstreams, investigation] = await Promise.all([deps.upstreams(db, task.item.repo), (deps.investigation ?? bugInvestigation)(db, task)]);
-    return { text: null, files: [], ...(upstreams.length && { upstreams }), ...(investigation && { investigation }) };
+    const [upstreams, investigation, facts] = await Promise.all([deps.upstreams(db, task.item.repo), (deps.investigation ?? bugInvestigation)(db, task), factsOf(db, task, deps)]);
+    return { text: null, ...facts, ...(upstreams.length && { upstreams }), ...(investigation && { investigation }) };
   }
+  if (task.scope === "pre-merge") return { text: null, ...(await factsOf(db, task, deps)) };
   if (task.scope !== "delta" || !task.headAtStart) return { text: null, files: [] };
   const d = await deltaOf(db, task, deps);
   if (!d) return { text: "No head of this pull request was accepted before, so the commits to judge are all of it: the pull request's diff.", files: [] };

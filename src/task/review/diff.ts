@@ -191,7 +191,7 @@ const TEST_PATH = [
 ];
 const LOCKFILE = /(^|\/)(Cargo\.lock|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|uv\.lock|poetry\.lock|go\.sum)$/;
 
-const isTestPath = (p: string): boolean => TEST_PATH.some((r) => r.test(p));
+export const isTestPath = (p: string): boolean => TEST_PATH.some((r) => r.test(p));
 export const isLockfile = (p: string): boolean => LOCKFILE.test(p);
 
 /** Generated and vendored files: a review may skim them. */

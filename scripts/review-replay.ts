@@ -105,7 +105,7 @@ const [
   { connectDb }, { queryDb }, { reloadRepoOwners }, { Client, ONE_QUERY, writeItemNode }, { writeSetting }, { createEnv }, { createWorkspace, execWs, moveWorkspace },
   { sourceArchive }, { workspaceEnv }, { POD_UID }, { WS_POD_PATH }, { WorkspaceSession, WORKSPACE_SERVER }, { addWorkspaceCalls }, { callTaskTool, TASK_TOOLS },
   { mcpReply }, { acceptsEvents, progressTokenOf, toolWaiter }, { writeSnapshot, snapshotFile }, { updateSession }, session, { workspaceCallBundle },
-  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule, { variantOf },
+  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule, { variantOf }, { reviewFacts, FACTS_PATH },
 ] = await Promise.all([
   import("../src/db/open.ts"), import("../src/db/query-db.ts"), import("../src/repos.ts"), import("../src/mirror.ts"), import("../src/data/control/index.ts"),
   import("../src/build/envs.ts"), import("../src/build/workspaces.ts"), import("../src/build/workspace-launch.ts"), import("../src/build/workspace-pods.ts"),
@@ -113,7 +113,7 @@ const [
   import("../src/remote/tools.ts"), import("../src/dash/mcp/index.ts"), import("../src/dash/mcp/progress.ts"), import("../src/itemtools/snapshot.ts"),
   import("../src/data/task/index.ts"), import("../src/task/session.ts"), import("../src/build/workspace-call.ts"), import("../src/task/kinds/review.ts"),
   import("../src/task/review/context.ts"), import("../src/task/workspace.ts"), import("../src/effects/infra.ts"), import("../src/task/review/diff.ts"),
-  import("../worker/autocraft.mjs"), import("../src/task/review/variant.ts"),
+  import("../worker/autocraft.mjs"), import("../src/task/review/variant.ts"), import("../src/task/review/facts.ts"),
 ]);
 // The review falls back to auto on a value that names no variant; an eval run must not, so a bad --variant stops here.
 if (a.variant !== undefined) {
@@ -420,7 +420,9 @@ const prDiff = head === live.head ? undefined : async () => await cachedDiff(nam
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: /too_large|406/.test(r.err), error: r.err.trim().slice(0, 300) };
 });
 if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? "the given base" : "the PR's current base"} ${(a.base ?? live.base).slice(0, 8)}, and the discussion is read as it is now.`);
-const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }) }) };
+// The facts file (src/task/review/facts.ts) is computed as in production; at a head that is not the PR's, from that head's diff.
+const factsAt = prDiff && (async (d: Parameters<typeof reviewContext>[0], t: Task) => await reviewFacts(d, t, async () => { const r = await prDiff(); return r.ok ? r.text : null; }));
+const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }), ...(factsAt && { facts: factsAt }) }) };
 const deps: import("../src/task/session.ts").SessionDeps = {
   turn, workspace, taskState: async () => "running",
   inputs: {
@@ -469,7 +471,7 @@ writeFileSync(outFile, `${JSON.stringify({
   summary: result?.summary ?? null, findings, recommendation: result?.recommendation ?? null, question: result?.question ?? null, conflicts: result?.conflicts ?? null,
   passes: result?.passes ?? null, variant: a.variant ?? null,
   posted: result?.reply ?? null,
-  inputs: { prDiffPath: PR_DIFF_PATH },
+  inputs: { prDiffPath: PR_DIFF_PATH, factsPath: FACTS_PATH },
 }, null, 1)}\n`);
 if (a.out && a.out !== join(RUN, "result.json")) copyFileSync(outFile, join(RUN, "result.json"));
 log(`${failure ? "failed" : end?.end === "outcome" ? `${end.outcome}, ${findings.length} findings` : end?.end ?? "no end"}; $${turnsDone.reduce((n, t) => n + (t.costUsd ?? 0), 0).toFixed(2)} in ${Math.round((Date.now() - startedMs) / 1000)} s; ${outFile}`);

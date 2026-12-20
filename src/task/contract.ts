@@ -1026,6 +1026,11 @@ export type KindContext = {
    */
   investigation?: string;
   /**
+   * A full, final or pre-merge review's: the facts AutoCraft computed at the head without a model (src/task/review/facts.ts), also
+   * placed at FACTS_PATH.
+   */
+  facts?: string;
+  /**
    * A ci-fix's of a car the PR was ejected from (TaskTrigger.failedBatch), at the head it was ejected at: what named the PR
    * (merge_ejections; its reason is the trigger's failedBatch summary), whether the cars rebuilt without it ran green with its
    * failure gone (outcome `held`), and, when a car triage named it, the triage's cause and the commands it ran.
