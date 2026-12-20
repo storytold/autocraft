@@ -111,7 +111,7 @@ Sign in at your origin as the operator, open Connect, and follow [Setting up a T
 
 ## 7. Review a pull request on the dashboard
 
-Open the pull request's item page (`/items/ORG/REPO/N`, or Items). Note the head in its header (`head abc1234`) and compare it with the pull request's newest commit on GitHub; while they differ, wait for the next poll. Type `review` in its chat. The page sends the head it shows with the request, and AutoCraft records it as the head you saw, but the review itself starts at the head the mirror holds when the review is queued (`tasks.head_at_start`). That is why you wait until the page's head matches GitHub's; step 8 checks which head the review read. Do not push to the pull request until the review ends: a review whose branch moves goes on with the new commits.
+Open the pull request's item page (`/items/ORG/REPO/N`, or Items). Note the head in its header (`head abc1234`) and compare it with the pull request's newest commit on GitHub; while they differ, wait for the next poll. Type `review` in its chat. The page sends the head it shows with the request, and that head is the one the start accepts. The review's own head (`tasks.head_at_start`) is the head the mirror holds when the review is queued. If the mirror is already past the accepted head by then, AutoCraft runs a delta review from the accepted head, and `head_at_start` is the newer commit. Waiting until the page's head matches GitHub's narrows that window but does not close it; step 8 checks which head the review read. Do not push to the pull request until the review ends: a review whose branch moves goes on with the new commits.
 
 The review's model call runs on your Task Runner and its tools in a workspace pod. Its result shows on the item page. The review comment it would post fails once and is not sent: the item's history has a line saying that GitHub writes are off.
 
@@ -129,7 +129,7 @@ REVIEWED=$(sql "SELECT head_at_start FROM tasks WHERE repo = '$KEY' AND number =
 gh pr view N --repo ORG/REPO --json headRefOid --jq .headRefOid
 ```
 
-`$REVIEWED`, the `head_at_start` of the review, is the commit the review read. It should be the commit `gh` prints and the head the item page showed in step 7. When it differs from the one `gh` prints, the pull request moved after the review was queued, or the mirror had not caught up when you typed `review`: the review started from `$REVIEWED`, not from GitHub's head, so repeat the evaluation on a pull request that nobody pushes to.
+`$REVIEWED`, the `head_at_start` of the review, is the commit the review read. It should be the commit `gh` prints and the head the item page showed in step 7. When it differs from the one `gh` prints, the pull request moved after the review was queued, or the mirror was past the head the page showed when you typed `review` (a delta review from the page's head): the review read `$REVIEWED`, not GitHub's head, so repeat the evaluation on a pull request that nobody pushes to.
 
 No GitHub write, on the instance and on GitHub:
 
