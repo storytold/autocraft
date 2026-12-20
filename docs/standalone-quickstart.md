@@ -121,15 +121,17 @@ The review's head, against the head GitHub has:
 
 ```sh
 sql() { kubectl exec -n autocraft autocraft-0 -c runner -- sqlite3 -readonly /data/mirror.db "$1"; }
-sql "SELECT name FROM tracked_repos"
+KEY=$(sql "SELECT t.name FROM tracked_repos t JOIN repos r ON r.name = t.name
+  WHERE lower(r.owner) = lower('ORG') AND lower(coalesce(r.gh_name, r.name)) = lower('REPO')")
+printf '%s\n' "$KEY"
 # one line: the key AutoCraft stores for ORG/REPO, REPO (or ORG+REPO when another owner's REPO is also known)
-KEY=$(sql "SELECT name FROM tracked_repos")
+[ -n "$KEY" ] && [ "$(printf '%s\n' "$KEY" | wc -l)" -eq 1 ] || echo "STOP: ORG/REPO has no unique tracked key"
 sql "SELECT id, kind, scope, state, outcome, head_at_start FROM tasks WHERE repo = '$KEY' AND number = N AND kind = 'review' ORDER BY id"
 REVIEWED=$(sql "SELECT head_at_start FROM tasks WHERE repo = '$KEY' AND number = N AND kind = 'review' ORDER BY id DESC LIMIT 1")
 gh pr view N --repo ORG/REPO --json headRefOid --jq .headRefOid
 ```
 
-`$REVIEWED`, the `head_at_start` of the review, is the commit the review read. It should be the commit `gh` prints and the head the item page showed in step 7. When it differs from the one `gh` prints, the pull request moved after the review was queued, or the mirror was past the head the page showed when you typed `review` (a delta review from the page's head): the review read `$REVIEWED`, not GitHub's head, so repeat the evaluation on a pull request that nobody pushes to.
+When the check prints `STOP`, every query that uses `$KEY` reads the wrong rows or none: stop here and look at `ac repos list`. `$REVIEWED`, the `head_at_start` of the review, is the commit the review read. It should be the commit `gh` prints and the head the item page showed in step 7. When it differs from the one `gh` prints, the pull request moved after the review was queued, or the mirror was past the head the page showed when you typed `review` (a delta review from the page's head): the review read `$REVIEWED`, not GitHub's head, so repeat the evaluation on a pull request that nobody pushes to.
 
 No GitHub write, on the instance and on GitHub:
 
