@@ -189,7 +189,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/v2/items/:repo/:n/notes/read", v2Item.notesRead),
     scoped(get("/api/v2/home", v2Home.get)),
     scoped(get("/api/v2/queue", v2Queue.get)),
-    scoped(get("/api/v2/bottlenecks", v2Bottlenecks.get)),
+    scoped(heavy(get("/api/v2/bottlenecks", v2Bottlenecks.get))),
     scoped(get("/api/v2/agents", v2Agents.get)),
     scoped(get("/api/v2/stats", v2Stats.get)),
     scoped(get("/api/v2/stats/headline", v2Stats.headline)),

@@ -1,14 +1,16 @@
 // Only recorded waits and decisions. A running task, a car checking its head and the passage of time are not blockers.
+import { createHash } from "node:crypto";
 import { loadItemRows, loadMergeWaits, type MergeWaitRow } from "../../../data/item/index.ts";
 import type { Db } from "../../../db/index.ts";
 import { tk } from "../../../i18n/index.ts";
 import { itemId, refs, type ItemKey, type RunnerWhy } from "../../../item/contract.ts";
+import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { visibleRepos } from "../visible.ts";
 import { reader, veiled } from "./common.ts";
 import type { BottlenecksResponse, MergeBottleneck } from "./shapes.ts";
 
-type Cause = Omit<MergeBottleneck, "oldest" | "affected">;
+type Cause = Omit<MergeBottleneck, "id" | "oldest" | "affected">;
 const runnerReason: Record<RunnerWhy, string> = {
   offline: tk("Task Runner offline"), busy: tk("All runner slots in use"), "at-limit": tk("Runner call limit reached"),
   reserved: tk("Runner slots reserved"), "quota-held": tk("Runner quota on hold"), "login-refresh": tk("Runner sign-in required"),
@@ -34,12 +36,12 @@ function upstream({ item, wait }: MergeWaitRow): ItemKey | null {
   return null;
 }
 
-function causeOf({ item, state, wait, since }: MergeWaitRow): Cause | null {
+function causeOf({ item, state, wait, since, parkedKind }: MergeWaitRow): Cause | null {
   const { repo } = item;
   if (state === "asking") return since === null
     ? { kind: "unknown", reason: tk("Decision details unavailable"), target: item }
     : { kind: "decision", reason: tk("Decision needed"), target: item };
-  if (state === "parked") return { kind: "hold", reason: tk("On hold"), target: item };
+  if (state === "parked") return { kind: "hold", reason: parkedKind === "backlog" ? tk("In the backlog") : tk("On hold"), target: item };
   if (!wait?.detail) return null;
   const opaque: Cause = { kind: "unknown", reason: tk("Upstream details unavailable"), target: item };
   const { kind } = wait;
@@ -95,13 +97,18 @@ function causeOf({ item, state, wait, since }: MergeWaitRow): Cause | null {
   }
 }
 
+// Bound total work and response size even when many starts share a long chain.
+const MAX_VISITS = 50_000;
+const tooLarge = () => new HttpError(422, tk("Too many merge dependencies. Select a narrower project."));
+
 /** A cycle has one stable representative regardless of where a chain enters it. Stop before any opaque hop. */
-function trace(start: MergeWaitRow, rows: Map<string, MergeWaitRow>, edges: Map<string, ItemKey>):
+function trace(start: MergeWaitRow, rows: Map<string, MergeWaitRow>, edges: Map<string, ItemKey>, budget: { remaining: number }):
   { chain: ItemKey[]; cause: Cause; resource?: string } | null {
   const chain: ItemKey[] = [];
   const seen = new Map<string, number>();
   let row = start;
   for (;;) {
+    if (--budget.remaining < 0) throw tooLarge();
     const id = itemId(row.item);
     const index = seen.get(id);
     if (index !== undefined) {
@@ -130,7 +137,9 @@ export async function get(db: Db, req: Req): Promise<BottlenecksResponse> {
   if (only && !allowed.has(only)) return { repos, groups: [] };
   const visible = (k: ItemKey) => allowed.has(k.repo) && Number.isSafeInteger(k.number) && k.number > 0 && !veiled(r, k);
   const rows = new Map<string, MergeWaitRow>();
-  for (const row of await loadMergeWaits(db, repos)) if (visible(row.item)) rows.set(itemId(row.item), row);
+  const waits = await loadMergeWaits(db, repos, MAX_VISITS + 1);
+  if (waits.length > MAX_VISITS) throw tooLarge();
+  for (const row of waits) if (visible(row.item)) rows.set(itemId(row.item), row);
   // A working or idle upstream has no wait row. Check those endpoints together before making any item links.
   const edges = new Map<string, ItemKey>();
   const missing = new Map<string, ItemKey>();
@@ -143,17 +152,19 @@ export async function get(db: Db, req: Req): Promise<BottlenecksResponse> {
   const endpoints = await loadItemRows(db, [...missing.values()]);
   for (const [id, next] of edges) if (!rows.has(itemId(next)) && !endpoints.has(itemId(next))) edges.delete(id);
 
+  const budget = { remaining: MAX_VISITS };
   const groups = new Map<string, MergeBottleneck>();
   for (const row of rows.values()) {
     if (!row.merging || (only && row.item.repo !== only)) continue;
-    const result = trace(row, rows, edges);
+    const result = trace(row, rows, edges, budget);
     if (!result) continue;
     const { cause, chain } = result;
-    // A ref can name a login or a hidden repo. Use it only internally, and never correlate opaque upstream waits.
-    const key = JSON.stringify([cause, cause.target ? null : result.resource]);
+    // Even group membership reveals which PRs share a personal runner. Only staff see that split.
+    const runner = r.staff && cause.kind === "runner" && result.resource?.startsWith("login:") ? result.resource : null;
+    const key = JSON.stringify([cause, runner]);
     let group = groups.get(key);
     if (!group) {
-      group = { ...cause, oldest: null, affected: [] };
+      group = { ...cause, id: createHash("sha256").update(key).digest("hex"), oldest: null, affected: [] };
       groups.set(key, group);
     }
     const since = row.since && Number.isFinite(Date.parse(row.since)) ? new Date(row.since).toISOString() : null;

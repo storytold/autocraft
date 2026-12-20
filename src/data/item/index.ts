@@ -69,20 +69,23 @@ function waitOf(r: Pick<StateDbRow, "wait_kind" | "wait_ref" | "wait_since" | "w
 }
 
 /** The merge dashboard follows waits through other goals and issues too. Read the graph in one snapshot, without task or question text. */
-export type MergeWaitRow = { item: ItemKey; merging: boolean; state: string; wait: Wait | null; since: string | null };
+export type MergeWaitRow = {
+  item: ItemKey; merging: boolean; state: string; wait: Wait | null; since: string | null; parkedKind: Parked["kind"] | null;
+};
 
-export async function loadMergeWaits(db: Db, repos: string[]): Promise<MergeWaitRow[]> {
+export async function loadMergeWaits(db: Db, repos: string[], limit: number): Promise<MergeWaitRow[]> {
   if (!repos.length) return [];
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.item_state as s")
     .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .leftJoin("main.questions as q", (j) => j.onRef("q.repo", "=", "s.repo").onRef("q.number", "=", "s.number").on("q.state", "=", "open"))
     .where(kx.inList(db, "s.repo", repos)).where("i.state", "=", "OPEN").where("s.state", "in", ["waiting", "asking", "parked"])
-    .select(["s.repo", "s.number", "s.kind", "s.state", "s.goal", "s.merge_head", "s.parked_at", "q.asked_at",
-      "s.wait_kind", "s.wait_ref", "s.wait_since", "s.wait_until", "s.wait_detail"]));
+    .select(["s.repo", "s.number", "s.kind", "s.state", "s.goal", "s.merge_head", "s.parked_kind", "s.parked_at", "q.asked_at",
+      "s.wait_kind", "s.wait_ref", "s.wait_since", "s.wait_until", "s.wait_detail"]).limit(limit));
   return rows.map((r) => ({
     item: { repo: r.repo, number: Number(r.number) }, merging: r.kind === "pr" && (r.goal === "merge" || r.merge_head !== null),
     state: r.state, wait: waitOf(r), since: r.state === "asking" ? r.asked_at : r.state === "parked" ? r.parked_at : r.wait_since,
+    parkedKind: r.parked_kind as MergeWaitRow["parkedKind"],
   }));
 }
 

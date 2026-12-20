@@ -314,6 +314,7 @@ export type QueueResponse = {
 
 /** GET /api/v2/bottlenecks. Only visible items, with each open merge PR counted once at the cause its chain ends at. */
 export type MergeBottleneck = {
+  id: string;
   kind: WaitKind | "decision" | "hold" | "cycle" | "unknown";
   /** English translation key. No raw wait refs, question text or errors. */
   reason: string;

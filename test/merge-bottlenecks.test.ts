@@ -3,7 +3,7 @@ import { afterEach, test } from "node:test";
 import { get } from "../src/dash/api/v2/bottlenecks.ts";
 import type { Req } from "../src/dash/types.ts";
 import { insertQuestion } from "../src/data/item/index.ts";
-import { itemId, type WaitKind } from "../src/item/contract.ts";
+import { itemId, type ParkedKind, type WaitKind } from "../src/item/contract.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
 
@@ -16,14 +16,15 @@ function req(query = "", scope?: string): Req {
 }
 
 async function seed(number: number, wait: [WaitKind, string, object?] | null, opts: {
-  repo?: string; kind?: "pr" | "issue"; since?: string; review?: boolean; closed?: boolean; queued?: boolean;
+  repo?: string; kind?: "pr" | "issue"; since?: string; review?: boolean; closed?: boolean; queued?: boolean; parked?: ParkedKind;
 } = {}) {
   const { repo = "app", kind = "pr", since = T1 } = opts;
   await w.db.run(w.db.k.insertInto("items").values({ repo, number, kind, state: opts.closed ? "CLOSED" : "OPEN", title: "A change", created_at: T0, updated_at: T1 }));
   await w.db.run(w.db.k.insertInto("item_state").values({
-    repo, number, kind, state: wait ? "waiting" : "asking", goal: opts.review ? "review" : "merge", updated_at: T1,
+    repo, number, kind, state: opts.parked ? "parked" : wait ? "waiting" : "asking", goal: opts.review ? "review" : "merge", updated_at: T1,
     ...(opts.queued && { merge_head: "abc", merge_mode: "batch", merge_queued_at: T0 }),
     ...(wait && { wait_kind: wait[0], wait_ref: wait[1], wait_detail: JSON.stringify(wait[2] ?? {}), wait_since: since }),
+    ...(opts.parked && { parked_kind: opts.parked, parked_by: "maintainer", parked_at: since }),
   }));
 }
 
@@ -57,6 +58,19 @@ test("a pre-queue decision groups direct and transitive dependants, counting onl
   assert.deepEqual(filtered.groups[0]!.target, { repo: "lib", number: 1 });
   assert.deepEqual((await get(w.db, req("repo=lib"))).groups.map((g) => g.affected.length), [1]);
   assert.doesNotMatch(JSON.stringify(await get(w.db, req("", "app"))), /lib|decision/);
+});
+
+test("parked causes distinguish backlog items from items on hold", async () => {
+  w = await (await world()).repo();
+  await seed(1, null, { kind: "issue", parked: "backlog" });
+  await seed(2, null, { kind: "issue", parked: "hold" });
+  await seed(3, ["item", "app#1"]);
+  await seed(4, ["item", "app#2"]);
+  const { groups } = await get(w.db, req());
+  assert.deepEqual(groups.map((g) => [g.reason, g.target?.number, g.affected.map((a) => a.item.number)]), [
+    ["In the backlog", 1, [3]],
+    ["On hold", 2, [4]],
+  ]);
 });
 
 test("quiet and hidden PRs cannot add impact, identify a cause or bridge a chain", async () => {
@@ -106,10 +120,35 @@ test("ties use the oldest known wait then the PR key, and absent endpoints never
   await seed(16, null);
   await w.pr(15);
   await w.db.run(w.db.k.insertInto("item_state").values({ repo: "app", number: 15, kind: "pr", state: "working", goal: "merge", updated_at: T0 }));
-  const { groups } = await get(w.db, req());
+  const viewer = await get(w.db, req());
+  const runners = viewer.groups.filter((g) => g.kind === "runner");
+  assert.deepEqual(runners.map((g) => g.affected.map((a) => a.item.number)), [[11, 12]]);
+  const staff = req();
+  staff.user.role = "operator";
+  const { groups } = await get(w.db, staff);
+  assert.notEqual(groups[1]!.id, groups[2]!.id);
   assert.deepEqual(groups.map((g) => g.affected[0]!.item.number), [13, 11, 12, 14, 16]);
   assert.equal(groups[0]!.kind, "unknown");
   assert.deepEqual(groups[0]!.affected[0]!.chain, []);
   assert.deepEqual(groups[3]!.affected[0]!.chain.map(itemId), ["app#15"]);
   assert.equal(groups[4]!.oldest, null);
+});
+
+test("a viewer's group survives a change of first PR without identifying a personal runner", async () => {
+  w = await (await world()).repo();
+  await seed(1, ["runner", "login:a", { why: "offline" }]);
+  await seed(2, ["runner", "login:b", { why: "offline" }]);
+  const before = await get(w.db, req());
+  await w.db.run(w.db.k.updateTable("items").set({ state: "CLOSED" }).where("number", "=", 1));
+  const after = await get(w.db, req());
+  assert.equal(after.groups[0]!.id, before.groups[0]!.id);
+  assert.deepEqual(after.groups[0]!.affected.map((a) => a.item.number), [2]);
+});
+
+test("a long shared chain fails explicitly instead of returning a partial ranking", async () => {
+  w = await (await world()).repo();
+  await w.db.write(async () => {
+    for (let n = 1; n <= 330; n++) await seed(n, ["item", `app#${n + 1}`]);
+  });
+  await assert.rejects(get(w.db, req()), { status: 422 });
 });

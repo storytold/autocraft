@@ -45,12 +45,11 @@ function Action({ group: g }: { group: MergeBottleneck }) {
   </Link>;
 }
 
-function Group({ group: g, now }: { group: MergeBottleneck; now: number }) {
+function Group({ group: g, now, title }: { group: MergeBottleneck; now: number; title: ReactNode }) {
   const n = g.affected.length;
-  const subject = g.target ? name(g.target) : g.repo ? repoLabel(g.repo) : null;
   return (
     <DisclosurePanel className="[overflow-wrap:anywhere]"
-      title={<>{t(g.reason)}{subject && <span className="font-normal"> · {subject}</span>}</>}
+      title={title}
       summary={<span className="num text-ink">
         <strong>{n === 1 ? t("1 PR") : t("{n} PRs", { n })}</strong>
         <span className="block">{g.oldest ? t("Oldest wait {duration}", { duration: span(now - Date.parse(g.oldest)) }) : t("Wait time unknown")}</span>
@@ -81,7 +80,15 @@ function Bottlenecks() {
   const [params, set] = useSearchParams();
   const repo = params.get("affected") ?? "";
   const { data, error, loading } = useQuery(`v2:bottlenecks:${repo}`, (a) => a.v2.bottlenecks(repo || undefined));
-  if (!data || error) return <Pending error={error} />;
+  if (!data) return <Pending error={error} />;
+  const titleCounts = new Map<string, number>();
+  const groups = data.groups.map((group) => {
+    const reason = t(group.reason);
+    const subject = group.target ? name(group.target) : group.repo ? repoLabel(group.repo) : null;
+    const title = subject ? `${reason} · ${subject}` : reason;
+    titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+    return { group, reason, subject, title };
+  });
   return (
     <>
       <div className="flex flex-wrap items-center gap-3">
@@ -99,7 +106,15 @@ function Bottlenecks() {
         {loading ? t("Loading bottlenecks…") : !data.groups.length ? t("No merge bottlenecks recorded.")
           : data.groups.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: data.groups.length })}
       </div>
-      {!loading && data.groups.map((g) => <Group key={name(g.affected[0]!.item)} group={g} now={now} />)}
+      {!loading && groups.map(({ group, reason, subject, title }) => {
+        const first = group.affected[0]!.item;
+        const pr = name(first);
+        return <Group key={group.id} group={group} now={now} title={<>
+          {reason}
+          {subject && <span className="font-normal"> · {subject}</span>}
+          {titleCounts.get(title)! > 1 && <span className="font-normal"> · {pr}</span>}
+        </>} />;
+      })}
     </>
   );
 }

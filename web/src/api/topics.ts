@@ -6,7 +6,7 @@
  * correct before it is listed here.
  */
 export type Topic =
-  | "repos" | "sync" | "items" | "jobs" | "usage" | "agents" | "envs" | "tasks" | "workspaces" | "access"
+  | "security" | "repos" | "sync" | "items" | "jobs" | "usage" | "agents" | "envs" | "tasks" | "workspaces" | "access"
   | "settings" | "outside" | "mainci" | "limits" | "discord" | "discord-links" | "downloads" | "build-features" | "remote-helpers" | "prompts" | "core" | "queue" | "github" | "trace" | "remote-calls" | "live-transcripts";
 
 const RULES: [prefix: string, topics: Topic[]][] = [
@@ -21,6 +21,7 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["v2:overview", ["core", "items", "queue", "jobs", "limits", "remote-helpers", "remote-calls", "agents", "envs", "tasks", "workspaces"]],
   // The merge queue also follows its train: cars, their members and merges (the `queue` topic).
   ["v2:queue", ["core", "items", "queue"]],
+  ["v2:bottlenecks:", ["core", "items", "security", "repos", "access"]],
   // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace). While a try
   // of the item runs, the item page also follows `remote-calls` for its progress line (ItemBody).
   ["v2:events:", ["core", "items", "github", "trace"]],

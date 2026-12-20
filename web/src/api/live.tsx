@@ -30,6 +30,11 @@ export function invalidateTopics(qc: QueryClient, topics: string[] | null, befor
     if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
     const read = q.meta?.topics as string[] | null | undefined;
     if (changed && read && !read.some((t) => changed.has(t))) continue;
+    // A visibility change can revoke access to part of the graph, even if the next fetch fails.
+    if (String(q.queryKey[0]).startsWith("v2:bottlenecks:") && (changed?.has("security") || changed?.has("repos") || changed?.has("access"))) {
+      void qc.resetQueries({ queryKey: q.queryKey, exact: true });
+      continue;
+    }
     const slot = per.get(q.queryHash) ?? { last: 0 };
     per.set(q.queryHash, slot);
     const fire = () => {

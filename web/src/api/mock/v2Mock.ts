@@ -201,12 +201,12 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         const target = { repo: "photocraft", number: 12031 };
         const since = new Date(nowMs() - 2 * 3600_000).toISOString();
         const groups: import("../v2").MergeBottleneck[] = [
-          { kind: "decision", reason: "Decision needed", target, oldest: since, affected: [
+          { id: "decision", kind: "decision", reason: "Decision needed", target, oldest: since, affected: [
             { item: target, since, chain: [] }, { item: { repo: "photocraft", number: 12012 }, since, chain: [target] },
           ] },
-          { kind: "runner", reason: "Task Runner offline", action: "runner", oldest: since,
+          { id: "runner", kind: "runner", reason: "Task Runner offline", action: "runner", oldest: since,
             affected: [{ item: { repo: "photocraft", number: 12025 }, since, chain: [] }] },
-          { kind: "author", reason: "Waiting for author", oldest: null,
+          { id: "author", kind: "author", reason: "Waiting for author", oldest: null,
             affected: [{ item: { repo: "texturecraft", number: 861 }, since: null, chain: [] }] },
         ];
         return wait({ repos, groups: groups.filter((g) => repos.includes(g.affected[0]!.item.repo) && (!repo || g.affected[0]!.item.repo === repo)) });
