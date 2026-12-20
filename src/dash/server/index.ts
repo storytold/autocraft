@@ -12,11 +12,15 @@ import type { AddressInfo } from "node:net";
 import { LOGIN, checkGithubId, getAccess } from "../../access.ts";
 import { audit, auditRefusedSignIn } from "../audit.ts";
 import type { Res, Role, Route, User } from "../types.ts";
-import { isLoopbackHost, type Config } from "./config.ts";
+import { readBranding, type Branding } from "../branding.ts";
+import { ConfigError, isLoopbackHost, type Config } from "./config.ts";
 import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
 import { visibleTo } from "../api/visible.ts";
+import { resolveRepoArgs } from "../api/item-ref.ts";
+import { t } from "../../i18n/index.ts";
+import { ITEMS_MAX } from "../api/v2/request.ts";
 import { allowedImage, ImageProxy, imageTokenSource, registerImageRepos } from "./images.ts";
 import { TokenBucket } from "./limits.ts";
 import { dbReady, serveHealth } from "../../health.ts";
@@ -30,20 +34,25 @@ import { mergedCheck } from "../../discord/role-panel.ts";
 import { discordOAuthFromEnv, isVerifyPath, verifyRoute, VERIFY_START_PATH, VERIFY_STATUS_PATH, type VerifyDeps } from "./verify.ts";
 import { LiveHub, type LiveOptions } from "./live.ts";
 import { finishRegistration, githubAppRoutes, startRegistration } from "./github-app.ts";
-import { OrgSetup } from "./github-setup.ts";
+import { installedElsewhere, OrgSetup } from "./github-setup.ts";
 import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
+import { grantHolds, signInAccess } from "./write-access.ts";
+import { isAddedStaff } from "../api/staff.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { appPermission } from "../../remote/permission.ts";
+import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
+import { localEmbedder } from "../../embed/model.ts";
+import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
+import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
@@ -53,19 +62,22 @@ import { withdrawGoneCalls } from "../../data/runners/index.ts";
 import { ClaimWaits, heldMsOf } from "../../remote/claim-wait.ts";
 import { scaled, TIME_SCALE } from "../../remote/time-scale.ts";
 import { isBusy } from "../../db.ts";
+import { commandBusyLine, gaveUpOnContention } from "../../commands/request.ts";
 import { hasFreshRunner, parseStatus, storeStatus } from "../../remote/helpers.ts";
 import { addressKey, parseLoginStart, pollLogin, startLogin } from "../../remote/device-login.ts";
 import { ENCODINGS, LIVE_BATCH_MAX, ROUTES, toolContent, TRANSCRIPT_MAX, type ClaimReply, type LoginPollReply, type LoginStartReply, type StatusReply, type ToolReply } from "../../remote/protocol.ts";
 import { userReserve } from "../../remote/reserve.ts";
 import { startLiveness } from "../../remote/liveness.ts";
-import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
+import { SUBAGENT_SCALE, WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
+import { STDIN_MAX_BYTES } from "../../build/workspace-tool-specs.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
-import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate } from "./util.ts";
+import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate, useBranding } from "./util.ts";
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
 import type { Db } from "../../db/index.ts";
+import { notePath } from "../../db/path-meter.ts";
 
 export const SESSION_COOKIE = "__Host-craft_session";
 /** `oauth_states.return_to` of an "act as you" authorization, which the shared sign-in callback tells apart from a sign-in by this prefix. */
@@ -86,7 +98,6 @@ const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ?
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
 const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
-const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
   png: "image/png", ico: "image/x-icon", woff2: "font/woff2", json: "application/json",
@@ -123,40 +134,52 @@ export type AppOptions = {
   live?: LiveOptions;        // GET /api/live timing; defaults suit production
   githubUserId?: (login: string) => Promise<number | null>; // numeric GitHub id of a login for new access entries; default: GitHub's API
   githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: api.github.com
+  vectors?: VectorIndex;     // the item vectors the MCP connector's find_related_items ranks; without them the tool is unavailable. createApp gives them only to the connector: startServer shares them with the default routes (defaultRoutes), a caller with its own routes passes the same index to its apiRoutes
+  commandItems?: TokenBucket; // the per-login command-item budget (tests give one that does not refill); default: 120 a minute, burst 200
 };
 
 type Compiled = Route & { parts: string[] };
 
 
-export async function defaultRoutes(githubUserId?: AppOptions["githubUserId"]): Promise<Route[]> {
+export async function defaultRoutes(githubUserId?: AppOptions["githubUserId"], vectors?: VectorIndex): Promise<Route[]> {
   const { apiRoutes } = await import("../api/index.ts");
-  return apiRoutes({ ...(githubUserId && { githubUserId }) });
+  return apiRoutes({ ...(githubUserId && { githubUserId }), ...(vectors && { vectors }) });
 }
 
 function compile(routes: Route[]): Compiled[] {
   return routes.map((r) => ({ ...r, parts: r.pattern.split("/").filter(Boolean) }));
 }
 
+/**
+ * A `:repo` parameter also takes a repo's `owner/name` as two segments: the web app sends it so, and a proxy that decodes an
+ * escaped slash (`owner%2Fname`) turns the one-segment form into it too. A route that matches the segments as they are wins.
+ */
 function match(routes: Compiled[], method: string, path: string): { route?: Compiled; params?: Record<string, string>; other: boolean } {
   const segs = path.split("/").filter(Boolean);
   let other = false;
-  for (const r of routes) {
-    if (r.parts.length !== segs.length) continue;
-    const params: Record<string, string> = {};
-    let ok = true;
-    for (let i = 0; i < segs.length && ok; i++) {
-      const p = r.parts[i]!;
-      if (p.startsWith(":")) {
-        try {
-          params[p.slice(1)] = decodeURIComponent(segs[i]!);
-        } catch {
-          ok = false;
-        }
-      } else ok = p === segs[i];
+  for (const joined of [false, true]) {
+    for (const r of routes) {
+      const at = joined ? r.parts.indexOf(":repo") : -1;
+      if (joined && at < 0) continue;
+      if (r.parts.length !== segs.length - (joined ? 1 : 0)) continue;
+      const own = joined ? [...segs.slice(0, at), `${segs[at]}/${segs[at + 1]}`, ...segs.slice(at + 2)] : segs;
+      const params: Record<string, string> = {};
+      let ok = true;
+      for (let i = 0; i < own.length && ok; i++) {
+        const p = r.parts[i]!;
+        if (p.startsWith(":")) {
+          try {
+            params[p.slice(1)] = i === at ? own[i]!.split("/").map(decodeURIComponent).join("/") : decodeURIComponent(own[i]!);
+          } catch {
+            ok = false;
+          }
+        } else ok = p === own[i];
+      }
+      if (!ok) continue;
+      if (r.method === method) return { route: r, params, other };
+      other = true;
     }
-    if (!ok) continue;
-    if (r.method === method) return { route: r, params, other };
-    other = true;
+    if (other) return { other };
   }
   return { other };
 }
@@ -185,10 +208,11 @@ async function readBody(req: IncomingMessage): Promise<URLSearchParams> {
 
 /**
  * The body cap of an MCP message from a credential offered the workspace tools (one that sends commands, of an operator or
- * a maintainer with the workspaces permission): workspace_open takes a patch of up to 1 MiB and workspace_write a file, which
- * JSON escaping can grow; any other keeps BODY_LIMIT.
+ * a maintainer with the workspaces permission): workspace_open takes a patch of up to STDIN_MAX_BYTES and workspace_write a
+ * file, which JSON escaping can grow (tabs, quotes and backslashes to twice their size); four times leaves room. Any other
+ * keeps BODY_LIMIT.
  */
-const MCP_BODY_LIMIT = 4 * 1024 * 1024;
+const MCP_BODY_LIMIT = 4 * STDIN_MAX_BYTES;
 
 async function readJson(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<unknown> {
   const raw = await readRaw(req, limit);
@@ -248,19 +272,47 @@ function cookie(name: string, value: string, maxAgeSec: number): string {
 
 export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const { config, db } = opts;
+  if (!config.secrets.oauth && await githubIdentity(db) !== "app") {
+    throw new ConfigError(t("Configure the OAuth App or select GitHub App identity with autocraft-server identity app."));
+  }
   const rdb = opts.remoteDb ?? db;
   const provider = opts.provider ?? providerFor(config, async () => await githubIdentity(db));
   // The org setup link signs in with the OAuth App even when dashboard sign-in uses the GitHub App.
-  const setupProvider = opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config));
+  const setupProvider = config.secrets.oauth ? opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config)) : null;
   const box = new TokenBox(config.secrets.sessionKey);
+  // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
+  const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
+  if (!config.secrets.oauth && !dbAppKeys.current()) throw new ConfigError(t("GitHub App keys are required for sign-in. Restore the app's keys and session_key."));
   const resealed = await resealLegacyValues(db, box);
   const resealedTotal = Object.values(resealed).reduce((a, b) => a + b, 0);
   if (resealedTotal) console.log(`re-sealed ${resealedTotal} stored token values under the current key (${Object.entries(resealed).map(([t, n]) => `${t} ${n}`).join(", ")})`);
-  // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
-  const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
   bindSecrets(config.secrets, dbAppKeys);
   useAppKeys(dbAppKeys);
   useTranscriptSealer(box);
+  // The pages and session-free files follow the branding the build this server serves records, read at startup (a record it
+  // cannot read stops the server) and again at each request, so a build made in place with the other branding is followed.
+  let branding: Branding;
+  try { branding = readBranding(config.webDist); } catch (e) { throw new ConfigError((e as Error).message); }
+  useBranding(branding);
+  let publicFiles = new Set(branding.publicFiles);
+  let brandingFault = "";
+  const followBranding = (): void => {
+    let now: Branding;
+    try {
+      now = readBranding(config.webDist);
+    } catch (e) {
+      // A record that went bad while running: keep the branding in use, and say so once.
+      const message = (e as Error).message;
+      if (message !== brandingFault) console.error(`dashboard branding: ${message}; keeping ${branding.name}`);
+      brandingFault = message;
+      return;
+    }
+    brandingFault = "";
+    if (now.name === branding.name) return;
+    branding = now;
+    useBranding(now);
+    publicFiles = new Set(now.publicFiles);
+  };
   // Without the runner's disk, build artifacts are asked of the runner (src/remote/runner-client.ts).
   const runnerBase = runnerUrl();
   useRunnerClient(runnerBase ? { url: runnerBase, sessionKey: config.secrets.sessionKey } : null);
@@ -280,7 +332,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
   const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
-  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
+  // A restricted Task Runner's posting authorization is kept as the login's GitHub App user token (src/remote/restricted.ts).
+  const keepTokens = async (login: string, githubId: number, tokens: Tokens): Promise<void> => await saveUserTokens(db, box, login, githubId, tokens);
+  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck(), keepTokens: () => keepTokens };
   const writeLimitSession = new RateLimiter(share(120), 60_000);
   const writeLimitIp = new RateLimiter(share(600), 60_000);
   const imageIndex = new ImageIndex(db);
@@ -298,6 +352,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // The Inbox MCP server (POST /mcp): calls per login and failed authentications per client address, and feedback posts per login as on the dashboard.
   const mcpLimitToken = new RateLimiter(share(240), 60_000);
   const mcpLimitIp = new RateLimiter(share(300), 60_000);
+  // Items a login applies commands to, through command and run_skill on /mcp (dry runs too) and the dashboard's selected rows:
+  // each item costs a refusal check, a facts read and a write, so the budget counts items, not calls. 120 a minute, which
+  // halves the 240 one-item calls a minute that the MCP limit above allows (the dashboard's writes were 120 a minute), and a
+  // burst of one full batch. The refill is divided between replicas but the burst is not, so a batch still fits one replica:
+  // a login that reaches every replica can spend up to 200 on each at once.
+  const commandItems = opts.commandItems ?? new TokenBucket(ITEMS_MAX, shareRate(2));
+  const tooManyItems = (wait: number): string => t("Too many command items for this login; wait {wait} seconds.", { wait });
   // Per helper token, sized for a helper with 16 slots and its fast-lane slot: each idle slot claims every CLAIM_RETRY_S
   // and again at once after a call ends, with retries on errors; status reports come on every change.
   const remoteClaimLimit = new RateLimiter(share(600), 60_000);
@@ -307,8 +368,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const remoteLeaseLimit = new RateLimiter(share(120), 60_000);
   // Live event batches of one lease: one every LIVE_FLUSH_S at most, sooner in bursts.
   const remoteLiveLimit = new RateLimiter(share(120), 60_000);
-  // Tool calls of one remote call (item, reference and check tools together).
+  // Tool calls of one remote call (item, reference and check tools together); a call whose subagents make tool calls on its lease
+  // (a full review's reviewers) gets SUBAGENT_SCALE times as many, as its run gets more workspace tool calls.
   const remoteToolLimit = new RateLimiter(share(300), 60_000);
+  const remoteToolLimitWide = new RateLimiter(share(300 * SUBAGENT_SCALE), 60_000);
+  const toolLimitOf = (lease: TaskLease): RateLimiter => (lease.subagents ? remoteToolLimitWide : remoteToolLimit);
   const remoteArchiveLimit = new RateLimiter(share(20), 60_000); // tarball fetches per lease
   // Task Runner device logins: starts per client address, polls per credential (one every 5 seconds, with slack).
   const loginStartLimit = new RateLimiter(share(10), 10 * 60_000);
@@ -442,11 +506,19 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (wait) return out({ status: 429, json: { error: "too many requests; wait a moment" }, headers: { "retry-after": String(wait) } });
     }
     if (route.operator && session.role !== "operator") return out(apiError(403, "operators only"));
+    // Charged before the handler, so a selection over the budget applies none of its items.
+    if (writes && route.items) {
+      const wait = commandItems.take(session.login.toLowerCase(), route.items(json));
+      if (wait) return out({ status: 429, json: { error: tooManyItems(wait) }, headers: { "retry-after": String(wait) } });
+    }
+    await resolveRepoArgs(params!, url.searchParams);
     const run = async (): Promise<Res> => await route.handler(db, {
       method, path: url.pathname, params: params!, query: url.searchParams, form: new URLSearchParams(), json,
       user: makeUser(db, box, provider, session, writes, await githubIdentity(db) === "app", read?.permissions),
       scope: route.scoped && !writes ? scopeOf(req) : null,
       csrf: session.csrf, ip: clientIp(req), nonce,
+      // The items a request's text lists are counted when it reads them (request()), beyond the ones charged above.
+      ...(writes && route.items && { spendItems: (n: number) => { const wait = commandItems.take(session.login.toLowerCase(), n); if (wait) throw new HttpError(429, tooManyItems(wait)); } }),
     });
     // A read request takes its settings from one reading of the table, as a planner pass does, its parts share the rows
     // they read alike (the item row, the repo lists) until one of them writes, and the reads they issue side by side go out as one.
@@ -471,9 +543,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     await live.add(res, async () => await loadSession(db, cookieId) !== null, session.idHash);
   }
 
-  /** Under the app identity with no app keys, sign-in has nothing to go through: it is refused, never sent to the OAuth App. */
-  const signInBlocked = async (): Promise<boolean> => await githubIdentity(db) === "app" && !opts.provider && !config.devAuth && !config.secrets.app;
-  const noAppPage = (nonce: string): Res => errorPage(nonce, 503, "Sign-in unavailable", "GitHub sign-in is set to the GitHub App, but no app keys are available. An operator must restore the app's keys or switch the GitHub identity back to the box account.");
+  const signInProblem = async (): Promise<string | null> => {
+    if (opts.provider || config.devAuth) return null;
+    if (await githubIdentity(db) === "box") {
+      return config.secrets.oauth ? null : t("Configure the OAuth App or restore GitHub App identity.");
+    }
+    if (config.secrets.app) return null;
+    return config.secrets.oauth
+      ? t("GitHub sign-in is set to the GitHub App, but no app keys are available. An operator must restore the app's keys or switch the GitHub identity back to the box account.")
+      : t("An operator must restore the GitHub App keys.");
+  };
 
   async function startOAuth(returnTo: string, selectAccount: boolean, scopes?: string[], p: Provider = provider): Promise<{ r: Res; cookies: string[] }> {
     const state = randomToken(24), verifier = randomToken(48);
@@ -484,18 +563,24 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     };
   }
 
-  const setup = new OrgSetup({
+  const setup = setupProvider ? new OrgSetup({
     db, config, deps: appDeps, provider: setupProvider,
     startOAuth: async (returnTo, scopes) => await startOAuth(returnTo, true, scopes, setupProvider),
     sameOrigin: (req) => sameOrigin(req),
     readForm: readBody,
-  });
+  }) : null;
+  const noSetup = (nonce: string): Res => errorPage(nonce, 503, t("Organization setup unavailable"), t("Organization setup links require an OAuth App."));
 
   async function auth(req: IncomingMessage, url: URL, nonce: string, cookies: Map<string, string>): Promise<{ r: Res; cookies?: string[] }> {
     const ip = clientIp(req);
     const path = url.pathname;
-    if (path.startsWith("/auth/setup") || path === "/auth/github-app/setup" || (path === "/auth/github-app/callback" && await setup.ownsState(url.searchParams.get("state") ?? ""))) {
+    if (path.startsWith("/auth/setup") || path === "/auth/github-app/setup" || (path === "/auth/github-app/callback" && await setup?.ownsState(url.searchParams.get("state") ?? ""))) {
       if (!signinLimit.allow(ip)) return { r: errorPage(nonce, 429, "Too many attempts", "Wait a few minutes and try again.") };
+      if (!setup) {
+        // GitHub returns here after every install of the app; only setup links need the OAuth App.
+        if (req.method === "GET" && path === "/auth/github-app/setup") return installedElsewhere(nonce, (await loadSession(db, cookies.get(SESSION_COOKIE)))?.role === "operator");
+        return { r: noSetup(nonce) };
+      }
       const out = await setup.handle(req, url, nonce, cookies, (await loadSession(db, cookies.get(SESSION_COOKIE)))?.role === "operator");
       if (out) return out;
     }
@@ -503,7 +588,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!signinLimit.allow(ip)) return { r: errorPage(nonce, 429, "Too many attempts", "Wait a few minutes and try again.") };
       const returnTo = safeReturnTo(url.searchParams.get("return_to"));
       if (await loadSession(db, cookies.get(SESSION_COOKIE))) return { r: { redirect: returnTo } };
-      if (await signInBlocked()) return { r: noAppPage(nonce) };
+      const problem = await signInProblem();
+      if (problem) return { r: errorPage(nonce, 503, "Sign-in unavailable", problem) };
       return await startOAuth(returnTo, url.searchParams.get("select") === "1");
     }
     if (req.method === "GET" && path === "/auth/authorize-app") {
@@ -531,15 +617,19 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!row || !code || !stateOk || Date.now() - Date.parse(row.created_at) > 600_000) {
         return { r: errorPage(nonce, 400, "Sign-in expired", "Start again from the sign-in link."), cookies: clear };
       }
-      const plainSignIn = !row.return_to?.startsWith("setup:") && !row.return_to?.startsWith(AUTHORIZE_PREFIX);
+      const setupReturn = row.return_to?.startsWith("setup:") ? row.return_to : null;
+      const plainSignIn = !setupReturn && !row.return_to?.startsWith(AUTHORIZE_PREFIX);
       // A sign-in finishes under the identity it started with; if that is no longer the current one, it starts again.
       const startedAs: "box" | "app" = row.identity === "app" ? "app" : row.identity === "box" ? "box" : await githubIdentity(db);
       const changed = async (): Promise<boolean> => plainSignIn && startedAs !== await githubIdentity(db);
-      if (plainSignIn && await signInBlocked()) return { r: noAppPage(nonce), cookies: clear };
+      const problem = plainSignIn ? await signInProblem() : null;
+      if (problem) return { r: errorPage(nonce, 503, "Sign-in unavailable", problem), cookies: clear };
       if (await changed()) return { r: errorPage(nonce, 400, "Sign-in failed", "The GitHub identity changed during sign-in. Start again."), cookies: clear };
-      let tokens: Tokens | null, who: GithubUser | null;
+      let tokens: Tokens | null, who: GithubUser | null, signInProvider: Provider | null = null;
       try {
-        const p = row.return_to?.startsWith("setup:") ? setupProvider : row.return_to?.startsWith(AUTHORIZE_PREFIX) ? (appProviderNow() ?? provider) : opts.provider || config.devAuth ? provider : providerFor(config, async () => startedAs);
+        const p = setupReturn ? setupProvider : row.return_to?.startsWith(AUTHORIZE_PREFIX) ? (appProviderNow() ?? provider) : opts.provider || config.devAuth ? provider : providerFor(config, async () => startedAs);
+        if (!p) return { r: noSetup(nonce), cookies: clear };
+        signInProvider = p;
         tokens = await p.exchange(code, row.verifier, callbackUrl);
         who = tokens ? await p.identity(tokens.access) : null;
       } catch (e) {
@@ -549,8 +639,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (!tokens || !who) {
         return { r: errorPage(nonce, 400, "Sign-in failed", "GitHub did not accept the sign-in. Start again."), cookies: clear };
       }
-      if (row.return_to?.startsWith("setup:")) {
-        const out = await setup.signedIn(row.return_to, tokens, who, nonce, cookies);
+      if (setupReturn && setup) {
+        const out = await setup.signedIn(setupReturn, tokens, who, nonce, cookies);
         return { r: out.r, cookies: [...clear, ...(out.cookies ?? [])] };
       }
       if (row.return_to?.startsWith(AUTHORIZE_PREFIX)) {
@@ -566,11 +656,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return { r: { redirect: safeReturnTo(row.return_to.slice(AUTHORIZE_PREFIX.length)) }, cookies: clear };
       }
       const login = who.login;
-      const access = await getAccess(db, login);
-      if (!access) {
-        await auditRefusedSignIn(db, login, { ip });
-        return { r: errorPage(nonce, 403, "Not authorised", `The GitHub account ${login} is not on this dashboard's access list.`), cookies: clear };
+      const signIn = await signInAccess(db, signInProvider!, tokens.access, who, async () => await githubIdentity(db) === "app");
+      if (!signIn.ok && signIn.why === "github") return { r: errorPage(nonce, 502, "Sign-in failed", "GitHub did not answer. Try again in a minute."), cookies: clear };
+      if (!signIn.ok) {
+        await auditRefusedSignIn(db, login, { ip, ...(signIn.why === "not-listed" ? {} : { reason: signIn.why }) });
+        const why = signIn.why === "renamed"
+          ? `The GitHub account ${login} is on this dashboard's access list under an earlier login. An operator can add it under this one.`
+          : `The GitHub account ${login} is not on this dashboard's access list.`;
+        return { r: errorPage(nonce, 403, "Not authorised", why), cookies: clear };
       }
+      const access = signIn.row;
       if (await checkGithubId(db, access.login, who.id) === "mismatch") {
         await auditRefusedSignIn(db, login, { ip, reason: "github-id-mismatch" });
         return { r: errorPage(nonce, 403, "Not authorised", `The GitHub account ${login} is not the account that was added to this dashboard's access list.`), cookies: clear };
@@ -635,18 +730,28 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return { r: errorPage(nonce, 404, "Not found", "No such page.") };
   }
 
-  /** A request with an operator's or maintainer's session: /healthz/checks gives them its times and counts. */
+  /** A request with the session of an operator or of a maintainer an operator added: /healthz/checks gives them its times and counts. */
   const staffCaller = async (req: IncomingMessage): Promise<boolean> => {
-    const role = (await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE)))?.role;
-    return role === "operator" || role === "maintainer";
+    const s = await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE));
+    return !!s && isAddedStaff(s);
   };
 
-  /** One request, counted by the database meter; a request that ran many statements is logged. The live stream is not a request-sized unit. */
+  /**
+   * One request, counted by the database meter as one unit of the `mcp` path (the MCP routes) or the `dashboard` path (the rest;
+   * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
+   */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if ((req.url ?? "").split("?")[0] === "/api/live") return await serve(req, res);
+    followBranding();
+    const pathname = (req.url ?? "").split("?")[0] ?? "";
+    if (pathname === "/api/live") return await serve(req, res);
+    const t = Date.now();
     const { stats } = await db.meter(() => serve(req, res));
+    notePath(isMcpPath(pathname) ? "mcp" : "dashboard", stats, { units: 1 }, t);
+    const seconds = (Date.now() - t) / 1000;
     if (stats.statements > REQUEST_STATEMENTS_LOGGED) {
-      console.log(`${req.method} ${(req.url ?? "").split("?")[0]}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database`);
+      console.log(`${req.method} ${pathname}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database${seconds > SLOW_REQUEST_SECONDS ? `, ${seconds.toFixed(1)} s` : ""}`);
+    } else if (seconds > SLOW_REQUEST_SECONDS) {
+      console.log(`${req.method} ${pathname}: ${seconds.toFixed(1)} s, ${stats.statements} statements`);
     }
   }
 
@@ -687,7 +792,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (Date.now() - lastPrune > 3_600_000) {
         lastPrune = Date.now();
         await pruneExpired(db);
-        await pruneTokens(db);
+        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
         apart(() => void vault.sweepRevocations().catch(() => {}));
       }
       // Dev auth lets anyone who reaches the port sign in as any login, so
@@ -740,7 +845,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
       }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
-      if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
+      if (method === "GET" && publicFiles.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);
       // A read request's handler shares what is read with its session.
       const isRead = method === "GET" && url.pathname.startsWith("/api/") && url.pathname !== "/api/live";
@@ -749,10 +854,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const api = (req.url ?? "").startsWith("/api/");
       if (e instanceof HttpError) return send(res, nonce, api ? apiError(e.status, e.message) : errorPage(nonce, e.status, "Request refused", e.message));
       // The database stayed locked past the connection's busy timeout (the helper routes wait only briefly): try again shortly.
-      if (isBusy(e)) {
+      // A command's write can also give up on a deadlock or serialization failure.
+      const command = req.method === "POST" && (req.url ?? "").split("?")[0] === "/api/v2/request";
+      if (isBusy(e) || (command && gaveUpOnContention(e))) {
         if (res.headersSent) return void res.destroy();
         res.writeHead(503, secure({ "cache-control": "no-store", "content-type": "application/json; charset=utf-8", "retry-after": String(BUSY_RETRY_S) }, "default-src 'none'"));
-        return void res.end(JSON.stringify({ error: "the database is busy; try again shortly" }));
+        // A command's write rolled back after request()'s own retries: say what was recorded, so the person knows what to send again.
+        return void res.end(JSON.stringify({ error: command ? commandBusyLine(e) : "the database is busy; try again shortly" }));
       }
       console.error(`${req.method} ${(req.url ?? "").split("?")[0]}: ${(e as Error).stack ?? e}`);
       if (!res.headersSent) send(res, nonce, api ? apiError(500, "server error; it is logged") : errorPage(nonce, 500, "Something went wrong", "The error is logged on the server."));
@@ -763,7 +871,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   /** The requests that need a session: the API, the live stream, images and the app's pages. */
   async function withSession(req: IncomingMessage, res: ServerResponse, url: URL, nonce: string, cookieId: string | undefined, isRead: boolean): Promise<void> {
     const method = req.method;
-    const { session, read } = await requestReads(cookieId, isRead ? url.pathname : null);
+    const reads = await requestReads(cookieId, isRead ? url.pathname : null);
+    const { read } = reads;
+    let { session } = reads;
+    if (session && !await grantHolds(db, box, provider, session, async () => await githubIdentity(db) === "app")) {
+      known.note(cookieId, null);
+      session = null;
+    }
     if (!session) {
       const wantsPage = method === "GET" && /text\/html/.test(String(req.headers.accept ?? ""));
       if (wantsPage) {
@@ -819,7 +933,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
     if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
-    if (!caller.canAgent) return reply(403, rpcError(-32001, "this Task Runner has no agent access; tick Agent access for it on the dashboard's Connect page"));
+    // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
+    if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
+    if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner
+      ? "this Task Runner has no agent access; turn on Agent access in its row under Task Runners on the dashboard's Connect page"
+      : "this CLI login has no agent access; turn on Agent access in its row under Agent and CLI access on the dashboard's Connect page"));
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
@@ -834,8 +952,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const waiting = m.method === "tools/call" ? waitingJson(res) : null;
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
-      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
-      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
+      db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
+      commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
+      ...(opts.vectors && { vectors: opts.vectors }),
+      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite, { auto: caller.auto }),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
       ...(waiting && { wait: waiting.opts }),
@@ -844,7 +964,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // reads as one, and a read ahead that failed is left to the code that needs it.
     const out = mcpWrites(m) || mcpExternal(m) ? await answer(await hasFreshRunner(db, caller.login)) : await db.shareReads(() => db.together(async () => {
       const [settings, reader, fresh] = await Promise.allSettled([
-        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
+        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false, { auto: caller.auto }), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
       ]);
       const runs = settled(fresh) ?? await hasFreshRunner(db, caller.login), snapshot = settled(settings);
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));
@@ -876,7 +996,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         }
         if (await user.canWrite(repo)) return true;
         const why = await user.permissionError?.(repo);
-        if (!why) return false;
+        // A login with no live session that the app cannot read is passed over without holding the claim, as a no.
+        if (!why || why === unreadWhy(login, repo)) return false;
         if (await cachedWrite(rdb, login, repo, PERM_READ_TTL)) return true;
         errors.set(repo, why);
         return false;
@@ -899,15 +1020,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (req.method !== method) return reply(405, { error: `use ${method}` }, { allow: method });
     const tooMany = (): void => reply(429, { error: "too many requests; wait a minute" }, { "retry-after": "60" });
     const db = rdb;
-    /** The runner credential's caller, or null once the refusal is sent. */
-    const runner = async (): Promise<McpCaller | null> => {
+    /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
+    const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
       const caller = await loadToken(db, bearer);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
         else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
-      if (caller.kind === "runner") return caller;
+      if (caller.kind === "runner" || isRestricted(caller)) return caller;
       reply(403, { error: "MCP Connector tokens cannot run tasks; log the Task Runner in with autocraft login" });
       return null;
     };
@@ -935,6 +1056,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         res.once("close", () => { if (!res.writableEnded) gone.abort(); });
         if (req.socket.destroyed) gone.abort();
         const claim = remote.parseClaim(await readRemoteJson(req));
+        // A restricted Task Runner leases only its owner's review-channel reviews (src/remote/restricted.ts), with no permission read.
+        if (isRestricted(caller)) {
+          const out = await claimRestricted(db, caller, claim, Date.now());
+          return reply(200, { ...out, encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies ClaimReply);
+        }
         // The permission reader's session read runs with the claim's first reads, which also read the mode: in the server mode the claim takes nothing.
         let errors: Map<string, string> | null = null;
         const perm = claimPermission(caller.login, caller.role).then((p) => (errors = p.errors, p));
@@ -995,7 +1121,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       }
       const [, server, name] = tool!;
       if (!TASK_TOOLS[server!] || !lease.servers.includes(server!)) return reply(403, { error: `this call has no ${server} tools` });
-      if (!remoteToolLimit.allow(String(lease.id))) return tooMany();
+      if (!toolLimitOf(lease).allow(String(lease.id))) return tooMany();
       const args = await readRemoteJson(req, toolBodyLimit(server!));
       const w = waitingJson(res);
       const r = await callTaskTool(db, lease, bearer!, server!, name, args, w.opts);
@@ -1037,7 +1163,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const server = url.pathname.slice(ROUTES.mcp.length + 1);
     const tools = TASK_TOOLS[server];
     if (!tools || !lease.servers.includes(server)) return reply(403, rpcError(-32001, `this call has no ${server} tools`));
-    if (!remoteToolLimit.allow(String(lease.id))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
+    if (!toolLimitOf(lease).allow(String(lease.id))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
       msg = await readJson(req, toolBodyLimit(server));
@@ -1201,11 +1327,19 @@ type RequestReads = { settings?: SettingsSnapshot; permissions?: CachedPermissio
 
 const settled = <T>(r: PromiseSettledResult<T>): T | undefined => (r.status === "fulfilled" ? r.value : undefined);
 
+/** Whether a request is one of an MCP server's (`/mcp`, and a remote call's tools under ROUTES.mcp): the `mcp` path, else `dashboard`. */
+const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname.startsWith(`${ROUTES.mcp}/`);
+
 /** A request that runs more statements than this is logged with its counts. */
 const REQUEST_STATEMENTS_LOGGED = 100;
 
+/** A request that takes longer than this (wall time) is logged. */
+const SLOW_REQUEST_SECONDS = 10;
+
 export async function startServer(opts: AppOptions): Promise<{ server: Server; url: string; app: Awaited<ReturnType<typeof createApp>>; close(): Promise<void> }> {
-  const app = await createApp({ ...opts, routes: opts.routes ?? (await defaultRoutes(opts.githubUserId)) });
+  // With the default routes, semantic search and the connector's find_related_items share one index and its embedding gate.
+  const vectors = opts.vectors ?? (opts.routes ? undefined : new VectorIndex(localEmbedder({ threads: 2 })));
+  const app = await createApp({ ...opts, ...(vectors && { vectors }), routes: opts.routes ?? (await defaultRoutes(opts.githubUserId, vectors)) });
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, (req, res) => void app.handle(req, res));
   // Job processes expire user-local leases only while this process stamps that it serves (src/remote/liveness.ts). The
   // stamp uses the helper routes' short busy timeout: a busy database skips a tick rather than stalling the event loop.

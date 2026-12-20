@@ -13,8 +13,10 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "act-transfer": "Moved issue",
   "act-request-reviewers": "Requested review",
   "batch-pr-close": "Closed PR",
+  "batch-pr-edit": "Edited PR",
   "merge": "Merged",
   "main-fast-forward": "Merged",
+  "main-merge": "Merged",
   "merge-check": "Posted the merge check",
   "merge-check-update": "Updated the merge check",
   "assign": "Assigned",
@@ -33,6 +35,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "fixissue-unclaim": "Deleted comment",
   // The item core's writes (src/effects/writers.ts).
   "core-comment": "Commented",
+  "core-pr-review": "Reviewed",
   "core-comment-edit": "Edited comment",
   "core-reply": "Replied",
   "core-close-comment": "Commented before closing",

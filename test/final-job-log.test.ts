@@ -222,7 +222,7 @@ test("a job resumed in the same runner does not reuse a stale log cursor while i
       writes++;
       if (writes === 1) throw new Error("the first attempt's final log write failed");
       // The pass already read its admission snapshot. Delay this write without waiting for a child to start:
-      // the new claim must wait for the final copy's fence transaction to commit.
+      // the resumed copy must wait for this write on the same host queue.
       if (writes === 2) { retrying(); await retryReleased; }
     }
     return await run(q);
@@ -306,7 +306,7 @@ for (const failedFinal of [false, true]) test(`a resumed job uses the stored cur
   }
 });
 
-test("a resumed job whose fresh log cursor cannot be read is given back without a crash or an unhosted claim", { timeout: 60_000 }, async (t) => {
+test("a resumed job retries a failed cursor read at the next copy without rerunning the job", { timeout: 60_000 }, async (t) => {
   const w = await setup(t);
   const job = await enqueue(w.db, "test-other", { ms: 0 }, "boss");
   await w.db.run(w.db.k.updateTable("jobs").set({ hold_epoch: 1, resumes: 1 }).where("id", "=", job.id));
@@ -314,22 +314,24 @@ test("a resumed job whose fresh log cursor cannot be read is given back without 
   let refused = 0;
   t.mock.method(w.db, "all", async (...args: Parameters<typeof w.db.all>) => {
     const compiled = args[0].compile();
-    if (!refused && compiled.sql.startsWith('select "job_id", "seq", "next_start",') && compiled.sql.includes('from "job_log_chunks"') && !compiled.sql.includes('"jobs"')) {
+    if (!refused && compiled.sql.startsWith('select "job_id", "seq",') && compiled.sql.includes('from "job_log_chunks"') && !compiled.sql.includes('"jobs"')) {
       refused++;
       throw new Error("the post-claim log cursor read failed");
     }
     return await all(...args);
   });
   await w.runner.tick();
-  assert.equal(refused, 1, "the cursor read after the claim failed");
+  await w.runner.idle();
+  assert.equal(refused, 1, "the first copy could not read the cursor");
   const row = (await w.db.get(w.db.k.selectFrom("jobs").select(["state", "held_by", "crash_resumes"]).where("id", "=", job.id)))!;
-  assert.equal(row.state, "queued");
-  assert.equal(row.held_by, null, "the unstarted claim was given back");
+  assert.equal(row.state, "done");
+  assert.equal(row.held_by, null);
   assert.equal(Number(row.crash_resumes), 0, "a cursor-read failure is no job crash");
   assert.equal(w.runner.running.size, 0);
+  assert.equal(await w.text(job.id), "");
   await w.runner.tick();
-  await w.runner.idle();
-  assert.equal((await getJob(w.db, job.id)).state, "done", "a later start can read the cursor and finish");
+  assert.match(await w.text(job.id), /other done/);
+  assert.equal((await getJob(w.db, job.id)).state, "done");
 });
 
 for (const stopping of [false, true]) test(`a job worker ${stopping ? "stops despite" : "retries"} a failed final log copy after the job releases its slot`, { timeout: 60_000 }, async (t) => {

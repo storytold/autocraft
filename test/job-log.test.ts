@@ -6,10 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { copyLogs, JOB_LOG_KEEP_BYTES, JOB_LOG_KEEP_MS, JobLogCopy, pruneJobLogs } from "../src/runner/job-log.ts";
+import { JOB_LOG_KEEP_BYTES, JOB_LOG_KEEP_MS, JobLogCopy, JobLogs, pruneJobLogs, storedLogTail } from "../src/runner/job-log.ts";
 import { jobDetail } from "../src/runner/jobs.ts";
-import { isFenced } from "../src/db/fence.ts";
-import { outsideJob } from "../src/runner/job-scope.ts";
 
 test("a long job log keeps its end within the cap, and the job page reads it without the file", async () => {
   const dir = mkdtempSync(join(SCRATCH, "job-log-"));
@@ -20,14 +18,15 @@ test("a long job log keeps its end within the cap, and the job page reads it wit
     const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: t, state: "running", started_at: t, log_path: path })
       .returning("id")))!.id);
     const copy = JobLogCopy.open(id, path);
+    const logs = new JobLogs();
     const line = (i: number) => `line ${i} ${"x".repeat(1000)}\n`;
     let n = 0;
     for (let batch = 0; batch < 20; batch++) {
       for (let i = 0; i < 30; i++) appendFileSync(path, line(n++));
-      await copyLogs(db, [copy], true);
+      await logs.copy(db, [copy], true);
     }
     appendFileSync(path, "the last line, unfinished");
-    await copyLogs(db, [copy], true);
+    await logs.copy(db, [copy], true);
 
     const chunks = await db.all(db.k.selectFrom("job_log_chunks").select("chunk").where("job_id", "=", id));
     const stored = chunks.reduce((a, c) => a + Buffer.byteLength(c.chunk), 0);
@@ -58,10 +57,11 @@ test("a log chunk with a NUL byte is copied without it, and the next chunk still
     const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: t, state: "running", started_at: t, log_path: path })
       .returning("id")))!.id);
     const copy = JobLogCopy.open(id, path);
+    const logs = new JobLogs();
     appendFileSync(path, "a\u0000b\u0007c\td\n");
-    await copyLogs(db, [copy], true);
+    await logs.copy(db, [copy], true);
     appendFileSync(path, "second\n");
-    await copyLogs(db, [copy], true);
+    await logs.copy(db, [copy], true);
     const rows = await db.all(db.k.selectFrom("job_log_chunks").select(["chunk", "start", "next_start"]).where("job_id", "=", id).orderBy("seq"));
     assert.equal(rows[0]!.chunk, "abc\td\n");
     assert.equal(Number(rows[1]!.start), Number(rows[0]!.next_start));
@@ -72,46 +72,71 @@ test("a log chunk with a NUL byte is copied without it, and the next chunk still
   }
 });
 
-test("a final log copy fences both inserts and pruning, keeping an insert committed before the claim changed", async (t) => {
-  const dir = mkdtempSync(join(SCRATCH, "job-log-fence-"));
+test("a run that gave its job up stores its last lines while the next run copies its own, on another host or on the same file in any process, and no text is lost or stored twice", async () => {
+  const dir = mkdtempSync(join(SCRATCH, "job-log-"));
   const db = await connectDb(join(dir, "jobs.db"));
   try {
-    const path = join(dir, "job.log");
-    const at = new Date().toISOString();
-    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "queued", log_path: path, hold_epoch: 1 })
+    const t = new Date().toISOString();
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: t, state: "running", started_at: t, log_path: null })
       .returning("id")))!.id);
-    const copy = JobLogCopy.open(id, path);
-    const hold = { id, holder: "first-host", epoch: 1 };
-    const first = "earlier line\n".repeat(18_000), second = "later line\n".repeat(12_000);
-    appendFileSync(path, first);
-    await copyLogs(db, [copy], true, hold);
-    let moved = false, staleInserts = 0, staleDeletes = 0;
-    const run = db.run.bind(db);
-    t.mock.method(db, "run", async (q: Parameters<typeof db.run>[0]) => {
-      const compiled = q.compile();
-      if (moved && /^insert into "job_log_chunks"/i.test(compiled.sql)) staleInserts++;
-      if (moved && /^delete from "job_log_chunks"/i.test(compiled.sql)) staleDeletes++;
-      const result = await run(q);
-      if (/^insert into "job_log_chunks"/i.test(compiled.sql) && compiled.parameters.includes(second)) {
-        // The INSERT has committed before a new claim arrives, but its cap prune has not started yet.
-        db.afterCommit(() => outsideJob(async () => {
-          await run(db.k.updateTable("jobs").set({ hold_epoch: 2, held_by: "second-host" }).where("id", "=", id));
-          moved = true;
-        }));
-      }
-      return result;
-    });
-    appendFileSync(path, second);
-    await assert.rejects(copyLogs(db, [copy], true, hold), isFenced);
-    assert.ok(moved, "ownership moved after the insert committed and before pruning");
-    const rows = await db.all(db.k.selectFrom("job_log_chunks").select(["seq", "chunk"]).where("job_id", "=", id).orderBy("seq"));
-    assert.deepEqual(rows.map((r) => r.chunk), [first, second], "the failed prune does not roll back the committed tail");
-    assert.equal(staleDeletes, 0, "the older claim cannot prune a newer owner's log");
+    // Two hosts (pods), each with its own disk: the job's log file on each is the same path name in a different directory.
+    const a = new JobLogs(), b = new JobLogs();
+    const onA = join(dir, "a.log"), onB = join(dir, "b.log");
+    const long = `first run ${"x".repeat(200)}\n`;
+    const first = JobLogCopy.open(id, onA, 1);
+    appendFileSync(onA, long);
+    await a.copy(db, [first], true);
+    // Parked and claimed again on B, whose first copy runs before the first run's last copy is stored.
+    const second = JobLogCopy.open(id, onB, 2, true);
+    appendFileSync(onB, "second run\n");
+    await b.copy(db, [second], true);
+    appendFileSync(onA, "first run, last line\n");
+    await a.copy(db, [first], true);
+    appendFileSync(onB, "second run, later\n");
+    await b.copy(db, [second], true);
+    // The second run ends and the job is claimed again on B, on the same file, before that run's last copy is stored.
+    appendFileSync(onB, "second run, last line\n");
+    const third = JobLogCopy.open(id, onB, 3, true);
+    await b.copy(db, [second], true);
+    appendFileSync(onB, "third run\n");
+    await b.copy(db, [third], true);
+    // Claimed again on A by a new process: its file holds the first run's text, more bytes than the stored log ends at in B's file.
+    const fourth = JobLogCopy.open(id, onA, 4, true);
+    appendFileSync(onA, "fourth run\n");
+    await new JobLogs().copy(db, [fourth], true);
+    const tail = await storedLogTail(db, id, 4096);
+    assert.equal(tail?.log, `${long}first run, last line\nsecond run\nsecond run, later\nsecond run, last line\nthird run\nfourth run\n`);
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    appendFileSync(path, "a stale owner's later output");
-    await assert.rejects(copyLogs(db, [copy], true, hold), isFenced);
-    assert.equal(staleInserts, 0, "the older claim cannot insert another chunk");
-    assert.deepEqual(await db.all(db.k.selectFrom("job_log_chunks").select(["seq", "chunk"]).where("job_id", "=", id).orderBy("seq")), rows);
+test("retrying a failed final copy keeps a different disk's tail and does not duplicate a newer run on this disk", async (t) => {
+  const dir = mkdtempSync(join(SCRATCH, "job-log-"));
+  const db = await connectDb(join(dir, "jobs.db"));
+  try {
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+    const a = new JobLogs(), b = new JobLogs();
+    const first = JobLogCopy.open(id, join(dir, "a.log"), 1);
+    const second = JobLogCopy.open(id, join(dir, "b.log"), 2, true);
+    appendFileSync(first.path, "first\n");
+    appendFileSync(second.path, "second\n");
+    const run = db.run.bind(db);
+    let unavailable = true;
+    t.mock.method(db, "run", async (q: Parameters<typeof db.run>[0]) => {
+      if (unavailable && /^insert into "job_log_chunks"/i.test(q.compile().sql)) throw new Error("temporary failure");
+      return await run(q);
+    });
+    await assert.rejects(a.finish(db, first), /temporary failure/);
+    await assert.rejects(b.finish(db, second), /temporary failure/);
+    unavailable = false;
+    appendFileSync(second.path, "third");
+    await new JobLogs().finish(db, JobLogCopy.open(id, second.path, 3, true));
+    await b.retryFinal(db, assert.fail);
+    await a.retryFinal(db, assert.fail);
+    assert.equal((await storedLogTail(db, id, 4096))?.log, "first\nsecond\nthird");
+    assert.ok(!a.hasPending && !b.hasPending);
   } finally {
     t.mock.restoreAll();
     await db.close();

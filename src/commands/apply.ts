@@ -3,9 +3,11 @@
 import { t } from "../i18n/index.ts";
 import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
 import { trackedDep } from "../owners.ts";
-import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { ownedBy } from "../owners.ts";
+import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
@@ -32,8 +34,8 @@ export type ApplyContext = {
   head: string | null;
   /**
    * The pull request's head the person saw when they wrote the command (the comment's head, the dashboard's view). A start
-   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts, and a start or approval
-   * records no head (By.head), since the surface did not say which head the person saw.
+   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts (`head`), which a start
+   * then accepts and a start or approval records (By.head).
    */
   seenHead?: string | null;
   live: LiveTasks;
@@ -43,6 +45,11 @@ export type ApplyContext = {
   replyRef?: string;
   /** The event key of the command or answer being applied: kept in the trigger of each task it asks for (TaskTrigger.said). */
   said?: string;
+  /**
+   * The written reason a merge gives over a blocker a fresh check confirmed (Part.verify): the person's message text, which must
+   * say more than the command (reasonGiven). Absent: no reason.
+   */
+  reason?: string;
   /** The links the item waits on (LinkFacts.waitsOn), with the head a pin was read at: what an `ignore` names. */
   linked?: readonly Linked[];
   /** The pins not on their repo's default branch (LinkFacts.offDefault): what an `ignore <repo>@<commit>` names. */
@@ -65,6 +72,8 @@ export type ApplyContext = {
    * (Part.handedTo), and the request plans them on the PR.
    */
   implementationPr?: number | null;
+  /** The issue's labels call for an investigation, whoever asked for one (IssueFacts.bug). */
+  bug?: boolean;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -167,12 +176,30 @@ function chosen(c: Command): Command {
 /** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
 export const choiceLine = (login: string): string => `${login} chose the recommended option of the open question.`;
 
-/** Task kinds whose decision question a person answers in their own words: the same task runs again with them. */
+/** Task kinds whose decision or failed-twice question a person answers in their own words: the same task runs again with them. */
 export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
 
-/** The task an `answer` to `q` runs again: the task whose end asked it, when it asked a decision and is of ANSWERED_KINDS. */
+/**
+ * The task an `answer` to `q` runs again: the task whose end asked it, when it is of ANSWERED_KINDS and asked a decision or failed
+ * twice (the question names it, Cause `failed-twice` taskId).
+ */
 export function taskAgain(q: Question | null | undefined, asker: Task | null | undefined): Task | null {
-  return q && asker && q.cause.kind === "decision" && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+  return q && asker && (q.cause.kind === "decision" || q.cause.kind === "failed-twice") && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+}
+
+/** Task kinds that carry the item's kept answers (ItemRow.answers): the pushing work. */
+const CARRY_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "do"]);
+
+/**
+ * The spec as a task is made from it: a pushing work task carries the item's kept answers (TaskTrigger.answers), without one its
+ * own instruction holds already (a task run again with that answer, a `do` in the answer's words). A car's CI fix works on other
+ * PRs' code too, so it carries none. Pure; the one place both the session's prompt and the gate get them from.
+ */
+export function withAnswers(spec: TaskSpec, row: Pick<ItemRow, "answers">): TaskSpec {
+  const own = spec.instruction ?? "";
+  const answers = (row.answers ?? []).filter((a) => a.questionId === null || a.questionId !== spec.trigger.questionId).filter((a) => !own.includes(a.words.trim()));
+  if (!spec.pushes || !CARRY_KINDS.has(spec.kind) || spec.trigger.carFix || !answers.length) return spec;
+  return { ...spec, trigger: { ...spec.trigger, answers: answers.map((a) => ({ login: a.login, words: a.words })) } };
 }
 
 /**
@@ -187,12 +214,12 @@ export function answeredInstruction(given: string | null, login: string, words: 
 const withLine = (given: string | null, line: string): string => (given?.trim() ? `${given.trim()}\n\n${line}` : line);
 
 /**
- * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it
- * waited on. An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
+ * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed, the update it
+ * waited on or the answers it carried (withAnswers adds the item's current ones). An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
  * (facts.ts updateHeld).
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
   return kept;
 }
 
@@ -208,16 +235,18 @@ export const linkedOf = (f: Facts | null): Linked[] => (f?.links?.waitsOn ?? [])
 export const holdsOf = (f: Facts | null): { item: ItemKey; source: "after" | "body" }[] =>
   (f?.links?.waitsOn ?? []).flatMap((l) => (l.hold && (l.state === "open" || l.state === "closed") ? [{ item: l.item, source: l.source === "after" ? "after" as const : "body" as const }] : []));
 
-/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names (parsePinRef; writtenRepo's rules for the repo). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
   const m = parsePinRef(target);
-  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
+  const repo = m && writtenRepo(m.owner, m.name);
+  return m && repo ? pins.filter((p) => p.upstream === repo && p.commit.startsWith(m.commit)) : [];
 }
 
-/** The links among `linked` to the pull request a target as written names. */
+/** The links among `linked` to the pull request a target as written names (writtenRepo's rules for the repo). */
 function linkedNamed(linked: readonly Linked[], target: string): Linked[] {
   const ref = parsePrRef(target);
-  return ref ? linked.filter((l) => l.item.repo.toLowerCase() === ref.name.toLowerCase() && l.item.number === ref.number) : [];
+  const repo = ref && writtenRepo(ref.owner, ref.name);
+  return ref && repo ? linked.filter((l) => l.item.repo === repo && l.item.number === ref.number) : [];
 }
 
 /** An autorepin target's upstream in a tracked repo and its `via` branch, for the task's trigger; none for `off` or another repo. */
@@ -229,6 +258,11 @@ function repinOf(target: string | null, tracked: readonly string[] | undefined):
 const isRepin = (s: Pick<TaskSpec, "kind" | "trigger">): boolean => s.kind === "do" && s.trigger.preset === "autorepin";
 const listOf = (ns: readonly number[]): string => (ns.length === 1 ? String(ns[0]) : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`);
 const isOpen = (p: Part): boolean => p.state === "planned" || p.state === "listed";
+/** A blocker with a class a fresh check decides before a person may merge it as is or drop it (Part.verify). */
+export const verifiedClass = (p: Pick<Part, "blocking" | "class">): boolean => p.blocking && (p.class === "regression" || p.class === "security" || p.class === "data-loss");
+/** The fewest words a written reason has: a bare `merge` gives none. */
+const REASON_WORDS = 5;
+export const reasonGiven = (text: string | undefined): boolean => !!text && text.trim().split(/\s+/).length >= REASON_WORDS;
 
 /** The parts a part reference names: its number, or words of its title among the open parts. */
 function partNamed(row: ItemRow, part: number | string): Part[] {
@@ -287,6 +321,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         if (!found.length) return no(typeof c.part === "number" ? t("{ref} has no part {n}.", { ref, n: c.part }) : t("No open part of {ref} matches “{words}”.", { ref, words: c.part }));
         if (found.length > 1) return no(t("“{words}” names parts {parts} of {ref}: drop them by number.", { ref, words: String(c.part), parts: listOf(found.map((p) => p.n)) }));
         if (found[0]!.state === "fixed") return no(t("Part {n} of {ref} is fixed already.", { ref, n: found[0]!.n }));
+        if (found[0]!.verify?.verdict === "confirmed") return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
         break;
       }
       case "resume":
@@ -310,7 +345,8 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
  * form, `autorepin`) meets `live.pushing` by the rule of TaskSpec.pushes. Pure.
  */
 export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: ApplyContext): Applied {
-  // A By arriving with the command names no head of its own: only the surface's head (ApplyContext.seenHead) is recorded.
+  // A By arriving with the command names no head of its own: the surface's head (ApplyContext.seenHead) is recorded, or, from a
+  // surface with none, the facts' head on the sender's own start or approval (atSeen).
   const { head: _sent, ...by } = sender;
   const r: ItemRow = { ...row, parts: row.parts.map((p) => ({ ...p })), requests: [...row.requests] };
   const tasks: TaskSpec[] = [];
@@ -323,11 +359,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
 
   const list = expandAnswer(commands, o.question);
   // `after`: the work this message sets waits for those items (ItemRow.after). Goal or pushing work sent without one ends the
-  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it.
+  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it. The reply names only the items that still
+  // hold (ApplyContext.holds): one that has landed no longer held anything, so it leaves the row silently.
   const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
   const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
   if (clearsAfter) {
-    lines.push(t("No longer waits for {items}.", { items: (r.after ?? []).map(itemId).join(", ") }));
+    const waiting = (r.after ?? []).filter((k) => (o.holds ?? []).some((h) => h.source === "after" && itemId(h.item) === itemId(k)));
+    if (waiting.length) lines.push(t("No longer waits for {items}.", { items: waiting.map(itemId).join(", ") }));
     delete r.after;
   }
   // While a dependency holds the work, pushing work waits in the requests: next() starts it once each has landed.
@@ -356,13 +394,19 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
-  // A person's start or merge approval on a PR records the head their surface showed them (By.head); a carry needs it at the
-  // carried head.
-  const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? null : null;
-  const atSeen = (b: By): By => (given ? { ...b, head: given } : b);
+  // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
+  // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
+  // sender's own By: another person's earlier start or approval stays as it was, since they never acted on that head.
+  const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
+  const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
+  // Another person's start takes over the item author's own review start that nobody approved: the author may have started it from a
+  // review channel, where its review runs on their own Task Runner and decides nothing (src/remote/restricted.ts).
+  const lower = (s: string): string => s.toLowerCase();
+  const authorsOwnReview = (): boolean => r.goal === "review" && r.approved === null && r.started !== null && !!o.author && by.login !== AUTO_RULE
+    && lower(r.started.login) === lower(o.author) && lower(by.login) !== lower(o.author);
   const start = (goal: Goal): void => {
-    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
+    if (r.goal === null || r.started === null || r.started.login === AUTO_RULE || authorsOwnReview()) r.started = by;
     r.started = atSeen(r.started);
     r.goal = goal;
     r.afterReview = null;
@@ -375,13 +419,17 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
   let updates = 0;
+  // Pushing work the automatic rule places beside a question these commands leave open starts once it is answered: the gate
+  // pushes none of AutoCraft's own work while a question is open (src/task/gate.ts itemLease). A person's runs beside it, and
+  // the question is checked against the new head after its push (src/item/next.ts besideQuestion).
+  const besideQuestion = by.login === AUTO_RULE && o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
     if (!held && !pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
       if (live) replaced.push(live.task.id);
       tasks.push(spec);
-      lines.push(t("Queued: {what}.", { what }));
+      lines.push(besideQuestion ? t("Queued until question {id} is answered: {what}.", { what, id: besideQuestion.id }) : t("Queued: {what}.", { what }));
     } else {
       r.requests.push(spec);
       queuedBehind = live?.task.id ?? null;
@@ -394,18 +442,34 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
     c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
-  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string): TaskSpec => ({
+  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
   /**
+   * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
+   * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
+   * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
+   * `fix` of its own, or the question is a proposal of a person's own words.
+   */
+  const answeredParts = (): TaskTrigger => {
+    const q = o.question;
+    if (!q || q.state !== "open" || q.kind !== "recommendation" || proposalOf(q) || r.kind !== "pr" || !answersQuestion(commands) || list.some((c) => c.word === "fix")) return {};
+    const open = r.parts.filter(isOpen).map((p) => p.n);
+    const named = new Set<number>();
+    for (const c of q.recommendation) if (c.word === "fix") for (const n of c.parts ?? open) if (open.includes(n)) named.add(n);
+    return named.size ? { questionId: q.id, parts: [...named].sort((a, b) => a - b) } : {};
+  };
+  /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
-   * that investigation (IssueFacts.investigates), so its retries investigate too.
+   * that investigation (IssueFacts.investigates), so its retries investigate too, until a plain review is asked for after it
+   * (issueReviewAsked).
    */
   const investigation = (): void => {
     if (row.kind !== "issue") return;
+    r.reviewAskedAt = null;
     const live = o.live.readOnly.filter((x) => isIssueReview(x.task) && !replaced.includes(x.task.id));
     if (live.some((x) => x.task.scope === "investigate") || tasks.some((x) => x.kind === "review" && x.scope === "investigate")) return;
     replaced.push(...live.map((x) => x.task.id));
@@ -413,6 +477,21 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       item: row.item, kind: "review", scope: "investigate", pushes: pushesOf("review", "investigate"), instruction: null,
       trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
     });
+  };
+  /**
+   * A plain `review`, `review and implement` or `review and plan` on an issue, or a `plan` that has the issue reviewed first (a
+   * bare one, or any on an issue with no goal): the person's latest review request is the issue review, so an investigation asked
+   * for before it no longer makes the item investigate (ItemRow.reviewAskedAt). Where the labels do not call for an investigation
+   * (ApplyContext.bug), a live one, a person's or a retry, gives way to it, as a live issue review gives way to `investigate`, and
+   * next() then starts the issue review; on a bug the live one is that review and goes on. After an issue review that has ended
+   * (reviewEnded) no new review starts, so nothing changes here and a live investigation goes on.
+   */
+  const issueReviewAsked = (): void => {
+    if (row.kind !== "issue" || reviewEnded) return;
+    r.reviewAskedAt = by.at;
+    if (o.bug) return;
+    for (const x of o.live.readOnly) if (x.task.kind === "review" && x.task.scope === "investigate" && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+    for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i]!.kind === "review" && tasks[i]!.scope === "investigate") tasks.splice(i, 1);
   };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
@@ -436,6 +515,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Investigation started by {login}: AutoCraft reproduces the bug, finds its root cause and writes a failing test; it comes back with one recommendation.", who));
           break;
         }
+        issueReviewAsked();
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
         break;
       case "merge":
@@ -464,6 +544,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
         r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
           lines.push(c.thenMerge
@@ -511,6 +592,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!ended || recommended) r.afterReview = "plan";
           r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
           if (investigates) investigation();
+          else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
             : !ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")
@@ -594,6 +676,20 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "drop": {
         const [p] = partNamed(r, c.part);
         if (!p || p.state === "fixed") break;
+        // A classed blocker is dropped only once a fresh review of the head has read it (Part.verify): that review drops it, or confirms it.
+        if (verifiedClass(p) && p.verify === undefined) {
+          p.verify = { want: "drop", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
+        if (p.verify?.verdict === "confirmed") {
+          lines.push(t("Part {n} is confirmed by a fresh check: it is fixed, or merged with a written reason, not dropped.", { n: p.n }));
+          break;
+        }
+        if (p.verify && p.state !== "dropped") {
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
         p.state = "dropped";
         p.droppedBy = by.login;
         p.droppedAt = by.at;
@@ -602,7 +698,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
-        const spec = doSpec(words.instruction, c.form, undefined, words.chose);
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? answeredParts() : {});
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -613,8 +709,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The task that asked runs again with the answer; an answer to a question no such task asked is free-form work in its words.
         const again = taskAgain(o.question, o.asker);
         const words = wordsOf(c);
+        // A person's own words stay in force for the item's later work (ItemRow.answers); a chosen option's are a model's.
+        if (!c.chosen && c.instructions.trim() && by.login !== AUTO_RULE) {
+          r.answers = [...(r.answers ?? []), { login: by.login, at: by.at, questionId: o.question?.id ?? null, words: c.instructions.trim() }].slice(-ANSWERS_KEPT);
+        }
         if (!again) {
-          placePushing(doSpec(words.instruction, "push", undefined, words.chose), c.instructions);
+          placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;
         }
         const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
@@ -665,9 +765,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "ask-author":
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
+          // Words over GitHub's comment limit are posted whole in several comments (commentPieces); the mention starts the first.
+          const [body, ...more] = commentPieces(scrub(c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply.")), GITHUB_COMMENT_MAX - 1_000 - o.author.length - 2);
           effects.push({
             item: row.item, as: null, key: `ask-author:${itemId(row.item)}:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
-            body: c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply."),
+            body: body ?? "", ...(more.length && { more }),
           });
         }
         lines.push(t("Asked the author; AutoCraft waits for their push or reply."));
@@ -763,6 +865,30 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
     r.droppedWork = null;
     lines.push(t("The merge no longer waits for the work that did not run."));
+  }
+  // A merge in answer to a stop's question accepts the stopping parts it leaves listed (Part.accepted), so the question does not come
+  // back for them; a later review's new stop asks again. A part the answer plans for fixing is not accepted.
+  const stopRule = o.question?.cause.kind === "decision" ? o.question.cause.rule : undefined;
+  if ((stopRule === "auto-stop" || stopRule === "regression") && by.login !== AUTO_RULE && answersQuestion(commands) && list.some((c) => c.word === "merge")) {
+    for (const p of r.parts) {
+      if (p.stop === undefined || p.state !== "listed" || p.accepted || p.verify) continue;
+      // A classed blocker a person merges as is is checked afresh first (Part.verify); the others are accepted now.
+      if (verifiedClass(p)) p.verify = { want: "accept", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };
+      else p.accepted = { login: by.login, at: by.at };
+    }
+  }
+  // A merge over a blocker a fresh check confirmed (Part.verify) needs a written reason: with one, the merge goes on and the reason is
+  // kept on the part; without one the part still holds the merge, and the line says so.
+  const confirmed = r.parts.filter((p) => p.verify?.verdict === "confirmed" && p.accepted === undefined && p.state === "listed");
+  if (confirmed.length && by.login !== AUTO_RULE && list.some((c) => c.word === "merge")) {
+    // The reason is the words after the command: a leading mention and `merge` or `yes` are not part of it.
+    const reason = (o.reason ?? "").trim().replace(/^(?:@\S+\s+)?(?:merge|yes)\b[:,.\s-]*/i, "");
+    if (reasonGiven(reason)) {
+      for (const p of confirmed) p.accepted = { login: by.login, at: by.at, reason };
+      lines.push(t("Merged over the fresh check's finding in part {parts} with {login}'s written reason.", { parts: listOf(confirmed.map((p) => p.n)), login: by.login }));
+    } else {
+      lines.push(t("Part {n} is confirmed by a fresh check: the merge waits for a person with write access to merge it with a written reason on this pull request.", { n: confirmed[0]!.n }));
+    }
   }
   // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
   // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.

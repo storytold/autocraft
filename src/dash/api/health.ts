@@ -2,7 +2,7 @@
 // and nothing about a repo they cannot see.
 import type { Health, HealthProblem } from "../../../web/src/api/types.ts";
 import { jevEnabled, jevOutage } from "../../agents/jev.ts";
-import { blankIfHidden } from "../../data/control/index.ts";
+import { blankIfHidden, trainOffText } from "../../data/control/index.ts";
 import type { TripRow } from "../../data/control/types.ts";
 import { itemPath } from "../../../web/src/lib/links.ts";
 import { loadAttention } from "../../data/views/attention.ts";
@@ -12,7 +12,7 @@ import { effectsInTx } from "../../db/effects.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
 import { t } from "../../i18n/index.ts";
 import { mainCiRepos, type MainCiRepoRow } from "../../mainci/index.ts";
-import { DEFAULT_PER_DAY, LIMIT_STEPS } from "../../runner/autopilot.ts";
+import { CORE_LIMITS, DEFAULT_PER_DAY, LIMIT_STEPS } from "../../runner/autopilot.ts";
 import { loadSteps } from "../../runner/steps.ts";
 import type { Req } from "../types.ts";
 import { pipelineSwitch, type PipelineSwitch } from "./limits.ts";
@@ -91,9 +91,9 @@ export async function health(db: Db, req: Req): Promise<Health> {
   const { state, problems } = await healthProblems(db, { hidden, staff, nowMs, facts, ci });
   for (const trip of facts.stops.trips) {
     const why = blankIfHidden(trip.reason, hidden);
-    problems.push({ id: `breaker:${trip.stage}`, area: "breaker", tone: "bad", text: `${stepTitle(trip.stage)} is stopped by its breaker${why ? `: ${clip(why, 120)}` : ""}`, to: tripTarget(trip, hidden, staff), since: trip.trippedAt });
+    problems.push({ id: `breaker:${trip.stage}`, area: "breaker", tone: "bad", text: trip.stage.startsWith("merge:") ? clip(trainOffText(trip.stage.slice("merge:".length), { ...trip, reason: why }), 160) : `${stepTitle(trip.stage)} is stopped by its breaker${why ? `: ${clip(why, 120)}` : ""}`, to: tripTarget(trip, hidden, staff), since: trip.trippedAt });
   }
-  for (const l of facts.stops.zeroLimits) problems.push({ id: `limit:${l.step}`, area: "limit", tone: "warn", text: `${steps.get(l.step)?.title ?? l.step} is paused (limit 0 a day)`, to: "/pipeline", since: null });
+  for (const l of facts.stops.zeroLimits) problems.push({ id: `limit:${l.step}`, area: "limit", tone: "warn", text: `${CORE_LIMITS.find((c) => c.step === l.step)?.label ?? steps.get(l.step)?.title ?? l.step} is paused (limit 0 a day)`, to: "/pipeline", since: null });
   // The signed-in person's own stored token can no longer be refreshed, so merges and closes they approve cannot run as them.
   const own = facts.health.userTokens.find((u) => u.login.toLowerCase() === req.user.login.toLowerCase());
   if (own) problems.unshift({ id: "user-token:own", area: "account", tone: "bad", text: t("AutoCraft can no longer act as you on GitHub. Authorize again"), to: "/auth/authorize-app", fullPage: true, since: own.updated_at });
