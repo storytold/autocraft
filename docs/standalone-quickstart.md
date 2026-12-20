@@ -62,15 +62,17 @@ Copy `deploy/k8s/autocraft.yaml` and edit your copy:
 
 - Give the runner the cluster access of [Build pods](operations.md#build-pods) ("What the cluster must provide"): a ServiceAccount bound to the Role in `autocraft-builds`, plus `get` and `create` on `pods/exec` there, since the workspace tools run through exec. The manifest sets `automountServiceAccountToken: false`, so set `serviceAccountName` on the pod and mount the account's token and `ca.crt` into the runner container only, at `/var/run/secrets/kubernetes.io/serviceaccount`. Add the NetworkPolicies of the same table.
 
-Then follow the first start of [Kubernetes](operations.md#kubernetes): apply with `replicas: 0`, place `secrets.json` on the `config-autocraft-0` claim (uid 10001, mode 0600) from a helper pod, delete the helper, and scale to 1. Under the App identity the `autocraft-github` Secret is not needed; the manifest refers to it as optional. Put the dashboard Service (3005) behind your TLS ingress and never publish 8981 ([Outside access](deploy-checklist.md#outside-access)). `https://autocraft.example.com/healthz` answers `ok` once the dashboard runs.
+Then follow the first start of [Kubernetes](operations.md#kubernetes): apply with `replicas: 0`, place `secrets.json` on the `config-autocraft-0` claim (uid 10001, mode 0600) from a helper pod, delete the helper, and scale to 1. Under the App identity the `autocraft-github` Secret is not needed; the manifest refers to it as optional. Put the dashboard Service (3005) behind your TLS ingress and never publish 8981 ([Outside access](deploy-checklist.md#outside-access)).
+
+The `dashboard` container does not come up yet: a secrets file without the OAuth App pair needs the GitHub App identity, which step 4 selects, so until then the dashboard exits at each start (`kubectl logs -n autocraft autocraft-0 -c dashboard` names `autocraft-server identity app`) and Kubernetes restarts it with a growing back-off. The `runner` container keeps running, so go on with step 4 in it.
 
 ## 4. First operator and a scoped first sync
 
-Run the CLI in the runner container; the image's entrypoint passes any command to it:
+Run the CLI in the runner container; the image's entrypoint passes any command to it. Select the App identity first, before anything else:
 
 ```sh
 ac() { kubectl exec -n autocraft autocraft-0 -c runner -- /app/deploy/entrypoint.sh "$@"; }
-ac identity app
+ac identity app                # the dashboard starts at its next restart after this
 ac access add YOUR_GITHUB_LOGIN --operator
 ac repos home-owner ORG
 ac repos track ORG/REPO
@@ -83,9 +85,11 @@ ac sync-status
 
 Leave Review, Fix, Merge and Fix red main off, so nothing runs that nobody started; the merge train runs as a dry run in this mode. Tracking and sync: [Tracked repos](operations.md#tracked-repos).
 
+Once `identity app` has run, the `dashboard` container starts at its next restart (the back-off can take up to five minutes) and stays up: `kubectl get pod -n autocraft autocraft-0` shows all three containers ready, and `https://autocraft.example.com/healthz` answers `ok`.
+
 ## 5. Workspace environment
 
-Reviews run read-only in a workspace pod at the PR head. Add one Kubernetes environment whose workspace pods use the cluster's default priority, so the cluster needs none of AutoCraft's PriorityClasses:
+Reviews run read-only in a workspace pod at the PR head. Add one Kubernetes environment whose workspace pods use the cluster's default priority. With `--workspace-priority cluster-default`, the workspace pods and the pods their sessions start name no priority class, so `craft-workspace-v2` and `craft-session-build` need not exist:
 
 ```sh
 ac envs add pods --label "Cluster pods" --kind kubernetes --slots 2 --workspace-slots 2 \
@@ -95,7 +99,11 @@ ac envs toolchains ORG/REPO    # the toolchain the repository builds in, and whe
 ac envs list                   # pods: online
 ```
 
-Name the toolchain your repository needs (`rust-stable` or `node-<major>`) with an image pinned by digest ([Toolchain images](operations.md#toolchain-images)). Every other option, such as `--storage-class` when the cluster has no `local-path` class, is in the settings table of [Build pods](operations.md#build-pods). The Environments page (`/envs`) shows the environment online.
+Name the toolchain your repository needs (`rust-stable` or `node-<major>`) with an image pinned by digest ([Toolchain images](operations.md#toolchain-images)). Every other option, such as `--storage-class` when the cluster has no `local-path` class, is in the settings table of [Build pods](operations.md#build-pods).
+
+That setting does not cover the environment's build pods. They still name AutoCraft's build classes (`craft-build`, `craft-merge` and `craft-build-continue`, value 1000 or more), and a cluster without these PriorityClasses refuses them. Either define the three classes in the cluster as never preempting, or give every build pod one class the cluster already has with `ac envs set pods --priority-class NAME`. How build pod and workspace pod priorities relate is under `--priority-class` and `--workspace-priority` in that table.
+
+The Environments page (`/envs`) shows the environment online.
 
 ## 6. Task Runner
 
@@ -103,7 +111,7 @@ Sign in at your origin as the operator, open Connect, and follow [Setting up a T
 
 ## 7. Review a pull request on the dashboard
 
-Open the pull request's item page (`/items/ORG/REPO/N`, or Items). Note the head in its header (`head abc1234`) and compare it with the pull request's newest commit on GitHub; while they differ, wait for the next poll. Type `review` in its chat. The page sends the head it shows with the request, so the review starts at that head. Do not push to the pull request until the review ends: a review whose branch moves goes on with the new commits.
+Open the pull request's item page (`/items/ORG/REPO/N`, or Items). Note the head in its header (`head abc1234`) and compare it with the pull request's newest commit on GitHub; while they differ, wait for the next poll. Type `review` in its chat. The page sends the head it shows with the request, and AutoCraft records it as the head you saw, but the review itself starts at the head the mirror holds when the review is queued (`tasks.head_at_start`). That is why you wait until the page's head matches GitHub's; step 8 checks which head the review read. Do not push to the pull request until the review ends: a review whose branch moves goes on with the new commits.
 
 The review's model call runs on your Task Runner and its tools in a workspace pod. Its result shows on the item page. The review comment it would post fails once and is not sent: the item's history has a line saying that GitHub writes are off.
 
@@ -113,23 +121,28 @@ The review's head, against the head GitHub has:
 
 ```sh
 sql() { kubectl exec -n autocraft autocraft-0 -c runner -- sqlite3 -readonly /data/mirror.db "$1"; }
-sql "SELECT id, kind, scope, state, outcome, head_at_start FROM tasks WHERE number = N AND kind = 'review' ORDER BY id"
+sql "SELECT name FROM tracked_repos"
+# one line: the key AutoCraft stores for ORG/REPO, REPO (or ORG+REPO when another owner's REPO is also known)
+KEY=$(sql "SELECT name FROM tracked_repos")
+sql "SELECT id, kind, scope, state, outcome, head_at_start FROM tasks WHERE repo = '$KEY' AND number = N AND kind = 'review' ORDER BY id"
+REVIEWED=$(sql "SELECT head_at_start FROM tasks WHERE repo = '$KEY' AND number = N AND kind = 'review' ORDER BY id DESC LIMIT 1")
 gh pr view N --repo ORG/REPO --json headRefOid --jq .headRefOid
 ```
 
-`head_at_start` of the review is the commit `gh` prints and the head the item page showed.
+`$REVIEWED`, the `head_at_start` of the review, is the commit the review read. It should be the commit `gh` prints and the head the item page showed in step 7. When it differs from the one `gh` prints, the pull request moved after the review was queued, or the mirror had not caught up when you typed `review`: the review started from `$REVIEWED`, not from GitHub's head, so repeat the evaluation on a pull request that nobody pushes to.
 
 No GitHub write, on the instance and on GitHub:
 
 ```sh
-sql "SELECT kind, state, error FROM effects WHERE number = N ORDER BY id"
+sql "SELECT kind, state, error FROM effects WHERE repo = '$KEY' AND number = N ORDER BY id"
 # every effect that writes to GitHub: failed, "GitHub writes are off: …"
 sql "SELECT action, count(*) FROM audit GROUP BY action ORDER BY action"
 # no GitHub write action (src/github/actions.ts at the image's revision, and *-push);
 # only github-app-manager, app-install-removed and webhook-redeliver may appear among them
 gh api --paginate repos/ORG/REPO/issues/N/timeline \
   --jq '.[] | select((.actor.login // .user.login // "") == "SLUG[bot]") | .event'
-gh api repos/ORG/REPO/commits/HEAD_SHA/check-runs --jq '.check_runs[] | select(.app.slug == "SLUG") | .name'
+gh api --paginate "repos/ORG/REPO/commits/$REVIEWED/check-runs?per_page=100" \
+  --jq '.check_runs[] | select(.app.slug == "SLUG") | .name'
 # both print nothing
 ```
 
