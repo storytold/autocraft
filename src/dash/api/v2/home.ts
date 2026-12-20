@@ -24,9 +24,12 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
   const personal = inboxRows.filter((row) => !veiled(r, row.item));
   const impact = await loadInboxImpact(db, personal.map((row) => row.item), repos, r.quiet);
   const count = (k: (typeof personal)[number]) => impact.get(refOf(k.item)) ?? 0;
-  const active = personal.filter((row) => !row.snoozedUntil);
-  if (req.query.get("decisionOrder") === "impact") active.sort((a, b) => count(b) - count(a));
-  const shown = [...active.slice(0, LIST), ...personal.filter((row) => row.snoozedUntil)];
+  const splitSnoozed = req.query.get("splitSnoozed") === "1";
+  const inboxCandidates = splitSnoozed ? personal.filter((row) => !row.snoozedUntil) : personal;
+  if (req.query.get("decisionOrder") === "impact") inboxCandidates.sort((a, b) => count(b) - count(a));
+  else if (!splitSnoozed) inboxCandidates.sort((a, b) => a.id - b.id);
+  const snoozedRows = splitSnoozed ? personal.filter((row) => row.snoozedUntil) : [];
+  const shown = [...inboxCandidates.slice(0, LIST), ...snoozedRows];
   const inboxKeys = shown.map((row) => row.item);
   const keys = [...inboxKeys, ...waitingKeys, ...notesShown.map((n) => n.item)];
   const [vs, cards, runs, history] = await Promise.all([
@@ -45,7 +48,7 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
     const question = questionShape(v.question);
     question.prior = questionHistory(r, current, past);
     const result = { item: k, ...entry(k), question, blockedPrs: count(row) };
-    if (row.snoozedUntil) snoozed.push({ ...result, until: row.snoozedUntil });
+    if (splitSnoozed && row.snoozedUntil) snoozed.push({ ...result, until: row.snoozedUntil });
     else inbox.push(result);
   }
   const notes: HomeResponse["notes"] = [];

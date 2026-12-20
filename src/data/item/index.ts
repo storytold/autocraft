@@ -929,12 +929,8 @@ async function finishQuestion(db: Db, id: number, update: Compilable<unknown>): 
  */
 export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[]): Promise<boolean> {
   const q = queryDb(db);
-  if ((await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
-    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes !== 1) return false;
-  const retained = inbox.map((login) => login.toLowerCase());
-  await q.run(q.k.deleteFrom("main.question_snoozes").where("question_id", "=", id)
-    .where(kx.inList(db, "login", retained, "text", true)));
-  return true;
+  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
+    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
 }
 
 /** Changes inbox visibility for just this recipient. Lock the question against resolution and reassignment. */

@@ -157,6 +157,15 @@ CREATE OR REPLACE TRIGGER discord_links_alerts AFTER DELETE ON discord_links FOR
   jobs_ever: { source: "9420d638eb1638c5", pg: ever("jobs_ever", "jobs") },
   build_tasks_ever: { source: "3669296ce2a795ea", pg: ever("build_tasks_ever", "build_tasks") },
   agent_run_items_ever: { source: "c8db631ac90b69c3", pg: ever("agent_run_items_ever", "agent_run_items") },
+  questions_inbox_snoozes: {
+    source: "1f82f1aaa4015982",
+    // Cast the CASE result so a planned cast cannot see malformed inbox text.
+    pg: `${fn("questions_inbox_snoozes", `  DELETE FROM question_snoozes WHERE question_id = NEW.id AND NOT EXISTS (
+    SELECT 1 FROM json_array_elements((CASE WHEN NEW.inbox IS JSON ARRAY THEN NEW.inbox END)::json) j
+    WHERE json_typeof(j) = 'string' AND lower((j #>> '{}') COLLATE "C") = question_snoozes.login
+  );`)}
+CREATE OR REPLACE TRIGGER questions_inbox_snoozes AFTER UPDATE OF inbox ON questions FOR EACH ROW EXECUTE FUNCTION trg_questions_inbox_snoozes();`,
+  },
   // Self-updating triggers (ADDED_INDEXES) set NEW in a BEFORE UPDATE trigger instead of updating the row again.
   decisions_answered_role: {
     source: "47e3f80a81045e2f",

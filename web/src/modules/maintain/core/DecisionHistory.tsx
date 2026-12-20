@@ -1,15 +1,15 @@
-import { t } from "../../../../../src/i18n/index.ts";
+import { t, tk } from "../../../../../src/i18n/index.ts";
 import type { QuestionShape } from "../../../api/v2";
 import { when } from "../../../lib/format";
 
 const changes = {
-  head: "The pull request head changed.",
-  "default-head": "The default branch head changed.",
-  base: "The merge base changed.",
-  task: "A different task was recorded.",
-  plan: "A different plan was recorded.",
-  wording: "The question wording changed.",
-  actions: "The offered actions changed.",
+  head: tk("The pull request head changed."),
+  "default-head": tk("The default branch head changed."),
+  base: tk("The merge base changed."),
+  task: tk("A different task was recorded."),
+  plan: tk("A different plan was recorded."),
+  wording: tk("The question wording changed."),
+  actions: tk("The offered actions changed."),
 } as const;
 
 export function DecisionHistory({ prior }: { prior: QuestionShape["prior"] }) {

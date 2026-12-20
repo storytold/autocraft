@@ -225,13 +225,14 @@ export type ItemEventsResponse = {
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------
 
-/** `GET /api/v2/home`: what needs the caller, what is stuck, and the work in flight. */
 export type InboxEntry = ItemFacts & StateFields & { item: ItemKey; question: QuestionShape; blockedPrs: number };
 
+/** `GET /api/v2/home`: what needs the caller, what is stuck, and the work in flight. */
 export type HomeResponse = {
   counts: Record<ViewLabel, number>;
-  /** Active questions in the caller's inbox, oldest first unless ordered by impact. */
+  /** Up to 20 questions, by question ID or by impact. With `splitSnoozed=1`, active questions only, oldest first by default. */
   inbox: InboxEntry[];
+  /** The caller's snoozed questions, populated with `splitSnoozed=1`. */
   snoozed: (InboxEntry & { until: string })[];
   /** Notes written to the caller that they have not read (opening the item reads them), oldest first. */
   notes: (ItemFacts & StateFields & { item: ItemKey; note: { from: string; text: string; at: string } })[];

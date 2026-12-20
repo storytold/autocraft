@@ -4,6 +4,7 @@ import { parseItemQuery } from "../src/core/item-query.ts";
 import { asked } from "../src/dash/api/repos.ts";
 import { get as home } from "../src/dash/api/v2/home.ts";
 import { setSnooze } from "../src/dash/api/v2/request.ts";
+import { myItemsV2 } from "../src/dash/mcp/v2.ts";
 import type { Req } from "../src/dash/types.ts";
 import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, withdrawQuestion } from "../src/data/item/index.ts";
 import { loadCoreList, loadInboxItems } from "../src/data/views/core-items.ts";
@@ -73,11 +74,18 @@ test("snoozes are personal, expire without writes and disappear on move or resol
   const independent = await question(w, 2, cause, "Check CI.", at(2));
   const until = new Date(Date.now() + 60 * 60_000).toISOString();
   const post = (login: string, id: number, end: string | null) => setSnooze(w.db, req(login, "", { json: { question: id, until: end } }));
+  const splitHome = (login = "ann") => home(w.db, req(login, "splitSnoozed=1"));
   assert.deepEqual(await post("ann", open.id, until), { until });
-  assert.deepEqual((await home(w.db, req())).snoozed.map((r) => [r.question.id, r.until]), [[open.id, until]]);
-  assert.deepEqual((await home(w.db, req())).inbox.map((r) => r.question.id), [independent.id]);
-  assert.deepEqual((await home(w.db, req("lee"))).inbox.map((r) => r.question.id), [open.id, independent.id]);
+  const legacy = await home(w.db, req());
+  assert.deepEqual(legacy.inbox.map((r) => r.question.id), [open.id, independent.id]);
+  assert.deepEqual(legacy.snoozed, []);
+  const split = await splitHome();
+  assert.deepEqual(split.snoozed.map((r) => [r.question.id, r.until]), [[open.id, until]]);
+  assert.deepEqual(split.inbox.map((r) => r.question.id), [independent.id]);
+  assert.deepEqual((await splitHome("lee")).inbox.map((r) => r.question.id), [open.id, independent.id]);
   assert.equal((await asked(w.db, req())).questions, 1);
+  const { data } = await myItemsV2(w.db, req().user);
+  assert.deepEqual((data.askedOfYou as { item: string }[]).map((q) => q.item), ["app#2"]);
   const list = await loadCoreList(w.db, { repos: ["app"], query: parseItemQuery("is:asked"), reader: { login: "ann", staff: true }, limit: 10 });
   assert.deepEqual(list.items, [item(2)]);
   assert.equal((await loadInboxItems(w.db, ["app"], "Ann", until))[0]?.snoozedUntil, null, "reappears at expiry");
@@ -85,21 +93,40 @@ test("snoozes are personal, expire without writes and disappear on move or resol
   await assert.rejects(post("ann", independent.id, until), { status: 409 });
 
   assert.deepEqual(await post("ann", open.id, null), { until: null });
-  assert.equal((await home(w.db, req())).inbox.length, 2);
+  assert.equal((await splitHome()).inbox.length, 2);
   await post("ann", open.id, until);
   await w.db.write(() => moveOpenQuestion(w.db, open.id, ["Ann", "lee"], ["lee"]));
   await assert.rejects(post("ann", open.id, until), { status: 409 });
   await w.db.write(() => moveOpenQuestion(w.db, open.id, ["lee"], ["ann"]));
-  assert.equal((await home(w.db, req())).snoozed.length, 0);
+  assert.equal((await splitHome()).snoozed.length, 0);
   await post("ann", open.id, until);
   assert.ok(await withdrawQuestion(w.db, open.id, "Obsolete.", at(3)));
   const fresh = await question(w, 1, cause, "Check the new run.", at(4));
   assert.equal(await snooze(w.db, item(1), open.id, "ann", until), false);
-  assert.ok((await home(w.db, req())).inbox.some((r) => r.question.id === fresh.id));
-  assert.equal((await home(w.db, req())).snoozed.length, 0);
+  assert.ok((await splitHome()).inbox.some((r) => r.question.id === fresh.id));
+  assert.equal((await splitHome()).snoozed.length, 0);
   await post("ann", fresh.id, until);
   assert.ok(await answerQuestion(w.db, fresh.id, { login: "lee", at: at(5), via: "dashboard" }, "Done", []));
-  assert.equal((await home(w.db, req())).snoozed.length, 0);
+  assert.equal((await splitHome()).snoozed.length, 0);
+});
+
+test("the combined inbox keeps snoozed questions in its legacy order and cap", async () => {
+  const w = (current = await (await world()).repo());
+  const cause = { kind: "cannot", rule: "ci-silent", head: null } as const;
+  const ids: number[] = [];
+  for (let n = 1; n <= 21; n++) {
+    await coreIssue(w, n);
+    const askedAt = n === 1 ? at(2) : n === 2 ? at(1) : at(n);
+    ids.push((await question(w, n, cause, "Check CI.", askedAt)).id);
+  }
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  assert.ok(await snooze(w.db, item(1), ids[0]!, "ann", until));
+
+  const legacy = await home(w.db, req());
+  assert.deepEqual(legacy.inbox.map((r) => r.question.id), ids.slice(0, 20));
+  const split = await home(w.db, req("ann", "splitSnoozed=1"));
+  assert.deepEqual(split.inbox.map((r) => r.question.id), ids.slice(1));
+  assert.deepEqual(split.snoozed.map((r) => r.question.id), ids.slice(0, 1));
 });
 
 test("impact sorts current decisions by accessible open PRs explicitly waiting on them", async () => {

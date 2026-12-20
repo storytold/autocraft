@@ -120,7 +120,7 @@ export function createHttpApi(): Api {
       enabled: () => get("/api/v2/enabled"),
       items: (q) => get(`/api/v2/items${qs(q)}`),
       item: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}`),
-      home: (decisionOrder) => get(`/api/v2/home${qs({ decisionOrder })}`),
+      home: (decisionOrder) => get(`/api/v2/home${qs({ decisionOrder, splitSnoozed: true })}`),
       queue: (repo) => get(`/api/v2/queue${qs({ repo })}`),
       agents: () => get("/api/v2/agents"),
       github: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}/github`),
