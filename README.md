@@ -66,6 +66,8 @@ Items is one filterable list; a row's details open inline under it. Home lists t
 
 ## Setup
 
+A team starting from an empty database outside Craft can follow [the standalone quickstart](docs/standalone-quickstart.md): the ordered path from an upstream standalone image digest to a first read-only review of a pull request on its own repository.
+
 ### Requirements
 
 | Needed | Used for |
