@@ -420,9 +420,10 @@ const prDiff = head === live.head ? undefined : async () => await cachedDiff(nam
   return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: /too_large|406/.test(r.err), error: r.err.trim().slice(0, 300) };
 });
 if (prDiff) gaps.push(`The head is not the PR's current head (${live.head.slice(0, 8)}): its diff is compared against ${a.base ? "the given base" : "the PR's current base"} ${(a.base ?? live.base).slice(0, 8)}, and the discussion is read as it is now.`);
-// The facts file (src/task/review/facts.ts) is computed as in production; at a head that is not the PR's, from that head's diff.
-const factsAt = prDiff && (async (d: Parameters<typeof reviewContext>[0], t: Task) => await reviewFacts(d, t, async () => { const r = await prDiff(); return r.ok ? r.text : null; }));
-const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }), ...(factsAt && { facts: factsAt }) }) };
+// The facts file (src/task/review/facts.ts) is computed as in production but afresh on every replay, not from the per-task cache;
+// at a head that is not the PR's, from that head's diff.
+const factsAt = async (d: Parameters<typeof reviewContext>[0], t: Task) => await reviewFacts(d, t, async () => { const r = prDiff ? await prDiff() : await reviewContextDeps.prDiff(d, t); return r?.ok ? r.text : null; });
+const kind = { ...reviewKind, context: (d: Parameters<typeof reviewContext>[0], t: Task) => reviewContext(d, t, { ...reviewContextDeps, ...(facts && { upstreams: async () => facts.upstreams }), facts: factsAt }) };
 const deps: import("../src/task/session.ts").SessionDeps = {
   turn, workspace, taskState: async () => "running",
   inputs: {

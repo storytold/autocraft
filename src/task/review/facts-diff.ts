@@ -5,12 +5,20 @@ import { isTestPath, splitDiff } from "./diff.ts";
 
 type Side = "old" | "new";
 type Line = { t: " " | "-" | "+"; s: string; n: number };
-/** One file of a diff: its paths and its hunks' lines, each with its line number on its own side. */
-export type DiffFile = { path: string; oldPath: string; deleted: boolean; hunks: Line[][] };
+/**
+ * One file of a diff: its paths and its hunks' lines, each with its line number on its own side. `skipped`: the file's diff is over
+ * MAX_FILE_LINES, so it has no hunks and no pattern reads it.
+ */
+export type DiffFile = { path: string; oldPath: string; deleted: boolean; skipped: boolean; hunks: Line[][] };
+
+/** Diff lines of one file above which its patterns are not read (a generated or vendored file). */
+export const MAX_FILE_LINES = 20_000;
 
 /** The diff's files with their hunk lines; a submodule or binary file has its header lines only. */
 export function diffFiles(text: string): DiffFile[] {
   return splitDiff(text).map((f) => {
+    const deleted = f.head.some((l) => l.startsWith("deleted file mode"));
+    if (f.body.length > MAX_FILE_LINES) return { path: f.path, oldPath: f.oldPath, deleted, skipped: true, hunks: [] };
     const hunks: Line[][] = [];
     let cur: Line[] | null = null, o = 0, n = 0;
     for (const l of f.body) {
@@ -22,7 +30,7 @@ export function diffFiles(text: string): DiffFile[] {
       else if (t === "+") cur.push({ t, s: l.slice(1), n: n++ });
       else if (t === " ") { cur.push({ t, s: l.slice(1), n: n }); o++; n++; }
     }
-    return { path: f.path, oldPath: f.oldPath, deleted: f.head.some((l) => l.startsWith("deleted file mode")), hunks };
+    return { path: f.path, oldPath: f.oldPath, deleted, skipped: false, hunks };
   });
 }
 
@@ -45,8 +53,9 @@ const GO_PSEUDO = /^\s*(?:require\s+)?github\.com\/([\w.-]+\/[\w.-]+)(?:\/\S*)?\
 const GIT_URL = new RegExp(String.raw`git\+https://github\.com/${GH_REPO}@([0-9a-f]{7,40})\b`);
 const SUBMODULE = /^Subproject commit ([0-9a-f]{40})/;
 
-/** The pin a line of `path` holds, given the lines before it on its side (a multi-line Cargo table names its git URL above its rev). */
-function pinOf(path: string, s: string, before: readonly Line[]): Pick<Pin, "kind" | "repo" | "ref"> | null {
+/** The pin line `at` of a hunk side's `lines` holds in `path` (a multi-line Cargo table names its git URL above its rev). */
+function pinOf(path: string, lines: readonly Line[], at: number): Pick<Pin, "kind" | "repo" | "ref"> | null {
+  const s = lines[at]!.s;
   const base = path.split("/").pop() ?? path;
   let m: RegExpExecArray | null;
   if (base === "Cargo.lock") return (m = CARGO_LOCK.exec(s)) ? { kind: "cargo", repo: m[1]!, ref: m[2]! } : null;
@@ -56,9 +65,9 @@ function pinOf(path: string, s: string, before: readonly Line[]): Pick<Pin, "kin
     const here = CARGO_GIT.exec(s);
     if (here) return { kind: "cargo", repo: here[1]!, ref: rev[1]! };
     // A `[dependencies.x]` table: its git key is above the rev, under the same header.
-    for (let i = before.length - 1; i >= 0 && i >= before.length - 10; i--) {
-      if (/^\s*\[/.test(before[i]!.s)) break;
-      const g = CARGO_GIT.exec(before[i]!.s);
+    for (let i = at - 1; i >= 0 && i >= at - 10; i--) {
+      if (/^\s*\[/.test(lines[i]!.s)) break;
+      const g = CARGO_GIT.exec(lines[i]!.s);
       if (g) return { kind: "cargo", repo: g[1]!, ref: rev[1]! };
     }
     return null;
@@ -80,13 +89,13 @@ export function pinsOf(files: readonly DiffFile[]): Pin[] {
     const removed = new Set<string>();
     for (const h of f.hunks) {
       const old = sideLines(h, "old");
-      old.forEach((l, i) => { if (l.t === "-") { const p = pinOf(f.oldPath, l.s, old.slice(0, i)); if (p) removed.add(`${p.repo.toLowerCase()}@${p.ref}`); } });
+      old.forEach((l, i) => { if (l.t === "-") { const p = pinOf(f.oldPath, old, i); if (p) removed.add(`${p.repo.toLowerCase()}@${p.ref}`); } });
     }
     for (const h of f.hunks) {
       const now = sideLines(h, "new");
       now.forEach((l, i) => {
         if (l.t !== "+") return;
-        const p = pinOf(f.path, l.s, now.slice(0, i));
+        const p = pinOf(f.path, now, i);
         if (p && !removed.has(`${p.repo.toLowerCase()}@${p.ref}`)) out.push({ file: f.path, line: l.n, ...p });
       });
     }
@@ -178,9 +187,11 @@ const AGENT_FILE = /(^|\/)(AGENTS\.md|AGENT\.md|CLAUDE\.md|GEMINI\.md|\.cursorru
 /** Lines that hold no rule: blank, a rule line, a fence. */
 const NO_RULE = /^\s*(?:[-*_=#`~>|]+\s*)?$/;
 
-/** Removed lines of a file that its added lines do not hold again (trimmed), in order. */
-function droppedLines(f: DiffFile, keep: (s: string) => boolean): { line: number; text: string }[] {
-  const added = new Set(f.hunks.flatMap((h) => h.filter((l) => l.t === "+").map((l) => l.s.trim())));
+/** The added lines of files, trimmed. */
+const addedIn = (files: readonly DiffFile[]): Set<string> => new Set(files.flatMap((f) => f.hunks.flatMap((h) => h.filter((l) => l.t === "+").map((l) => l.s.trim()))));
+
+/** Removed lines of a file that `added` does not hold again (trimmed), in order. */
+function droppedLines(f: DiffFile, added: ReadonlySet<string>, keep: (s: string) => boolean): { line: number; text: string }[] {
   return f.hunks.flatMap((h) => h.filter((l) => l.t === "-" && keep(l.s) && !added.has(l.s.trim())).map((l) => ({ line: l.n, text: l.s.trim() })));
 }
 
@@ -193,7 +204,7 @@ export type Removals = {
   itemsRemoved: { item: string; file: string }[];
   /** Workflow steps (their `- name:`, `- uses:` or `- run:` line) removed and not added again, with their files. */
   stepsRemoved: { step: string; file: string }[];
-  /** Lines removed from agent instruction files and not added again, by file. */
+  /** Lines removed from agent instruction files and not added again to any of them (a line moved between them is kept), by file. */
   agentLines: { file: string; lines: string[] }[];
 };
 
@@ -205,9 +216,10 @@ export function removalsOf(files: readonly DiffFile[]): Removals {
   const oldItems = itemsOn(files, "old"), newNames = new Set([...itemsOn(files, "new").keys()].map(itemName));
   const itemsRemoved = [...oldItems].filter(([i]) => !newNames.has(itemName(i))).map(([item, file]) => ({ item, file }));
   const stepsRemoved = files.filter((f) => WORKFLOW.test(f.oldPath))
-    .flatMap((f) => droppedLines(f, (s) => /^\s*-\s+(?:name|uses|run):/.test(s)).map((l) => ({ step: l.text, file: f.oldPath })));
+    .flatMap((f) => droppedLines(f, addedIn([f]), (s) => /^\s*-\s+(?:name|uses|run):/.test(s)).map((l) => ({ step: l.text, file: f.oldPath })));
+  const agentAdded = addedIn(files.filter((f) => AGENT_FILE.test(f.path)));
   const agentLines = files.filter((f) => AGENT_FILE.test(f.oldPath))
-    .map((f) => ({ file: f.oldPath, lines: droppedLines(f, (s) => !NO_RULE.test(s)).map((l) => l.text) })).filter((x) => x.lines.length);
+    .map((f) => ({ file: f.oldPath, lines: droppedLines(f, agentAdded, (s) => !NO_RULE.test(s)).map((l) => l.text) })).filter((x) => x.lines.length);
   return { testsRemoved, testsAdded, itemsRemoved, stepsRemoved, agentLines };
 }
 
@@ -262,21 +274,21 @@ export function pathOf(text: string): string | null {
 /** A command as a doc names it: the runner and what it must find (a script, recipe, target, package or file). */
 export type DocCommand = { runner: "script" | "just" | "make" | "cargo-package" | "file"; name: string; text: string };
 
-const PM_BUILTIN = new Set(["install", "i", "add", "remove", "rm", "uninstall", "update", "up", "upgrade", "exec", "dlx", "x", "create", "init", "publish", "pack", "link", "unlink", "why", "list", "ls", "outdated", "audit", "store", "config", "import", "rebuild", "prune", "fetch", "env", "setup", "self-update", "help", "version", "login", "logout", "whoami", "info", "view", "ci", "approve-builds", "patch", "patch-commit", "deploy", "licenses", "doctor", "root", "bin", "dedupe", "workspace", "workspaces", "global", "cache", "set", "node"]);
 const INTERPRETERS = new Set(["node", "python", "python3", "bash", "sh", "zsh", "deno", "tsx", "ts-node", "bun", "pwsh"]);
 
-/** The commands a span names, one per `&&` or `;` part: those whose script, recipe, target, package or file can be checked. */
+/**
+ * The commands a span names, one per `&&` or `;` part: those whose script, recipe, target, package or file can be checked. A
+ * package script counts only where the runner needs one: `npm`/`pnpm run <name>` and `npm`/`pnpm test`. `pnpm <name>`, yarn and bun
+ * run a package binary or file of that name too, so a name that is no script there is unknown, not missing.
+ */
 export function commandsOf(text: string): DocCommand[] {
   const out: DocCommand[] = [];
   for (const part of text.split(/&&|;|\|\|/)) {
     const w = part.trim().split(/\s+/).filter((x) => !/^[A-Z_][A-Z0-9_]*=/.test(x));
     const [cmd, a1, a2] = w;
     if (!cmd || /[<>{}$*]/.test(part)) continue;
-    if ((cmd === "pnpm" || cmd === "yarn" || cmd === "bun") && a1 && !a1.startsWith("-")) {
-      const name = a1 === "run" ? a2 : PM_BUILTIN.has(a1) ? undefined : a1;
-      if (name && !name.startsWith("-") && !(cmd === "bun" && FILE_EXT.test(name))) out.push({ runner: "script", name, text });
-    } else if (cmd === "npm" && a1) {
-      const name = a1 === "run" || a1 === "run-script" ? a2 : a1 === "test" || a1 === "start" ? a1 : undefined;
+    if ((cmd === "npm" || cmd === "pnpm") && a1) {
+      const name = a1 === "run" || (cmd === "npm" && a1 === "run-script") ? a2 : a1 === "test" ? a1 : undefined;
       if (name && !name.startsWith("-")) out.push({ runner: "script", name, text });
     } else if ((cmd === "just" || cmd === "make") && a1 && !a1.startsWith("-") && !a1.includes("=")) out.push({ runner: cmd, name: a1, text });
     else if (cmd === "cargo") {

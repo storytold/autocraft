@@ -23,7 +23,7 @@ import { repoGuidance } from "../../prompts/index.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
 import { shownRef } from "../../owners.ts";
-import { FACTS_PATH, reviewFacts } from "./facts.ts";
+import { cachedFacts, FACTS_PATH, reviewFacts } from "./facts.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -82,10 +82,10 @@ export const reviewContextDeps: ReviewContextDeps = {
   },
   prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
   upstreams: guidedUpstreams,
-  facts: (db, task) => reviewFacts(db, task, async () => {
+  facts: (db, task) => cachedFacts(task, () => reviewFacts(db, task, async () => {
     const r = await reviewContextDeps.prDiff(db, task);
     return r?.ok ? r.text : null;
-  }),
+  })),
 };
 
 /** The facts of a review that gets them, as the context's facts and its file. */

@@ -40,15 +40,16 @@ const diff = [
 
 test("the facts name a removed test, a pin that is only on an open pull request, and a failed check next to the description's claim", async () => {
   const replies: Record<string, string> = {
-    "repos/acme/lib": "main",
+    "repos/acme/lib": JSON.stringify({ defaultBranch: "main", private: false }),
     [`repos/acme/lib/compare/main...${PIN}`]: "diverged",
     [`repos/acme/lib/commits/${PIN}/pulls`]: JSON.stringify([{ number: 41, state: "open", merged: false }]),
-    [`repos/acme/app/commits/${HEAD}/check-runs?per_page=100`]: JSON.stringify({ total: 2, runs: [
-      { id: 7, name: "gate (ubuntu)", status: "completed", conclusion: "failure", url: "https://github.com/acme/app/actions/runs/1/job/7" },
-      { id: 8, name: "fmt", status: "completed", conclusion: "success", url: null },
+    [`repos/acme/app/commits/${HEAD}/check-runs?per_page=100`]: JSON.stringify({ total: 3, runs: [
+      { id: 7, name: "gate (ubuntu)", suite: 1, status: "completed", conclusion: "failure", url: "https://github.com/acme/app/actions/runs/1/job/7" },
+      { id: 8, name: "fmt", suite: 1, status: "completed", conclusion: "success", url: null },
+      { id: 9, name: "gate (ubuntu)", suite: 2, status: "completed", conclusion: "success", url: null },
     ] }),
     [`repos/acme/app/commits/${HEAD}/status`]: "[]",
-    "repos/acme/app/actions/jobs/7": JSON.stringify("Run tests"),
+    "repos/acme/app/actions/jobs/7": "Run tests\n",
   };
   const sources: FactSources = {
     api: async (path) => { const r = replies[path]; if (r === undefined) throw new Error(`HTTP 404: Not Found (${path})`); return r; },
@@ -64,7 +65,21 @@ test("the facts name a removed test, a pin that is only on an open pull request,
   assert.match(facts, /pins acme\/lib at bbbbbbbb: NOT on main; it is in acme\/lib#41 \(open\)/);
   assert.match(facts, /cargo clippy/, "the removed workflow step is named");
   assert.doesNotMatch(facts, /actions\/checkout/, "an unchanged action pin is not looked up");
-  assert.match(facts, /`gate \(ubuntu\)` \(failure; first failed step "Run tests"\)/);
+  assert.match(facts, /`gate \(ubuntu\)` \(failure; first failed step "Run tests"\)/, "a check of the same name in another suite does not hide the failure");
   assert.match(facts, /The description says: "All tests pass locally\."/);
   assert.match(facts, /Not computed[\s\S]*repository cache/, "what could not be computed is named, and the rest stands");
+});
+
+test("a file whose diff is too long to scan is named as not computed, and the other files' facts stand", async () => {
+  const big = Array.from({ length: 150_000 }, (_, n) => `+dep${n} = { git = "https://github.com/acme/dep${n}", rev = "${PIN}" }`);
+  const huge = ["diff --git a/vendor/Cargo.toml b/vendor/Cargo.toml", "new file mode 100644", "--- /dev/null", "+++ b/vendor/Cargo.toml", "@@ -0,0 +1,150000 @@", ...big].join("\n");
+  const sources: FactSources = { api: async () => { throw new Error("HTTP 404: Not Found"); }, git: async () => null };
+  const facts = await computeFacts({
+    repo: "app", number: 9, slug: "acme/app", head: HEAD, baseRef: "main", defaultBranch: "main", diff: `${huge}\n${diff}`,
+    body: "", tracked: new Set(), now: "2026-12-20T00:00:00Z",
+  }, sources);
+  assert.ok(facts);
+  assert.match(facts, /Not computed[\s\S]*over \d+ lines: vendor\/Cargo\.toml/);
+  assert.doesNotMatch(facts, /acme\/dep\d/, "no pin of the skipped file is looked up");
+  assert.match(facts, /src\/parse\.rs: rejects_empty_input/, "the other files are still read");
 });
