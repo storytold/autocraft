@@ -1,7 +1,7 @@
 // Deployment request/attempt journal. Only the explicit operator CLI executes the push.
 import { randomUUID } from "node:crypto";
 import type { Db } from "../db/index.ts";
-import { addAudit, listAudit } from "../data/control/audit.ts";
+import { addAudit, listAudit } from "../data/control/index.ts";
 import { DeployRefused, eligibleDeploy, FULL_COMMIT, isSshRemote, pushDeploy } from "./push.ts";
 
 const ID = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/u;
