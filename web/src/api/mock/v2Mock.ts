@@ -1,5 +1,6 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { requestProject } from "../scope";
 import { MOCK_HOME } from "./fixtures";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
@@ -193,6 +194,22 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return wait({ item: { repo, number }, url: r?.url ?? null, author: r?.author ?? null, body: GH_BODY, ci: r?.ci === "green" ? "3 checks passed" : null,
           ciLog: r?.ci === "green" ? "/ci/41/log" : null, comments: Array.from({ length: Math.min(r?.comments ?? 0, 6) }, (_, i) => ({ id: `c${i}`, kind: "comment", author: i % 2 ? "mira" : r?.author ?? "lee", at: `2026-11-29T0${i}:10:00Z`, reviewState: null, body: GH_COMMENTS[i % GH_COMMENTS.length]! })) });
+      },
+      bottlenecks: (repo) => {
+        const project = requestProject();
+        const repos = [...new Set(rows.map((r) => r.item.repo))].filter((r) => !project || r === project);
+        const target = { repo: "photocraft", number: 12031 };
+        const since = new Date(nowMs() - 2 * 3600_000).toISOString();
+        const groups: import("../v2").MergeBottleneck[] = [
+          { kind: "decision", reason: "Decision needed", target, oldest: since, affected: [
+            { item: target, since, chain: [] }, { item: { repo: "photocraft", number: 12012 }, since, chain: [target] },
+          ] },
+          { kind: "runner", reason: "Task Runner offline", action: "runner", oldest: since,
+            affected: [{ item: { repo: "photocraft", number: 12025 }, since, chain: [] }] },
+          { kind: "author", reason: "Waiting for author", oldest: null,
+            affected: [{ item: { repo: "texturecraft", number: 861 }, since: null, chain: [] }] },
+        ];
+        return wait({ repos, groups: groups.filter((g) => repos.includes(g.affected[0]!.item.repo) && (!repo || g.affected[0]!.item.repo === repo)) });
       },
       events: (repo, number, before) => {
         // One page of the newest entries, then the rest, so the earlier-entries button shows.

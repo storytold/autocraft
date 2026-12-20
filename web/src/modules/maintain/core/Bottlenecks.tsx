@@ -1,0 +1,105 @@
+import { Fragment, type ReactNode } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { t } from "../../../../../src/i18n/index.ts";
+import { useQuery } from "../../../api/client";
+import type { ItemKey, MergeBottleneck } from "../../../api/v2";
+import { span, when } from "../../../lib/format";
+import { itemPath, repoLabel } from "../../../lib/links";
+import { addedStaff } from "../../../registry/permissions";
+import { useUser } from "../../../shell/UserContext";
+import { useNow } from "../../../lib/useNow";
+import { Pending } from "../../../ui/atoms/Pending";
+import { Select } from "../../../ui/atoms/Select";
+import { DisclosurePanel } from "../../../ui/molecules/DisclosurePanel";
+
+export function MergeViews({ children }: { children: ReactNode }) {
+  const [params, set] = useSearchParams();
+  const active = params.get("view") === "bottlenecks";
+  return (
+    <>
+      <div role="group" aria-label={t("Merge train view")} className="flex flex-wrap gap-1">
+        <button type="button" className="chip max-md:h-11" aria-pressed={!active} data-active={!active}
+          onClick={() => set((p) => { p.delete("view"); p.delete("affected"); return p; })}>{t("Queue")}</button>
+        <button type="button" className="chip max-md:h-11" aria-pressed={active} data-active={active}
+          onClick={() => set((p) => { p.set("view", "bottlenecks"); return p; })}>{t("Bottlenecks")}</button>
+      </div>
+      {active ? <Bottlenecks /> : children}
+    </>
+  );
+}
+
+const name = (k: ItemKey) => `${repoLabel(k.repo)}#${k.number}`;
+const link = "inline-flex min-h-6 items-center rounded text-accent-ink underline underline-offset-2 focus-visible:outline focus-visible:outline-2";
+
+function Action({ group: g }: { group: MergeBottleneck }) {
+  const user = useUser();
+  if (g.action === "runner") return addedStaff(user)
+    ? <Link className={link} to="/connect">{t("Task Runners")}</Link>
+    : <Link className={link} to="/items?q=wait%3Arunner">{t("Items waiting for runners")}</Link>;
+  if (g.action === "main-ci") return <Link className={link} to="/main-ci">{t("Main CI")}</Link>;
+  if (g.action === "train" && g.repo) return <Link className={link} to={`/merge-train?repo=${encodeURIComponent(g.repo)}`}>{t("View train")}</Link>;
+  if (!g.target) return null;
+  const path = itemPath(g.target.repo, g.target.number);
+  return <Link className={link} to={g.kind === "ci" ? `${path}?tab=github` : path}>
+    {g.kind === "decision" ? t("View decision") : g.kind === "ci" ? t("View checks") : t("View item")}
+  </Link>;
+}
+
+function Group({ group: g, now }: { group: MergeBottleneck; now: number }) {
+  const n = g.affected.length;
+  const subject = g.target ? name(g.target) : g.repo ? repoLabel(g.repo) : null;
+  return (
+    <DisclosurePanel className="[overflow-wrap:anywhere]"
+      title={<>{t(g.reason)}{subject && <span className="font-normal"> · {subject}</span>}</>}
+      summary={<span className="num text-ink">
+        <strong>{n === 1 ? t("1 PR") : t("{n} PRs", { n })}</strong>
+        <span className="block">{g.oldest ? t("Oldest wait {duration}", { duration: span(now - Date.parse(g.oldest)) }) : t("Wait time unknown")}</span>
+      </span>}>
+      <ul className="divide-y divide-line px-4 text-sm">
+        {g.affected.map(({ item, since, chain }) => (
+          <li key={name(item)} className="flex flex-wrap items-center gap-x-2 py-2">
+            <Link className={link} to={itemPath(item.repo, item.number)}>{name(item)}</Link>
+            {chain.map((k, i) => (
+              <Fragment key={i}>
+                <span aria-hidden>→</span><span className="sr-only">{t("waits for")}</span>
+                <Link className={link} to={itemPath(k.repo, k.number)}>{name(k)}</Link>
+              </Fragment>
+            ))}
+            <span className="num ml-auto text-xs text-ink/80">
+              {since ? <time dateTime={since} title={when(since)}>{span(now - Date.parse(since))}</time> : t("Wait time unknown")}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {(g.action || g.target) && <div className="border-t border-line px-4 py-2 text-sm"><Action group={g} /></div>}
+    </DisclosurePanel>
+  );
+}
+
+function Bottlenecks() {
+  const now = useNow(60_000);
+  const [params, set] = useSearchParams();
+  const repo = params.get("affected") ?? "";
+  const { data, error, loading } = useQuery(`v2:bottlenecks:${repo}`, (a) => a.v2.bottlenecks(repo || undefined));
+  if (!data || error) return <Pending error={error} />;
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="min-w-[12rem] flex-1 text-sm text-ink/80">{t("Recorded waits before and after queue entry, ranked by the number of pull requests affected. Arrows point to the item each PR waits for.")}</p>
+        <Select aria-label={t("Affected repository")} value={repo} onChange={(e) => {
+          const value = e.target.value;
+          set((p) => { if (value) p.set("affected", value); else p.delete("affected"); return p; }, { replace: true });
+        }}>
+          <option value="">{t("All repos")}</option>
+          {data.repos.map((r) => <option key={r} value={r}>{repoLabel(r)}</option>)}
+          {repo && !data.repos.includes(repo) && <option value={repo}>{t("Repository unavailable")}</option>}
+        </Select>
+      </div>
+      <div role="status" className="text-sm">
+        {loading ? t("Loading bottlenecks…") : !data.groups.length ? t("No merge bottlenecks recorded.")
+          : data.groups.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: data.groups.length })}
+      </div>
+      {!loading && data.groups.map((g) => <Group key={name(g.affected[0]!.item)} group={g} now={now} />)}
+    </>
+  );
+}

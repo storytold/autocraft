@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import { get } from "../src/dash/api/v2/bottlenecks.ts";
+import type { Req } from "../src/dash/types.ts";
+import { insertQuestion } from "../src/data/item/index.ts";
+import { itemId, type WaitKind } from "../src/item/contract.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { T0, T1, world, type World } from "./world-db.ts";
+
+let w: World;
+afterEach(() => w.close());
+
+function req(query = "", scope?: string): Req {
+  return { method: "GET", path: "", params: {}, query: new URLSearchParams(query), scope, form: new URLSearchParams(), csrf: "", nonce: "",
+    user: { login: "reader", role: "viewer", canRead: async () => false, canWrite: async () => false } };
+}
+
+async function seed(number: number, wait: [WaitKind, string, object?] | null, opts: {
+  repo?: string; kind?: "pr" | "issue"; since?: string; review?: boolean; closed?: boolean; queued?: boolean;
+} = {}) {
+  const { repo = "app", kind = "pr", since = T1 } = opts;
+  await w.db.run(w.db.k.insertInto("items").values({ repo, number, kind, state: opts.closed ? "CLOSED" : "OPEN", title: "A change", created_at: T0, updated_at: T1 }));
+  await w.db.run(w.db.k.insertInto("item_state").values({
+    repo, number, kind, state: wait ? "waiting" : "asking", goal: opts.review ? "review" : "merge", updated_at: T1,
+    ...(opts.queued && { merge_head: "abc", merge_mode: "batch", merge_queued_at: T0 }),
+    ...(wait && { wait_kind: wait[0], wait_ref: wait[1], wait_detail: JSON.stringify(wait[2] ?? {}), wait_since: since }),
+  }));
+}
+
+async function track(repo: string, visibility: "public" | "private") {
+  await putRepos(w.db, { name: repo, visibility });
+  await w.db.run(w.db.k.insertInto("tracked_repos").values({ name: repo, pipeline: 1 }));
+}
+
+test("a pre-queue decision groups direct and transitive dependants, counting only open merge PRs", async () => {
+  w = await (await world()).repo();
+  await track("lib", "public");
+  await seed(1, null, { repo: "lib" });
+  await insertQuestion(w.db, { item: { repo: "lib", number: 1 }, kind: "decision", cause: { kind: "decision", head: null, taskId: null },
+    text: "Private discussion", askedAt: T0, inbox: [], recommendation: [], options: [], taskId: null });
+  await seed(2, ["item", "lib#1"]);
+  await seed(3, ["github", "item:app#3", { what: "upstream", item: { repo: "app", number: 2, extra: "secret" } }]);
+  await seed(4, ["item", "lib#1"], { closed: true });
+  await seed(5, ["item", "lib#1"], { kind: "issue" });
+  await seed(6, ["item", "lib#1"], { review: true });
+  await seed(7, ["runner", "login:person", { why: "offline" }]);
+  await seed(8, ["runner", "login:person", { why: "offline" }], { since: "invalid" });
+  const all = await get(w.db, req());
+  assert.deepEqual(all.groups.map((g) => [g.kind, g.affected.length]), [["decision", 3], ["runner", 2]]);
+  assert.equal(all.groups[0]!.oldest, new Date(T0).toISOString());
+  assert.equal(all.groups[1]!.oldest, new Date(T1).toISOString());
+  assert.deepEqual(all.groups[0]!.affected.map((a) => a.chain.map(itemId)), [["lib#1"], ["app#2", "lib#1"], []]);
+  assert.doesNotMatch(JSON.stringify(all), /secret|Private discussion|person/);
+  const filtered = await get(w.db, req("repo=app"));
+  assert.deepEqual(filtered.groups.map((g) => g.affected.length), [2, 2]);
+  assert.equal(filtered.groups[0]!.oldest, new Date(T1).toISOString());
+  assert.deepEqual(filtered.groups[0]!.target, { repo: "lib", number: 1 });
+  assert.deepEqual((await get(w.db, req("repo=lib"))).groups.map((g) => g.affected.length), [1]);
+  assert.doesNotMatch(JSON.stringify(await get(w.db, req("", "app"))), /lib|decision/);
+});
+
+test("quiet and hidden PRs cannot add impact, identify a cause or bridge a chain", async () => {
+  w = await (await world()).repo();
+  await track("vault", "private");
+  await seed(1, ["item", "app#999"]);
+  await seed(999, ["item", "app#2"]);
+  await seed(2, ["runner", "repo:app", { why: "busy" }]);
+  await seed(3, ["item", "vault#987"]);
+  await seed(987, ["item", "app#2"], { repo: "vault" });
+  await seed(4, ["item", "app#2", { hidden: true }]);
+  await w.db.prepare("INSERT INTO security_scans (id, repo, state, started_by, started_at) VALUES (1, 'app', 'done', 'op', ?)").run(T0);
+  await w.db.prepare(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, urgent, state, refs, reach, impact, fingerprint, created_at, updated_at, fix_pr)
+    VALUES ('app', 50, 1, 'a', 't', 'high', 0, 'landing', '[]', 'r', 'i', 'fp', ?, ?, 999)`).run(T0, T0);
+  const result = await get(w.db, req());
+  assert.doesNotMatch(JSON.stringify(result), /vault|999|987/);
+  assert.deepEqual(result.groups.find((g) => g.kind === "runner")!.affected.map((a) => itemId(a.item)), ["app#2"]);
+  assert.deepEqual(result.groups.flatMap((g) => g.affected.flatMap((a) => a.chain)), []);
+  assert.deepEqual((await get(w.db, req("repo=vault"))).groups, []);
+});
+
+test("cycles terminate at one cause, missing waits remain unknown and ordinary checks are omitted", async () => {
+  w = await (await world()).repo();
+  await seed(1, ["item", "app#2"]);
+  await seed(2, ["item", "app#1"]);
+  await seed(3, ["ci", "queue:app", { close: { kind: "resolution", behind: 2 } }], { queued: true });
+  await seed(4, ["ci", "head:def", { running: 1, total: 1 }], { since: T0 });
+  await seed(5, ["ci", "batch:5", { running: 1, batch: 5 }], { queued: true });
+  await seed(6, ["ci", "main:app"]);
+  await seed(7, ["ci", "main:app"], { since: T0 });
+  await seed(8, ["runner", "repo:app", { task: "review" }]);
+  await seed(9, ["item", "opaque"], { since: "bad" });
+  await seed(10, ["ci", "head:abc", { stuck: ["check"] }]);
+  const { groups } = await get(w.db, req());
+  assert.deepEqual(groups.map((g) => [g.kind, g.affected.length]), [["cycle", 3], ["ci", 2], ["ci", 1], ["unknown", 1]]);
+  assert.deepEqual(groups[0]!.affected[2]!.chain.map(itemId), ["app#2", "app#1", "app#2"]);
+  assert.equal(groups[1]!.action, "main-ci");
+  assert.equal(groups[3]!.oldest, null);
+});
+
+test("ties use the oldest known wait then the PR key, and absent endpoints never make broken links", async () => {
+  w = await (await world()).repo();
+  await seed(12, ["runner", "login:b", { why: "offline" }]);
+  await seed(11, ["runner", "login:a", { why: "offline" }]);
+  await seed(13, ["item", "app#99"], { since: T0 });
+  await seed(14, ["item", "app#15"]);
+  await seed(16, null);
+  await w.pr(15);
+  await w.db.run(w.db.k.insertInto("item_state").values({ repo: "app", number: 15, kind: "pr", state: "working", goal: "merge", updated_at: T0 }));
+  const { groups } = await get(w.db, req());
+  assert.deepEqual(groups.map((g) => g.affected[0]!.item.number), [13, 11, 12, 14, 16]);
+  assert.equal(groups[0]!.kind, "unknown");
+  assert.deepEqual(groups[0]!.affected[0]!.chain, []);
+  assert.deepEqual(groups[3]!.affected[0]!.chain.map(itemId), ["app#15"]);
+  assert.equal(groups[4]!.oldest, null);
+});

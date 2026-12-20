@@ -117,6 +117,7 @@ export function createHttpApi(): Api {
       asked: () => get("/api/maintain/asked"),
     },
     v2: {
+      bottlenecks: (repo) => get(`/api/v2/bottlenecks${qs({ repo })}`),
       enabled: () => get("/api/v2/enabled"),
       items: (q) => get(`/api/v2/items${qs(q)}`),
       item: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}`),

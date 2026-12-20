@@ -99,6 +99,7 @@ export interface Api {
   progress(): Promise<Progress>;
   /** The new core's reads and its one request call (src/dash/api/v2). */
   v2: {
+    bottlenecks(repo?: RepoName): Promise<import("./v2").BottlenecksResponse>;
     enabled(): Promise<V2Enabled>;
     items(query: ItemsQuery & { q?: string }): Promise<ItemsResponse>;
     item(repo: RepoName, number: number): Promise<ItemResponse>;

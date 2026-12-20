@@ -62,13 +62,35 @@ const afterOf = (text: string | null | undefined): { after?: ItemKey[] } => {
 const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
   login === null || at === null ? null : { login, at, via: (via ?? "github") as Via, ...(head ? { head } : {}) };
 
+function waitOf(r: Pick<StateDbRow, "wait_kind" | "wait_ref" | "wait_since" | "wait_until" | "wait_detail">): Wait | null {
+  return r.wait_kind === null ? null : ({
+    kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
+  } as Wait);
+}
+
+/** The merge dashboard follows waits through other goals and issues too. Read the graph in one snapshot, without task or question text. */
+export type MergeWaitRow = { item: ItemKey; merging: boolean; state: string; wait: Wait | null; since: string | null };
+
+export async function loadMergeWaits(db: Db, repos: string[]): Promise<MergeWaitRow[]> {
+  if (!repos.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s")
+    .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .leftJoin("main.questions as q", (j) => j.onRef("q.repo", "=", "s.repo").onRef("q.number", "=", "s.number").on("q.state", "=", "open"))
+    .where(kx.inList(db, "s.repo", repos)).where("i.state", "=", "OPEN").where("s.state", "in", ["waiting", "asking", "parked"])
+    .select(["s.repo", "s.number", "s.kind", "s.state", "s.goal", "s.merge_head", "s.parked_at", "q.asked_at",
+      "s.wait_kind", "s.wait_ref", "s.wait_since", "s.wait_until", "s.wait_detail"]));
+  return rows.map((r) => ({
+    item: { repo: r.repo, number: Number(r.number) }, merging: r.kind === "pr" && (r.goal === "merge" || r.merge_head !== null),
+    state: r.state, wait: waitOf(r), since: r.state === "asking" ? r.asked_at : r.state === "parked" ? r.parked_at : r.wait_since,
+  }));
+}
+
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
   const started: MergeStarted | null = r.merge_started_head === null ? null
     : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
-  const wait = r.wait_kind === null ? null : ({
-    kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
-  } as Wait);
+  const wait = waitOf(r);
   const parked: Parked | null = r.parked_kind === null ? null : { kind: r.parked_kind as Parked["kind"], by: r.parked_by as string, at: r.parked_at as string };
   const askBy = by(r.author_ask_by, r.author_ask_at, r.author_ask_via);
   return {
