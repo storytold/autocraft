@@ -4,6 +4,7 @@ import { loadAcceptedMainSha } from "../data/merge/index.ts";
 import { envVar } from "../env.ts";
 import { exec } from "../github/exec.ts";
 import { Git, fixupDir } from "../github/git.ts";
+import { isUnsent } from "../github/unsent.ts";
 import { knownOwner } from "../owners.ts";
 
 /** The repository this service deploys: its repo name in the tracked repos (`storytold/autocraft`). */
@@ -15,7 +16,7 @@ export const FULL_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** A deploy that is refused before anything is pushed; the message says why. */
 export class DeployRefused extends Error {}
-export type PushOutcome = "not-started" | "ref-updated" | "already-current" | "unconfirmed" | "hook-completed" | "hook-failed";
+export type PushOutcome = "not-started" | "non-fast-forward" | "ref-updated" | "already-current" | "unconfirmed" | "hook-completed" | "hook-failed";
 
 const PUSH_TIMEOUT_MS = 20 * 60_000;
 
@@ -43,14 +44,13 @@ export async function knownMainHead(db: Db): Promise<string | null> {
 }
 
 /** Resolve a specific, eligible source SHA before recording a request, and again before execution. */
-export async function eligibleDeploy(db: Db, commit: string | null): Promise<{ sha: string; git: Git }> {
+export async function eligibleDeploy(db: Db, commit: string | null, git = new Git(exec, fixupDir(), DEPLOY_REPO)): Promise<{ sha: string; git: Git }> {
   const accepted = await knownMainHead(db);
   if (!accepted || !FULL_COMMIT.test(accepted)) throw new DeployRefused("the service does not know an accepted main commit yet");
   const sha = commit ?? accepted;
   if (!FULL_COMMIT.test(sha)) throw new DeployRefused("the requested commit must be a full commit id");
   const owner = knownOwner(DEPLOY_REPO);
   if (!owner) throw new DeployRefused(`the service does not track ${DEPLOY_REPO}, so it cannot fetch its commits`);
-  const git = new Git(exec, fixupDir(), DEPLOY_REPO);
   if (!(await git.fetchCommit(owner, DEPLOY_REPO, accepted))) throw new DeployRefused("the accepted main commit is unavailable");
   if (sha !== accepted) {
     // Count back from the accepted tip, then resolve that first-parent position. Merely
@@ -69,12 +69,17 @@ export async function pushDeploy(git: Git, sha: string, remote: string): Promise
   if (!FULL_COMMIT.test(sha) || !isSshRemote(remote)) throw new DeployRefused("an eligible commit and an SSH remote are required");
   // No '+' in the refspec. '--porcelain' gives structured ref status without relying on remote stderr.
   const ref = `refs/heads/${DEPLOY_BRANCH}`;
-  const r = await git.git(["push", "--porcelain", "--", remote, `${sha}:${ref}`], { timeoutMs: PUSH_TIMEOUT_MS, retryLocks: false });
+  const r = await git.git(["push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "--", remote, `${sha}:${ref}`], { timeoutMs: PUSH_TIMEOUT_MS, retryLocks: false }).catch((e: unknown) => {
+    if (!isUnsent(e)) throw e;
+    return { code: 1, stdout: "", stderr: "", sent: false as const, signal: undefined };
+  });
   if (r.sent === false) return "not-started";
-  if (r.code !== 0 || r.signal) return "unconfirmed";
+  if (r.signal) return "unconfirmed";
   for (const line of r.stdout.split(/\r?\n/)) {
-    const [flag, refs] = line.split("\t");
+    const [flag, refs, summary] = line.split("\t");
     if (refs?.split(":").at(-1) !== ref) continue;
+    if (r.code === 1 && flag === "!" && /^\[rejected\] \(non-fast-forward\)$/u.test(summary ?? "")) return "non-fast-forward";
+    if (r.code !== 0) continue;
     if (flag === "=") return "already-current";
     if (flag === " " || flag === "*") {
       // Legacy hooks and failures before hook.sh starts have no marker. Do not report arbitrary remote output.

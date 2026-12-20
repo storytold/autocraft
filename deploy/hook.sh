@@ -92,6 +92,12 @@ fi
 
 # Resolved once: everything below deploys this commit, even if the branch moves during the deploy.
 sha="$(git rev-parse --verify --quiet "${AUTOCRAFT_DEPLOY_SHA:-refs/heads/$BRANCH}^{commit}")" || { echo "!! ${AUTOCRAFT_DEPLOY_SHA:-$BRANCH} is not a commit" >&2; exit 1; }
+# Serialize the check with the other receivers. A late hook must not roll back a newer branch.
+tip="$(git rev-parse --verify --quiet "refs/heads/$BRANCH^{commit}")"
+if [[ "$sha" != "$tip" ]]; then
+	echo "!! a newer branch tip superseded this hook; no release changed" >&2
+	exit 1
+fi
 REL="$ROOT/releases/$sha"
 echo "-- Deploying ${sha:0:12} to $REL --"
 

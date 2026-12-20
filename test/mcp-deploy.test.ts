@@ -6,9 +6,12 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import type { Role } from "../src/dash/types.ts";
-import { executeDeploy } from "../src/deploy/requests.ts";
+import { executeDeploy, reconcileDeploy } from "../src/deploy/requests.ts";
 import { isSshRemote, pushDeploy } from "../src/deploy/push.ts";
-import { fixupDir, type Git } from "../src/github/git.ts";
+import { exec } from "../src/github/exec.ts";
+import { markUnsent } from "../src/github/unsent.ts";
+import { openOperatorGit, operatorExec } from "../src/deploy/operator-git.ts";
+import { fixupDir, Git } from "../src/github/git.ts";
 import type { Db } from "../src/db/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { trackRepo } from "../src/repos.ts";
@@ -32,6 +35,8 @@ writeFileSync(fakeSsh, '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n', 
 process.env.GIT_SSH_COMMAND = fakeSsh;
 /** The ssh URL the deploy tool takes for the bare repository `path`. */
 const sshRemote = (path: string): string => `ssh://deploy.invalid${path}`;
+// Existing hermetic SSH transport, only used by this test. Production constructs its own isolated runner.
+const testGit = () => new Git(exec, fixupDir(), "autocraft");
 
 const git = (gitDir: string, ...args: string[]): string =>
   execFileSync("git", ["--git-dir", gitDir, ...args], { encoding: "utf8", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } }).trim();
@@ -96,7 +101,7 @@ test("MCP records the named commit without starting a push; an independent calle
   assert.equal(rows[0]!.login, "olive");
   assert.equal(JSON.parse(String(rows[0]!.details)).commit, sha);
   assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /no push has started/iu);
-  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "ref-updated");
+  assert.equal(await executeDeploy(db, id, sshRemote(prod), testGit()), "ref-updated");
   assert.equal(git(prod, "rev-parse", "refs/heads/main"), sha);
   assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /rollout and health are not confirmed/iu);
 });
@@ -123,12 +128,17 @@ test("an eligible default is pinned in the journal; no forced push or duplicate 
   const first = commit(cache, "first deployed", older);
   await acceptMain(db, first);
   const id = await request(db);
-  const outcomes = await Promise.allSettled([executeDeploy(db, id, sshRemote(prod)), executeDeploy(db, id, sshRemote(prod))]);
+  const outcomes = await Promise.allSettled([executeDeploy(db, id, sshRemote(prod), testGit()), executeDeploy(db, id, sshRemote(prod), testGit())]);
   assert.equal(outcomes.filter((r) => r.status === "rejected").length, 1);
   assert.equal(outcomes.find((r) => r.status === "fulfilled")?.value, "ref-updated");
   assert.equal((await auditRows(db, "deploy-attempt")).length, 1);
-  assert.equal(await executeDeploy(db, await request(db), sshRemote(prod)), "already-current");
-  assert.equal(await executeDeploy(db, await request(db, older), sshRemote(prod)), "unconfirmed");
+  const next = await request(db);
+  await assert.rejects(executeDeploy(db, next, sshRemote(prod), testGit()), /unresolved receiver outcome/u);
+  await reconcileDeploy(db, id);
+  assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /operator verified/u);
+  await assert.rejects(executeDeploy(db, id, sshRemote(prod), testGit()), /already attempted/u);
+  assert.equal(await executeDeploy(db, next, sshRemote(prod), testGit()), "already-current");
+  assert.equal(await executeDeploy(db, await request(db, older), sshRemote(prod), testGit()), "non-fast-forward");
   assert.equal(git(prod, "rev-parse", "refs/heads/main"), first);
 });
 
@@ -139,7 +149,7 @@ test("post-receive failure does not make a Git ref update a successful rollout",
   const sha = commit(cache, "hook won't succeed");
   await acceptMain(db, sha);
   const id = await request(db);
-  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "ref-updated");
+  assert.equal(await executeDeploy(db, id, sshRemote(prod), testGit()), "ref-updated");
   assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /not confirmed/iu);
 });
 
@@ -154,7 +164,7 @@ echo 'AUTOCRAFT_DEPLOY_RESULT ${sha} failed' >&2
 exit 1
 `, { mode: 0o755 });
   const id = await request(db);
-  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "hook-failed");
+  assert.equal(await executeDeploy(db, id, sshRemote(prod), testGit()), "hook-failed");
   const status = (await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text;
   assert.match(status, /hook reported failure/iu);
   assert.doesNotMatch(status, /unrelated host details/iu);
@@ -203,6 +213,35 @@ test("execution revalidates the pinned SHA against the latest accepted main afte
   const id = await request(db);
   const q = queryDb(db);
   await q.run(q.k.updateTable("merge_repo_state").set({ main_sha: prior }).where("repo", "=", "autocraft"));
-  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "refused");
+  assert.equal(await executeDeploy(db, id, sshRemote(prod), testGit()), "refused");
   assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
+});
+
+test("the operator opens only a standalone private bare repository", async () => {
+  const isolated = mkdtempSync(join(dir, "operator-"));
+  const bare = initBare(join(isolated, "standalone.git"));
+  assert.equal((await openOperatorGit(bare)).dir, bare);
+  await assert.rejects(openOperatorGit(join(fixupDir(), "autocraft")), /standalone bare clone/u);
+  const objectsInfo = join(bare, "objects", "info");
+  writeFileSync(join(objectsInfo, "alternates"), join(fixupDir(), "autocraft", "objects") + "\n");
+  await assert.rejects(openOperatorGit(bare), /standalone bare clone/u);
+});
+
+test("a confirmed launch failure is not an uncertain push", async () => {
+  const git = { git: async () => { throw markUnsent(new Error("fixture did not start")); } } as unknown as Git;
+  assert.equal(await pushDeploy(git, "e".repeat(40), "fixture:bare.git"), "not-started");
+});
+
+test("operator timeout settles when a local child still holds the output pipe", async () => {
+  const fixture = `const { spawn } = require("node:child_process");
+    spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" }).unref();`;
+  const started = Date.now();
+  const r = await operatorExec(process.execPath, ["-e", fixture], { timeoutMs: 300 });
+  assert.ok(r.signal);
+  assert.ok(Date.now() - started < 5_000);
+});
+
+test("other Git rejections do not claim a known non-fast-forward refusal", async () => {
+  const git = { git: async () => ({ code: 1, stdout: "!\tHEAD:refs/heads/main\t[remote rejected] (hook declined)\n", stderr: "" }) } as unknown as Git;
+  assert.equal(await pushDeploy(git, "e".repeat(40), "fixture:bare.git"), "unconfirmed");
 });
