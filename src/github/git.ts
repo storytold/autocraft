@@ -104,7 +104,7 @@ export class Git {
    * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` replaces the
    * command's time limit.
    */
-  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number } = {}): Promise<ExecResult> {
+  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number; retryLocks?: boolean } = {}): Promise<ExecResult> {
     const app = opts.app;
     const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
     const go = () => app
@@ -112,7 +112,7 @@ export class Git {
       : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
     // A command that met a pack the clone's compaction just rolled up and removed is run once more: git looks for packs afresh.
     const run = async () => {
-      const r = await this.lockRetried(go);
+      const r = await (opts.retryLocks === false ? go() : this.lockRetried(go));
       return args[0] !== "push" && packVanished(r) ? this.lockRetried(go) : r;
     };
     return args[0] === "fetch" ? this.fetchOnce(args, run) : run();

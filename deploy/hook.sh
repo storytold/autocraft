@@ -38,6 +38,14 @@
 #   AUTOCRAFT_KEEP_RELEASES    releases kept besides the current one (default 2)
 set -euo pipefail
 
+# A fixed, SHA-bound outcome for the independent deploy client. Never include host details or shell output.
+report_outcome() {
+	local commit="${sha:-${AUTOCRAFT_DEPLOY_SHA:-}}"
+	if [[ "$commit" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+		printf 'AUTOCRAFT_DEPLOY_RESULT %s %s\n' "$commit" "$1" >&2
+	fi
+}
+
 GIT_DIR="$(cd "${GIT_DIR:-.}" && pwd)"
 export GIT_DIR
 ROOT="${AUTOCRAFT_ROOT:-$(dirname "$GIT_DIR")}"
@@ -60,6 +68,7 @@ if [ -r "$ENV_FILE" ]; then
 	AUTOCRAFT_LISTEN="${AUTOCRAFT_LISTEN:-${CRAFT_AUTO_LISTEN:-}}"
 else
 	echo "!! $ENV_FILE is missing; create it first (README, Production install)" >&2
+	report_outcome failed
 	exit 1
 fi
 
@@ -69,6 +78,7 @@ on_exit() {
 	if [ "$timer_stopped" = 1 ]; then $SUDO systemctl start "$TIMER" || true; fi
 	if [ "$rc" -ne 0 ]; then
 		echo "!! deploy failed. After fixing the cause, redeploy this commit by running, as this user:" >&2
+		report_outcome failed
 		echo "   cd $GIT_DIR && echo \"0 ${sha:-\$(git rev-parse $BRANCH)} refs/heads/$BRANCH\" | GIT_DIR=. hooks/post-receive" >&2
 	fi
 }
@@ -211,3 +221,4 @@ keep="${AUTOCRAFT_KEEP_RELEASES:-2}"
 # The runner's release stays while the runner runs it.
 runner_keep="$(cat "$ROOT/.runner-release" 2>/dev/null || true)"
 ls -1t "$ROOT/releases" | { grep -vx -e "$sha" -e "${runner_keep:-$sha}" || true; } | tail -n +$((keep + 1)) | while read -r old; do rm -rf "$ROOT/releases/$old"; done
+report_outcome completed

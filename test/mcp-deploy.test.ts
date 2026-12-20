@@ -1,4 +1,4 @@
-// The deploy tool pushes a chosen commit of AutoCraft to the production remote, or refuses and changes nothing.
+// A durable operator request does not start Git. A separate, explicit executor records whether the ref was updated.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import type { Role } from "../src/dash/types.ts";
-import { fixupDir } from "../src/github/git.ts";
+import { executeDeploy } from "../src/deploy/requests.ts";
+import { isSshRemote, pushDeploy } from "../src/deploy/push.ts";
+import { fixupDir, type Git } from "../src/github/git.ts";
 import type { Db } from "../src/db/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { trackRepo } from "../src/repos.ts";
@@ -19,11 +21,8 @@ after(() => rmSync(dir, { recursive: true, force: true }));
 
 // Set before any call: the cache of AutoCraft's commits is the fixup directory, and the remote is read per call.
 process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
-const savedRemote = process.env.AUTOCRAFT_DEPLOY_REMOTE;
 const savedSsh = process.env.GIT_SSH_COMMAND;
 after(() => {
-  if (savedRemote === undefined) delete process.env.AUTOCRAFT_DEPLOY_REMOTE;
-  else process.env.AUTOCRAFT_DEPLOY_REMOTE = savedRemote;
   if (savedSsh === undefined) delete process.env.GIT_SSH_COMMAND;
   else process.env.GIT_SSH_COMMAND = savedSsh;
 });
@@ -70,138 +69,140 @@ const env = (db: Db, login: string, role: Role): McpEnv => ({
   db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => true, canRead: async () => true }) as never,
 });
-const call = (e: McpEnv, args: unknown) => handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "deploy", arguments: args } }) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;
-const auditRows = (db: Db, action = "deploy-push") => queryDb(db).all(queryDb(db).k.selectFrom("audit").select(["login", "target", "details"]).where("action", "=", action));
+const call = (e: McpEnv, args: unknown, name = "deploy") => handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as Promise<{ result: { isError?: boolean; content: { text: string }[] } }>;
+const auditRows = (db: Db, action = "deploy-request") => queryDb(db).all(queryDb(db).k.selectFrom("audit").select(["login", "target", "details"]).where("action", "=", action));
 const acceptMain = async (db: Db, sha: string) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("merge_repo_state").values({ repo: "autocraft", batch_size: 1, updated_at: new Date().toISOString(), main_sha: sha }));
 };
 
-test("deploy pushes the named commit to the production main, and audits it", async () => {
+async function request(db: Db, commit?: string): Promise<string> {
+  const r = await call(env(db, "olive", "operator"), commit ? { commit } : {});
+  assert.equal(r.result.isError, undefined, r.result.content[0]?.text);
+  const id = r.result.content[0]?.text.match(/request ([\da-f-]+) recorded/)?.[1];
+  assert.ok(id, r.result.content[0]?.text);
+  return id;
+}
+
+test("MCP records the named commit without starting a push; an independent caller updates the ref", async () => {
   const db = await scene();
   const { cache, prod } = repos("push");
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
   const sha = commit(cache, "release");
   await acceptMain(db, commit(cache, "accepted tip", sha));
-  const r = await call(env(db, "olive", "operator"), { commit: sha });
-  assert.equal(r.result.isError, undefined, r.result.content[0]?.text);
-  assert.equal(git(prod, "rev-parse", "refs/heads/main"), sha);
-  assert.match(r.result.content[0]!.text, new RegExp(sha));
+  const id = await request(db, sha);
+  assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
   const rows = await auditRows(db);
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.login, "olive");
-  assert.match(String(rows[0]!.details), new RegExp(sha));
+  assert.equal(JSON.parse(String(rows[0]!.details)).commit, sha);
+  assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /no push has started/iu);
+  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "ref-updated");
+  assert.equal(git(prod, "rev-parse", "refs/heads/main"), sha);
+  assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /rollout and health are not confirmed/iu);
 });
 
-test("deploy without a configured remote is refused, and pushes nothing", async () => {
+test("only the accepted full commit or its first-parent ancestor can be queued", async () => {
   const db = await scene();
-  const { cache, prod } = repos("no-remote");
-  delete process.env.AUTOCRAFT_DEPLOY_REMOTE;
-  const sha = commit(cache, "release");
-  const r = await call(env(db, "olive", "operator"), { commit: sha });
-  assert.equal(r.result.isError, true);
-  assert.match(r.result.content[0]!.text, /AUTOCRAFT_DEPLOY_REMOTE/);
-  assert.equal(await auditRows(db).then((rows) => rows.length), 0);
-  assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
-});
-
-test("deploy refuses a commit argument that is not a full commit id before any git call", async () => {
-  const db = await scene();
-  const { prod } = repos("bad-arg");
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
-  for (const bad of ["main", "4b825dc", "4B825DC642CB6EB9A060E54BF8D69288FBEE4904", "--force"]) {
+  const { cache } = repos("bad-arg");
+  const sha = commit(cache, "first parent");
+  const feature = commit(cache, "side branch", sha);
+  const merge = git(cache, "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-p", sha, "-p", feature, "-m", "merge");
+  await acceptMain(db, merge);
+  for (const bad of ["main", "4b825dc", "--force", feature]) {
     const r = await call(env(db, "olive", "operator"), { commit: bad });
     assert.equal(r.result.isError, true, bad);
-    assert.match(r.result.content[0]!.text, /full commit id/);
   }
-  assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
+  assert.equal((await auditRows(db)).length, 0);
+  await request(db, sha);
 });
 
-test("deploy never forces: a commit that is not ahead of production's main is refused and main is kept", async () => {
+test("an eligible default is pinned in the journal; no forced push or duplicate execution", async () => {
   const db = await scene();
   const { cache, prod } = repos("no-force");
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
   const older = commit(cache, "older accepted commit");
   const first = commit(cache, "first deployed", older);
   await acceptMain(db, first);
-  assert.equal((await call(env(db, "olive", "operator"), { commit: first })).result.isError, undefined);
-  const r = await call(env(db, "olive", "operator"), { commit: older });
-  assert.equal(r.result.isError, true);
-  assert.match(r.result.content[0]!.text, /refused/);
+  const id = await request(db);
+  const outcomes = await Promise.allSettled([executeDeploy(db, id, sshRemote(prod)), executeDeploy(db, id, sshRemote(prod))]);
+  assert.equal(outcomes.filter((r) => r.status === "rejected").length, 1);
+  assert.equal(outcomes.find((r) => r.status === "fulfilled")?.value, "ref-updated");
+  assert.equal((await auditRows(db, "deploy-attempt")).length, 1);
+  assert.equal(await executeDeploy(db, await request(db), sshRemote(prod)), "already-current");
+  assert.equal(await executeDeploy(db, await request(db, older), sshRemote(prod)), "unconfirmed");
   assert.equal(git(prod, "rev-parse", "refs/heads/main"), first);
-  assert.equal((await auditRows(db, "deploy-push-refused")).length, 1, "the push git refused is audited as refused");
 });
 
-test("deploy audits the push before it ends, so a restart of the dashboard cannot lose the row", async () => {
+test("post-receive failure does not make a Git ref update a successful rollout", async () => {
   const db = await scene();
-  const { cache, prod } = repos("audit-first");
-  // The remote holds the push open, as its post-receive hook does while it builds and restarts the dashboard.
-  const go = join(dir, "audit-first", "go");
-  mkdirSync(join(prod, "hooks"), { recursive: true });
-  writeFileSync(join(prod, "hooks", "pre-receive"), `#!/bin/sh\nwhile [ ! -e ${JSON.stringify(go)} ]; do sleep 0.05; done\n`, { mode: 0o755 });
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
+  const { cache, prod } = repos("hook-failed");
+  writeFileSync(join(prod, "hooks", "post-receive"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const sha = commit(cache, "hook won't succeed");
+  await acceptMain(db, sha);
+  const id = await request(db);
+  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "ref-updated");
+  assert.match((await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text, /not confirmed/iu);
+});
+
+test("records only a structured hook outcome for the requested commit", async () => {
+  const db = await scene();
+  const { cache, prod } = repos("hook-reports");
+  const sha = commit(cache, "hook will report failure");
+  await acceptMain(db, sha);
+  writeFileSync(join(prod, "hooks", "post-receive"), `#!/bin/sh
+echo 'unrelated host details' >&2
+echo 'AUTOCRAFT_DEPLOY_RESULT ${sha} failed' >&2
+exit 1
+`, { mode: 0o755 });
+  const id = await request(db);
+  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "hook-failed");
+  const status = (await call(env(db, "olive", "operator"), { request_id: id }, "deploy_status")).result.content[0]!.text;
+  assert.match(status, /hook reported failure/iu);
+  assert.doesNotMatch(status, /unrelated host details/iu);
+});
+
+test("accepts SSH absolute and relative paths but not local paths or other protocols", () => {
+  for (const remote of ["user@host:/srv/prod.git", "host:relative/prod.git", "ssh://user@host:1234/srv/prod.git"]) assert.ok(isSshRemote(remote), remote);
+  for (const remote of ["/srv/prod.git", "./prod.git", "file:///srv/prod.git", "https://host/prod.git", "ssh://", "ssh://host", "host::repo", "-bad:repo", "host:path with spaces"]) assert.ok(!isSshRemote(remote), remote);
+});
+
+test("push distinguishes launch failure from uncertain transport outcome and never retries a push", async () => {
+  const sha = "f".repeat(40);
+  for (const [result, want] of [
+    [{ code: 1, stdout: "", stderr: "", sent: false }, "not-started"],
+    [{ code: 124, stdout: "", stderr: "connection lost", signal: "SIGTERM" }, "unconfirmed"],
+  ] as const) {
+    let calls = 0;
+    const git = { git: async (_args: string[], opts: { timeoutMs: number; retryLocks: boolean }) => {
+      calls += 1;
+      assert.ok(opts.timeoutMs > 0 && opts.timeoutMs <= 1_200_000);
+      assert.equal(opts.retryLocks, false);
+      return result;
+    } } as unknown as Git;
+    assert.equal(await pushDeploy(git, sha, "user@host:/srv/prod.git"), want);
+    assert.equal(calls, 1);
+  }
+});
+
+test("a maintainer cannot create or read deployment requests, even with a known ID", async () => {
+  const db = await scene();
+  const { cache } = repos("maintainer");
   const sha = commit(cache, "release");
   await acceptMain(db, sha);
-  const done = call(env(db, "olive", "operator"), {});
-  let rows = 0;
-  for (let i = 0; i < 200 && rows === 0; i++) {
-    rows = (await auditRows(db)).length;
-    if (rows === 0) await new Promise((r) => setTimeout(r, 50));
-  }
-  const waiting = existsSync(go) === false && (() => { try { git(prod, "rev-parse", "--verify", "refs/heads/main"); return false; } catch { return true; } })();
-  writeFileSync(go, "");
-  const r = await done;
-  assert.equal(rows, 1, "the row exists while the push is still running");
-  assert.ok(waiting, "the push had not finished yet");
-  assert.equal(r.result.isError, undefined, r.result.content[0]?.text);
-  assert.equal(git(prod, "rev-parse", "refs/heads/main"), sha);
+  const e = env(db, "mia", "maintainer");
+  assert.match((await call(e, { commit: sha })).result.content[0]!.text, /only operators deploy/u);
+  const id = await request(db);
+  assert.match((await call(e, { request_id: id }, "deploy_status")).result.content[0]!.text, /only operators can read/u);
 });
 
-test("deploy refuses a remote on this host and pushes nothing: the dashboard's sandbox could not run its hook", async () => {
+test("execution revalidates the pinned SHA against the latest accepted main after a rollback", async () => {
   const db = await scene();
-  const { cache, prod } = repos("local-remote");
-  const sha = commit(cache, "release");
+  const { cache, prod } = repos("main-moved");
+  const prior = commit(cache, "prior tip");
+  const sha = commit(cache, "superseded candidate", prior);
   await acceptMain(db, sha);
-  for (const remote of [prod, `file://${prod}`, "./prod.git", "http://example.invalid/prod.git", "-oProxyCommand=x", "ext::sh -c x"]) {
-    process.env.AUTOCRAFT_DEPLOY_REMOTE = remote;
-    const r = await call(env(db, "olive", "operator"), { commit: sha });
-    assert.equal(r.result.isError, true, remote);
-    assert.match(r.result.content[0]!.text, /ssh remote/, remote);
-  }
-  assert.equal((await auditRows(db)).length, 0);
-  assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
-});
-
-test("deploy with no commit pushes main's head the service knows", async () => {
-  const db = await scene();
-  const { cache, prod } = repos("default");
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
-  const known = commit(cache, "known head");
-  await acceptMain(db, known);
-  const r = await call(env(db, "olive", "operator"), {});
-  assert.equal(r.result.isError, undefined, r.result.content[0]?.text);
-  assert.equal(git(prod, "rev-parse", "refs/heads/main"), known);
-});
-
-test("deploy waits until the service has an accepted main head", async () => {
-  const db = await scene();
-  const { cache, prod } = repos("unknown-main");
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
-  const sha = commit(cache, "release candidate");
-  const r = await call(env(db, "olive", "operator"), { commit: sha });
-  assert.equal(r.result.isError, true);
-  assert.match(r.result.content[0]!.text, /accepted main commit/);
-  assert.equal((await auditRows(db)).length, 0);
-  assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
-});
-
-test("deploy is refused to a maintainer, and pushes nothing", async () => {
-  const db = await scene();
-  const { cache, prod } = repos("maintainer");
-  process.env.AUTOCRAFT_DEPLOY_REMOTE = sshRemote(prod);
-  const sha = commit(cache, "release");
-  const r = await call(env(db, "mia", "maintainer"), { commit: sha });
-  assert.equal(r.result.isError, true);
-  assert.match(r.result.content[0]!.text, /only operators deploy/);
+  const id = await request(db);
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("merge_repo_state").set({ main_sha: prior }).where("repo", "=", "autocraft"));
+  assert.equal(await executeDeploy(db, id, sshRemote(prod)), "refused");
   assert.throws(() => git(prod, "rev-parse", "--verify", "refs/heads/main"));
 });

@@ -1,14 +1,16 @@
 -- Mirror tables: written only by `autocraft-server sync`, overwritten from GitHub.
 
 CREATE TABLE IF NOT EXISTS repos (
-  name TEXT PRIMARY KEY,              -- "photocraft"; unique across owners
+  name TEXT PRIMARY KEY,              -- the key: "photocraft", or "acme+photocraft" beside another owner's (newKeys)
   owner TEXT NOT NULL,                -- GitHub org or user; every row names one
   visibility TEXT,
   default_branch TEXT,
   open_prs INTEGER,
   open_issues INTEGER,
   synced_at TEXT,                     -- ISO time of the last finished sync
-  high_water TEXT                     -- max updatedAt seen; incremental syncs stop below it
+  high_water TEXT,                    -- max updatedAt seen; incremental syncs stop below it
+  github_id INTEGER,                  -- GitHub's databaseId: the repo's identity across renames and transfers; NULL until a sync reads it
+  gh_name TEXT                        -- the repo's current name on GitHub; NULL when it is `name`
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -239,6 +241,13 @@ CREATE TABLE IF NOT EXISTS access (
   github_id INTEGER                   -- numeric GitHub user id, bound at the first sign-in; later sign-ins must match
 );
 
+-- Logins an operator removed from the access list. GitHub write access does not add them again, nor their GitHub account under
+-- another login; an operator's add ends the block.
+CREATE TABLE IF NOT EXISTS access_blocks (
+  login TEXT PRIMARY KEY COLLATE NOCASE,
+  by TEXT NOT NULL, at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id_hash TEXT PRIMARY KEY,           -- sha256 of the cookie value
   login TEXT NOT NULL COLLATE NOCASE,
@@ -433,7 +442,7 @@ CREATE TABLE IF NOT EXISTS discord_events (
 );
 CREATE INDEX IF NOT EXISTS discord_events_at ON discord_events (at);
 -- Public repos of any owner the Discord issue bot files into without tracking them: no sync, no pipeline, no search.
--- A name here is never a tracked repo or a `repos` row of another owner (repo names are unique across owners).
+-- A name here is never a tracked repo's key: the bot's select names tracked repos by key and these by name.
 CREATE TABLE IF NOT EXISTS discord_filing_repos (
   name TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
@@ -2145,7 +2154,7 @@ CREATE TABLE IF NOT EXISTS area_lists (
 );
 
 -- Revisions of the model prompts (src/data/prompts). scope 'base' is the instance-wide prompt; a repo name with prompt_id
--- 'repo.guidance' is that repo's guidance. A prompt without rows runs its code default (its implicit revision 1); the first
+-- 'repo.guidance' is that repo's guidance, 'repo.review' its review instructions. A prompt without rows runs its code default (its implicit revision 1); the first
 -- save writes revision 1 (kind release, follows 1) and revision 2 together. One row per prompt and scope is active.
 CREATE TABLE IF NOT EXISTS prompt_revisions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2862,6 +2871,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS workflow_events_archived ON workflow_events(re
 CREATE TABLE IF NOT EXISTS github_link_nudges (
   login TEXT PRIMARY KEY COLLATE NOCASE,
   at TEXT NOT NULL
+) WITHOUT ROWID;
+-- People a repo's runners trust to send `review`, `investigate` and `fix-up` on its items from GitHub comments, with no AutoCraft
+-- login (src/data/access/trusted.ts). Matched by GitHub user id; `login` is the login when the entry was added. No dashboard access.
+CREATE TABLE IF NOT EXISTS repo_trusted_users (
+  repo TEXT NOT NULL,
+  github_id INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  added_by TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (repo, github_id)
 ) WITHOUT ROWID;
 
 -- Security deep scan (src/security). Private to operators and maintainers; never an input of the planner.

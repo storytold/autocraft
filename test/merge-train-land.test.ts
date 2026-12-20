@@ -37,7 +37,7 @@ let n = 0;
 const BOX_USER = JSON.stringify({ login: "box", id: 7, node_id: "U_box" });
 
 /**
- * A local bare repository standing in for GitHub's `storytold/app`, and an exec that sends the cache's pushes there. The gh CLI
+ * A local bare repository standing in for GitHub's `home-org/app`, and an exec that sends the cache's pushes there. The gh CLI
  * never runs: `gh api user` answers as the box account and any other gh call fails the test.
  */
 function remoteExec(remote: string): Exec {
@@ -50,7 +50,7 @@ function remoteExec(remote: string): Exec {
     for (let i = 0; i < args.length; i++) {
       // The cache's hardening forbids local transports; the stand-in remote is one.
       if (args[i] === "-c" && /^(protocol\.file\.allow|safe\.bareRepository)=/.test(args[i + 1] ?? "")) { i++; continue; }
-      out.push(args[i] === "https://github.com/storytold/app.git" ? remote : args[i]!);
+      out.push(args[i] === "https://github.com/home-org/app.git" ? remote : args[i]!);
     }
     return realExec(cmd, out, opts);
   };
@@ -60,9 +60,10 @@ async function world() {
   const dir = join(SCRATCH, `land-${process.pid}-${++n}`);
   mkdirSync(dir, { recursive: true });
   const db = await connectDb(join(dir, "db.sqlite"));
-  await db.run(db.k.insertInto("tracked_repos").values({ name: REPO }).onConflict((oc) => oc.doNothing()));
+  // The queued PRs are the automatic merge rule's: their landing needs the pipeline and the repo's Merge switch on.
+  await db.run(db.k.insertInto("tracked_repos").values({ name: REPO, pipeline: 1, fix_on: 1, merge_on: 1 }).onConflict((oc) => oc.doNothing()));
   await putRepos(db, { name: REPO, default_branch: "main" });
-  await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('pipeline_enabled', '1')").run();
   const remote = join(dir, "remote.git");
   const exec = remoteExec(remote);
   if ((await realExec("git", ["init", "--bare", "--quiet", "-b", "main", remote])).code !== 0) throw new Error("no remote");
@@ -71,7 +72,7 @@ async function world() {
   const who = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com", GIT_COMMITTER_DATE: "1700000000 +0000", GIT_AUTHOR_DATE: "1700000000 +0000" };
   const commit = async (msg: string, ...parents: string[]) => (await git.must(["commit-tree", EMPTY_TREE, ...parents.flatMap((p) => ["-p", p]), "-m", msg], { env: who })).trim();
   const remoteMain = async () => (await realExec("git", ["--git-dir", remote, "rev-parse", "refs/heads/main"])).stdout.trim();
-  const pushMain = async (sha: string) => { const r = await exec("git", ["-c", `safe.bareRepository=explicit`, "push", "--quiet", "--force", "https://github.com/storytold/app.git", `${sha}:refs/heads/main`], { env: { GIT_DIR: git.dir } }); assert.equal(r.code, 0, r.stderr); };
+  const pushMain = async (sha: string) => { const r = await exec("git", ["-c", `safe.bareRepository=explicit`, "push", "--quiet", "--force", "https://github.com/home-org/app.git", `${sha}:refs/heads/main`], { env: { GIT_DIR: git.dir } }); assert.equal(r.code, 0, r.stderr); };
   return { db, dbPath: join(dir, "db.sqlite"), git, exec, commit, remoteMain, pushMain };
 }
 
@@ -117,7 +118,7 @@ function fakeCi() {
   const calls: { op: string; car: number }[] = [];
   let next = 900;
   const ci: CarCi = {
-    start: async (car) => { calls.push({ op: "start", car: car.id }); next++; return { ok: true, pr: { number: next, url: `https://github.com/storytold/app/pull/${next}` }, fork: "storytold/app", at: T0 }; },
+    start: async (car) => { calls.push({ op: "start", car: car.id }); next++; return { ok: true, pr: { number: next, url: `https://github.com/home-org/app/pull/${next}` }, fork: "home-org/app", at: T0 }; },
     read: async () => { throw new Error("not read here"); },
     failing: async () => [],
     rerunFailed: async () => "started" as const,
@@ -143,7 +144,7 @@ async function twoCars(w: W) {
     { repo: REPO, base: m0, tip: c1, below: null, root: m0, members: [{ number: 1, head: pr1, resolved: false }], state: "open" },
     { repo: REPO, base: c1, tip: c2, below: null, root: m0, members: [{ number: 2, head: pr2, resolved: false }], state: "open" },
   ], T0, "test");
-  await updateCars(w.db, REPO, [a!, b!].map((c, i) => ({ id: c.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/storytold/app/pull/${901 + i}` }, fork: "storytold/app", prAt: T0 } })));
+  await updateCars(w.db, REPO, [a!, b!].map((c, i) => ({ id: c.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/home-org/app/pull/${901 + i}` }, fork: "home-org/app", prAt: T0 } })));
   const waiting = await queue(w.db, [{ number: 1, head: pr1 }, { number: 2, head: pr2 }]);
   return { m0, c1, c2, cars: [a!, b!], waiting, heads: new Map([[1, pr1], [2, pr2]]) };
 }
@@ -495,7 +496,7 @@ test("a held PR leaves its built car on the next pass: the car and those above a
   const start = ci.start;
   ci.start = async (car) => {
     const i = cars.findIndex((c) => c.branch === car.branch);
-    return i < 0 ? await start(car) : { ok: true, pr: { number: 901 + i, url: `https://github.com/storytold/app/pull/${901 + i}` }, fork: "storytold/app", at: T0 };
+    return i < 0 ? await start(car) : { ok: true, pr: { number: 901 + i, url: `https://github.com/home-org/app/pull/${901 + i}` }, fork: "home-org/app", at: T0 };
   };
   const events: MergeEvent[] = [];
   const built: BuildInput[] = [];
@@ -503,13 +504,14 @@ test("a held PR leaves its built car on the next pass: the car and those above a
   const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"] };
   const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: buildOf(w, built) as never, who: { name: "t", email: "t@example.com" } });
 
-  // The rebuilt car of PR 2 takes over its old car's branch and PR: only the car that disappears has its PR closed.
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[0]!.id], "only the held PR's car is closed");
-  assert.ok(calls.some((c) => c.op === "cancel" && c.car === cars[1]!.id), "the taken-over car's runs are cancelled");
-  assert.equal(after.cars[0]!.branch, cars[1]!.branch, "the rebuilt car pushes to the old car's branch");
+  // The rebuilt car of PR 2 reuses the oldest open integration PR, the bottom car's; the other is spare: its runs are cancelled and
+  // the rebuild closes no PR (the sweep closes a spare once nothing waits for a car).
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [], "no PR is closed");
+  assert.deepEqual(calls.filter((c) => c.op === "cancel").map((c) => c.car).sort(), cars.map((c) => c.id).sort(), "the runs of both old cars are cancelled");
+  assert.equal(after.cars[0]!.branch, cars[0]!.branch, "the rebuilt car pushes to the bottom car's branch");
   const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason", "branch_gone"]).where("id", "in", cars.map((c) => c.id)).orderBy("id").execute();
   assert.ok(old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"), "they are superseded as rebuilt because a PR left");
-  assert.deepEqual(old.map((r) => r.branch_gone), [0, 1], "the taken-over car handed its branch over, so the sweep leaves its PR; the other is swept");
+  assert.deepEqual(old.map((r) => r.branch_gone), [1, 0], "the reused car handed its branch over, so the sweep leaves its PR; the other is swept");
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[2]], "the PR above rides on without the held one");
   assert.equal(after.cars[0]!.base, m0, "rebuilt from the held PR's car");
   assert.equal(after.cars[0]!.state, "open", "its CI started");
@@ -539,7 +541,7 @@ async function leftAboveRed(failedAt: string, below: "running" | "ended" = "runn
     { repo: REPO, base: c1, tip: c2, below: null, root: m0, members: [{ number: 2, head: pr2, resolved: false }], state: "open", ...(moved !== "no" && { moved: true }) },
     { repo: REPO, base: c2, tip: c3, below: null, root: m0, members: [{ number: 3, head: pr3, resolved: false }, { number: 4, head: pr4, resolved: false }], state: "open" },
   ], T0, "test");
-  await updateCars(w.db, REPO, [a!, b!, c!].map((x, i) => ({ id: x.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/storytold/app/pull/${901 + i}` }, fork: "storytold/app", prAt: T0 } })));
+  await updateCars(w.db, REPO, [a!, b!, c!].map((x, i) => ({ id: x.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/home-org/app/pull/${901 + i}` }, fork: "home-org/app", prAt: T0 } })));
   await updateCars(w.db, REPO, [{ id: b!.id, at: T0, set: { firstFailedAt: moved === "running" ? null : failedAt, summary: "its CI failed; it waits for the car below, whose CI still runs" } }]);
   if (below === "ended") await updateCars(w.db, REPO, [{ id: a!.id, at: T0, set: { firstFailedAt: T0 } }]);
   const waiting = await queue(w.db, [{ number: 1, head: pr1 }, { number: 2, head: pr2 }, { number: 3, head: pr3 }, { number: 4, head: pr4 }, { number: 5, head: pr5 }]);
@@ -683,7 +685,7 @@ test("a member paused after planning holds back only its car while a lower green
     { repo: REPO, base: c1, tip: c2, below: null, root: m0, members: [{ number: 2, head: pr2, resolved: false }], state: "open" },
     { repo: REPO, base: c2, tip: c3, below: null, root: m0, members: [{ number: 3, head: pr3, resolved: false }], state: "open" },
   ], T0, "test");
-  await updateCars(w.db, REPO, cars.map((c, i) => ({ id: c.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/storytold/app/pull/${901 + i}` }, fork: "storytold/app", prAt: T0 } })));
+  await updateCars(w.db, REPO, cars.map((c, i) => ({ id: c.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/home-org/app/pull/${901 + i}` }, fork: "home-org/app", prAt: T0 } })));
   const waiting = await queue(w.db, [{ number: 1, head: pr1 }, { number: 2, head: pr2 }, { number: 3, head: pr3 }]);
   const heads = new Map([[1, pr1], [2, pr2], [3, pr3]]);
 
@@ -717,7 +719,7 @@ test("a paused PR that is then held still leaves its car, and the cars above are
   assert.equal(paused.size, 0, "the hold cleared the pause mark");
   const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"], paused };
   const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[0]!.id], "the held PR's car is closed; the rebuilt car takes over the other's PR");
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [], "the rebuilt car reuses the oldest PR, the held PR's car's; the other is left spare, not closed");
   const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"));
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[2]], "the PR above rides on without the held one");
@@ -822,7 +824,7 @@ async function movedTrain(w: W) {
     { repo: REPO, base: ca, tip: cb, below: null, root: m0, members: [member(3)], state: "open" },
     { repo: REPO, base: cb, tip: cm, below: null, root: m0, members: [member(4), member(5)], state: "checking", parentId: red!.id, moved: true, fixAt: T0, fixTask: task.id, summary },
   ], T0, "test");
-  await updateCars(w.db, REPO, [a!, b!].map((c, i) => ({ id: c.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/storytold/app/pull/${901 + i}` }, fork: "storytold/app", prAt: T0 } })));
+  await updateCars(w.db, REPO, [a!, b!].map((c, i) => ({ id: c.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/home-org/app/pull/${901 + i}` }, fork: "home-org/app", prAt: T0 } })));
   const waiting = await queue(w.db, [1, 2, 3, 4].map((i) => ({ number: i, head: h(i) })));
   return { m0, cars: [a!, b!, m!], waiting, heads, task, summary };
 }
@@ -890,7 +892,7 @@ test("a PR that left a car below a moved car whose triage ended, or that ran and
       // The moved car ran and failed: its triage was asked for itself, and the cars above it are paused for it.
       await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "replied" });
       const own = await insertTask(w.db, { item: { repo: REPO, number: 5 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: m.id, tip: m.tip, base: m.base, prs: [4, 5] } }, requestedBy: null, headAtStart: heads.get(5)! }, T0);
-      await updateCars(w.db, REPO, [{ id: m.id, at: T0, set: { state: "open", fixTask: own.id, pr: { number: 903, url: "https://github.com/storytold/app/pull/903" }, fork: "storytold/app", prAt: T0 } }]);
+      await updateCars(w.db, REPO, [{ id: m.id, at: T0, set: { state: "open", fixTask: own.id, pr: { number: 903, url: "https://github.com/home-org/app/pull/903" }, fork: "home-org/app", prAt: T0 } }]);
     }
     await hold(w.db, 1);
     const { ci, calls } = fakeCi();
@@ -1113,7 +1115,7 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   assert.equal(await isOutsidePush(ctx, train, cars[0]!.tip), false, "a car's own tip is the train's landing, not an outside push");
   const after = await handleOutside(ctx, train, outside, { build: build as never, who: { name: "t", email: "t@example.com" } });
 
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[1]!.id], "the car that disappears is closed; the rebuilt car takes over the other");
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [], "the rebuilt car reuses the oldest PR; the PR of the car that disappears is left spare, not closed");
   const old = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded"));
   assert.ok(old.every((r) => r.rebuild_reason === "outside"), "the Overview counts them as rebuilt for a push outside the queue");
@@ -1397,6 +1399,29 @@ test("the reads after a landing's push do not use the pass's reserve, so a PR pu
   await w.db.close();
 });
 
+test("PRs at the top of the queue that each take a slot and that no car can take do not hold back the PRs below them", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  await w.pushMain(m0);
+  await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
+  // #1 to #4 rank first and ride alone, one slot each, as many as the repo runs at once; their heads are gone, so a car leaves
+  // them out. #5 and #6 merge cleanly.
+  const gone = [1, 2, 3, 4].map((n) => ({ number: n, head: String(n).repeat(40) }));
+  const fine = [{ number: 5, head: await w.commit("pr 5", m0) }, { number: 6, head: await w.commit("pr 6", m0) }];
+  const waiting = (await queue(w.db, [...gone, ...fine])).map((x) => (x.item.number <= 4 ? { ...x, alone: [{ kind: "fork" as const, text: "its fork allows no edits" }] } : x));
+  const { ci } = fakeCi();
+  const heads = new Map([...gone, ...fine].map((p) => [p.number, p.head]));
+  const later = new Date(Date.parse(T0) + 60 * 60_000);
+  const res = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { who: { name: "t", email: "t@example.com" } } } }, {
+    exec: w.exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => later, root: dirname(w.git.dir), mainHead: async () => m0,
+    ci: { ...ci, tipGreen: async () => ({ green: false, why: "not green", pending: false }) },
+  });
+  const train = await loadTrain(w.db, REPO);
+  assert.deepEqual(train.cars.flatMap((c) => c.members.map((m) => m.number)).sort(), [5, 6], "the PRs a car can take ride in this pass");
+  assert.deepEqual(res.events.filter((e) => e.kind === "joined-car").map((e) => e.item.number).sort(), [5, 6]);
+  await w.db.close();
+});
+
 test("a merge pause started during a pass counts no start try on a newly closed car, while a hold still does", async () => {
   for (const kind of ["paused", "held"] as const) {
     const w = await world();
@@ -1476,10 +1501,57 @@ test("a merge pause started during a split keeps the new car's summary intact wh
   const start: CarCi["start"] = async () => ({ ok: false, error: NOT_GRANTED });
   const events: MergeEvent[] = [];
   const ctx = ctxOf(w, waiting, new Map([[1, pr1]]), { ...ci, start }, events);
-  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]] });
+  const cars = await startLayers(ctx, { base: m0, root: m0, below: null, belowCount: 0, splitOf: 1, why: "rebuilt after #2 was ejected", layers: [[{ number: 1, head: pr1 }]], ends: [] });
   assert.equal(cars.length, 1);
   const row = await w.db.k.selectFrom("merge_batches").select(["state", "summary"]).where("id", "=", cars[0]!.id).executeTakeFirstOrThrow();
   assert.deepEqual(row, { state: "checking", summary: "rebuilt after #2 was ejected" }, "keeps the split reason without appending a start failure");
   assert.deepEqual(events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1]);
   await w.db.close();
+});
+
+test("an outside push keeps the cars that still merge and lands them with a merge commit, unless the repo requires up-to-date branches", async () => {
+  for (const strict of [false, true]) {
+    const w = await world();
+    const { m0, c2, cars, waiting, heads } = await twoCars(w);
+    const outside = await w.commit("someone else's push", m0);
+    await w.pushMain(outside);
+    // The pushes to the default branch, as git sends them.
+    const pushes: string[][] = [];
+    const exec: Exec = async (cmd, args, opts) => {
+      if (cmd === "git" && args.includes("push") && args.some((a) => a.endsWith(":refs/heads/main"))) pushes.push(args);
+      return w.exec(cmd, args, opts);
+    };
+    const { ci, calls } = fakeCi();
+    const old = new Set(cars.map((c) => c.id));
+    const green = { state: "green" as const, runs: [], first: null, at: T0, ended: true };
+    const build = async (_git: unknown, input: BuildInput) => {
+      const tip = await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head));
+      return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
+    };
+    const pass = (minutes: number) => trainPass(w.db, REPO, waiting, { log: () => {}, failure: { rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
+      exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => new Date(Date.parse(T0) + minutes * 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
+      ci: { ...ci, upToDate: async () => strict, read: async (car) => (old.has(car.id) ? green : { ...green, state: "pending" as const, ended: false }) },
+    });
+    const first = await pass(60);
+    if (!strict) {
+      const landed = await w.remoteMain();
+      assert.notEqual(landed, outside, "the green top car lands in the same pass, with no new run");
+      const parents = (await realExec("git", ["--git-dir", w.git.dir, "rev-list", "--parents", "-n", "1", landed])).stdout.trim().split(" ").slice(1);
+      assert.deepEqual(parents, [outside, c2], "a merge commit of the outside head and the car's tip");
+      assert.equal(pushes.length, 1);
+      assert.ok(pushes[0]!.includes(`--force-with-lease=refs/heads/main:${outside}`), "pushed with a lease on the head it merged onto");
+      assert.deepEqual(first.events.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 2]);
+      assert.ok(!calls.some((c) => c.op === "start"), "no car was rebuilt");
+      assert.deepEqual((await loadTrain(w.db, REPO)).main?.sha, landed);
+    } else {
+      assert.equal(await w.remoteMain(), outside, "nothing lands on the old head");
+      assert.ok(!first.events.some((e) => e.kind === "merged"));
+      await pass(60 + OUTSIDE_SETTLE_MAX_MS / 60_000);
+      const rows = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason", "base_sha"]).orderBy("id").execute();
+      assert.ok(rows.filter((r) => old.has(r.id)).every((r) => r.state === "superseded" && r.rebuild_reason === "outside"), "once settled, the cars are rebuilt");
+      assert.ok(rows.filter((r) => !old.has(r.id)).some((r) => r.base_sha === outside), "on the new head");
+      assert.deepEqual(pushes, []);
+    }
+    await w.db.close();
+  }
 });

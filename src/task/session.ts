@@ -4,13 +4,14 @@
 // sends a refusal back as a follow-up turn, at most twice. A try a restart cut off goes on where it was: it takes the reply of the
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
+import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadComments, loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { loginsWithRole } from "../data/access/index.ts";
-import { ownLoginTest } from "../github/identity.ts";
+import { appSlug, ownLoginTest } from "../github/identity.ts";
+import { mentionName, shownMention } from "../github/slugs.ts";
 import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
@@ -49,7 +50,7 @@ import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { eitherSourceSetting } from "../worker/tarball.ts";
-import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
+import { loadTrackedRepos, ownPushLanded, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
@@ -57,11 +58,11 @@ import {
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
-import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
+import { callVersionOf, claudeParts, claudePromptOf, repoGuidance, repoReviewInstructions } from "../prompts/index.ts";
 import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import { inPrDiff, inReadDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
@@ -162,7 +163,7 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 export type InputDeps = {
   /** The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's from the mirror. */
   item(db: Db, item: ItemKey): Promise<SessionInput["item"]>;
-  /** The item's start and merge approval, from its row. */
+  /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
    * The default branch's maintainer documents (AGENTS.md as AGENTS.txt, ROADMAP.md) that exist; none when they cannot be read.
@@ -318,7 +319,7 @@ const ghText = async (args: string[]): Promise<string> => {
 
 /** The pull request's discussion read live with DISCUSSION_QUERY; a failed read is infra (layer github), so nobody's words are lost silently. */
 async function livePr(repo: string, number: number): Promise<LivePr> {
-  const r = await gh(["api", "graphql", "-f", `query=${DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${repo}`, "-F", `number=${number}`]);
+  const r = await gh(["api", "graphql", "-f", `query=${DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
   if (r.code !== 0) throw new InfraError("github", `the discussion of ${repo}#${number} could not be read: ${r.err.trim().split("\n")[0] || `gh exited ${r.code}`}`);
   const pr = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null } | null } }).data?.repository?.pullRequest;
   if (!pr) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
@@ -337,8 +338,11 @@ export const inputDeps: InputDeps = {
     return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries) };
   },
   async standing(db, item) {
-    const row = await loadItemRow(db, item);
-    return row ? { goal: row.goal, started: row.started, approved: row.approved } : null;
+    const [row, tracked] = await Promise.all([loadItemRow(db, item), loadTrackedRepos(db, [item.repo])]);
+    if (!row) return null;
+    const fixesOff = automatic(row) && !repoGates(tracked.get(item.repo)).fix;
+    const mention = automatic(row) && row.goal === "review" ? shownMention(appSlug(), await mentionName(db)) : null;
+    return { goal: row.goal, started: row.started, approved: row.approved, ...(fixesOff && { fixesOff }), ...(mention && { autoReview: { mention } }) };
   },
   async repoDocs(db, repo, rows) {
     const kept = rows?.repo(repo);
@@ -1832,7 +1836,7 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
 
 /**
  * What a task's turns run with: the system text of item.session, and the id, model and effort of the task's own prompt. The
- * version names both texts as they run now (the task prompt's with the repo's guidance, then item.session's), so an edit of
+ * version names both texts as they run now (the task prompt's with the repo's guidance and review instructions, then item.session's), so an edit of
  * either shows on the calls.
  */
 /** `chain`: the repo's toolchain as the run read it (TurnRequest.toolchain); read here when absent. */
@@ -1844,7 +1848,7 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs, toolcha
   const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain: kindOf }], false);
   if (as && !p.models.includes(as.model)) throw new HarnessFault(`task ${task.id}: prompt ${id} does not run on ${as.model}`);
   return {
-    id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: as?.model ?? p.models[0]!, effort: as?.effort ?? p.effort, system: system.system ?? "",
+    id, version: `${callVersionOf(id, repoGuidance(task.item.repo), repoReviewInstructions(task.item.repo))}.s${system.version}`, model: as?.model ?? p.models[0]!, effort: as?.effort ?? p.effort, system: system.system ?? "",
   };
 }
 

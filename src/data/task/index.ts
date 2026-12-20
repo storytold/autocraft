@@ -69,6 +69,14 @@ export async function loadTask(db: Db, id: number): Promise<Task | null> {
   return r ? taskOf(r as TaskDbRow) : null;
 }
 
+/** The repo's merge train car triages (ci-fix with TaskTrigger.carFix) done at or after `since`, oldest first. */
+export async function carTriagesDone(db: Db, repo: string, since: string): Promise<Task[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("state", "=", "done").where("ended_at", ">=", since)
+    .where("repo", "=", repo).where("kind", "=", "ci-fix").orderBy("id"), { label: "task.carTriagesDone" });
+  return rows.map((r) => taskOf(r as TaskDbRow)).filter((t) => t.trigger.carFix);
+}
+
 /** The item's live tasks (queued or running), oldest first. */
 export async function liveTasks(db: Db, item: ItemKey): Promise<Task[]> {
   const q = queryDb(db);
@@ -91,13 +99,22 @@ export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number
 
 /**
  * The repo's PRs whose conflict resolution on AutoCraft's side is being made now (a live `conflict` task with `batchResolve`), each at
- * the head it resolves with the time its task was made, oldest task first.
+ * the head it resolves with the time its task was made, oldest task first. A queued task counts only while a Task Runner may claim it:
+ * past its backoff (`not_before`), on an item that works or waits for a runner (src/runner/core-route.ts routesNow). A task its item
+ * holds (an infra wait, a pause, a question, a park) makes no resolution, so no other PR waits for it; it counts again once its item
+ * routes it. A task whose item has no row is the reducer's to start or end, and counts.
  */
-export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string; at: string }[]> {
+export async function liveOwnSideResolutions(db: Db, repo: string, now = new Date().toISOString()): Promise<{ number: number; head: string; at: string }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", repo).where("kind", "=", "conflict")
-    .where("state", "in", ["queued", "running"]).orderBy("id"));
-  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart, at: t.createdAt }] : []));
+  const rows = await q.all(q.k.selectFrom("tasks as t").leftJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+    .select(["t.number", "t.trigger", "t.head_at_start", "t.created_at", "t.state", "t.not_before", "s.state as item_state", "s.wait_kind"])
+    .where("t.repo", "=", repo).where("t.kind", "=", "conflict").where("t.state", "in", ["queued", "running"]).orderBy("t.id"));
+  return rows.flatMap((r) => {
+    if (!parse<TaskTrigger>(r.trigger as string | null, {}).batchResolve || r.head_at_start === null) return [];
+    const routes = r.item_state === null || r.item_state === "working" || (r.item_state === "waiting" && r.wait_kind === "runner");
+    if (r.state === "queued" && (!routes || (r.not_before !== null && r.not_before > now))) return [];
+    return [{ number: Number(r.number), head: r.head_at_start, at: r.created_at }];
+  });
 }
 
 /** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
