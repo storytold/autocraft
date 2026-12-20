@@ -1,0 +1,151 @@
+// A repo's decision assignee (src/item/autoassign.ts) on a real database: a new decision lands with the configured person alone, clearing
+// it restores the normal assignment, a person who may not answer is refused at set time, a person who loses that access falls back to the
+// normal assignment with a record, decisions already open do not move, and each change and each auto-assignment is audited.
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import { addLogin } from "../src/access.ts";
+import { listAudit } from "../src/data/control/index.ts";
+import { openDecisionsOf, openQuestionsFor, loadQuestion } from "../src/data/item/index.ts";
+import { queryDb } from "../src/db/query-db.ts";
+import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
+import { decisionAssigneeOf, setDecisionAssignee } from "../src/item/autoassign.ts";
+import type { Ask } from "../src/item/contract.ts";
+import { ask } from "../src/item/questions.ts";
+import { T0, world, type World } from "./world-db.ts";
+
+let current: World | null = null;
+afterEach(() => current?.close());
+
+const ITEM = { repo: "app", number: 1 };
+const AT = new Date(Date.parse(T0) + 60 * 60_000).toISOString();
+const LATER = new Date(Date.parse(T0) + 2 * 60 * 60_000).toISOString();
+const EVEN_LATER = new Date(Date.parse(T0) + 3 * 60 * 60_000).toISOString();
+
+/** The same people as the reassignment tests: maintainers who write (ann, lee, mia), one who only reads (kim), viewers (ren, pat). */
+async function people(w: World): Promise<void> {
+  const roles: [string, "operator" | "maintainer" | "viewer"][] = [["ann", "maintainer"], ["lee", "maintainer"], ["mia", "maintainer"], ["kim", "maintainer"], ["ren", "viewer"], ["pat", "viewer"]];
+  for (const [login, role] of roles) await addLogin(w.db, "root", login, role, null);
+  await setPermission(w, { ann: "write", lee: "write", mia: "maintain", kim: "read", ren: "write", pat: "write" });
+}
+
+/** Sets each login's repository permission on `app` (what GitHub says of it). */
+async function setPermission(w: World, perms: Record<string, string>): Promise<void> {
+  const q = queryDb(w.db);
+  for (const [login, permission] of Object.entries(perms)) {
+    await q.run(q.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at: AT })
+      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission })));
+  }
+}
+
+/** A new decision on app#1 as the reducer asks it, normally shown to `normal`. */
+const askSpec = (normal: string[]): Ask => ({
+  kind: "cannot", text: "CI never started", recommendation: [], options: [], cause: { kind: "cannot", head: "h1", rule: "ci-silent" }, inbox: normal,
+});
+
+test("a repo's decision assignee takes every new decision alone, and clearing it restores the normal assignment", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), null, "off by default");
+
+  // Before the setting, a new decision goes to its normal assignee.
+  const before = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), AT));
+  assert.deepEqual(before.inbox, ["ann"]);
+
+  assert.equal(await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee")), true);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), "lee");
+
+  // The decision on app#1 is already open, so the setting leaves it where it is; the next one is on another item.
+  assert.deepEqual((await openDecisionsOf(w.db, "app")).find((d) => d.id === before.id)?.inbox, ["ann"], "a decision already open does not move");
+  const other = { repo: "app", number: 2 };
+  const on = await w.db.write(() => ask(w.db, other, askSpec(["ann", "mia"]), LATER));
+  assert.deepEqual(on.inbox, ["lee"], "the new decision lands with the configured person alone");
+  assert.deepEqual((await openQuestionsFor(w.db, "lee")).map((x) => x.id), [on.id]);
+  assert.deepEqual((await openQuestionsFor(w.db, "ann")).map((x) => x.id), [before.id], "the normal assignee no longer gets the new one");
+
+  const [row] = await listAudit(w.db, { actions: ["decision-autoassign"] });
+  assert.equal(row?.target, "app#2");
+  assert.deepEqual(row?.details, { item: "app#2", question: on.id, to: "lee", normal: ["ann", "mia"] }, "why it landed with lee, and who it would have gone to");
+
+  // Cleared: the normal assignment again, with no auto-assignment recorded.
+  assert.equal(await w.db.write(() => setDecisionAssignee(w.db, "root", "app", null)), true);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), null);
+  const third = await w.db.write(() => ask(w.db, { repo: "app", number: 3 }, askSpec(["ann"]), EVEN_LATER));
+  assert.deepEqual(third.inbox, ["ann"]);
+  assert.equal((await listAudit(w.db, { actions: ["decision-autoassign"] })).length, 1, "no auto-assignment once cleared");
+});
+
+test("a decision assignee must pass the reassignment test when it is set, and is refused otherwise with nothing changed", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+
+  await assert.rejects(w.db.write(() => setDecisionAssignee(w.db, "root", "app", "pat")), /pat may not answer for app/, "a viewer is refused");
+  await assert.rejects(w.db.write(() => setDecisionAssignee(w.db, "root", "app", "kim")), /kim may not answer for app/, "someone who cannot write is refused");
+  await assert.rejects(w.db.write(() => setDecisionAssignee(w.db, "root", "app", "nobody")), /nobody may not answer for app/, "someone who is not on the access list is refused");
+  assert.equal(await decisionAssigneeOf(w.db, "app"), null, "refusals change nothing");
+  assert.equal((await listAudit(w.db, { actions: ["decision-assignee"] })).length, 0, "and audit nothing");
+
+  // Spelled as the access list has it; setting it again is a no-op that says so.
+  assert.equal(await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "LEE")), true);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), "lee");
+  assert.equal(await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee")), false, "the same person again changes nothing");
+});
+
+test("a decision assignee who loses the access to answer falls back to the normal assignment, and the fallback is recorded", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+
+  // lee's write access is taken away: a new decision must not queue to them.
+  await setPermission(w, { lee: "read" });
+  const fell = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), LATER));
+  assert.deepEqual(fell.inbox, ["ann"], "the normal assignment, not a person who cannot answer");
+  assert.deepEqual((await loadQuestion(w.db, fell.id))?.inbox, ["ann"]);
+
+  const [lapsed] = await listAudit(w.db, { actions: ["decision-autoassign-lapsed"] });
+  assert.deepEqual(lapsed?.details, { item: "app#1", question: fell.id, configured: "lee", normal: ["ann"] }, "the record says who was configured and why it fell back");
+  assert.equal((await listAudit(w.db, { actions: ["decision-autoassign"] })).length, 0, "and no auto-assignment is recorded");
+
+  // Still the setting: lee's access returns and the next decision goes to them again.
+  await setPermission(w, { lee: "write" });
+  const back = await w.db.write(() => ask(w.db, { repo: "app", number: 2 }, askSpec(["ann"]), EVEN_LATER));
+  assert.deepEqual(back.inbox, ["lee"]);
+});
+
+test("the setting is audited with who set it and what it was", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "mia"));
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", null));
+
+  const rows = await listAudit(w.db, { actions: ["decision-assignee"] });
+  assert.deepEqual(rows.map((r) => r.details).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))), [{ to: "mia", was: null }, { to: null, was: "mia" }], "the set, then the clear, each with what it was");
+  assert.ok(rows.every((r) => r.login === "root" && r.target === "app"));
+});
+
+test("the MCP tool sets and clears the decision assignee through the dashboard's handler, and says what it did", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  const env: McpEnv = {
+    db: w.db, baseUrl: null, credential: "runner", canAnswer: true, expensive: () => 0, commandItems: () => 0,
+    user: async () => ({ login: "ann", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
+  };
+  const call = async (args: object) => {
+    const r = await handleMcp(env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "set_decision_assignee", arguments: args } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    return { isError: r.result.isError === true, text: r.result.content[0]!.text };
+  };
+
+  const set = await call({ repo: "app", login: "lee" });
+  assert.equal(set.isError, false, set.text);
+  assert.match(set.text, /go to lee alone/);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), "lee");
+
+  const refused = await call({ repo: "app", login: "pat" });
+  assert.equal(refused.isError, true, "a viewer cannot be set");
+  assert.match(refused.text, /pat may not answer for app/);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), "lee", "a refusal changes nothing");
+
+  const cleared = await call({ repo: "app" });
+  assert.equal(cleared.isError, false, cleared.text);
+  assert.match(cleared.text, /normal assignees/);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), null);
+});

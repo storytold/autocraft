@@ -117,12 +117,12 @@ function buildRepos(role: string): TrackedRepo[] {
     const prs = Math.round(open * (0.3 + r() * 0.2));
     const toAdd = Math.round(prs * (0.4 + r() * 0.3));
     const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
-    return { name, owner: MOCK_REPO_OWNERS[name] ?? MOCK_HOME, tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
+    return { name, owner: MOCK_REPO_OWNERS[name] ?? MOCK_HOME, tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], decisionAssignee: null, seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
       mainFixing: mainFixingMock(name),
       buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
         { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
-  const rest = UNTRACKED.map((name) => ({ name, owner: MOCK_HOME, tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
+  const rest = UNTRACKED.map((name) => ({ name, owner: MOCK_HOME, tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], decisionAssignee: null, seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
   return [...tracked, ...rest];
 }
 
@@ -349,7 +349,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         if (!/^[A-Za-z0-9._-]{1,100}$/.test(bare)) throw new Error("Not a repo name.");
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
-        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: operator, canManage: operator,
+        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], decisionAssignee: null, seenChecks: [], on: false, switches: OFF, canSwitch: operator, canManage: operator,
           buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })) }));
         r.tracked = true;
         r.labels ??= { toAdd: 0, skipped: 0, conflicts: 0 };
@@ -380,6 +380,17 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         if (r.optionalChecks.includes(check) === on) throw new Error(`${check} is ${on ? "already" : "not"} an optional check of ${name}`);
         r.optionalChecks = on ? [...r.optionalChecks, check] : r.optionalChecks.filter((c) => c !== check);
         log(on ? "optional-check-add" : "optional-check-remove", name, { check });
+        changed();
+        return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
+      },
+      async setDecisionAssignee(name, login) {
+        requireRun(name);
+        const r = repos.find((x) => x.name === name);
+        if (!r?.tracked) throw new Error(`${name} is not tracked`);
+        if (login !== null && !/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login)) throw new Error(`not a GitHub login: ${login}`);
+        if (r.decisionAssignee === login) throw new Error(login ? `${login} is already the decision assignee of ${name}` : `${name} has no decision assignee to clear`);
+        r.decisionAssignee = login;
+        log("decision-assignee", name, { to: login });
         changed();
         return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
       },

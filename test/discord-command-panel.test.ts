@@ -239,7 +239,7 @@ test("decisions are counted per maintainer and per repo, oldest first, with no q
 /** A board of repos with the given states, for the panel's text. */
 function boardOf(repos: Partial<RepoBoard>[], logins: Board["logins"] = [], decisionTotal = 0): Board {
   return {
-    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, ...r })),
+    repos: repos.map((r, i) => ({ repo: `repo-${String(i).padStart(2, "0")}`, enabled: true, enabledBy: null, enabledAt: null, on: true, fix: false, merge: false, switchedBy: null, switchedAt: null, pulled: null, queue: 0, decisions: null, decisionAssignee: null, ...r })),
     logins, decisionTotal,
   };
 }
@@ -298,8 +298,9 @@ test("the control view shows the repo's state and the buttons it can press", () 
   const board = boardOf([{ repo: "app", enabled: false, on: false, pulled: null, queue: 1 }]);
   const off = renderRepoView(board, "app");
   const rows = (off.components as { components: { custom_id: string; label: string }[] }[]).map((r) => r.components.map((b) => b.custom_id));
-  assert.deepEqual(rows, [["cpanel:switch:app:on", "cpanel:view:app"], ["cpanel:switch:app:review:on", "cpanel:switch:app:train:off"]]);
+  assert.deepEqual(rows, [["cpanel:switch:app:on", "cpanel:assignee:app", "cpanel:view:app"], ["cpanel:switch:app:review:on", "cpanel:switch:app:train:off"]]);
   assert.match(off.content ?? "", /AutoCraft: off/);
+  assert.match(off.content ?? "", /New decisions go to their normal assignees\./, "with no decision assignee, the view says so");
   const pulled = renderRepoView(boardOf([{ repo: "app", pulled: { reason: "a post-merge regression", by: null, at: "2026-01-01T00:00:00.000Z", until: null } }]), "app");
   const ids = (pulled.components as { components: { custom_id: string }[] }[]).flatMap((r) => r.components.map((b) => b.custom_id));
   assert.ok(ids.includes("cpanel:switch:app:train:on"), "a merge train switched off is one toggle like the others");

@@ -305,6 +305,8 @@ export interface TrackedRepo {
   canManage: boolean;
   /** The build features shown for the repo, each with its switch; empty for repos that are not tracked. */
   buildFeatures: RepoBuildFeature[];
+  /** The person the repo's new decisions go to alone, instead of their normal assignees; null: the normal assignment (and for repos that are not tracked). Decisions already open do not move. */
+  decisionAssignee: string | null;
 }
 
 export type RepoBuildFeature = { feature: BuildFeatureName; on: boolean };

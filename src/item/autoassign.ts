@@ -1,0 +1,73 @@
+// A repo's decision assignee (REPO_SETTINGS.decisionAssignee): a person every new decision of the repo is shown to, alone, instead of
+// its normal assignees (questions.ts inboxOf). Off by default; clearing it restores the normal assignment. The person must pass the
+// reassignment's eligibility test (write access and a role above viewer, withWriteAccess) when it is set, and again when each decision
+// is asked: a person who has lost it gets the normal assignment, recorded (`decision-autoassign-lapsed`), rather than a decision queued
+// to someone who cannot answer it. Decisions already open do not move. Each auto-assignment is audited (`decision-autoassign`: the item,
+// the decision, the person and the normal assignees), and a change of the setting is audited as `decision-assignee`.
+import type { Db } from "../db/index.ts";
+import { addAudit, listSettings, loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey } from "../data/control/index.ts";
+import { withWriteAccess } from "../data/item/index.ts";
+import { shownRepo } from "../owners.ts";
+import { t } from "../i18n/index.ts";
+import { AUTO_RULE, type ItemKey } from "./contract.ts";
+
+export const AUTO_ASSIGN_AUDIT = "decision-autoassign";
+export const AUTO_ASSIGN_LAPSED_AUDIT = "decision-autoassign-lapsed";
+export const AUTO_ASSIGN_SET_AUDIT = "decision-assignee";
+
+const def = REPO_SETTINGS.decisionAssignee;
+const key = (repo: string): string => settingKey(def.name, repo);
+
+/** The repo's decision assignee, or null for the normal assignment. */
+export async function decisionAssigneeOf(db: Db, repo: string): Promise<string | null> {
+  return (await readConfig(db, [key(repo)])).repo(repo).decisionAssignee;
+}
+
+/** The decision assignee of each repo that has one, by repo name (the repo settings read model). */
+export async function decisionAssigneesOf(db: Db): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const r of await listSettings(db, { scope: "repo" })) {
+    if (r.def !== def || r.repo === null) continue;
+    const login = def.read(r.value ?? undefined);
+    if (login) out.set(r.repo, login);
+  }
+  return out;
+}
+
+/**
+ * Sets the repo's decision assignee to `login` (spelled as the access list has it), or clears it when `login` is null. The person
+ * must pass the eligibility test now: refused otherwise, and nothing changes. Returns false when nothing changed. Audited.
+ */
+export async function setDecisionAssignee(db: Db, by: string, repo: string, login: string | null): Promise<boolean> {
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(t("{repo} is not tracked", { repo: shownRepo(repo) }));
+  let to: string | null = null;
+  if (login !== null) {
+    const [who] = await withWriteAccess(db, repo, [login]);
+    to = who ?? null;
+    if (!to) throw new Error(t("{login} may not answer for {repo}: they need write access and a role above viewer.", { login, repo }));
+  }
+  const was = await decisionAssigneeOf(db, repo);
+  if (was === to) return false;
+  await saveSettings(db, [{ key: def.name, repo, value: to }], by, { action: AUTO_ASSIGN_SET_AUDIT, target: repo, details: { to, was } });
+  return true;
+}
+
+/** How a new decision of a repo with a decision assignee is shown: `to` the assignee, or null when they may no longer answer. */
+export type AutoAssign = { configured: string; to: string | null; normal: string[] };
+
+/** The auto-assignment of a new decision on `repo`, or null when the repo has no decision assignee. `normal`: its normal inbox. */
+export async function autoAssignOf(db: Db, repo: string, normal: string[]): Promise<AutoAssign | null> {
+  const configured = await decisionAssigneeOf(db, repo);
+  if (!configured) return null;
+  const [who] = await withWriteAccess(db, repo, [configured]);
+  return { configured, to: who ?? null, normal };
+}
+
+/** Audits a new decision's auto-assignment, or its fallback, in the same write that opened the decision. */
+export async function recordAutoAssign(db: Db, item: ItemKey, question: number, a: AutoAssign, at: string): Promise<void> {
+  const target = `${item.repo}#${item.number}`;
+  const row = a.to !== null
+    ? { login: AUTO_RULE, action: AUTO_ASSIGN_AUDIT, target, at, details: { item: target, question, to: a.to, normal: a.normal } }
+    : { login: AUTO_RULE, action: AUTO_ASSIGN_LAPSED_AUDIT, target, at, details: { item: target, question, configured: a.configured, normal: a.normal } };
+  await addAudit(db, [row]);
+}

@@ -154,6 +154,8 @@ export interface Api {
     track(name: RepoName): Promise<TrackedRepo[]>;
     untrack(name: RepoName): Promise<TrackedRepo[]>;
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;
+    /** Sets the person the repo's new decisions go to alone (a login the repo's write access allows), or clears it (null) for the normal assignment. */
+    setDecisionAssignee(name: RepoName, login: string | null): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
     /** The repo's trusted users: GitHub users who may send only review, investigate and fix-up from comments. Whoever runs the repo. */

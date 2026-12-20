@@ -35,6 +35,7 @@ import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 import { repoKeyOf } from "./item-ref.ts";
+import { AUTO_ASSIGN_LAPSED_AUDIT, AUTO_ASSIGN_AUDIT, AUTO_ASSIGN_SET_AUDIT, decisionAssigneesOf, setDecisionAssignee } from "../../item/autoassign.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -43,7 +44,7 @@ const AUDIT_PAGE = 50;
 export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store",
     "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
 export const AUDIT_ACTIONS = [
-  "answer", "decision-reassign", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits",
+  "answer", "decision-reassign", AUTO_ASSIGN_AUDIT, AUTO_ASSIGN_LAPSED_AUDIT, AUTO_ASSIGN_SET_AUDIT, "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "call-steer", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "repo-renamed", "repo-duplicate", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
   "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "main-fast-forward", "main-merge", "reopen", "backlog-bulk", "withdraw",
   "single-merge-max", "merge-train-depth", "merge-train-note", "merge-dry-run", "merge-settings", "flake-forget", "merge-train-depth", "merge-train-note", "merge-check", "merge-check-update", "merge-check-setting", "ci-check", "ci-check-update", "ci-check-end", "ci-setting", "ci-rerun", "label-create", "batch-pr-close", "batch-pr-edit", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
@@ -294,9 +295,9 @@ export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, mainFix, plans, optional, seen, shown, switches, repoSw] = await db.together(() => Promise.all([
+  const [rows, mainFix, plans, optional, seen, shown, switches, repoSw, assignees] = await db.together(() => Promise.all([
     listAll(db, only), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
-    loadRepoSwitches(db, tracked),
+    loadRepoSwitches(db, tracked), decisionAssigneesOf(db),
   ]));
   return await Promise.all(rows.map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
@@ -314,6 +315,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
       canSwitch,
       canManage: canSwitch,
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
+      decisionAssignee: t ? assignees.get(r.name) ?? null : null,
     };
   }));
 }
@@ -545,6 +547,28 @@ export async function optionalCheck(db: Db, req: Req, on: boolean): Promise<Trac
     }
   });
   if (!changed) throw new HttpError(409, `${check} is ${on ? "already" : "not"} an optional check of ${name}`);
+  return await oneRepo(db, req, name);
+}
+
+/**
+ * POST /api/repos/decision-assignee `{ name, login }`: the person every new decision of the repo is shown to (src/item/autoassign.ts);
+ * a null or empty `login` clears it, back to the normal assignment. Refused (400) when the login may not answer for the repo.
+ */
+export async function decisionAssignee(db: Db, req: Req): Promise<TrackedRepo> {
+  const name = await repoNamed(body(req).name);
+  await requireRunRepo(req, name);
+  const raw = body(req).login;
+  if (raw !== null && raw !== undefined && typeof raw !== "string") throw new HttpError(400, "login must be a GitHub login, or null to clear it");
+  const login = typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
+  if (login !== null && !LOGIN.test(login)) throw new HttpError(400, `not a GitHub login: ${login}`);
+  const changed = await refused(async () => {
+    try {
+      return await setDecisionAssignee(db, req.user.login, name, login);
+    } catch (e) {
+      throw new RepoError((e as Error).message);
+    }
+  });
+  if (!changed) throw new HttpError(409, login ? `${login} is already the decision assignee of ${name}` : `${name} has no decision assignee to clear`);
   return await oneRepo(db, req, name);
 }
 

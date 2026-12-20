@@ -1,6 +1,7 @@
 // Questions (design 6): ask() is the only function that opens one; answers; withdrawal when the cause is gone; the inbox.
 // One open question per item (the unique index questions_open); any write-maintainer of the repo may answer it, and it shows
-// in the inbox of the starter, the approver and the people who wrote in the item's conversation (owner, 11-28).
+// in the inbox of the starter, the approver and the people who wrote in the item's conversation (owner, 11-28), or, where the
+// repo has a decision assignee, in that person's inbox alone (src/item/autoassign.ts).
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
@@ -9,13 +10,21 @@ import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
 import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
 import { causeHolds } from "./next.ts";
+import { autoAssignOf, recordAutoAssign } from "./autoassign.ts";
 
-/** Opens the item's one question (inside the reducer's transaction). */
+/**
+ * Opens the item's one question (inside the reducer's transaction). A repo with a decision assignee shows it to that person alone
+ * (src/item/autoassign.ts), when they may still answer; otherwise it goes to the normal inbox, and either way is audited.
+ */
 export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Question> {
-  return await insertQuestion(db, {
+  const normal = await inboxOf(db, item, a.inbox);
+  const auto = await autoAssignOf(db, item.repo, normal);
+  const q = await insertQuestion(db, {
     item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: a.options ?? [], cause: a.cause,
-    taskId: a.cause.taskId ?? null, askedAt: at, inbox: await inboxOf(db, item, a.inbox),
+    taskId: a.cause.taskId ?? null, askedAt: at, inbox: auto?.to ? [auto.to] : normal,
   });
+  if (auto) await recordAutoAssign(db, item, q.id, auto, at);
+  return q;
 }
 
 /**

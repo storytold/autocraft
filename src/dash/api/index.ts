@@ -257,6 +257,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/mainfix-revoke", async (db, req) => await adm.mainFixApproval(db, req, false)),
     post("/api/repos/optional-check-add", async (db, req) => await adm.optionalCheck(db, req, true)),
     post("/api/repos/optional-check-remove", async (db, req) => await adm.optionalCheck(db, req, false)),
+    post("/api/repos/decision-assignee", async (db, req) => await adm.decisionAssignee(db, req)),
     get("/api/repos/:repo/switch", async (db, req) => await adm.repoSwitch(db, req, req.params.repo!)),
     post("/api/repos/:repo/switch", async (db, req) => await adm.flipRepoSwitch(db, req, req.params.repo!)),
     post("/api/repos/build-feature", adm.buildFeatureSwitch),

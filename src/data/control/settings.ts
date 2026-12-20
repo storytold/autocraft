@@ -314,6 +314,8 @@ export const REPO_SETTINGS = {
   ciScripts: reg<ExtraScript[]>("ci_scripts", "text", [], { owner: "build", scope: "repo" }, (r) => { const v = parseExtraScripts(r ?? ""); return Array.isArray(v) ? v : []; }),
   /** The repo's own source size limit in MiB, measured as the instance's `source_max_mib`; null (unset): the instance value applies. */
   sourceMaxMib: reg<number | null>("source_max_mib", "int", null, { owner: "build", scope: "repo" }, (r) => (r === undefined ? null : intIn(r, 1, SOURCE_MAX_MIB_MAX, 0) || null)),
+  /** The person every new decision of the repo is shown to instead of its normal assignee (src/item/autoassign.ts); null: the normal assignment. */
+  decisionAssignee: reg<string | null>("decision_assignee", "text", null, { owner: "core", scope: "repo" }, (r) => (r !== undefined && MENTION.test(r) ? r : null)),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
@@ -370,6 +372,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
     get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
     get sourceMaxMib() { return at(REPO_SETTINGS.sourceMaxMib) as number | null; },
+    get decisionAssignee() { return at(REPO_SETTINGS.decisionAssignee) as string | null; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }

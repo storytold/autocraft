@@ -151,6 +151,7 @@ export function createHttpApi(): Api {
       track: (name) => post("/api/repos/track", { name }),
       untrack: (name) => post("/api/repos/untrack", { name }),
       setOptionalCheck: (name, check, on) => post(on ? "/api/repos/optional-check-add" : "/api/repos/optional-check-remove", { name: apiRepo(name), check }),
+      setDecisionAssignee: (name, login) => post("/api/repos/decision-assignee", { name: apiRepo(name), login }),
       setBuildFeature: (name, feature, on) => post("/api/repos/build-feature", { name: apiRepo(name), feature, on }),
       trustedUsers: (name) => get(`/api/repos/${repoSegments(name)}/trusted`),
       addTrustedUser: (name, login) => post(`/api/repos/${repoSegments(name)}/trusted/add`, { login }),
