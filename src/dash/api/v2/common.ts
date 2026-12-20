@@ -1,6 +1,7 @@
 // What the v2 handlers share: the state fields copied from a View, the redaction of text a reader may not see, the veiled shape
 // of a quiet pull request, and the item cards.
-import { WEIGHT_DEFAULT, type ItemKey, type ItemKind, type State, type Talk, type View, type ViewLabel } from "../../../item/contract.ts";
+import { WEIGHT_DEFAULT, type ItemKey, type ItemKind, type Question, type State, type Talk, type View, type ViewLabel } from "../../../item/contract.ts";
+import { priorQuestions } from "../../../item/questions.ts";
 import type { ItemCardFacts } from "../../../data/views/core-items.ts";
 import type { RowFactsData } from "../../../data/views/core-query.ts";
 import { readerOf, type Reader } from "./reader.ts";
@@ -18,6 +19,12 @@ export const stateFields = (v: View): StateFields => ({
 export const questionShape = (q: NonNullable<View["question"]>): QuestionShape => ({
   id: q.id, askedAt: q.askedAt, kind: q.kind, text: q.text, yesRuns: q.yesRuns, yesLine: q.yesLine, options: q.options, ...(q.planFeedback ? { planFeedback: true as const } : {}),
 });
+
+/** Only historical text the reader may see, with outcomes and no executable commands. */
+export function questionHistory(r: Reader, q: Question, history: readonly Question[]): NonNullable<QuestionShape["prior"]> {
+  if (!r.sees(q.text)) return [];
+  return priorQuestions(q, history).filter((p) => r.sees(p.text) && r.sees(p.outcome.kind === "answered" ? p.outcome.text : p.outcome.why));
+}
 
 const NO_CARD: ItemCardFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null, head: null };
 export const factsOf = (card: ItemCardFacts | undefined): ItemFacts => { const { head: _head, ...facts } = card ?? NO_CARD; return facts; };

@@ -198,6 +198,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     post("/api/v2/items/:repo/:n/reassign", v2Request.reassign),
+    post("/api/v2/items/:repo/:n/snooze", v2Request.setSnooze),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),

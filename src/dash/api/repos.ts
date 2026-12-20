@@ -2,7 +2,8 @@
 // (GET /api/maintain/repos, /api/maintain/asked).
 import type { MaintainRepo } from "../../../web/src/api/types.ts";
 import * as control from "../../data/control/index.ts";
-import { liveCountsByRepo, openQuestionsFor, unreadNotes } from "../../data/item/index.ts";
+import { liveCountsByRepo, unreadNotes } from "../../data/item/index.ts";
+import { loadInboxItems } from "../../data/views/core-items.ts";
 import * as mirror from "../../data/mirror/index.ts";
 import type { Db } from "../../db/index.ts";
 import { mayRunRepo } from "../repo-access.ts";
@@ -14,10 +15,17 @@ const WEEK_MS = 7 * 24 * 3600 * 1000;
 const FAR = "9999-12-31";
 
 /** What waits for the reader, for the sidebar: open questions addressed to them and unread notes to them on items they see (as Home); `count` is both. */
-export async function asked(db: Db, req: Req): Promise<{ count: number; questions: number; notes: number }> {
-  const [questions, rows, r] = await Promise.all([openQuestionsFor(db, req.user.login), allVisibleRepos(db, req).then((repos) => unreadNotes(db, req.user.login, repos)), reader(db, req)]);
+export async function asked(db: Db, req: Req): Promise<{ count: number; questions: number; notes: number; nextSnooze: string | null }> {
+  const repos = await allVisibleRepos(db, req);
+  const [questions, rows, r] = await Promise.all([loadInboxItems(db, repos, req.user.login, new Date().toISOString()), unreadNotes(db, req.user.login, repos), reader(db, req)]);
   const notes = rows.filter((n) => !veiled(r, n.item));
-  return { count: questions.length + notes.length, questions: questions.length, notes: notes.length };
+  let count = 0, nextSnooze: string | null = null;
+  for (const row of questions) {
+    if (veiled(r, row.item)) continue;
+    if (!row.snoozedUntil) count++;
+    else if (!nextSnooze || row.snoozedUntil < nextSnooze) nextSnooze = row.snoozedUntil;
+  }
+  return { count: count + notes.length, questions: count, notes: notes.length, nextSnooze };
 }
 
 /** The Repos page, for every role. Counts and switches are the reader's visible tracked repos; only who may act differs. */

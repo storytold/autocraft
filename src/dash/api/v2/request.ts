@@ -3,18 +3,20 @@
 import { request } from "../../../commands/request.ts";
 import { COMMAND_TEXT_MAX } from "../../../commands/parsed.ts";
 import type { Request } from "../../../commands/contract.ts";
-import type { ItemKey, Via } from "../../../item/contract.ts";
+import { itemId, type ItemKey, type Via } from "../../../item/contract.ts";
 import { setting, SETTINGS } from "../../../data/control/index.ts";
 import { mentionNames } from "../../../github/slugs.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
-import { needVisible } from "../visible.ts";
+import { needVisible, quietHidden } from "../visible.ts";
 import { repoKeyOf } from "../item-ref.ts";
 import type { Db } from "../../../db/index.ts";
 import { itemResponse } from "./item.ts";
-import type { ReassignReply, RequestReply, V2Enabled, WithdrawReply } from "./shapes.ts";
+import type { ReassignReply, RequestReply, SnoozeReply, V2Enabled, WithdrawReply } from "./shapes.ts";
 import { withdraw as withdrawSaid } from "../../../commands/withdraw.ts";
 import { reassignDecision } from "../../../item/reassign.ts";
+import { snooze } from "../../../item/questions.ts";
+import { t } from "../../../i18n/index.ts";
 
 /** Selected rows in one request. */
 export const ITEMS_MAX = 200;
@@ -118,3 +120,27 @@ export async function reassign(db: Db, req: Req): Promise<ReassignReply> {
 const REASSIGN_STATUS: Record<Extract<Awaited<ReturnType<typeof reassignDecision>>, { ok: false }>["code"], number> = {
   "not-found": 404, "not-open": 409, "same": 409, "raced": 409, "no-write-access": 403, "not-yours": 403, "not-candidate": 400,
 };
+
+/** Set or clear the caller's snooze. The browser sends the instant of its next local midnight. */
+export async function setSnooze(db: Db, req: Req): Promise<SnoozeReply> {
+  const number = Number(req.params.n);
+  const { question, until } = obj(req.json);
+  if (!Number.isSafeInteger(number) || number <= 0 || typeof question !== "number" || !Number.isSafeInteger(question) || question <= 0) {
+    throw new HttpError(400, t("Choose a valid open decision."));
+  }
+  const item = { repo: req.params.repo!, number };
+  await needVisible(db, req, item.repo);
+  if ((await quietHidden(db, req, [itemId(item)])).size) throw new HttpError(404, t("Decision unavailable."));
+  let wakeAt: string | null = null;
+  if (until !== null) {
+    const now = Date.now();
+    const end = typeof until === "string" ? Date.parse(until) : NaN;
+    if (!(end > now && end <= now + 26 * 60 * 60 * 1000)) throw new HttpError(400, t("Choose a resurfacing time within the next 26 hours."));
+    wakeAt = new Date(end).toISOString();
+    if (wakeAt !== until) throw new HttpError(400, t("Use a UTC timestamp for the resurfacing time."));
+  }
+  if (!(await snooze(db, item, question, req.user.login, wakeAt))) {
+    throw new HttpError(409, t("This decision is no longer open in your inbox."));
+  }
+  return { until: wakeAt };
+}

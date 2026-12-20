@@ -12,6 +12,7 @@ registerTriggerSource("core",
   { table: "task_runs" },
   { table: "item_links" },
   { table: "item_notes" },
+  { table: "question_snoozes" },
 );
 
 // A plan that ends with its size estimate changes its issue's work rank (src/rank/index.ts sizeOfItem).

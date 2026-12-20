@@ -108,7 +108,9 @@ const liveTask = (eb: kx.AnyEb, kinds: string[], scopes?: string[]) => {
 /** An open question of `x` whose inbox holds `login`, or a note to `login` on `x` they have not read. */
 const asks = (db: Db, eb: kx.AnyEb, login: string) => eb.or([
   eb.exists((eb as any).selectFrom(["main.questions as qa", kx.jsonEach(db, "qa.inbox", "qi")]).select(one(eb)).whereRef("qa.repo", "=", "x.repo").whereRef("qa.number", "=", "x.number")
-    .where("qa.state", "=", "open").where(kx.ciEq(db, "qi.value", eb.val(login)))),
+    .where("qa.state", "=", "open").where(kx.ciEq(db, "qi.value", eb.val(login)))
+    .where(eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.question_snoozes as snooze").select(one(eb))
+      .where("snooze.question_id", "=", eb.ref("qa.id")).where("snooze.login", "=", login.toLowerCase()).where("snooze.until_at", ">", new Date().toISOString()))))),
   eb.exists((eb as any).selectFrom("main.item_notes as na").select(one(eb)).whereRef("na.repo", "=", "x.repo").whereRef("na.number", "=", "x.number")
     .where("na.read_at", "is", null).where(kx.ciEq(db, "na.to_login", eb.val(login)))),
 ]);

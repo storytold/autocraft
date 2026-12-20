@@ -25,6 +25,7 @@ const EXEMPT: Record<string, string> = {
   "POST /api/account/discord/unlink": "browser only: unlinking the Discord account",
   // The dashboard page reports its own errors; an agent has no page.
   "POST /api/web-errors": "browser only: the dashboard's own error reports",
+  "POST /api/v2/items/:repo/:n/snooze": "browser only: personal visibility on Home and Needs you until the browser's next local midnight",
 };
 
 test("every mutating dashboard route a maintainer may call has an MCP tool or a listed reason", () => {

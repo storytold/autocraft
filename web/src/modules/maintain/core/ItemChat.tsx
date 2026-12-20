@@ -17,6 +17,7 @@ import { cn } from "../../../ui/cn";
 import { Markdown } from "../../../ui/molecules/Markdown";
 import { chatRows, type Row } from "./chatRows";
 import { ReassignDecision } from "./ReassignDecision";
+import { DecisionHistory } from "./DecisionHistory";
 import { costText, viaWords, withDays } from "./logParts";
 
 /** How long the chat is in view before the notes to the reader count as read, when none of them is on screen. */
@@ -116,6 +117,7 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
                   {d.question.options.length > 0 && (
                     <ul className="mt-2 list-disc pl-5 text-sm text-ink/70">{d.question.options.map((o) => <li key={o.label}>{o.label}</li>)}</ul>
                   )}
+                  <DecisionHistory prior={d.question.prior} />
                   {d.reassign?.mayReassign && <ReassignDecision reassign={d.reassign} onReassign={onReassign} />}
                 </section>
               </li>

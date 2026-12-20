@@ -3979,6 +3979,14 @@ CREATE TABLE IF NOT EXISTS questions (
 CREATE INDEX IF NOT EXISTS questions_item ON questions(repo, number, id);
 CREATE UNIQUE INDEX IF NOT EXISTS questions_open ON questions(repo, number) WHERE state = 'open';
 
+-- Personal inbox visibility for one open question. Logins are stored in lowercase.
+CREATE TABLE IF NOT EXISTS question_snoozes (
+  question_id INTEGER NOT NULL,
+  login TEXT NOT NULL,
+  until_at TEXT NOT NULL,
+  PRIMARY KEY (question_id, login)
+);
+
 -- What happened to an item: one row per state change (invariant I9) and per event worth a history line.
 CREATE TABLE IF NOT EXISTS item_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -15,7 +15,9 @@ export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "g
  * A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. `planFeedback`: the open question of a
  * plan (View `question.planFeedback`): text that is no command changes the plan at once, and no Task Runner reads it.
  */
-export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true };
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true;
+  prior?: import("../../../item/questions.ts").PriorQuestion[];
+};
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -224,10 +226,13 @@ export type ItemEventsResponse = {
 // ---- Home --------------------------------------------------------------------------------------------------------------------------
 
 /** `GET /api/v2/home`: what needs the caller, what is stuck, and the work in flight. */
+export type InboxEntry = ItemFacts & StateFields & { item: ItemKey; question: QuestionShape; blockedPrs: number };
+
 export type HomeResponse = {
   counts: Record<ViewLabel, number>;
-  /** Open questions in the caller's inbox, oldest first. */
-  inbox: (ItemFacts & StateFields & { item: ItemKey; question: QuestionShape })[];
+  /** Active questions in the caller's inbox, oldest first unless ordered by impact. */
+  inbox: InboxEntry[];
+  snoozed: (InboxEntry & { until: string })[];
   /** Notes written to the caller that they have not read (opening the item reads them), oldest first. */
   notes: (ItemFacts & StateFields & { item: ItemKey; note: { from: string; text: string; at: string } })[];
   /** Waiting items past their wait's bound, oldest wait first. */
@@ -241,6 +246,8 @@ export type HomeResponse = {
   /** The connected Task Runners (live credentials with a fresh status, each of a person's counted) and the runs on Task Runners now; absent from servers of before it. */
   runnerCount?: { connected: number; runs: number };
 };
+
+export type SnoozeReply = { until: string | null };
 
 // ---- Queue --------------------------------------------------------------------------------------------------------------------------
 

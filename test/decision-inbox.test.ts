@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import { parseItemQuery } from "../src/core/item-query.ts";
+import { asked } from "../src/dash/api/repos.ts";
+import { get as home } from "../src/dash/api/v2/home.ts";
+import { setSnooze } from "../src/dash/api/v2/request.ts";
+import type { Req } from "../src/dash/types.ts";
+import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, withdrawQuestion } from "../src/data/item/index.ts";
+import { loadCoreList, loadInboxItems } from "../src/data/views/core-items.ts";
+import { type Cause, type ItemKey, type Question } from "../src/item/contract.ts";
+import { snooze } from "../src/item/questions.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { T0, world, type World } from "./world-db.ts";
+
+let current: World | null = null;
+afterEach(() => current?.close());
+
+const item = (number: number): ItemKey => ({ repo: "app", number });
+const at = (day: number) => new Date(Date.parse(T0) + day * 86_400_000).toISOString();
+
+function req(login = "ann", query = "", options: Pick<Req, "json" | "scope"> = {}): Req {
+  return { user: { login, role: "viewer", canRead: async () => false, canWrite: async () => false }, method: options.json ? "POST" : "GET",
+    path: "", params: { repo: "app", n: "1" }, query: new URLSearchParams(query), form: new URLSearchParams(), csrf: "", nonce: "", ...options };
+}
+
+async function question(w: World, number: number, cause: Cause, text: string, askedAt: string, inbox = ["Ann", "lee"]): Promise<Question> {
+  return insertQuestion(w.db, { item: item(number), kind: cause.kind, cause, text, askedAt, inbox, recommendation: [],
+    options: [], taskId: cause.taskId ?? null });
+}
+
+async function coreIssue(w: World, number: number) {
+  await w.issue(number);
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', ?, 'issue', 'asking', ?)").run(number, T0);
+}
+
+test("current questions show recorded answers and withdrawals from the same cause on the same item", async () => {
+  const w = (current = await (await world()).repo());
+  await coreIssue(w, 1);
+  await coreIssue(w, 2);
+  await coreIssue(w, 3);
+  const cause = (head: string, taskId: number): Cause => ({ kind: "decision", head, taskId, rule: "uncovered" });
+  const first = await question(w, 1, cause("old", 1), "Review skipped files.", at(1));
+  await answerQuestion(w.db, first.id, { login: "lee", at: at(1), via: "dashboard" }, "Yes", [{ word: "merge", fullReview: false }]);
+  const second = await question(w, 1, cause("old", 2), "Review skipped the config.", at(2));
+  await withdrawQuestion(w.db, second.id, "A new head arrived.", at(3));
+  const unrelated = await question(w, 1, { kind: "decision", rule: "regression", head: "old", taskId: 3 }, "Regressed?", at(3));
+  await withdrawQuestion(w.db, unrelated.id, "Fixed.", at(3));
+  const here = await question(w, 1, cause("new", 4), "Review skipped the config.", at(4));
+  const independent = await question(w, 2, cause("new", 5), "Review skipped the config.", at(4));
+  const malformed = await question(w, 3, cause("new", 5), "Review skipped the config.", at(4));
+  await w.db.prepare("UPDATE questions SET inbox = '{' WHERE id = ?").run(malformed.id);
+
+  const { inbox } = await home(w.db, req());
+  assert.deepEqual(inbox.map((row) => row.question.id), [here.id, independent.id]);
+  const prior = inbox[0]!.question.prior!;
+  assert.deepEqual(prior.map((p) => p.id), [second.id, first.id]);
+  assert.deepEqual(prior[0]!.outcome, { kind: "withdrawn", why: "A new head arrived." });
+  assert.deepEqual(prior[1]!.outcome, { kind: "answered", by: "lee", text: "Yes" });
+  assert.ok(prior[0]!.changes.includes("head"));
+  assert.ok(prior[0]!.changes.includes("task"));
+  assert.ok(!prior[0]!.changes.includes("wording") && prior[1]!.changes.includes("wording"));
+  assert.deepEqual(inbox[0]!.question.yesRuns, []);
+  assert.deepEqual(inbox[1]!.question.prior, []);
+  assert.equal((await loadQuestion(w.db, here.id))?.state, "open");
+});
+
+test("snoozes are personal, expire without writes and disappear on move or resolution", async () => {
+  const w = (current = await (await world()).repo());
+  await coreIssue(w, 1);
+  await coreIssue(w, 2);
+  const cause = { kind: "cannot", rule: "ci-silent", head: null } as const;
+  const open = await question(w, 1, cause, "Check CI.", at(1));
+  const independent = await question(w, 2, cause, "Check CI.", at(2));
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  const post = (login: string, id: number, end: string | null) => setSnooze(w.db, req(login, "", { json: { question: id, until: end } }));
+  assert.deepEqual(await post("ann", open.id, until), { until });
+  assert.deepEqual((await home(w.db, req())).snoozed.map((r) => [r.question.id, r.until]), [[open.id, until]]);
+  assert.deepEqual((await home(w.db, req())).inbox.map((r) => r.question.id), [independent.id]);
+  assert.deepEqual((await home(w.db, req("lee"))).inbox.map((r) => r.question.id), [open.id, independent.id]);
+  assert.equal((await asked(w.db, req())).questions, 1);
+  const list = await loadCoreList(w.db, { repos: ["app"], query: parseItemQuery("is:asked"), reader: { login: "ann", staff: true }, limit: 10 });
+  assert.deepEqual(list.items, [item(2)]);
+  assert.equal((await loadInboxItems(w.db, ["app"], "Ann", until))[0]?.snoozedUntil, null, "reappears at expiry");
+  await assert.rejects(post("outsider", open.id, null), { status: 409 });
+  await assert.rejects(post("ann", independent.id, until), { status: 409 });
+
+  assert.deepEqual(await post("ann", open.id, null), { until: null });
+  assert.equal((await home(w.db, req())).inbox.length, 2);
+  await post("ann", open.id, until);
+  await w.db.write(() => moveOpenQuestion(w.db, open.id, ["Ann", "lee"], ["lee"]));
+  await assert.rejects(post("ann", open.id, until), { status: 409 });
+  await w.db.write(() => moveOpenQuestion(w.db, open.id, ["lee"], ["ann"]));
+  assert.equal((await home(w.db, req())).snoozed.length, 0);
+  await post("ann", open.id, until);
+  assert.ok(await withdrawQuestion(w.db, open.id, "Obsolete.", at(3)));
+  const fresh = await question(w, 1, cause, "Check the new run.", at(4));
+  assert.equal(await snooze(w.db, item(1), open.id, "ann", until), false);
+  assert.ok((await home(w.db, req())).inbox.some((r) => r.question.id === fresh.id));
+  assert.equal((await home(w.db, req())).snoozed.length, 0);
+  await post("ann", fresh.id, until);
+  assert.ok(await answerQuestion(w.db, fresh.id, { login: "lee", at: at(5), via: "dashboard" }, "Done", []));
+  assert.equal((await home(w.db, req())).snoozed.length, 0);
+});
+
+test("impact sorts current decisions by accessible open PRs explicitly waiting on them", async () => {
+  const w = (current = await (await world()).repo());
+  await putRepos(w.db, { name: "vault", visibility: "private", default_branch: "main" });
+  await w.db.prepare("INSERT INTO tracked_repos (name, pipeline) VALUES ('vault', 1)").run();
+  for (const n of [1, 2, 3]) {
+    await coreIssue(w, n);
+    await question(w, n, { kind: "decision", head: null, taskId: null }, "Proceed?", at(n));
+  }
+  const hidden = await insertQuestion(w.db, { item: { repo: "vault", number: 1 }, kind: "decision", text: "Hidden", askedAt: at(1),
+    cause: { kind: "decision", head: null, taskId: null }, recommendation: [], options: [], taskId: null, inbox: ["ann"] });
+  const wait = (repo: string, n: number, ref: string, waitKind = "item", kind = "pr") =>
+    w.db.prepare("INSERT INTO item_state (repo, number, kind, state, wait_kind, wait_ref, wait_since, wait_detail, updated_at) VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?)")
+      .run(repo, n, kind, waitKind, ref, T0, JSON.stringify(waitKind === "ci" ? { head: "sha13", total: 0 } : { why: "blocker" }), T0);
+  await w.pr(11);
+  await w.pr(12);
+  await w.pr(13);
+  await w.pr(14);
+  await w.pr(16);
+  await w.db.prepare("INSERT INTO security_scans (id, repo, state, started_by, started_at) VALUES (1, 'app', 'done', 'op', ?)").run(T0);
+  await w.db.prepare(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, urgent, state, refs, reach, impact, fingerprint, created_at, updated_at, fix_pr)
+    VALUES ('app', 50, 1, 'a', 't', 'high', 0, 'landing', '[]', 'r', 'i', 'fp', ?, ?, 16)`).run(T0, T0);
+  await w.db.prepare("UPDATE items SET state = 'CLOSED' WHERE repo = 'app' AND number = 14").run();
+  await wait("app", 11, "app#2");
+  await wait("app", 12, "app#11");
+  await wait("app", 13, "app#1", "ci");
+  await wait("app", 14, "app#1");
+  await wait("app", 15, "app#1", "item", "issue");
+  await wait("app", 16, "app#1");
+  await wait("vault", 11, "app#1");
+  const patch = req("ann", "", { json: { question: hidden.id, until: null } });
+  patch.params.repo = "vault";
+  await assert.rejects(setSnooze(w.db, patch), { status: 404 });
+  assert.deepEqual((await home(w.db, req())).inbox.map((r) => r.item.number), [1, 2, 3]);
+  assert.deepEqual((await home(w.db, req("ann", "decisionOrder=impact"))).inbox.map((r) => [r.item.number, r.blockedPrs]), [[2, 1], [1, 0], [3, 0]]);
+});
