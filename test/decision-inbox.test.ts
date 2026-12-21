@@ -8,7 +8,7 @@ import { myItemsV2 } from "../src/dash/mcp/v2.ts";
 import type { Req } from "../src/dash/types.ts";
 import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, withdrawQuestion } from "../src/data/item/index.ts";
 import { loadCoreList, loadInboxItems } from "../src/data/views/core-items.ts";
-import { type Cause, type ItemKey, type Question } from "../src/item/contract.ts";
+import type { Cause, ItemKey, Question, SnoozeChange } from "../src/item/contract.ts";
 import { snooze } from "../src/item/questions.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -74,10 +74,10 @@ test("snoozes are personal, expire without writes and disappear on move or resol
   const open = await question(w, 1, cause, "Check CI.", at(1));
   const independent = await question(w, 2, cause, "Check CI.", at(2));
   const until = new Date(Date.now() + 60 * 60_000).toISOString();
-  const post = (login: string, id: number, end: string | null, assignmentVersion = 0) =>
-    setSnooze(w.db, req(login, "", { json: { question: id, assignmentVersion, until: end } }));
+  const post = (login: string, id: number, change: SnoozeChange, assignmentVersion = 0) =>
+    setSnooze(w.db, req(login, "", { json: { question: id, assignmentVersion, ...change } }));
   const splitHome = (login = "ann") => home(w.db, req(login, "splitSnoozed=1"));
-  assert.deepEqual(await post("ann", open.id, until), { until });
+  assert.deepEqual(await post("ann", open.id, { until }), { until });
   const legacy = await home(w.db, req());
   assert.deepEqual(legacy.inbox.map((r) => r.question.id), [open.id, independent.id]);
   assert.deepEqual(legacy.snoozed, []);
@@ -91,25 +91,26 @@ test("snoozes are personal, expire without writes and disappear on move or resol
   const list = await loadCoreList(w.db, { repos: ["app"], query: parseItemQuery("is:asked"), reader: { login: "ann", staff: true }, limit: 10 });
   assert.deepEqual(list.items, [item(2)]);
   assert.equal((await loadInboxItems(w.db, ["app"], "Ann", until))[0]?.snoozedUntil, null, "reappears at expiry");
-  await assert.rejects(post("outsider", open.id, null), { status: 409 });
-  await assert.rejects(post("ann", independent.id, until), { status: 409 });
+  const undo = { until: null, generation: split.snoozed[0]!.generation };
+  await assert.rejects(post("outsider", open.id, undo), { status: 409 });
+  await assert.rejects(post("ann", independent.id, { until }), { status: 409 });
 
-  assert.deepEqual(await post("ann", open.id, null), { until: null });
+  assert.deepEqual(await post("ann", open.id, undo), { until: null });
   assert.equal((await splitHome()).inbox.length, 2);
-  await post("ann", open.id, until);
+  await post("ann", open.id, { until });
   await w.db.write(() => moveOpenQuestion(w.db, open.id, ["Ann", "lee"], ["lee"]));
-  await assert.rejects(post("ann", open.id, until), { status: 409 });
+  await assert.rejects(post("ann", open.id, { until }), { status: 409 });
   await w.db.write(() => moveOpenQuestion(w.db, open.id, ["lee"], ["ann"]));
   const returned = await splitHome();
   assert.equal(returned.snoozed.length, 0);
   const assignmentVersion = returned.inbox.find((r) => r.question.id === open.id)!.assignmentVersion;
-  await post("ann", open.id, until, assignmentVersion);
+  await post("ann", open.id, { until }, assignmentVersion);
   assert.ok(await withdrawQuestion(w.db, open.id, "Obsolete.", at(3)));
   const fresh = await question(w, 1, cause, "Check the new run.", at(4));
-  assert.equal(await snooze(w.db, item(1), open.id, "ann", assignmentVersion, until), false);
+  assert.equal(await snooze(w.db, item(1), open.id, "ann", assignmentVersion, { until }), false);
   assert.ok((await splitHome()).inbox.some((r) => r.question.id === fresh.id));
   assert.equal((await splitHome()).snoozed.length, 0);
-  await post("ann", fresh.id, until);
+  await post("ann", fresh.id, { until });
   assert.ok(await answerQuestion(w.db, fresh.id, { login: "lee", at: at(5), via: "dashboard" }, "Done", []));
   assert.equal((await splitHome()).snoozed.length, 0);
 });
@@ -120,12 +121,12 @@ test("snooze requests from before a reassignment cannot change a returned decisi
   const open = await question(w, 1, { kind: "cannot", rule: "ci-silent", head: null }, "Check CI.", at(1), ["ann"]);
   const until = new Date(Date.now() + 60 * 60_000).toISOString();
   const read = () => home(w.db, req("ann", "splitSnoozed=1"));
-  const post = (assignmentVersion: number, end: string | null) =>
-    setSnooze(w.db, req("ann", "", { json: { question: open.id, assignmentVersion, until: end } }));
+  const post = (assignmentVersion: number, change: SnoozeChange) =>
+    setSnooze(w.db, req("ann", "", { json: { question: open.id, assignmentVersion, ...change } }));
 
   const [before] = (await read()).inbox;
   assert.ok(before);
-  assert.deepEqual(await post(before.assignmentVersion, until), { until });
+  assert.deepEqual(await post(before.assignmentVersion, { until }), { until });
   // An older writer updates only inbox, through a separate connection to the same database.
   const oldWriter = await connectDb(w.file, { migrate: false, rowWrites: true });
   try {
@@ -137,15 +138,48 @@ test("snooze requests from before a reassignment cannot change a returned decisi
   }
 
   await assert.rejects(setSnooze(w.db, req("ann", "", { json: { question: open.id, until } })), { status: 400 });
-  await assert.rejects(post(before.assignmentVersion, until), { status: 409 });
+  await assert.rejects(post(before.assignmentVersion, { until }), { status: 409 });
   const [returned] = (await read()).inbox;
   assert.equal(returned?.question.id, open.id);
-  assert.deepEqual(await post(returned.assignmentVersion, until), { until });
+  assert.deepEqual(await post(returned.assignmentVersion, { until }), { until });
 
-  await assert.rejects(post(before.assignmentVersion, null), { status: 409 });
   const [snoozed] = (await read()).snoozed;
   assert.equal(snoozed?.question.id, open.id);
-  assert.deepEqual(await post(snoozed.assignmentVersion, null), { until: null });
+  const undo = { until: null, generation: snoozed.generation };
+  await assert.rejects(post(before.assignmentVersion, undo), { status: 409 });
+  assert.deepEqual(await post(snoozed.assignmentVersion, undo), { until: null });
+});
+
+test("Undo only removes the snooze seen by that tab, even when a newer snooze has the same deadline", async () => {
+  const w = (current = await (await world()).repo());
+  await coreIssue(w, 1);
+  const open = await question(w, 1, { kind: "cannot", rule: "ci-silent", head: null }, "Check CI.", at(1));
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  const read = () => home(w.db, req("ann", "splitSnoozed=1"));
+  const [row] = (await read()).inbox;
+  assert.ok(row);
+  const post = (change: SnoozeChange | { until: null }) =>
+    setSnooze(w.db, req("ann", "", { json: { question: open.id, assignmentVersion: row.assignmentVersion, ...change } }));
+
+  await post({ until });
+  const [first] = (await read()).snoozed;
+  assert.ok(first);
+  const firstUndo = { until: null, generation: first.generation };
+  await post({ until });
+  const [second] = (await read()).snoozed;
+  assert.equal(second?.until, first.until);
+  await assert.rejects(post({ until: null }), { status: 400 });
+  await assert.rejects(post(firstUndo), { status: 409 });
+  assert.deepEqual((await read()).snoozed, [second]);
+
+  const secondUndo = { until: null, generation: second.generation };
+  assert.deepEqual(await post(secondUndo), { until: null });
+  await post({ until });
+  await assert.rejects(post(secondUndo), { status: 409 });
+  const [latest] = (await read()).snoozed;
+  assert.equal(latest?.until, until);
+  assert.deepEqual(await post({ until: null, generation: latest.generation }), { until: null });
+  assert.equal((await read()).inbox[0]?.question.id, open.id);
 });
 
 test("the snooze key follows personal visibility even when the nearest deadline stays the same", async () => {
@@ -158,16 +192,18 @@ test("the snooze key follows personal visibility even when the nearest deadline 
   const near = new Date(Date.now() + 30 * 60_000).toISOString();
   const far = new Date(Date.now() + 60 * 60_000).toISOString();
 
-  assert.ok(await snooze(w.db, item(1), first.id, "ann", 0, near));
+  assert.ok(await snooze(w.db, item(1), first.id, "ann", 0, { until: near }));
   const before = await asked(w.db, req());
-  assert.ok(await snooze(w.db, item(2), second.id, "lee", 0, far));
+  assert.ok(await snooze(w.db, item(2), second.id, "lee", 0, { until: far }));
   assert.deepEqual(await asked(w.db, req()), before);
 
-  assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, far));
+  assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, { until: far }));
   const after = await asked(w.db, req());
   assert.equal(after.nextSnooze, before.nextSnooze);
   assert.notEqual(after.snoozeKey, before.snoozeKey);
-  assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, null));
+  const snoozed = (await loadInboxItems(w.db, ["app"], "ann", new Date().toISOString())).find((r) => r.id === second.id);
+  assert.ok(snoozed?.snoozeGeneration);
+  assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, { until: null, generation: snoozed.snoozeGeneration }));
   assert.deepEqual(await asked(w.db, req()), before);
 });
 
@@ -181,7 +217,7 @@ test("the combined inbox keeps snoozed questions in its legacy order and cap", a
     ids.push((await question(w, n, cause, "Check CI.", askedAt)).id);
   }
   const until = new Date(Date.now() + 60 * 60_000).toISOString();
-  assert.ok(await snooze(w.db, item(1), ids[0]!, "ann", 0, until));
+  assert.ok(await snooze(w.db, item(1), ids[0]!, "ann", 0, { until }));
 
   const legacy = await home(w.db, req());
   assert.deepEqual(legacy.inbox.map((r) => r.question.id), ids.slice(0, 20));

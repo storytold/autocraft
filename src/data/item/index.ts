@@ -1,5 +1,6 @@
 // Reads and writes of the core's item tables (design 8.1): item_state, questions, item_events and effects, on SQLite and
 // Postgres. Rows come back as the contract's types; JSON columns are parsed here and nowhere else. T1.2.
+import { randomUUID } from "node:crypto";
 import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
@@ -10,7 +11,7 @@ import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
-  type State, type Via, type Wait,
+  type SnoozeChange, type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
@@ -934,7 +935,7 @@ export async function moveOpenQuestion(db: Db, id: number, from: readonly string
 }
 
 /** Changes inbox visibility for just this recipient. Lock the question against resolution and reassignment. */
-export async function setQuestionSnooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, until: string | null): Promise<boolean> {
+export async function setQuestionSnooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, change: SnoozeChange): Promise<boolean> {
   const q = queryDb(db);
   return db.write(async () => {
     const row = await q.get(q.k.selectFrom("main.questions").select(["inbox", "assignment_version"])
@@ -943,12 +944,14 @@ export async function setQuestionSnooze(db: Db, item: ItemKey, id: number, login
     if (row?.assignment_version !== assignmentVersion) return false;
     const inbox = parse<unknown>(row.inbox, null);
     if (!Array.isArray(inbox) || !inbox.some((name) => typeof name === "string" && name.toLowerCase() === login)) return false;
-    if (until === null) {
-      await q.run(q.k.deleteFrom("main.question_snoozes").where("question_id", "=", id).where("login", "=", login));
-    } else {
-      await q.run(q.k.insertInto("main.question_snoozes").values({ question_id: id, login, until_at: until })
-        .onConflict((conflict) => conflict.columns(["question_id", "login"]).doUpdateSet({ until_at: until })));
+    if (change.until === null) {
+      const result = await q.run(q.k.deleteFrom("main.question_snoozes")
+        .where("question_id", "=", id).where("login", "=", login).where("generation", "=", change.generation));
+      return result.changes === 1;
     }
+    const snooze = { until_at: change.until, generation: randomUUID() };
+    await q.run(q.k.insertInto("main.question_snoozes").values({ question_id: id, login, ...snooze })
+      .onConflict((conflict) => conflict.columns(["question_id", "login"]).doUpdateSet(snooze)));
     return true;
   });
 }

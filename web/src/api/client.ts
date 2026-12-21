@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, ReassignReply, SnoozeReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, ReassignReply, SnoozeBody, SnoozeReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
 import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport, TrustedUser } from "./types";
 import type {
   DownloadsReport,
@@ -115,7 +115,7 @@ export interface Api {
     withdraw(repo: RepoName, number: number, key: string): Promise<WithdrawReply>;
     /** Moves the open decision `question` (the id the page showed) to the login `to`; see ReassignShape for who may. */
     reassign(repo: RepoName, number: number, body: { question: number; to: string }): Promise<ReassignReply>;
-    snooze(repo: RepoName, number: number, body: { question: number; assignmentVersion: number; until: string | null }): Promise<SnoozeReply>;
+    snooze(repo: RepoName, number: number, body: SnoozeBody): Promise<SnoozeReply>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
     /** Merges per day and the period's reviews, implementations and backlog change, for the last 7 or 30 days. */

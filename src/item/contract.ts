@@ -628,6 +628,7 @@ export type ChangesRequested = {
   takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
 };
 export type QuestionState = "open" | "answered" | "withdrawn";
+export type SnoozeChange = { until: string } | { until: null; generation: string };
 
 export type Question = {
   id: number;

@@ -4,7 +4,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
-import { AUTO_RULE, type Ask, type By, type Cause, type Facts, type ItemKey, type Question } from "./contract.ts";
+import { AUTO_RULE, type Ask, type By, type Cause, type Facts, type ItemKey, type Question, type SnoozeChange } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
 import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, setQuestionSnooze, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
@@ -80,8 +80,8 @@ export function priorQuestions(current: Question, history: readonly Question[]):
 }
 
 /** A personal preference only. The question and its ability to be answered remain unchanged. */
-export async function snooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, until: string | null): Promise<boolean> {
-  return await setQuestionSnooze(db, item, id, login.toLowerCase(), assignmentVersion, until);
+export async function snooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, change: SnoozeChange): Promise<boolean> {
+  return await setQuestionSnooze(db, item, id, login.toLowerCase(), assignmentVersion, change);
 }
 
 /** Records an answer; a second answer to an answered question is refused (null). */

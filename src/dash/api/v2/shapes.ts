@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewInvestigation, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, SnoozeChange, State, Talk, Via, View, ViewInvestigation, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
@@ -233,7 +233,7 @@ export type HomeResponse = {
   /** Up to 20 questions, by question ID or by impact. With `splitSnoozed=1`, active questions only, oldest first by default. */
   inbox: InboxEntry[];
   /** The caller's snoozed questions, populated with `splitSnoozed=1`. */
-  snoozed: (InboxEntry & { until: string })[];
+  snoozed: (InboxEntry & { until: string; generation: string })[];
   /** Notes written to the caller that they have not read (opening the item reads them), oldest first. */
   notes: (ItemFacts & StateFields & { item: ItemKey; note: { from: string; text: string; at: string } })[];
   /** Waiting items past their wait's bound, oldest wait first. */
@@ -248,6 +248,7 @@ export type HomeResponse = {
   runnerCount?: { connected: number; runs: number };
 };
 
+export type SnoozeBody = { question: number; assignmentVersion: number } & SnoozeChange;
 export type SnoozeReply = { until: string | null };
 
 // ---- Queue --------------------------------------------------------------------------------------------------------------------------

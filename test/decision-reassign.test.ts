@@ -103,7 +103,7 @@ test("an operator who is not the assignee may move it, and a move built on a sta
 test("a direct question inbox update clears departed recipients' snoozes and keeps retained ones regardless of case", async () => {
   const w = (current = await world());
   const id = await openDecision(w, ["ann", "lee"]);
-  for (const login of ["ann", "lee"]) assert.ok(await setQuestionSnooze(w.db, ITEM, id, login, 0, LATER));
+  for (const login of ["ann", "lee"]) assert.ok(await setQuestionSnooze(w.db, ITEM, id, login, 0, { until: LATER }));
 
   const update = w.db.prepare("UPDATE questions SET inbox = ? WHERE id = ?");
   const snoozes = w.db.prepare("SELECT login, until_at FROM question_snoozes WHERE question_id = ? ORDER BY login");

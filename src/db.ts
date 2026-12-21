@@ -524,6 +524,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["tracked_repos", "merge_by", "TEXT"],
   ["tracked_repos", "merge_at", "TEXT"],
   ["questions", "assignment_version", "INTEGER NOT NULL DEFAULT 0"],
+  // Existing snoozes keep their deadline and can be undone with the generation Home reads for them.
+  ["question_snoozes", "generation", "TEXT NOT NULL DEFAULT 'legacy'"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.

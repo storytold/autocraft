@@ -3,7 +3,7 @@
 import { request } from "../../../commands/request.ts";
 import { COMMAND_TEXT_MAX } from "../../../commands/parsed.ts";
 import type { Request } from "../../../commands/contract.ts";
-import { itemId, type ItemKey, type Via } from "../../../item/contract.ts";
+import { itemId, type ItemKey, type SnoozeChange, type Via } from "../../../item/contract.ts";
 import { setting, SETTINGS } from "../../../data/control/index.ts";
 import { mentionNames } from "../../../github/slugs.ts";
 import { HttpError } from "../../server/util.ts";
@@ -124,7 +124,7 @@ const REASSIGN_STATUS: Record<Extract<Awaited<ReturnType<typeof reassignDecision
 /** Set or clear the caller's snooze. The browser sends the instant of its next local midnight. */
 export async function setSnooze(db: Db, req: Req): Promise<SnoozeReply> {
   const number = Number(req.params.n);
-  const { question, assignmentVersion, until } = obj(req.json);
+  const { question, assignmentVersion, until, generation } = obj(req.json);
   if (!Number.isSafeInteger(number) || number <= 0 || typeof question !== "number" || !Number.isSafeInteger(question) || question <= 0) {
     throw new HttpError(400, t("Choose a valid open decision."));
   }
@@ -134,16 +134,22 @@ export async function setSnooze(db: Db, req: Req): Promise<SnoozeReply> {
   if (typeof assignmentVersion !== "number" || !Number.isSafeInteger(assignmentVersion) || assignmentVersion < 0) {
     throw new HttpError(400, t("Refresh Home to update this decision's snooze."));
   }
-  let wakeAt: string | null = null;
-  if (until !== null) {
+  let change: SnoozeChange;
+  if (until === null) {
+    if (typeof generation !== "string" || !generation) {
+      throw new HttpError(400, t("Refresh Home to update this decision's snooze."));
+    }
+    change = { until, generation };
+  } else {
     const now = Date.now();
     const end = typeof until === "string" ? Date.parse(until) : NaN;
     if (!(end > now && end <= now + 26 * 60 * 60 * 1000)) throw new HttpError(400, t("Choose a resurfacing time within the next 26 hours."));
-    wakeAt = new Date(end).toISOString();
+    const wakeAt = new Date(end).toISOString();
     if (wakeAt !== until) throw new HttpError(400, t("Use a UTC timestamp for the resurfacing time."));
+    change = { until: wakeAt };
   }
-  if (!(await snooze(db, item, question, req.user.login, assignmentVersion, wakeAt))) {
+  if (!(await snooze(db, item, question, req.user.login, assignmentVersion, change))) {
     throw new HttpError(409, t("This decision changed or is no longer open in your inbox."));
   }
-  return { until: wakeAt };
+  return { until: change.until };
 }

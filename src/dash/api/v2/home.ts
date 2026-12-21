@@ -48,8 +48,9 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
     const question = questionShape(v.question);
     question.prior = questionHistory(r, current, past);
     const result = { item: k, ...entry(k), question, blockedPrs: count(row), assignmentVersion: row.assignmentVersion };
-    if (splitSnoozed && row.snoozedUntil) snoozed.push({ ...result, until: row.snoozedUntil });
-    else inbox.push(result);
+    if (splitSnoozed && row.snoozedUntil && row.snoozeGeneration !== null) {
+      snoozed.push({ ...result, until: row.snoozedUntil, generation: row.snoozeGeneration });
+    } else inbox.push(result);
   }
   const notes: HomeResponse["notes"] = [];
   for (const n of notesShown) if (vs.get(refOf(n.item))) notes.push({ item: n.item, ...entry(n.item), note: { from: n.from, text: n.text, at: n.at } });

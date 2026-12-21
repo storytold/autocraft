@@ -6,6 +6,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FunnelIcon, XIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { t } from "../../../../../src/i18n/index.ts";
 import {
   COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, PRIORITIES, QUICK_VIEWS, STEPS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
@@ -13,7 +14,7 @@ import {
 import { useApi, useQuery } from "../../../api/client";
 import { itemsSnoozeRevision, readLaterItemPages, subscribeItemsSnoozes, type ItemPage } from "../../../api/itemPagination";
 import { usePageProject, withProject } from "../../../api/scope";
-import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
+import type { ItemKey, ItemsResponse, ItemsRow, ViewLabel } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
 import { Chip } from "../../../ui/atoms/Chip";
 import { GithubButton } from "../../../ui/atoms/GithubButton";
@@ -37,7 +38,6 @@ const SORT_OPTIONS: [string, string][] = [
   ["updated", "Recently changed"], ["activity", "Recently updated on GitHub"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
 ];
 const githubState = (r: ItemsRow) => (r.label === "Merged" ? "merged" : r.label === "Closed" ? "closed" : "open") as "open" | "merged" | "closed";
-const unchangedRevision = () => 0;
 
 /** The quick view `q` is: the one with the most of its terms in `q`; null when none is. */
 function quickOf(q: string): Preset | null {
@@ -148,12 +148,22 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const api = useApi();
+  const cache = useQueryClient();
   const project = usePageProject();
   const parsed = parseItemQuery(q);
-  const readRevision = parsed.terms.some((term) => term.key === "flag" && term.values.includes("asked")) ? itemsSnoozeRevision : unchangedRevision;
-  const revision = useSyncExternalStore(subscribeItemsSnoozes, readRevision);
+  const asked = parsed.terms.some((term) => term.key === "flag" && term.values.includes("asked"));
+  const snoozeRevision = useSyncExternalStore(subscribeItemsSnoozes, itemsSnoozeRevision);
+  const revision = asked ? snoozeRevision : 0;
+  const queryKey = `v2:items:${revision}:${label ?? ""}:${q}`;
   const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
-  const { data, error, loading: firstLoading, refetch } = useQuery(`v2:items:${revision}:${label ?? ""}:${q}`, (a) => a.v2.items(filter), { project });
+  const { data, error, loading: firstLoading, refetch } = useQuery(queryKey, (a) => a.v2.items(filter), { project });
+  const lastSnoozeRevision = useRef(snoozeRevision);
+  // Every view includes preset counts. A same-key refetch keeps the other views' pages and selection.
+  useEffect(() => {
+    if (snoozeRevision === lastSnoozeRevision.current || (!asked && firstLoading)) return;
+    lastSnoozeRevision.current = snoozeRevision;
+    if (!asked) refetch();
+  }, [snoozeRevision, asked, firstLoading, refetch]);
   // Old cursors and selections belong to the previous result set.
   const [more, setMore] = useState<ItemPage<ItemsRow> | null>(null);
   const [loading, setLoading] = useState(false);
@@ -168,16 +178,21 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   }, [revision, label, q, project]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const next = firstLoading ? null : more ? more.next : data?.next ?? null;
-  const selectRows = (extra: ItemsRow[]) => setPicked(new Set([...(data?.rows ?? []), ...extra].map((r) => openKey(r.item))));
+  const selectRows = (extra: ItemsRow[]) => {
+    // A same-key refetch may have replaced the first page while the cursor reads were pending.
+    const first = cache.getQueryData<ItemsResponse>([queryKey, project])?.rows ?? [];
+    setPicked(new Set([...first, ...extra].map((r) => openKey(r.item))));
+  };
   const loadMore = async (all: boolean) => {
-    if (firstLoading || request.current || revision !== readRevision()) return;
+    const sameRevision = () => !asked || revision === itemsSnoozeRevision();
+    if (firstLoading || request.current || !sameRevision()) return;
     if (!next) {
       if (all) selectRows(more?.rows ?? []);
       return;
     }
     const id = Symbol();
     request.current = id;
-    const current = () => request.current === id && revision === readRevision();
+    const current = () => request.current === id && sameRevision();
     setLoading(true);
     try {
       const page = await readLaterItemPages({ rows: more?.rows ?? [], next }, all ? 40 : 1,

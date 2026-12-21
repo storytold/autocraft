@@ -2,7 +2,7 @@ import { useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useApi } from "../../../api/client";
-import type { HomeResponse, InboxEntry } from "../../../api/v2";
+import type { HomeResponse, InboxEntry, SnoozeBody } from "../../../api/v2";
 import { repoLabel } from "../../../lib/links";
 import { when, zoneName } from "../../../lib/format";
 import { Button } from "../../../ui/atoms/Button";
@@ -34,13 +34,13 @@ export function DecisionInbox({ inbox, snoozed, order, onOrder }: Pick<HomeRespo
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const change = async (row: InboxEntry, until: string | null, button: HTMLButtonElement) => {
+  const change = async (row: InboxEntry, body: SnoozeBody, button: HTMLButtonElement) => {
     const { repo, number } = row.item;
     setBusy(row.question.id);
     setMessage("");
     setError("");
     try {
-      const result = await api.v2.snooze(repo, number, { question: row.question.id, assignmentVersion: row.assignmentVersion, until });
+      const result = await api.v2.snooze(repo, number, body);
       if (document.activeElement === button || (!button.isConnected && document.activeElement === document.body)) sort.current?.focus();
       setMessage(result.until
         ? t("Decision snoozed until {time}.", { time: wakeTime(result.until) })
@@ -54,9 +54,10 @@ export function DecisionInbox({ inbox, snoozed, order, onOrder }: Pick<HomeRespo
     }
   };
 
-  const renderRow = (r: InboxEntry, until: string | null) => {
+  const renderRow = (r: InboxEntry | HomeResponse["snoozed"][number]) => {
     const item = repoLabel(r.item.repo) + "#" + r.item.number;
-    const label = until ? t("Undo snooze") : t("Snooze until tomorrow");
+    const snooze = "until" in r ? r : null;
+    const label = snooze ? t("Undo snooze") : t("Snooze until tomorrow");
     return (
       <li key={r.question.id} className="flex flex-col gap-1 px-3 py-2.5">
         <ItemRef repo={r.item.repo} number={r.item.number} title={r.title} github={false} className="w-auto flex-none" />
@@ -64,9 +65,13 @@ export function DecisionInbox({ inbox, snoozed, order, onOrder }: Pick<HomeRespo
         <DecisionHistory prior={r.question.prior} />
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
           {r.blockedPrs > 0 && <span>{r.blockedPrs === 1 ? t("1 pull request waiting on this item") : t("{n} pull requests waiting on this item", { n: r.blockedPrs })}</span>}
-          {until && <time dateTime={until}>{t("Returns {time}", { time: wakeTime(until) })}</time>}
+          {snooze && <time dateTime={snooze.until}>{t("Returns {time}", { time: wakeTime(snooze.until) })}</time>}
           <Button size="sm" className="max-md:h-11" aria-label={t("{action} for {item}", { action: label, item })}
-            aria-disabled={busy !== null} onClick={(e) => { if (busy === null) void change(r, until ? null : localTomorrow(), e.currentTarget); }}>
+            aria-disabled={busy !== null} onClick={(e) => {
+              if (busy !== null) return;
+              const action = snooze ? { until: null, generation: snooze.generation } : { until: localTomorrow() };
+              void change(r, { question: r.question.id, assignmentVersion: r.assignmentVersion, ...action }, e.currentTarget);
+            }}>
             {label}
           </Button>
         </div>
@@ -86,12 +91,12 @@ export function DecisionInbox({ inbox, snoozed, order, onOrder }: Pick<HomeRespo
       <p role="status" className="sr-only">{t("{n} decisions shown", { n: inbox.length })}</p>
       <p role="status" className={message ? "mb-2 text-sm" : "sr-only"}>{message}</p>
       {error && <p role="alert" className="mb-2 text-sm text-bad">{error}</p>}
-      {inbox.length ? <RowList>{inbox.map((r) => renderRow(r, null))}</RowList>
+      {inbox.length ? <RowList>{inbox.map(renderRow)}</RowList>
         : <EmptyState className="px-0 py-0 text-ink/60">{t("Nothing waits for you.")}</EmptyState>}
       {snoozed.length > 0 && (
         <details className="mt-3">
           <summary className="min-h-7 cursor-pointer py-1 text-sm font-medium">{t("Snoozed decisions ({n})", { n: snoozed.length })}</summary>
-          <RowList>{snoozed.map((r) => renderRow(r, r.until))}</RowList>
+          <RowList>{snoozed.map(renderRow)}</RowList>
         </details>
       )}
     </Section>
