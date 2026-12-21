@@ -8,6 +8,7 @@ import { itemPath, repoLabel } from "../../../lib/links";
 import { addedStaff } from "../../../registry/permissions";
 import { useUser } from "../../../shell/UserContext";
 import { useNow } from "../../../lib/useNow";
+import { ErrorLine } from "../../../ui/atoms/ErrorLine";
 import { Pending } from "../../../ui/atoms/Pending";
 import { Select } from "../../../ui/atoms/Select";
 import { DisclosurePanel } from "../../../ui/molecules/DisclosurePanel";
@@ -102,6 +103,7 @@ function Bottlenecks() {
           {repo && !data.repos.includes(repo) && <option value={repo}>{t("Repository unavailable")}</option>}
         </Select>
       </div>
+      {error && <ErrorLine error={t("Could not refresh merge bottlenecks: {error}", { error: error.message })} />}
       <div role="status" className="text-sm">
         {loading ? t("Loading bottlenecks…") : !data.groups.length ? t("No merge bottlenecks recorded.")
           : data.groups.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: data.groups.length })}

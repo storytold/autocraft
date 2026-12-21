@@ -24,17 +24,20 @@ const slots = new WeakMap<QueryClient, Map<string, Slot>>();
  */
 export function invalidateTopics(qc: QueryClient, topics: string[] | null, before?: number, windowMs = COALESCE_MS): void {
   const changed = topics && new Set(topics);
+  const visibilityChanged = !changed || changed.has("security") || changed.has("repos") || changed.has("access") || changed.has("remote-room");
   const per = slots.get(qc) ?? slots.set(qc, new Map()).get(qc)!;
   const now = Date.now();
   for (const q of qc.getQueryCache().findAll()) {
-    if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
-    const read = q.meta?.topics as string[] | null | undefined;
-    if (changed && read && !read.some((t) => changed.has(t))) continue;
-    // A visibility change can revoke access to part of the graph, even if the next fetch fails.
-    if (String(q.queryKey[0]).startsWith("v2:bottlenecks:") && (changed?.has("security") || changed?.has("repos") || changed?.has("access"))) {
+    // First hello may have missed an access change. Clear the graph even if the next fetch fails.
+    if (visibilityChanged && String(q.queryKey[0]).startsWith("v2:bottlenecks:")) {
+      clearTimeout(per.get(q.queryHash)?.timer);
+      per.delete(q.queryHash);
       void qc.resetQueries({ queryKey: q.queryKey, exact: true });
       continue;
     }
+    if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
+    const read = q.meta?.topics as string[] | null | undefined;
+    if (changed && read && !read.some((t) => changed.has(t))) continue;
     const slot = per.get(q.queryHash) ?? { last: 0 };
     per.set(q.queryHash, slot);
     const fire = () => {

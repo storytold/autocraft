@@ -90,6 +90,17 @@ test("quiet and hidden PRs cannot add impact, identify a cause or bridge a chain
   assert.deepEqual(result.groups.find((g) => g.kind === "runner")!.affected.map((a) => itemId(a.item)), ["app#2"]);
   assert.deepEqual(result.groups.flatMap((g) => g.affected.flatMap((a) => a.chain)), []);
   assert.deepEqual((await get(w.db, req("repo=vault"))).groups, []);
+
+  const viaGithub = () => {
+    const request = req();
+    request.user.role = "maintainer";
+    request.user.auto = true;
+    return request;
+  };
+  await w.db.run(w.db.k.insertInto("repo_permissions").values({ login: "reader", repo: "app", permission: "write", checked_at: new Date().toISOString() }));
+  assert.deepEqual((await get(w.db, viaGithub())).groups.find((g) => g.kind === "runner")?.affected.map((a) => a.item.number), [1, 2, 999]);
+  await w.db.run(w.db.k.updateTable("repo_permissions").set({ permission: "read" }).where("login", "=", "reader"));
+  assert.deepEqual(await get(w.db, viaGithub()), result);
 });
 
 test("cycles terminate at one cause, missing waits remain unknown and ordinary checks are omitted", async () => {
@@ -145,10 +156,40 @@ test("a viewer's group survives a change of first PR without identifying a perso
   assert.deepEqual(after.groups[0]!.affected.map((a) => a.item.number), [2]);
 });
 
+test("the start limit excludes unrelated and quiet waits and preserves cross-repo upstreams", async () => {
+  w = await (await world()).repo();
+  await track("lib", "public");
+  await seed(1, ["item", "lib#1"]);
+  await seed(1, ["item", "lib#2"], { repo: "lib", kind: "issue" });
+  await seed(2, null, { repo: "lib", kind: "issue", parked: "hold" });
+
+  // More quiet waiting PRs than the report could rank, all attached to one unpublished finding.
+  const numbers = "WITH RECURSIVE n(num) AS (SELECT 3 UNION ALL SELECT num + 1 FROM n WHERE num < 50003)";
+  await w.db.write(async () => {
+    await w.db.prepare(`${numbers} INSERT INTO items (repo, number, kind, state, title, created_at, updated_at)
+      SELECT 'lib', num, 'pr', 'OPEN', 'A change', ?, ? FROM n`).run(T0, T1);
+    await w.db.prepare(`${numbers} INSERT INTO item_state (repo, number, kind, state, goal, parked_kind, parked_by, parked_at, updated_at)
+      SELECT 'lib', num, 'pr', 'parked', 'merge', 'hold', 'maintainer', ?, ? FROM n`).run(T0, T1);
+    await w.db.prepare("INSERT INTO security_scans (id, repo, state, started_by, started_at) VALUES (1, 'lib', 'done', 'op', ?)").run(T0);
+    await w.db.prepare(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, state, refs, reach, impact, fingerprint, created_at, updated_at)
+      VALUES ('lib', 1, 1, 'area', 'Finding', 'high', 'landing', '[]', 'reach', 'impact', 'fp', ?, ?)`).run(T0, T1);
+    await w.db.prepare(`${numbers} INSERT INTO security_quiet_prs (repo, pr, finding) SELECT 'lib', num, 1 FROM n`).run();
+  });
+
+  const staff = req("repo=app");
+  staff.user.role = "operator";
+  const filtered = await get(w.db, staff);
+  assert.deepEqual(filtered.groups.map((g) => [g.kind, g.affected[0]!.chain.map(itemId)]), [["hold", ["lib#1", "lib#2"]]]);
+  assert.deepEqual((await get(w.db, req())).groups, filtered.groups);
+  const unfiltered = req();
+  unfiltered.user.role = "operator";
+  await assert.rejects(get(w.db, unfiltered), { status: 422, message: /Too many waiting pull requests/ });
+});
+
 test("a long shared chain fails explicitly instead of returning a partial ranking", async () => {
   w = await (await world()).repo();
   await w.db.write(async () => {
     for (let n = 1; n <= 330; n++) await seed(n, ["item", `app#${n + 1}`]);
   });
-  await assert.rejects(get(w.db, req()), { status: 422 });
+  await assert.rejects(get(w.db, req()), { status: 422, message: /Merge dependency chains are too large/ });
 });

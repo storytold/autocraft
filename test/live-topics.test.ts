@@ -8,6 +8,7 @@ import { TOPICS, liveTriggers } from "../src/db/live.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { topicsFor } from "../web/src/api/topics.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "live-topics-"));
@@ -37,4 +38,21 @@ test("a page setting bumps the settings topic, bookkeeping and the classificatio
   assert.deepEqual(await moved(() => db.run(db.k.insertInto("item_state").values({ repo: "app", number: 1, kind: "pr", state: "idle", updated_at: T }))), ["core"]);
   assert.deepEqual(await moved(() => db.run(db.k.updateTable("item_state").set({ version: 1, updated_at: "2026-01-02T00:00:00Z" }).where("number", "=", 1))), [], "a write of the row's bookkeeping alone");
   assert.deepEqual(await moved(() => db.run(db.k.insertInto("item_events").values({ repo: "app", number: 1, at: T, kind: "command", state_after: "idle", line: "op said review" }))), ["core"]);
+});
+
+test("bottlenecks receive permission downgrades but skip fresh permission checks", async () => {
+  const db = await connectDb(join(dir, "bottlenecks.db"));
+  const topics = topicsFor("v2:bottlenecks:app")!;
+  const delivered = async (write: () => Promise<unknown>) => {
+    const before = await db.seqs();
+    await write();
+    const after = await db.seqs();
+    return topics.filter((topic) => after[topic] !== before[topic]);
+  };
+  const checked_at = new Date().toISOString();
+  await db.run(db.k.insertInto("repo_permissions").values({ login: "maint", repo: "app", permission: "write", checked_at }));
+  assert.deepEqual(await delivered(() => db.run(db.k.updateTable("repo_permissions").set({ checked_at: new Date(Date.now() + 60_000).toISOString() }))), []);
+  assert.deepEqual(await delivered(() => db.run(db.k.updateTable("repo_permissions").set({ permission: "read" }))), ["remote-room"]);
+  assert.deepEqual(await delivered(() => db.run(db.k.deleteFrom("repo_permissions"))), ["remote-room"]);
+  await db.close();
 });

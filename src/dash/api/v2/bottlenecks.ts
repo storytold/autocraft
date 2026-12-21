@@ -1,13 +1,13 @@
 // Only recorded waits and decisions. A running task, a car checking its head and the passage of time are not blockers.
 import { createHash } from "node:crypto";
-import { loadItemRows, loadMergeWaits, type MergeWaitRow } from "../../../data/item/index.ts";
+import { loadMergeWaits, type MergeWaitRow } from "../../../data/item/index.ts";
 import type { Db } from "../../../db/index.ts";
 import { tk } from "../../../i18n/index.ts";
 import { itemId, refs, type ItemKey, type RunnerWhy } from "../../../item/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
-import { visibleRepos } from "../visible.ts";
-import { reader, veiled } from "./common.ts";
+import { canSeeInternals } from "../staff.ts";
+import { quietHidden, visibleRepos } from "../visible.ts";
 import type { BottlenecksResponse, MergeBottleneck } from "./shapes.ts";
 
 type Cause = Omit<MergeBottleneck, "id" | "oldest" | "affected">;
@@ -97,9 +97,11 @@ function causeOf({ item, state, wait, since, parkedKind }: MergeWaitRow): Cause 
   }
 }
 
-// Bound total work and response size even when many starts share a long chain.
+// Bound the graph read and the total size of the returned chains independently.
+const MAX_ITEMS = 50_000;
 const MAX_VISITS = 50_000;
-const tooLarge = () => new HttpError(422, tk("Too many merge dependencies. Select a narrower project."));
+// Upstream keys are loaded in batches by level. Bound sequential database reads on deep chains.
+const MAX_LEVELS = 512;
 
 /** A cycle has one stable representative regardless of where a chain enters it. Stop before any opaque hop. */
 function trace(start: MergeWaitRow, rows: Map<string, MergeWaitRow>, edges: Map<string, ItemKey>, budget: { remaining: number }):
@@ -108,7 +110,7 @@ function trace(start: MergeWaitRow, rows: Map<string, MergeWaitRow>, edges: Map<
   const seen = new Map<string, number>();
   let row = start;
   for (;;) {
-    if (--budget.remaining < 0) throw tooLarge();
+    if (--budget.remaining < 0) throw new HttpError(422, tk("Merge dependency chains are too large to rank in one view."));
     const id = itemId(row.item);
     const index = seen.get(id);
     if (index !== undefined) {
@@ -118,49 +120,66 @@ function trace(start: MergeWaitRow, rows: Map<string, MergeWaitRow>, edges: Map<
     }
     seen.set(id, seen.size);
     const next = edges.get(id);
-    if (!next) {
+    const parent = next && rows.get(itemId(next));
+    if (!parent) {
       const cause = causeOf(row);
       if (cause) return { chain, cause, resource: row.wait?.ref };
       return chain.length ? { chain, cause: { kind: "item", reason: tk("Waiting for upstream item"), target: row.item } } : null;
     }
     chain.push(next);
-    const parent = rows.get(itemId(next));
-    if (!parent) return { chain, cause: { kind: "item", reason: tk("Waiting for upstream item"), target: next } };
     row = parent;
   }
 }
 
 export async function get(db: Db, req: Req): Promise<BottlenecksResponse> {
-  const [repos, r] = await Promise.all([visibleRepos(db, req), reader(db, req)]);
+  const repos = await visibleRepos(db, req);
   const only = req.query.get("repo");
   const allowed = new Set(repos);
-  if (only && !allowed.has(only)) return { repos, groups: [] };
-  const visible = (k: ItemKey) => allowed.has(k.repo) && Number.isSafeInteger(k.number) && k.number > 0 && !veiled(r, k);
-  const rows = new Map<string, MergeWaitRow>();
-  const waits = await loadMergeWaits(db, repos, MAX_VISITS + 1);
-  if (waits.length > MAX_VISITS) throw tooLarge();
-  for (const row of waits) if (visible(row.item)) rows.set(itemId(row.item), row);
-  // A working or idle upstream has no wait row. Check those endpoints together before making any item links.
-  const edges = new Map<string, ItemKey>();
-  const missing = new Map<string, ItemKey>();
-  for (const [id, row] of rows) {
-    const next = upstream(row);
-    if (!next || !visible(next)) continue;
-    edges.set(id, next);
-    if (!rows.has(itemId(next))) missing.set(itemId(next), next);
-  }
-  const endpoints = await loadItemRows(db, [...missing.values()]);
-  for (const [id, next] of edges) if (!rows.has(itemId(next)) && !endpoints.has(itemId(next))) edges.delete(id);
+  if (!repos.length || (only && !allowed.has(only))) return { repos, groups: [] };
+  const { starts, rows, edges } = await db.read(async () => {
+    // Read hidden refs once. A correlated lookup per wait scans every finding in that repository.
+    const quiet = await quietHidden(db, req);
+    const starts = await loadMergeWaits(db, { quiet, repos: only ? [only] : repos, limit: MAX_ITEMS + 1 });
+    if (starts.length > MAX_ITEMS) throw new HttpError(422, only || repos.length === 1
+      ? tk("Too many waiting pull requests to rank in this repository.")
+      : tk("Too many waiting pull requests to rank. Select a project to narrow the view."));
+
+    // Walk only dependencies reachable from the selected starts. An affected-repo filter leaves other visible repos available
+    // as upstreams. A missing or quiet endpoint is checked once and never linked.
+    const rows = new Map(starts.map((row) => [itemId(row.item), row]));
+    const edges = new Map<string, ItemKey>();
+    const lookedUp = new Set(rows.keys());
+    let frontier = starts;
+    for (let level = 0; frontier.length; level++) {
+      const pending: ItemKey[] = [];
+      for (const row of frontier) {
+        const next = upstream(row);
+        if (!next || !allowed.has(next.repo) || !Number.isSafeInteger(next.number) || next.number <= 0) continue;
+        const id = itemId(next);
+        if (quiet.has(id)) continue;
+        edges.set(itemId(row.item), next);
+        if (lookedUp.has(id)) continue;
+        lookedUp.add(id);
+        pending.push(next);
+      }
+      if (!pending.length) break;
+      if (level >= MAX_LEVELS) throw new HttpError(422, tk("A merge dependency chain is too long to rank."));
+      if (lookedUp.size > MAX_ITEMS) throw new HttpError(422, tk("Too many upstream items to rank merge bottlenecks in one view."));
+      frontier = await loadMergeWaits(db, { items: pending });
+      for (const row of frontier) rows.set(itemId(row.item), row);
+    }
+    return { starts, rows, edges };
+  });
 
   const budget = { remaining: MAX_VISITS };
   const groups = new Map<string, MergeBottleneck>();
-  for (const row of rows.values()) {
-    if (!row.merging || (only && row.item.repo !== only)) continue;
+  const staff = canSeeInternals(req);
+  for (const row of starts) {
     const result = trace(row, rows, edges, budget);
     if (!result) continue;
     const { cause, chain } = result;
     // Even group membership reveals which PRs share a personal runner. Only staff see that split.
-    const runner = r.staff && cause.kind === "runner" && result.resource?.startsWith("login:") ? result.resource : null;
+    const runner = staff && cause.kind === "runner" && result.resource?.startsWith("login:") ? result.resource : null;
     const key = JSON.stringify([cause, runner]);
     let group = groups.get(key);
     if (!group) {
