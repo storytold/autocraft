@@ -209,7 +209,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
           { id: "author", kind: "author", reason: "Waiting for author", oldest: null,
             affected: [{ item: { repo: "texturecraft", number: 861 }, since: null, chain: [] }] },
         ];
-        return wait({ repos, groups: groups.filter((g) => repos.includes(g.affected[0]!.item.repo) && (!repo || g.affected[0]!.item.repo === repo)) });
+        return wait({ repos, quietGrantMs: null, groups: groups.filter((g) => repos.includes(g.affected[0]!.item.repo) && (!repo || g.affected[0]!.item.repo === repo)) });
       },
       events: (repo, number, before) => {
         // One page of the newest entries, then the rest, so the earlier-entries button shows.

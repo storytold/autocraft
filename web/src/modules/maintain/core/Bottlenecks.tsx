@@ -1,7 +1,9 @@
-import { Fragment, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Fragment, useEffect, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
+import { usePageProject } from "../../../api/scope";
 import type { ItemKey, MergeBottleneck } from "../../../api/v2";
 import { span, when } from "../../../lib/format";
 import { itemPath, repoLabel } from "../../../lib/links";
@@ -9,7 +11,6 @@ import { addedStaff } from "../../../registry/permissions";
 import { useUser } from "../../../shell/UserContext";
 import { useNow } from "../../../lib/useNow";
 import { ErrorLine } from "../../../ui/atoms/ErrorLine";
-import { Pending } from "../../../ui/atoms/Pending";
 import { Select } from "../../../ui/atoms/Select";
 import { DisclosurePanel } from "../../../ui/molecules/DisclosurePanel";
 
@@ -80,10 +81,38 @@ function Bottlenecks() {
   const now = useNow(60_000);
   const [params, set] = useSearchParams();
   const repo = params.get("affected") ?? "";
-  const { data, error, loading } = useQuery(`v2:bottlenecks:${repo}`, (a) => a.v2.bottlenecks(repo || undefined));
-  if (!data) return <Pending error={error} />;
+  const project = usePageProject();
+  const { data: visibleRepos } = useQuery("repos", (a) => a.repos(), { project: null });
+  const repos = project && visibleRepos?.includes(project) ? [project] : visibleRepos ?? [];
+  const key = `v2:bottlenecks:${repo}`;
+  const qc = useQueryClient();
+  const { data, error, loading } = useQuery(key, async (a) => {
+    // Start the remaining lifetime at request start to account for transit and a different server clock.
+    const requestedAt = Date.now();
+    const graph = await a.v2.bottlenecks(repo || undefined);
+    return { groups: graph.groups, expiresAt: graph.quietGrantMs == null ? null : requestedAt + graph.quietGrantMs };
+  }, { keepPreviousData: false });
+  useEffect(() => {
+    if (!data || data.expiresAt === null) return;
+    const queryKey = [key, project];
+    const expiresAt = data.expiresAt;
+    let timer: ReturnType<typeof setTimeout>;
+    const expire = () => {
+      clearTimeout(timer);
+      const remaining = expiresAt - Date.now();
+      if (remaining > 0) timer = setTimeout(expire, remaining);
+      else if (qc.getQueryData(queryKey) === data) void qc.resetQueries({ queryKey, exact: true });
+    };
+    expire();
+    document.addEventListener("visibilitychange", expire);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", expire);
+    };
+  }, [data, key, project, qc]);
+  const graph = data && (data.expiresAt === null || data.expiresAt > Date.now()) ? data.groups : undefined;
   const titleCounts = new Map<string, number>();
-  const groups = data.groups.map((group) => {
+  const groups = (graph ?? []).map((group) => {
     const reason = t(group.reason);
     const subject = group.target ? name(group.target) : group.repo ? repoLabel(group.repo) : null;
     const title = subject ? `${reason} · ${subject}` : reason;
@@ -99,16 +128,16 @@ function Bottlenecks() {
           set((p) => { if (value) p.set("affected", value); else p.delete("affected"); return p; }, { replace: true });
         }}>
           <option value="">{t("All repos")}</option>
-          {data.repos.map((r) => <option key={r} value={r}>{repoLabel(r)}</option>)}
-          {repo && !data.repos.includes(repo) && <option value={repo}>{t("Repository unavailable")}</option>}
+          {repos.map((r) => <option key={r} value={r}>{repoLabel(r)}</option>)}
+          {repo && !repos.includes(repo) && <option value={repo}>{t("Repository unavailable")}</option>}
         </Select>
       </div>
       {error && <ErrorLine error={t("Could not refresh merge bottlenecks: {error}", { error: error.message })} />}
       <div role="status" className="text-sm">
-        {loading ? t("Loading bottlenecks…") : !data.groups.length ? t("No merge bottlenecks recorded.")
-          : data.groups.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: data.groups.length })}
+        {loading ? t("Loading bottlenecks…") : graph && (graph.length === 0 ? t("No merge bottlenecks recorded.")
+          : graph.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: graph.length }))}
       </div>
-      {!loading && groups.map(({ group, reason, subject, title }) => {
+      {groups.map(({ group, reason, subject, title }) => {
         const first = group.affected[0]!.item;
         const pr = name(first);
         return <Group key={group.id} group={group} now={now} title={<>

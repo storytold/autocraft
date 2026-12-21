@@ -324,7 +324,12 @@ export type MergeBottleneck = {
   oldest: string | null;
   affected: { item: ItemKey; since: string | null; chain: ItemKey[] }[];
 };
-export type BottlenecksResponse = { repos: string[]; groups: MergeBottleneck[] };
+export type BottlenecksResponse = {
+  repos: string[];
+  groups: MergeBottleneck[];
+  /** Remaining lifetime in ms of the earliest quiet-fix grant used by this graph. */
+  quietGrantMs: number | null;
+};
 
 // ---- Agents (the Work queue) ---------------------------------------------------------------------------------------------------
 

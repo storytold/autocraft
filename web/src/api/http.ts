@@ -117,7 +117,8 @@ export function createHttpApi(): Api {
       asked: () => get("/api/maintain/asked"),
     },
     v2: {
-      bottlenecks: (repo) => get(`/api/v2/bottlenecks${qs({ repo })}`),
+      // A visibility reset must recheck access even if the same graph is still in flight.
+      bottlenecks: (repo) => call("GET", `/api/v2/bottlenecks${qs({ repo })}`, undefined, requestProject()),
       enabled: () => get("/api/v2/enabled"),
       items: (q) => get(`/api/v2/items${qs(q)}`),
       item: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}`),

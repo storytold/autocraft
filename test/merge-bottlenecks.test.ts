@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { get } from "../src/dash/api/v2/bottlenecks.ts";
 import type { Req } from "../src/dash/types.ts";
+import { HOLD_MAX } from "../src/data/access/index.ts";
 import { insertQuestion } from "../src/data/item/index.ts";
 import { itemId, type ParkedKind, type WaitKind } from "../src/item/contract.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -101,6 +102,35 @@ test("quiet and hidden PRs cannot add impact, identify a cause or bridge a chain
   assert.deepEqual((await get(w.db, viaGithub())).groups.find((g) => g.kind === "runner")?.affected.map((a) => a.item.number), [1, 2, 999]);
   await w.db.run(w.db.k.updateTable("repo_permissions").set({ permission: "read" }).where("login", "=", "reader"));
   assert.deepEqual(await get(w.db, viaGithub()), result);
+});
+
+test("the graph expires with a quiet upstream's repository grant even while the maintainer can write another repo", async (t) => {
+  w = await (await world()).repo();
+  await track("lib", "public");
+  await seed(1, ["item", "lib#2"]);
+  await seed(2, ["runner", "repo:lib", { why: "busy" }], { repo: "lib" });
+  await w.db.prepare("INSERT INTO security_scans (id, repo, state, started_by, started_at) VALUES (1, 'lib', 'done', 'op', ?)").run(T0);
+  await w.db.prepare(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, urgent, state, refs, reach, impact, fingerprint, created_at, updated_at, fix_pr)
+    VALUES ('lib', 1, 1, 'a', 't', 'high', 0, 'landing', '[]', 'r', 'i', 'fp', ?, ?, 2)`).run(T0, T0);
+  const expiresAt = Date.parse(T1) + HOLD_MAX;
+  let now = expiresAt - 1;
+  t.mock.method(Date, "now", () => now);
+  await w.db.run(w.db.k.insertInto("repo_permissions").values([
+    { login: "reader", repo: "lib", permission: "write", checked_at: new Date(T1).toISOString() },
+    { login: "reader", repo: "app", permission: "write", checked_at: new Date(now).toISOString() },
+  ]));
+  const auto = (scope?: string) => {
+    const r = req("repo=app", scope);
+    r.user = { ...r.user, role: "maintainer", auto: true };
+    return r;
+  };
+  const before = await get(w.db, auto());
+  assert.equal(before.quietGrantMs, expiresAt - now);
+  assert.deepEqual(before.groups[0]?.affected[0]?.chain.map(itemId), ["lib#2"]);
+  assert.equal((await get(w.db, auto("app"))).quietGrantMs, null);
+
+  now = expiresAt;
+  assert.deepEqual(await get(w.db, auto()), await get(w.db, req("repo=app")));
 });
 
 test("cycles terminate at one cause, missing waits remain unknown and ordinary checks are omitted", async () => {

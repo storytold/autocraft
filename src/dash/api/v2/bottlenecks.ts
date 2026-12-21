@@ -7,7 +7,7 @@ import { itemId, refs, type ItemKey, type RunnerWhy } from "../../../item/contra
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { canSeeInternals } from "../staff.ts";
-import { quietHidden, visibleRepos } from "../visible.ts";
+import { quietVisibility, visibleRepos } from "../visible.ts";
 import type { BottlenecksResponse, MergeBottleneck } from "./shapes.ts";
 
 type Cause = Omit<MergeBottleneck, "id" | "oldest" | "affected">;
@@ -135,14 +135,14 @@ export async function get(db: Db, req: Req): Promise<BottlenecksResponse> {
   const repos = await visibleRepos(db, req);
   const only = req.query.get("repo");
   const allowed = new Set(repos);
-  if (!repos.length || (only && !allowed.has(only))) return { repos, groups: [] };
-  const { starts, rows, edges } = await db.read(async () => {
+  if (!repos.length || (only && !allowed.has(only))) return { repos, groups: [], quietGrantMs: null };
+  const { starts, rows, edges, deadlines } = await db.read(async () => {
     // Read hidden refs once. A correlated lookup per wait scans every finding in that repository.
-    const quiet = await quietHidden(db, req);
+    const { hidden: quiet, deadlines } = await quietVisibility(db, req);
     const starts = await loadMergeWaits(db, { quiet, repos: only ? [only] : repos, limit: MAX_ITEMS + 1 });
     if (starts.length > MAX_ITEMS) throw new HttpError(422, only || repos.length === 1
       ? tk("Too many waiting pull requests to rank in this repository.")
-      : tk("Too many waiting pull requests to rank. Select a project to narrow the view."));
+      : tk("Too many waiting pull requests to rank. Select an affected repository to narrow the view."));
 
     // Walk only dependencies reachable from the selected starts. An affected-repo filter leaves other visible repos available
     // as upstreams. A missing or quiet endpoint is checked once and never linked.
@@ -168,7 +168,7 @@ export async function get(db: Db, req: Req): Promise<BottlenecksResponse> {
       frontier = await loadMergeWaits(db, { items: pending });
       for (const row of frontier) rows.set(itemId(row.item), row);
     }
-    return { starts, rows, edges };
+    return { starts, rows, edges, deadlines };
   });
 
   const budget = { remaining: MAX_VISITS };
@@ -193,6 +193,9 @@ export async function get(db: Db, req: Req): Promise<BottlenecksResponse> {
   const byItem = (a: ItemKey, b: ItemKey) => a.repo.localeCompare(b.repo) || a.number - b.number;
   const time = (g: MergeBottleneck) => g.oldest ? Date.parse(g.oldest) : Infinity;
   for (const g of groups.values()) g.affected.sort((a, b) => byItem(a.item, b.item));
-  return { repos, groups: [...groups.values()].sort((a, b) => b.affected.length - a.affected.length
-    || time(a) - time(b) || byItem(a.affected[0]!.item, b.affected[0]!.item)) };
+  const sorted = [...groups.values()].sort((a, b) => b.affected.length - a.affected.length
+    || time(a) - time(b) || byItem(a.affected[0]!.item, b.affected[0]!.item));
+  // Upstreams may be in any visible repo, even when the affected repo is selected.
+  const deadline = repos.reduce((first, repo) => Math.min(first, deadlines.get(repo) ?? Infinity), Infinity);
+  return { repos, groups: sorted, quietGrantMs: Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : null };
 }
