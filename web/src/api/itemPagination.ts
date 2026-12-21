@@ -1,16 +1,25 @@
-// An expired snooze changes the Items results without a server change event.
-let latestExpiry = "";
+// A snooze changes the Items result set, so both cached and pending cursor pages belong to an older revision.
+let revision = 0;
+let snoozeKey = "";
+let nextDeadline: string | null = null;
 const listeners = new Set<() => void>();
 
-export function recordSnoozeExpiry(at: string): void {
-  if (at <= latestExpiry) return;
-  latestExpiry = at;
-  listeners.forEach((notify) => notify());
+/** Both writes and expiries change the active snoozes reported by the server. */
+export function observeItemsSnoozes(key: string | undefined, next: string | null | undefined): void {
+  // Older servers report only the nearest deadline.
+  const advanced = nextDeadline !== null && (next === null || (next !== undefined && next > nextDeadline));
+  const changed = key === undefined ? advanced : key !== snoozeKey;
+  if (key !== undefined) snoozeKey = key;
+  if (next !== undefined) nextDeadline = next;
+  if (changed) {
+    revision++;
+    listeners.forEach((notify) => notify());
+  }
 }
 
-export const itemsSnoozeExpiry = () => latestExpiry;
+export const itemsSnoozeRevision = () => revision;
 
-export function subscribeItemsSnoozeExpiry(notify: () => void): () => void {
+export function subscribeItemsSnoozes(notify: () => void): () => void {
   listeners.add(notify);
   return () => { listeners.delete(notify); };
 }

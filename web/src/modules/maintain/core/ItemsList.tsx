@@ -11,7 +11,7 @@ import {
   COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, PRIORITIES, QUICK_VIEWS, STEPS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
 } from "../../../../../src/core/item-query.ts";
 import { useApi, useQuery } from "../../../api/client";
-import { itemsSnoozeExpiry, readLaterItemPages, subscribeItemsSnoozeExpiry, type ItemPage } from "../../../api/itemPagination";
+import { itemsSnoozeRevision, readLaterItemPages, subscribeItemsSnoozes, type ItemPage } from "../../../api/itemPagination";
 import { usePageProject, withProject } from "../../../api/scope";
 import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
@@ -37,6 +37,7 @@ const SORT_OPTIONS: [string, string][] = [
   ["updated", "Recently changed"], ["activity", "Recently updated on GitHub"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
 ];
 const githubState = (r: ItemsRow) => (r.label === "Merged" ? "merged" : r.label === "Closed" ? "closed" : "open") as "open" | "merged" | "closed";
+const unchangedRevision = () => 0;
 
 /** The quick view `q` is: the one with the most of its terms in `q`; null when none is. */
 function quickOf(q: string): Preset | null {
@@ -148,10 +149,12 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const api = useApi();
   const project = usePageProject();
-  const expiry = useSyncExternalStore(subscribeItemsSnoozeExpiry, itemsSnoozeExpiry);
+  const parsed = parseItemQuery(q);
+  const readRevision = parsed.terms.some((term) => term.key === "flag" && term.values.includes("asked")) ? itemsSnoozeRevision : unchangedRevision;
+  const revision = useSyncExternalStore(subscribeItemsSnoozes, readRevision);
   const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
-  const { data, error, loading: firstLoading, refetch } = useQuery(`v2:items:${expiry}:${label ?? ""}:${q}`, (a) => a.v2.items(filter), { project });
-  // An expired snooze restarts pagination, since old cursors were issued for a different result.
+  const { data, error, loading: firstLoading, refetch } = useQuery(`v2:items:${revision}:${label ?? ""}:${q}`, (a) => a.v2.items(filter), { project });
+  // Old cursors and selections belong to the previous result set.
   const [more, setMore] = useState<ItemPage<ItemsRow> | null>(null);
   const [loading, setLoading] = useState(false);
   const request = useRef<symbol | null>(null);
@@ -160,21 +163,21 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   useLayoutEffect(() => {
     setMore(null);
     setLoading(false);
+    setPicked(new Set());
     return () => { request.current = null; };
-  }, [expiry, label, q, project]);
-  useEffect(() => setPicked(new Set()), [label, q, project]);
+  }, [revision, label, q, project]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const next = firstLoading ? null : more ? more.next : data?.next ?? null;
   const selectRows = (extra: ItemsRow[]) => setPicked(new Set([...(data?.rows ?? []), ...extra].map((r) => openKey(r.item))));
   const loadMore = async (all: boolean) => {
-    if (firstLoading || request.current || expiry !== itemsSnoozeExpiry()) return;
+    if (firstLoading || request.current || revision !== readRevision()) return;
     if (!next) {
       if (all) selectRows(more?.rows ?? []);
       return;
     }
     const id = Symbol();
     request.current = id;
-    const current = () => request.current === id && expiry === itemsSnoozeExpiry();
+    const current = () => request.current === id && revision === readRevision();
     setLoading(true);
     try {
       const page = await readLaterItemPages({ rows: more?.rows ?? [], next }, all ? 40 : 1,
@@ -227,7 +230,6 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const chips = activeFilters(q, quick ? tokens(quick.query) : []);
   const one = (key: QueryKey) => termValues(q, key)[0] ?? "";
   const setOne = (key: QueryKey) => (v: string) => setQ(withTerm(q, key, v ? [v] : []));
-  const parsed = parseItemQuery(q);
   const sort = `${parsed.sort.by}${parsed.sort.asc ? "-asc" : ""}`;
   const any: [string, string] = ["", t("Any")];
   // Merged and closed items are not open: picking either drops the open-state term.

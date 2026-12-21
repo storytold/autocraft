@@ -1,5 +1,6 @@
 // The Repos page, and what waits for the reader: open questions addressed to them and notes to them they have not read
 // (GET /api/maintain/repos, /api/maintain/asked).
+import { createHash } from "node:crypto";
 import type { MaintainRepo } from "../../../web/src/api/types.ts";
 import * as control from "../../data/control/index.ts";
 import { liveCountsByRepo, unreadNotes } from "../../data/item/index.ts";
@@ -15,17 +16,22 @@ const WEEK_MS = 7 * 24 * 3600 * 1000;
 const FAR = "9999-12-31";
 
 /** What waits for the reader, for the sidebar: open questions addressed to them and unread notes to them on items they see (as Home); `count` is both. */
-export async function asked(db: Db, req: Req): Promise<{ count: number; questions: number; notes: number; nextSnooze: string | null }> {
+export async function asked(db: Db, req: Req): Promise<{ count: number; questions: number; notes: number; nextSnooze: string | null; snoozeKey: string }> {
   const repos = await allVisibleRepos(db, req);
   const [questions, rows, r] = await Promise.all([loadInboxItems(db, repos, req.user.login, new Date().toISOString()), unreadNotes(db, req.user.login, repos), reader(db, req)]);
   const notes = rows.filter((n) => !veiled(r, n.item));
   let count = 0, nextSnooze: string | null = null;
+  const snoozes: [number, string][] = [];
   for (const row of questions) {
     if (veiled(r, row.item)) continue;
     if (!row.snoozedUntil) count++;
-    else if (!nextSnooze || row.snoozedUntil < nextSnooze) nextSnooze = row.snoozedUntil;
+    else {
+      snoozes.push([row.id, row.snoozedUntil]);
+      if (!nextSnooze || row.snoozedUntil < nextSnooze) nextSnooze = row.snoozedUntil;
+    }
   }
-  return { count: count + notes.length, questions: count, notes: notes.length, nextSnooze };
+  const snoozeKey = snoozes.length ? createHash("sha256").update(JSON.stringify(snoozes)).digest("base64url") : "";
+  return { count: count + notes.length, questions: count, notes: notes.length, nextSnooze, snoozeKey };
 }
 
 /** The Repos page, for every role. Counts and switches are the reader's visible tracked repos; only who may act differs. */

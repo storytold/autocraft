@@ -114,11 +114,12 @@ export function createHttpApi(): Api {
     progress: () => get("/api/progress"),
     maintain: {
       repos: () => get("/api/maintain/repos"),
-      asked: () => get("/api/maintain/asked"),
+      // A live refetch must read the latest snoozes even if an earlier read is pending.
+      asked: () => call("GET", "/api/maintain/asked", undefined, requestProject()),
     },
     v2: {
       enabled: () => get("/api/v2/enabled"),
-      items: (q) => get(`/api/v2/items${qs(q)}`),
+      items: (q) => call("GET", `/api/v2/items${qs(q)}`, undefined, requestProject()),
       item: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}`),
       home: (decisionOrder) => get(`/api/v2/home${qs({ decisionOrder, splitSnoozed: true })}`),
       queue: (repo) => get(`/api/v2/queue${qs({ repo })}`),

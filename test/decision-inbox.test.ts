@@ -10,6 +10,7 @@ import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, withdra
 import { loadCoreList, loadInboxItems } from "../src/data/views/core-items.ts";
 import { type Cause, type ItemKey, type Question } from "../src/item/contract.ts";
 import { snooze } from "../src/item/questions.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { T0, world, type World } from "./world-db.ts";
 
@@ -124,9 +125,16 @@ test("snooze requests from before a reassignment cannot change a returned decisi
 
   const [before] = (await read()).inbox;
   assert.ok(before);
-  const update = w.db.prepare("UPDATE questions SET inbox = ? WHERE id = ?");
-  await update.run(JSON.stringify(["lee"]), open.id);
-  await update.run(JSON.stringify(["ann"]), open.id);
+  assert.deepEqual(await post(before.assignmentVersion, until), { until });
+  // An older writer updates only inbox, through a separate connection to the same database.
+  const oldWriter = await connectDb(w.file, { migrate: false, rowWrites: true });
+  try {
+    const update = oldWriter.prepare("UPDATE questions SET inbox = ? WHERE id = ?");
+    await update.run(JSON.stringify(["lee"]), open.id);
+    await update.run(JSON.stringify(["ann"]), open.id);
+  } finally {
+    await oldWriter.close();
+  }
 
   await assert.rejects(setSnooze(w.db, req("ann", "", { json: { question: open.id, until } })), { status: 400 });
   await assert.rejects(post(before.assignmentVersion, until), { status: 409 });
@@ -138,6 +146,29 @@ test("snooze requests from before a reassignment cannot change a returned decisi
   const [snoozed] = (await read()).snoozed;
   assert.equal(snoozed?.question.id, open.id);
   assert.deepEqual(await post(snoozed.assignmentVersion, null), { until: null });
+});
+
+test("the snooze key follows personal visibility even when the nearest deadline stays the same", async () => {
+  const w = (current = await (await world()).repo());
+  await coreIssue(w, 1);
+  await coreIssue(w, 2);
+  const cause = { kind: "cannot", rule: "ci-silent", head: null } as const;
+  const first = await question(w, 1, cause, "Check CI.", at(1));
+  const second = await question(w, 2, cause, "Check CI.", at(2));
+  const near = new Date(Date.now() + 30 * 60_000).toISOString();
+  const far = new Date(Date.now() + 60 * 60_000).toISOString();
+
+  assert.ok(await snooze(w.db, item(1), first.id, "ann", 0, near));
+  const before = await asked(w.db, req());
+  assert.ok(await snooze(w.db, item(2), second.id, "lee", 0, far));
+  assert.deepEqual(await asked(w.db, req()), before);
+
+  assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, far));
+  const after = await asked(w.db, req());
+  assert.equal(after.nextSnooze, before.nextSnooze);
+  assert.notEqual(after.snoozeKey, before.snoozeKey);
+  assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, null));
+  assert.deepEqual(await asked(w.db, req()), before);
 });
 
 test("the combined inbox keeps snoozed questions in its legacy order and cap", async () => {
