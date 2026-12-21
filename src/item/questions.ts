@@ -1,21 +1,64 @@
 // Questions (design 6): ask() is the only function that opens one; answers; withdrawal when the cause is gone; the inbox.
 // One open question per item (the unique index questions_open); any write-maintainer of the repo may answer it, and it shows
-// in the inbox of the starter, the approver and the people who wrote in the item's conversation (owner, 11-28).
+// in the inbox of the starter, the approver and the people who wrote in the item's conversation (owner, 11-28), or, where the
+// repo has a decision assignee, in that person's inbox alone (src/item/autoassign.ts).
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
-import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, noteParticipants, openQuestionsFor, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
+import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, moveOpenQuestion, noteParticipants, openQuestionsFor, openQuestionsOfRepos, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
+import { addAudit } from "../data/control/index.ts";
 import { causeHolds } from "./next.ts";
+import { AUTO_ASSIGN_ACTOR, AUTO_ASSIGN_RESTORED_AUDIT, autoAssignOf, decisionAssigneesOf, lapsedAssigneesOf, recordAutoAssign } from "./autoassign.ts";
 
-/** Opens the item's one question (inside the reducer's transaction). */
+/**
+ * Opens the item's one question (inside the reducer's transaction). A repo with a decision assignee shows it to that person alone
+ * (src/item/autoassign.ts), when they may still answer; otherwise it goes to the normal inbox, and either way is audited. An ask that
+ * replaces the same open decision (`keepInbox`) keeps the inbox it was given: an open decision does not move.
+ */
 export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Question> {
-  return await insertQuestion(db, {
+  if (a.keepInbox && a.inbox) {
+    return await insertQuestion(db, {
+      item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: a.options ?? [], cause: a.cause,
+      taskId: a.cause.taskId ?? null, askedAt: at, inbox: a.inbox, ...(a.normalInbox ? { normalInbox: a.normalInbox } : {}),
+    });
+  }
+  const normal = await inboxOf(db, item, a.inbox);
+  const auto = await autoAssignOf(db, item.repo, normal);
+  const q = await insertQuestion(db, {
     item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: a.options ?? [], cause: a.cause,
-    taskId: a.cause.taskId ?? null, askedAt: at, inbox: await inboxOf(db, item, a.inbox),
+    taskId: a.cause.taskId ?? null, askedAt: at, inbox: auto?.to ? [auto.to] : normal, ...(auto?.to ? { normalInbox: normal } : {}),
   });
+  if (auto) await recordAutoAssign(db, item, q.id, auto, at);
+  return q;
+}
+
+/**
+ * Puts back the normal inbox of each open decision that its repo's decision assignee alone is shown, once they may no longer
+ * answer (write access or role lost), so that no decision stays out of every inbox. The normal inbox is the one kept when the
+ * decision was opened (Question.normalInbox); a decision opened before that was kept gets the item's normal inbox worked out now.
+ * Only a decision still shown to that one person alone moves: one a maintainer reassigned is left as it is. Each move is audited
+ * (`decision-autoassign-restored`) in the same write. Run by the sweep (src/item/sweep.ts). Returns the decisions it moved.
+ */
+export async function restoreLapsedDecisions(db: Db, at: string): Promise<{ item: ItemKey; question: number; to: string[] }[]> {
+  const assignees = await decisionAssigneesOf(db);
+  const lapsed = await lapsedAssigneesOf(db, assignees);
+  const out: { item: ItemKey; question: number; to: string[] }[] = [];
+  for (const q of await openQuestionsOfRepos(db, [...lapsed])) {
+    const login = assignees.get(q.item.repo) ?? "";
+    if (q.inbox.length !== 1 || q.inbox[0]!.toLowerCase() !== login.toLowerCase()) continue;
+    const to = q.normalInbox ?? await inboxOf(db, q.item);
+    const ref = `${q.item.repo}#${q.item.number}`;
+    const moved = await db.write(async () => {
+      if (!(await moveOpenQuestion(db, q.id, q.inbox, to))) return false;
+      await addAudit(db, [{ login: AUTO_ASSIGN_ACTOR, action: AUTO_ASSIGN_RESTORED_AUDIT, target: ref, at, details: { item: ref, question: q.id, configured: q.inbox[0], to } }]);
+      return true;
+    });
+    if (moved) out.push({ item: q.item, question: q.id, to });
+  }
+  return out;
 }
 
 /**

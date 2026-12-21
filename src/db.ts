@@ -809,6 +809,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // A re-check event the inbox drain applies in parts (src/item/events.ts drainInbox): the id (`repo#number`) of the last item it
   // tried, after which the next part goes on. NULL: none tried yet.
   ["item_event_inbox", "resume_after", "TEXT"],
+  // The normal inbox of an open decision the repo's decision assignee took (src/item/questions.ts ask), restored when they may no
+  // longer answer. NULL: none kept (a decision the setting did not route, or one opened before this column).
+  ["questions", "normal_inbox", "TEXT"],
   // Restricted Task Runners (src/remote/restricted.ts): a runner credential a Discord member connected from an allowed channel, with
   // no agent, answering or command scope, that leases only the reviews its owner started from a review channel. `discord_user` is the
   // keyed hash of the Discord user who connected it.

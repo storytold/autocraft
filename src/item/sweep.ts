@@ -22,6 +22,7 @@ import { preloadFactsMany, sensitiveDue, type Preload } from "./facts.ts";
 import { recheckItem, reduceItem, reduceRound, stateOf, sweepDry } from "./reduce.ts";
 import type { RoundOutcome } from "./batch.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
+import { restoreLapsedDecisions } from "./questions.ts";
 import { expireTrips } from "../data/control/index.ts";
 import { currentScope, JobEndedError } from "../runner/job-scope.ts";
 
@@ -104,6 +105,8 @@ export type SweepDeps = {
   liftPostMergeTrips: (db: Db) => Promise<string[]>;
   /** Clears the manual breaks whose expiry has passed (src/data/control/trips.ts). */
   expireTrips: (db: Db) => Promise<{ key: string; reason: string }[]>;
+  /** Puts back the normal inbox of open decisions whose sole assignee may no longer answer (src/item/questions.ts). */
+  restoreLapsedDecisions: (db: Db, at: string) => Promise<unknown[]>;
   /** Open mirror items of tracked repos with no row (I1), at most `limit`. */
   openItemsWithoutRow: typeof itemData.openItemsWithoutRow;
   /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
@@ -125,7 +128,7 @@ export const SWEEP_DEPS: SweepDeps = {
   dryRecheck: (db, item, at, loaded) => sweepDry(db, item, at, loaded),
   recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
   recheckRound: (db, items, at, stop) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true, ...(stop ? { stop } : {}) }),
-  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), expireTrips: (db) => expireTrips(db), rowsOffMirror: itemData.rowsOffMirror,
+  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), expireTrips: (db) => expireTrips(db), restoreLapsedDecisions, rowsOffMirror: itemData.rowsOffMirror,
   strandedTasks: taskData.strandedTasks,
   reduceItem: (db, event) => reduceItem(db, event),
 };
@@ -148,6 +151,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   await d.liftPostMergeTrips(db);
   // A manual break whose expiry passed ends here, and the items it paused are re-run by this pass or the sweep that reaches them.
   await d.expireTrips(db);
+  // An open decision whose sole assignee lost the access to answer it goes back to the normal inbox, so it is not stranded.
+  await d.restoreLapsedDecisions(db, now);
 
   // Rows in any state whose end or reopening on GitHub never reached the core (a lost event, a write that sent none): the
   // event the mirror shows, applied first so the re-runs below see the result.

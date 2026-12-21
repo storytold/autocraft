@@ -10,6 +10,7 @@ import { useCallback, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Select } from "../../ui/atoms/Select";
 import { Block } from "../../ui/molecules/Block";
+import { Input } from "../../ui/atoms/Input";
 
 /** Fields of one repo to show at once on a press, before the server answers. */
 export interface Optimistic {
@@ -131,6 +132,42 @@ export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
 export const synced = (r: TrackedRepo) =>
   r.syncedAt ? `${eventTime(r.syncedAt)}` : "never";
 export const maybe = (n: number | null) => (n === null ? "–" : num(n));
+
+/**
+ * The person the repo's new decisions go to alone, instead of their normal assignees. Everyone who sees the repo reads it; whoever
+ * may manage the repo sets one (the server checks the login may answer) or clears it.
+ */
+export function DecisionAssignee({ r, write }: { r: TrackedRepo; write: Write }) {
+  const api = useApi();
+  const [login, setLogin] = useState("");
+  const key = `decision-assignee:${r.name}`;
+  const set = async (to: string | null) => {
+    if (await write.run(key, () => api.repoAdmin.setDecisionAssignee(r.name, to))) setLogin("");
+  };
+  return (
+    <Block className="mt-4" title="Decision assignee">
+      <p className="text-sm">
+        {!r.decisionAssignee
+          ? "New decisions go to their normal assignees."
+          : r.decisionAssigneeLapsed
+            ? <><span className="num">{r.decisionAssignee}</span> (may no longer answer: new decisions go to the normal assignees)</>
+            : <>New decisions go to <span className="num">{r.decisionAssignee}</span> alone.</>}
+      </p>
+      <p className="mt-1 text-sm text-ink/60">
+        Decisions already open do not move, except one shown to them alone: once they lose write access or a role above viewer, it goes
+        back to the normal inbox within about ten minutes. The person needs that access to be set; a new decision whose assignee has lost
+        it falls back to the normal assignees. Each change is audited.
+      </p>
+      {r.canManage && (
+        <form className="mt-3 flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); const v = login.trim(); if (v) void set(v); }}>
+          <Input value={login} onChange={(e) => setLogin(e.target.value)} maxLength={39} placeholder="GitHub login" aria-label="GitHub login for new decisions" className="w-full sm:w-44" />
+          <Button size="sm" type="submit" loading={write.busy === key} disabled={!login.trim()}>Set</Button>
+          {r.decisionAssignee && <Button size="sm" variant="ghost" type="button" loading={write.busy === key} onClick={() => void set(null)}>Clear</Button>}
+        </form>
+      )}
+    </Block>
+  );
+}
 
 /** The checks whose failure does not stop a merge: a list for everyone, with remove and add for whoever may manage the repo. */
 export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {

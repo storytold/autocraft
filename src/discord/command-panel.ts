@@ -5,6 +5,7 @@
 // an attention repo and a button finds any tracked repo by name; either opens an ephemeral control view for that repo, with its
 // switches: AutoCraft Enabled, Automatic reviews, Automatic fixes, Automatic merges and Merge train. A repo with open decisions has an Open decisions
 // button: its list, where a decision is picked and moved to a person through reassignDecision (src/item/reassign.ts), the dashboard's rule.
+// Every repo's view has a Decision assignee button: the person its new decisions go to alone, or the normal assignment (src/item/autoassign.ts).
 // The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
@@ -18,6 +19,7 @@ import { loadMainCi } from "../data/mirror/index.ts";
 import { mainNowOf } from "../item/red-main.ts";
 import { loadLiveAccess } from "../data/access/index.ts";
 import { loadQuestion, openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision } from "../data/item/index.ts";
+import { decisionAssigneeOf, decisionAssigneesOf, lapsedAssigneesOf, setDecisionAssignee } from "../item/autoassign.ts";
 import type { Db } from "../db/index.ts";
 import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
 import type { Interactions, Call } from "./interactions.ts";
@@ -60,6 +62,10 @@ export type RepoBoard = {
   /** The default branch's stored head is red now (src/item/red-main.ts mainNowOf). */
   redMain: boolean;
   decisions: DecisionRepo | null;
+  /** The person the repo's new decisions go to alone (src/item/autoassign.ts); null: the normal assignment. */
+  decisionAssignee: string | null;
+  /** The decision assignee may no longer answer (write access or role lost), so new decisions go to the normal assignees. */
+  decisionAssigneeLapsed: boolean;
 };
 
 export type Board = { repos: RepoBoard[]; logins: DecisionLogin[]; decisionTotal: number };
@@ -75,10 +81,11 @@ const ago = (iso: string): string => `<t:${Math.floor(ms(iso) / 1000)}:R>`;
 /** The repos, their switches, merge breaks, queues and open decisions. 4 statements in one wave. */
 export async function loadBoard(db: Db, now = Date.now()): Promise<Board> {
   const since = new Date(now - DAY_MS).toISOString();
-  const [tracked, switches, trips, queue, open, merged, heads] = await db.together(() => Promise.all([
+  const [tracked, switches, trips, queue, open, merged, heads, assignees] = await db.together(() => Promise.all([
     loadTrackedRepos(db), loadRepoSwitches(db, "all"), loadTrips(db, { active: true }), activeBatchCounts(db), openDecisions(db),
-    countMergedSince(db, since), loadMainCi(db),
+    countMergedSince(db, since), loadMainCi(db), decisionAssigneesOf(db),
   ]));
+  const lapsed = await lapsedAssigneesOf(db, assignees);
   const repos = [...tracked.keys()].sort().map((repo): RepoBoard => {
     const sw = switches.get(repo);
     const trip: TripRow | undefined = trips.get(mergeBreakerKey(repo));
@@ -97,6 +104,8 @@ export async function loadBoard(db: Db, now = Date.now()): Promise<Board> {
       merged: merged.get(repo) ?? 0,
       redMain: mainNowOf(heads.get(repo) ?? [], now)?.red === true,
       decisions: open.repos.get(repo) ?? null,
+      decisionAssignee: assignees.get(repo) ?? null,
+      decisionAssigneeLapsed: lapsed.has(repo),
     };
   });
   return { repos, logins: open.logins, decisionTotal: open.total };
@@ -209,13 +218,19 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
   lines.push(r.decisions
     ? `Open decisions: ${r.decisions.count}, oldest ${ago(r.decisions.oldestAt)}, ${r.decisions.kinds.join(", ")}`
     : "Open decisions: none");
+  lines.push(r.decisionAssignee
+    ? r.decisionAssigneeLapsed
+      ? t("New decisions are set to go to {login} (may no longer answer: new decisions go to the normal assignees).", { login: r.decisionAssignee })
+      : t("New decisions go to {login} alone.", { login: r.decisionAssignee })
+    : t("New decisions go to their normal assignees."));
   if (notice) lines.push("", notice);
   // The custom ids carry repoId, which fits Discord's 100 characters whatever the repo's name.
   const id = repoId(repo);
   const toggle = `cpanel:switch:${id}:${r.enabled ? "off" : "on"}`, refresh = `cpanel:view:${id}`;
   // The decisions button only where the repo has one: its list, and reassigning a decision from it.
   const decisions = r.decisions ? [button(t("Open decisions"), `cpanel:decisions:${id}`, 1)] : [];
-  const buttons = [button(r.enabled ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.enabled ? 4 : 3), ...decisions, button("Refresh", refresh, 2)];
+  const assignee = [button(t("Decision assignee"), `cpanel:assignee:${id}`, 2)];
+  const buttons = [button(r.enabled ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.enabled ? 4 : 3), ...decisions, ...assignee, button("Refresh", refresh, 2)];
   // The other switches on a row of their own, Fix and Merge while Review is on.
   const flip = (name: string, on: boolean) => `cpanel:switch:${id}:${name}:${on ? "off" : "on"}`;
   const turn = (label: string, name: string, on: boolean) => button(on ? t("Turn {what} off", { what: label }) : t("Turn {what} on", { what: label }), flip(name, on), on ? 4 : 3);
@@ -258,6 +273,27 @@ export function renderDecisions(repo: string, list: OpenDecision[], page: number
     rows.push({ type: 1, components: [{ type: 3, custom_id: `cpanel:decide:${id}`, placeholder: t("Choose a decision"), min_values: 1, max_values: 1, options }] });
   }
   rows.push({ type: 1, components: [...pager(p, pages, (x) => `cpanel:decisions:${id}:${x}`), button(t("Back"), `cpanel:view:${id}`, 2)] });
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
+}
+
+/** The option that clears a repo's decision assignee: the normal assignment. Not a login, which GitHub never spells with a dash alone. */
+const NORMAL_PICK = "-";
+
+/** The ephemeral view that picks a repo's decision assignee: the normal assignment or a person who may answer, a page at a time. */
+export function renderAssignee(repo: string, candidates: string[], current: string | null, page: number, notice?: string): MessageBody {
+  const id = repoId(repo);
+  const all = [NORMAL_PICK, ...candidates];
+  const p = pageOf(page, all.length), pages = pageCount(all.length);
+  const lines = [t("New decisions of {repo} go to: {who}. Decisions already open do not move.", { repo: shownRepo(repo), who: current ?? t("their normal assignees") })];
+  if (!candidates.length) lines.push(t("No one else may take them: a person needs write access to the repository and a role above viewer."));
+  else if (pages > 1) lines.push(t("Page {page} of {pages}.", { page: p + 1, pages }));
+  if (notice) lines.push("", notice);
+  const options = all.slice(p * PAGE, p * PAGE + PAGE).map((login) => ({
+    label: fitText(login === NORMAL_PICK ? t("Normal assignment") : login, LABEL_MAX),
+    value: login,
+  }));
+  const rows: unknown[] = [{ type: 1, components: [{ type: 3, custom_id: `cpanel:assignset:${id}`, placeholder: t("Choose who gets new decisions"), min_values: 1, max_values: 1, options }] }];
+  rows.push({ type: 1, components: [...pager(p, pages, (x) => `cpanel:assignee:${id}:${x}`), button(t("Back"), `cpanel:view:${id}`, 2)] });
   return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
 }
 
@@ -446,6 +482,12 @@ async function moveDecision(call: Call, d: PanelDeps, repo: string, qid: number,
   await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, r.line));
 }
 
+/** The decision assignee view of a repo, for the code-linked operator or maintainer who views it (the view's rule). */
+async function showAssignee(call: Call, d: PanelDeps, repo: string, page: number, notice?: string): Promise<void> {
+  const candidates = await reassignCandidates(d.db, repo);
+  await call.edit(renderAssignee(repo, candidates, await decisionAssigneeOf(d.db, repo), page, notice));
+}
+
 /** The control panel's components: the pinned panel's select and find button, the view's buttons, and the modals. */
 export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
   ix.component("cpanel", async (call) => {
@@ -532,6 +574,35 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         const a = await acting(call, d, repo);
         if (!a.ok) return;
         return void await moveDecision(call, d, repo, Number(qid), a.login, call.values()[0] ?? "");
+      }
+      // The decision assignee: `assignee:<repo>[:<page>]` lists who may take the repo's new decisions, `assignset:<repo>` sets it.
+      case "assignee": {
+        await call.ack();
+        const [id, page] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        if (!repo) return void await call.edit({ content: GONE });
+        if (!(await acting(call, d, repo)).ok) return;
+        return void await showAssignee(call, d, repo, Number(page ?? 0));
+      }
+      case "assignset": {
+        await call.ack();
+        const repo = await repoOf(d, rest);
+        if (!repo) return void await call.edit({ content: GONE });
+        const a = await acting(call, d, repo);
+        if (!a.ok) return;
+        const pick = call.values()[0] ?? "";
+        if (!pick) return void await showAssignee(call, d, repo, 0, t("Choose who gets new decisions."));
+        let notice: string;
+        try {
+          const login = pick === NORMAL_PICK ? null : pick;
+          const changed = await setDecisionAssignee(d.db, a.login, repo, login);
+          notice = !changed ? t("Nothing changed for {repo}.", { repo: shownRepo(repo) })
+            : login ? t("New decisions of {repo} go to {login} alone.", { repo: shownRepo(repo), login })
+              : t("New decisions of {repo} go to their normal assignees.", { repo: shownRepo(repo) });
+        } catch (e) {
+          notice = (e as Error).message;
+        }
+        return void await call.edit(renderRepoView(await loadBoard(d.db), repo, notice));
       }
       default:
         return;

@@ -305,6 +305,10 @@ export interface TrackedRepo {
   canManage: boolean;
   /** The build features shown for the repo, each with its switch; empty for repos that are not tracked. */
   buildFeatures: RepoBuildFeature[];
+  /** The person the repo's new decisions go to alone, instead of their normal assignees; null: the normal assignment (and for repos that are not tracked). Decisions already open do not move, except one shown to them alone once they lose access (the sweep restores its normal inbox). */
+  decisionAssignee: string | null;
+  /** The assignee may no longer answer (write access or role lost): new decisions go to the normal assignees. */
+  decisionAssigneeLapsed: boolean;
 }
 
 export type RepoBuildFeature = { feature: BuildFeatureName; on: boolean };

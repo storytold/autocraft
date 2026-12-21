@@ -1,7 +1,7 @@
 import type { TrackedRepo } from "../../api/types";
 import { num } from "../../lib/format";
 import { Block } from "../../ui/molecules/Block";
-import { OptionalChecks, type Write } from "./repoParts";
+import { DecisionAssignee, OptionalChecks, type Write } from "./repoParts";
 import { BuildFeatures } from "./buildFeatureParts";
 
 /** The tracked repo's build features, optional checks and label plan. */
@@ -11,6 +11,7 @@ export function RepoSettings({ r, write }: { r: TrackedRepo; write: Write }) {
     <>
       <BuildFeatures r={r} write={write} />
       <OptionalChecks r={r} write={write} />
+      <DecisionAssignee r={r} write={write} />
       {l && (
         <Block className="mt-4" title="Labels plan">
           <div className="num flex flex-wrap gap-x-6 gap-y-1 text-sm">

@@ -642,6 +642,12 @@ export type Question = {
   askedAt: string;
   /** The logins whose inbox shows it: starter, approver, the item's chat participants (owner, 11-28). */
   inbox: string[];
+  /**
+   * The normal inbox of a question the repo's decision assignee took (src/item/autoassign.ts), kept while `inbox` is that one
+   * person alone: restoreLapsedDecisions puts it back in `inbox` when they may no longer answer. Absent on a question the setting
+   * did not route, and on one opened before it was kept (its normal inbox is worked out again then).
+   */
+  normalInbox?: string[];
   state: QuestionState;
   answer?: { by: By; text: string; commands: Command[] };
   withdrawn?: { at: string; why: string };
@@ -649,9 +655,11 @@ export type Question = {
 
 /**
  * What `next()` asks for; `ask()` (src/item/questions.ts) stores it. `inbox`: people beside the item's own starter, approver
- * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers).
+ * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers). `keepInbox`: the ask
+ * replaces the same open question (pushedAgain), so `inbox` is stored as given and no auto-assignment applies: whoever held the
+ * decision keeps it. `normalInbox`: that question's normal inbox, carried over with it (Question.normalInbox).
  */
-export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[] };
+export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[]; keepInbox?: true; normalInbox?: string[] };
 
 /** The sender of an open question that proposes the router's reading of their unclear message, or null for any other question. */
 export const proposalOf = (q: Question | null | undefined): { from: string; via?: Via } | null =>
