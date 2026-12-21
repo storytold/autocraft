@@ -5,12 +5,13 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { labelOf } from "../../item/view.ts";
-import type { ItemKey, ItemKind, ItemRow, ViewLabel } from "../../item/contract.ts";
+import { itemId, type ItemKey, type ItemKind, type ItemRow, type Question, type ViewLabel } from "../../item/contract.ts";
 import type { Task, TaskRun } from "../../task/contract.ts";
 import { loadItems } from "../mirror/index.ts";
 import { loadRun, loadTask } from "../task/index.ts";
 import type { ItemQuery } from "../../core/item-query.ts";
 import { coreConds, coreFacts, coreOrder, type QueryReader } from "./core-query.ts";
+import { questionsFrom, questionsQuery } from "../item/index.ts";
 
 export const VIEW_LABELS: readonly ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
 
@@ -196,17 +197,52 @@ export async function loadWaitingItems(db: Db, repos: readonly string[], limit: 
   return rows.map((r) => ({ repo: r.repo as string, number: Number(r.number) }));
 }
 
-/** Open questions whose inbox holds `login`, oldest first. */
-export async function loadInboxItems(db: Db, repos: readonly string[], login: string, limit: number): Promise<ItemKey[]> {
+export type InboxQuestion = { id: number; item: ItemKey; assignmentVersion: number; snoozedUntil: string | null; snoozeGeneration: string | null };
+
+/** Current questions for `login`, oldest first, with any snooze that is still in effect. */
+export async function loadInboxItems(db: Db, repos: readonly string[], login: string, now: string): Promise<InboxQuestion[]> {
   if (!repos.length) return [];
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("questions").select(["repo", "number", "inbox", "id"]).where("state", "=", "open").where(kx.inList(db, "repo", [...repos])).orderBy("id"));
-  const out: ItemKey[] = [];
-  for (const r of rows) {
-    let inbox: unknown;
-    try { inbox = JSON.parse(r.inbox as string); } catch { inbox = []; }
-    if (Array.isArray(inbox) && inbox.includes(login)) out.push({ repo: r.repo as string, number: Number(r.number) });
-    if (out.length >= limit) break;
+  const rows = await q.all(q.k.selectFrom("questions as q")
+    .leftJoin("main.question_snoozes as s", (j) => j.onRef("s.question_id", "=", "q.id").on("s.login", "=", login.toLowerCase()).on("s.until_at", ">", now))
+    .select(["q.repo", "q.number", "q.id", "q.assignment_version", "s.until_at", "s.generation"])
+    .where("q.state", "=", "open").where(kx.inList(db, "q.repo", repos))
+    .where((eb) => {
+      const valid = eb.case().when(kx.jsonValid(db, "q.inbox")).then(eb.ref("q.inbox")).end();
+      const array = eb.case().when(kx.jsonType(db, valid), "=", "array").then(valid).end();
+      return eb.exists(kx.schemaEb(eb).selectFrom(kx.jsonEach(db, array, "recipient")).select(kx.literal(1).as("one"))
+        .where(kx.ciEq(db, "recipient.value", eb.val(login))));
+    })
+    .orderBy("q.asked_at").orderBy("q.id"));
+  return rows.map((r) => ({ id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, assignmentVersion: r.assignment_version,
+    snoozedUntil: r.until_at, snoozeGeneration: r.generation }));
+}
+
+export async function loadInboxQuestions(db: Db, items: readonly ItemKey[]): Promise<Map<string, Question[]>> {
+  const history = new Map<string, Question[]>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    questionsFrom(await q.all(questionsQuery(db, part)), history);
+  }
+  return history;
+}
+
+/** Only open PRs with a recorded, direct item wait on a question's item contribute to its impact. */
+export async function loadInboxImpact(db: Db, items: readonly ItemKey[], repos: readonly string[], quiet: ReadonlySet<string>): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const q = queryDb(db);
+  for (const refs of kx.chunks([...new Set(items.map(itemId))])) {
+    const rows = await q.all(q.k.selectFrom("item_state as s")
+      .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+      .select(["s.wait_ref", "s.repo", "s.number"])
+      .where("s.state", "=", "waiting").where("s.kind", "=", "pr").where("s.wait_kind", "=", "item")
+      .where(kx.inList(db, "s.repo", repos)).where(kx.inList(db, "s.wait_ref", refs))
+      .where((eb) => eb.or([eb("i.state", "is", null), eb("i.state", "=", "OPEN")])));
+    // item_state and the joined mirror are both keyed by repo and number.
+    for (const row of rows) {
+      const ref = itemId({ repo: row.repo, number: Number(row.number) });
+      if (row.wait_ref && row.wait_ref !== ref && !quiet.has(ref)) out.set(row.wait_ref, (out.get(row.wait_ref) ?? 0) + 1);
+    }
   }
   return out;
 }

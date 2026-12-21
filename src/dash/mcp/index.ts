@@ -396,7 +396,7 @@ export const WORKFLOW_READ_TOOLS = [
   },
   {
     name: "my_items",
-    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight. monitor says what up to 15 of the working, waiting and asking ones wait on now.",
+    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: items whose open question is addressed to them and has no active snooze for them. Each row has the item, its title, state, state line and weight. monitor says what up to 15 of the working, waiting and asking ones wait on now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },

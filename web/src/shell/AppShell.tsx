@@ -8,7 +8,8 @@ import { t, tk } from "../../../src/i18n/index.ts";
 import { modules } from "../registry";
 import { can } from "../registry/permissions";
 import type { Permission, RouteDef } from "../registry/types";
-import { useQuery } from "../api/client";
+import { pollAt, useQuery } from "../api/client";
+import { observeItemsSnoozes } from "../api/itemPagination";
 import type { User } from "../api/types";
 import { LiveDot, MainCiDots, NoRoute, RouteView, ShortcutSheet, UserMenu } from "./parts";
 import { redirectRoutes } from "./redirects";
@@ -95,7 +96,10 @@ type Rail = ReturnType<typeof useRail>;
 
 /** Open questions addressed to the reader, for the Home entry. */
 function useNeedsCount(): number | undefined {
-  const { data } = useQuery("maintain-asked", (a) => a.maintain.asked(), { project: null });
+  const { data } = useQuery("maintain-asked", (a) => a.maintain.asked(), { project: null, pollMs: (d) => pollAt(d?.nextSnooze) });
+  const snoozeKey = data?.snoozeKey;
+  const next = data?.nextSnooze;
+  useEffect(() => observeItemsSnoozes(snoozeKey, next), [snoozeKey, next]);
   return data?.count || undefined;
 }
 

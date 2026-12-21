@@ -1,7 +1,8 @@
 // Home, the Work queue, the Merge train page and Agents on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
 import { Link } from "react-router-dom";
+import { useState } from "react";
 import { t } from "../../../../../src/i18n/index.ts";
-import { useQuery } from "../../../api/client";
+import { pollAt, useQuery } from "../../../api/client";
 import type { AgentTask, ItemKey } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
 import { EmptyState } from "../../../ui/atoms/EmptyState";
@@ -14,6 +15,7 @@ import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
 import { MergeTrains } from "./MergeTrain";
+import { DecisionInbox } from "./DecisionInbox";
 import { labelText, StateLine } from "./StateLine";
 import { repoLabel } from "../../../lib/links";
 
@@ -23,7 +25,10 @@ const Rows = RowList;
 const Empty = ({ text }: { text: string }) => <EmptyState className="px-0 py-0 text-ink/60">{text}</EmptyState>;
 
 export function HomeV2View(_: ViewProps) {
-  const { data: d, error } = useQuery("v2:home", (a) => a.v2.home());
+  const [order, setOrder] = useState<"oldest" | "impact">("oldest");
+  const { data: d, error } = useQuery(`v2:home:${order}`, (a) => a.v2.home(order), {
+    pollMs: (data) => pollAt(data?.snoozed?.map((r) => r.until).reduce<string | null>((first, until) => !first || until < first ? until : first, null)),
+  });
   if (!d) return <Pending error={error} />;
   // A server of the release before runnerCount sends only the logins with runs.
   const { connected, runs: calls } = d.runnerCount ?? { connected: d.runners.length, runs: d.runners.reduce((n, r) => n + r.runs, 0) };
@@ -40,16 +45,7 @@ export function HomeV2View(_: ViewProps) {
           {connected === 0 && <> · <Link to="/connect" className="relative z-10 rounded font-semibold text-accent-ink hover:underline">{t("Set up a Task Runner")}</Link></>}
         </span>
       </div>
-      <Section title={t("Needs your answer")}>
-        {d.inbox.length === 0 ? <Empty text={t("Nothing waits for you.")} /> : (
-          <Rows>{d.inbox.map((r) => (
-            <li key={ref(r.item)} className="flex flex-col gap-1 px-3 py-2.5">
-              <ItemLink k={r.item} title={r.title} />
-              <StateLine s={r} />
-            </li>
-          ))}</Rows>
-        )}
-      </Section>
+      <DecisionInbox inbox={d.inbox} snoozed={d.snoozed ?? []} order={order} onOrder={setOrder} />
       {d.notes.length > 0 && (
         <Section title={t("Notes to you")} count={d.notes.length}>
           <Rows>{d.notes.map((r) => (

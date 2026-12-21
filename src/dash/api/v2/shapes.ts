@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewInvestigation, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, SnoozeChange, State, Talk, Via, View, ViewInvestigation, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
@@ -15,7 +15,9 @@ export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "g
  * A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. `planFeedback`: the open question of a
  * plan (View `question.planFeedback`): text that is no command changes the plan at once, and no Task Runner reads it.
  */
-export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true };
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true;
+  prior?: import("../../../item/questions.ts").PriorQuestion[];
+};
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -58,6 +60,8 @@ export type ItemsResponse = {
   repos: string[];
   /** Pass as `cursor` for the next page; null on the last. */
   next: string | null;
+  /** The reader's visible active snoozes for staff searches using `is:asked` or `-is:asked`. */
+  snoozeKey?: string;
 };
 
 // ---- Item (one) ------------------------------------------------------------------------------------------------------------------
@@ -223,11 +227,15 @@ export type ItemEventsResponse = {
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------
 
+export type InboxEntry = ItemFacts & StateFields & { item: ItemKey; question: QuestionShape; blockedPrs: number; assignmentVersion: number };
+
 /** `GET /api/v2/home`: what needs the caller, what is stuck, and the work in flight. */
 export type HomeResponse = {
   counts: Record<ViewLabel, number>;
-  /** Open questions in the caller's inbox, oldest first. */
-  inbox: (ItemFacts & StateFields & { item: ItemKey; question: QuestionShape })[];
+  /** Up to 20 questions, by question ID or by impact. With `splitSnoozed=1`, active questions only, oldest first by default. */
+  inbox: InboxEntry[];
+  /** The caller's snoozed questions, populated with `splitSnoozed=1`. */
+  snoozed: (InboxEntry & { until: string; generation: string })[];
   /** Notes written to the caller that they have not read (opening the item reads them), oldest first. */
   notes: (ItemFacts & StateFields & { item: ItemKey; note: { from: string; text: string; at: string } })[];
   /** Waiting items past their wait's bound, oldest wait first. */
@@ -241,6 +249,9 @@ export type HomeResponse = {
   /** The connected Task Runners (live credentials with a fresh status, each of a person's counted) and the runs on Task Runners now; absent from servers of before it. */
   runnerCount?: { connected: number; runs: number };
 };
+
+export type SnoozeBody = { question: number; assignmentVersion: number } & SnoozeChange;
+export type SnoozeReply = { until: string | null };
 
 // ---- Queue --------------------------------------------------------------------------------------------------------------------------
 

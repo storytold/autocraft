@@ -6,7 +6,8 @@ import type { Command, Request, RequestResult } from "../../commands/contract.ts
 import { entryOfCommand, skillCommands, skillsFor, stepsText, type SkillArgs } from "../../commands/skill.ts";
 import { loadFacts } from "../../item/facts.ts";
 import { commandText, commandsText } from "../../item/line.ts";
-import { openQuestionsFor, itemsOfLogin, unreadNotes } from "../../data/item/index.ts";
+import { loadInboxItems } from "../../data/views/core-items.ts";
+import { itemsOfLogin, unreadNotes } from "../../data/item/index.ts";
 import { view, views } from "../../item/view.ts";
 import { itemId, type ItemKey, type View } from "../../item/contract.ts";
 import { loadItems } from "../../data/mirror/index.ts";
@@ -79,9 +80,11 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
 
 /** `my_items`: the open questions addressed to the user, the notes to them they have not read, and the user's own open items, newest first. */
 export async function myItemsV2(db: Db, user: User): Promise<{ header: string; data: Record<string, unknown> }> {
-  const [asked, noteRows] = await Promise.all([openQuestionsFor(db, user.login), visibleTo(db, user).then((repos) => unreadNotes(db, user.login, repos))]);
+  const repos = await visibleTo(db, user);
+  const [inbox, noteRows] = await Promise.all([loadInboxItems(db, repos, user.login, new Date().toISOString()), unreadNotes(db, user.login, repos)]);
+  const asked = inbox.filter((q) => !q.snoozedUntil).map((q) => q.item);
   const keys = await itemsOfLogin(db, user.login, ["idle", "working", "waiting", "asking", "parked"], 500);
-  const [askedViews, openViews] = await Promise.all([views(db, asked.map((q) => ({ repo: q.item.repo, number: q.item.number }))), views(db, keys)]);
+  const [askedViews, openViews] = await Promise.all([views(db, asked), views(db, keys)]);
   const login = user.login.toLowerCase();
   const mine = [...openViews.values()].filter((v) => v.label !== "Not started" && [v.people.startedBy, v.people.approvedBy, v.people.heldBy].some((p) => p?.toLowerCase() === login));
   const titles = await loadItems(db, [...askedViews.values(), ...mine].map((v) => v.item), "card");

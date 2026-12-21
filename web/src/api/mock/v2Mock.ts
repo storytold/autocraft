@@ -161,6 +161,8 @@ const LOG: ItemEntry[] = [
 ];
 
 export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
+  const snoozes = new Map<number, { until: string; generation: string }>();
+  let nextGeneration = 0;
   return {
     v2: {
       enabled: () => wait({ on: true }, 10),
@@ -185,8 +187,16 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return r ? wait(detail(r)) : Promise.reject(new Error(`no item ${repo}#${number}`));
       },
-      home: () => wait<HomeResponse>({ counts, inbox: rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question! })),
-        notes: [{ ...rows[1]!, note: { from: "lee", text: `@${me.login} can you check the shortcut clash with the crop tool?`, at: "2026-11-29T02:10:00Z" } }], delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }], runnerCount: { connected: 1, runs: 1 } }),
+      home: () => {
+        const now = new Date().toISOString();
+        const decisions = rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question!, blockedPrs: 0, assignmentVersion: 0 }));
+        const snoozed = decisions.flatMap((r) => {
+          const snooze = snoozes.get(r.question.id);
+          return snooze && snooze.until > now ? [{ ...r, ...snooze }] : [];
+        });
+        return wait<HomeResponse>({ counts, inbox: decisions.filter((r) => (snoozes.get(r.question.id)?.until ?? "") <= now), snoozed,
+          notes: [{ ...rows[1]!, note: { from: "lee", text: `@${me.login} can you check the shortcut clash with the crop tool?`, at: "2026-11-29T02:10:00Z" } }], delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }], runnerCount: { connected: 1, runs: 1 } });
+      },
       queue: () => wait(queueMock()),
       agents: () => wait({ queued: [], running: [], recent: [], byRunner: [] }),
       github: (repo, number) => {
@@ -203,6 +213,17 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       },
       notesRead: () => wait({ read: 0 }),
       reassign: (_repo, _number, body) => wait({ line: `${body.to} now has the decision.`, item: null }),
+      snooze: (_repo, _number, { question, ...change }) => {
+        if (change.until === null) {
+          if (snoozes.get(question)?.generation !== change.generation) {
+            return Promise.reject(new Error("This decision changed or is no longer open in your inbox."));
+          }
+          snoozes.delete(question);
+        } else {
+          snoozes.set(question, { until: change.until, generation: String(++nextGeneration) });
+        }
+        return wait({ until: change.until });
+      },
       withdraw: (_repo, _number, key) => {
         const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
         const e = LOG[i];

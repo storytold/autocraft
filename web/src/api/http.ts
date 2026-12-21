@@ -114,13 +114,14 @@ export function createHttpApi(): Api {
     progress: () => get("/api/progress"),
     maintain: {
       repos: () => get("/api/maintain/repos"),
-      asked: () => get("/api/maintain/asked"),
+      // A live refetch must read the latest snoozes even if an earlier read is pending.
+      asked: () => call("GET", "/api/maintain/asked", undefined, requestProject()),
     },
     v2: {
       enabled: () => get("/api/v2/enabled"),
-      items: (q) => get(`/api/v2/items${qs(q)}`),
+      items: (q) => call("GET", `/api/v2/items${qs(q)}`, undefined, requestProject()),
       item: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}`),
-      home: () => get("/api/v2/home"),
+      home: (decisionOrder) => get(`/api/v2/home${qs({ decisionOrder, splitSnoozed: true })}`),
       queue: (repo) => get(`/api/v2/queue${qs({ repo })}`),
       agents: () => get("/api/v2/agents"),
       github: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}/github`),
@@ -128,6 +129,7 @@ export function createHttpApi(): Api {
       notesRead: (repo, number) => post(`/api/v2/items/${repoSegments(repo)}/${number}/notes/read`, {}),
       withdraw: (repo, number, key) => post(`/api/v2/items/${repoSegments(repo)}/${number}/withdraw`, { key }),
       reassign: (repo, number, body) => post(`/api/v2/items/${repoSegments(repo)}/${number}/reassign`, body),
+      snooze: (repo, number, body) => post(`/api/v2/items/${repoSegments(repo)}/${number}/snooze`, body),
       stats: () => get("/api/v2/stats"),
       statsHeadline: (days) => get(`/api/v2/stats/headline${qs({ days })}`),
       statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),

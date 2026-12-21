@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, ReassignReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, ReassignReply, SnoozeBody, SnoozeReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
 import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport, TrustedUser } from "./types";
 import type {
   DownloadsReport,
@@ -102,7 +102,7 @@ export interface Api {
     enabled(): Promise<V2Enabled>;
     items(query: ItemsQuery & { q?: string }): Promise<ItemsResponse>;
     item(repo: RepoName, number: number): Promise<ItemResponse>;
-    home(): Promise<HomeResponse>;
+    home(decisionOrder?: "oldest" | "impact"): Promise<HomeResponse>;
     queue(repo?: RepoName): Promise<QueueResponse>;
     agents(): Promise<AgentsResponse>;
     /** The item's text and conversation from the mirror: the GitHub tab. */
@@ -115,6 +115,7 @@ export interface Api {
     withdraw(repo: RepoName, number: number, key: string): Promise<WithdrawReply>;
     /** Moves the open decision `question` (the id the page showed) to the login `to`; see ReassignShape for who may. */
     reassign(repo: RepoName, number: number, body: { question: number; to: string }): Promise<ReassignReply>;
+    snooze(repo: RepoName, number: number, body: SnoozeBody): Promise<SnoozeReply>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
     /** Merges per day and the period's reviews, implementations and backlog change, for the last 7 or 30 days. */
@@ -142,7 +143,7 @@ export interface Api {
     /** Repos: every tracked repo the reader may see with its counts, switch and paused steps. */
     repos(): Promise<MaintainRepo[]>;
     /** Open questions addressed to the reader. */
-    asked(): Promise<{ count: number; questions: number; notes: number }>;
+    asked(): Promise<{ count: number; questions: number; notes: number; nextSnooze?: string | null; snoozeKey?: string }>;
   };
   repoSwitch: {
     get(repo: RepoName): Promise<RepoSwitch>;
@@ -376,6 +377,13 @@ export interface Query<T> {
   error?: Error;
   loading: boolean;
   refetch: () => void;
+}
+
+/** Re-fetch when a time-limited view changes, with a retry delay if the last read still shows the expired state. */
+export function pollAt(at: string | null | undefined): number | false {
+  if (!at) return false;
+  const delay = Date.parse(at) - Date.now();
+  return delay <= 0 ? 5_000 : Math.max(100, delay);
 }
 
 /**

@@ -523,6 +523,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["tracked_repos", "merge_on", "INTEGER NOT NULL DEFAULT 0"],
   ["tracked_repos", "merge_by", "TEXT"],
   ["tracked_repos", "merge_at", "TEXT"],
+  ["questions", "assignment_version", "INTEGER NOT NULL DEFAULT 0"],
+  // Existing snoozes keep their deadline and can be undone with the generation Home reads for them.
+  ["question_snoozes", "generation", "TEXT NOT NULL DEFAULT 'legacy'"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -922,6 +925,16 @@ export const ADDED_COLUMNS: [table: string, column: string, type: string][] = [.
 // Indexes on added columns: they can only be created once the column exists.
 export const ADDED_INDEXES: string[] = [...BASE_INDEXES, ...STATE_INDEXES];
 
+// Reassignment can update the inbox directly during a rolling deploy. Replace this trigger after adding the version column.
+export const QUESTION_INBOX_TRIGGER = `DROP TRIGGER IF EXISTS questions_inbox_snoozes;
+CREATE TRIGGER questions_inbox_snoozes AFTER UPDATE OF inbox ON questions BEGIN
+  UPDATE questions SET assignment_version = OLD.assignment_version + 1 WHERE id = NEW.id AND OLD.inbox IS NOT NEW.inbox;
+  DELETE FROM question_snoozes WHERE question_id = NEW.id AND NOT EXISTS (
+    SELECT 1 FROM json_each(CASE WHEN json_valid(NEW.inbox) THEN CASE json_type(NEW.inbox) WHEN 'array' THEN NEW.inbox END END) j
+    WHERE j.type = 'text' AND lower(j.value) = question_snoozes.login
+  );
+END;`;
+
 // Columns removed after their first release.
 export const DROPPED_COLUMNS: [table: string, column: string][] = [
   ["classifications", "topics"], ["classifications", "area"], ["mcp_tokens", "cooloff_until"],
@@ -1221,7 +1234,7 @@ function buildItemStage(db: DatabaseSync): void {
 
 /** Identifies the schema this code expects; the database stores the stamp it was last migrated with. */
 function schemaStamp(sql: string): string {
-  return createHash("sha256").update(sql).update(JSON.stringify([ADDED_COLUMNS, DROPPED_COLUMNS, ADDED_INDEXES, MIGRATION_VERSION, liveSql(), planChangesSql(), BOOKKEEPING_COLUMNS])).digest("hex").slice(0, 16);
+  return createHash("sha256").update(sql).update(JSON.stringify([ADDED_COLUMNS, DROPPED_COLUMNS, ADDED_INDEXES, MIGRATION_VERSION, liveSql(), planChangesSql(), BOOKKEEPING_COLUMNS, QUESTION_INBOX_TRIGGER])).digest("hex").slice(0, 16);
 }
 
 function stampOf(db: DatabaseSync): string | null {
@@ -1286,6 +1299,7 @@ function open(path: string): DatabaseSync {
   db.exec("BEGIN IMMEDIATE");
   try {
     if (stampOf(db) !== stamp) {
+      db.exec(QUESTION_INBOX_TRIGGER);
       db.exec(liveSql(db));
       db.exec(planChangesSql(db));
     }

@@ -2664,6 +2664,13 @@ export interface PushOutcomes {
   resolved_at: string | null;
 }
 
+export interface QuestionSnoozes {
+  question_id: number;
+  login: string;
+  until_at: string;
+  generation: Generated<string>;
+}
+
 export interface Questions {
   id: Generated<number>;
   repo: string;
@@ -2684,6 +2691,7 @@ export interface Questions {
   answer_commands: string | null;
   withdrawn_at: string | null;
   withdrawn_why: string | null;
+  assignment_version: Generated<number>;
 }
 
 export interface ReleaseApps {
@@ -3857,6 +3865,7 @@ export interface DB {
   premerge_reviews: PremergeReviews;
   prompt_revisions: PromptRevisions;
   push_outcomes: PushOutcomes;
+  question_snoozes: QuestionSnoozes;
   questions: Questions;
   release_apps: ReleaseApps;
   release_assets: ReleaseAssets;
@@ -4135,6 +4144,7 @@ export interface DB {
   "main.premerge_reviews": PremergeReviews;
   "main.prompt_revisions": PromptRevisions;
   "main.push_outcomes": PushOutcomes;
+  "main.question_snoozes": QuestionSnoozes;
   "main.questions": Questions;
   "main.release_apps": ReleaseApps;
   "main.release_assets": ReleaseAssets;
@@ -4417,7 +4427,8 @@ export const COLUMNS = {
   premerge_reviews: ["repo", "number", "head_oid", "at", "run_id", "model", "findings", "searched", "error", "tries", "conflicts", "base_ref", "unsure", "claims", "lost", "decision", "doubts"],
   prompt_revisions: ["id", "prompt_id", "scope", "rev", "kind", "body", "version", "default_hash", "follows", "from_rev", "active", "author", "at", "note"],
   push_outcomes: ["id", "at", "stage", "action", "repo", "number", "from_oid", "to_oid", "before_res", "after_res", "outcome", "resolved_at"],
-  questions: ["id", "repo", "number", "kind", "text", "recommendation", "options", "cause", "task_id", "asked_at", "inbox", "state", "answered_by", "answered_at", "answered_via", "answer_text", "answer_commands", "withdrawn_at", "withdrawn_why"],
+  question_snoozes: ["question_id", "login", "until_at", "generation"],
+  questions: ["id", "repo", "number", "kind", "text", "recommendation", "options", "cause", "task_id", "asked_at", "inbox", "state", "answered_by", "answered_at", "answered_via", "answer_text", "answer_commands", "withdrawn_at", "withdrawn_why", "assignment_version"],
   release_apps: ["repo", "name", "stars", "updated_at"],
   release_assets: ["asset_id", "repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "first_seen", "updated_at", "gone_at"],
   relink_requests: ["id", "repo", "number", "kinds", "head", "why", "at"],

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { listAudit } from "../src/data/control/index.ts";
-import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, openDecisions, openQuestionsFor, unreadNotes } from "../src/data/item/index.ts";
+import { answerQuestion, insertQuestion, loadQuestion, moveOpenQuestion, openDecisions, openQuestionsFor, setQuestionSnooze, unreadNotes } from "../src/data/item/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { reassignCandidates, reassignDecision, type Reassigner } from "../src/item/reassign.ts";
@@ -98,6 +98,20 @@ test("an operator who is not the assignee may move it, and a move built on a sta
   // The compare-and-set: the inbox is no longer the ann the mover read.
   assert.equal(await w.db.write(() => moveOpenQuestion(w.db, id, ["ann"], ["lee"])), false, "a move from a stale inbox writes nothing");
   assert.deepEqual((await loadQuestion(w.db, id))?.inbox, ["mia"]);
+});
+
+test("a direct question inbox update clears departed recipients' snoozes and keeps retained ones regardless of case", async () => {
+  const w = (current = await world());
+  const id = await openDecision(w, ["ann", "lee"]);
+  for (const login of ["ann", "lee"]) assert.ok(await setQuestionSnooze(w.db, ITEM, id, login, 0, { until: LATER }));
+
+  const update = w.db.prepare("UPDATE questions SET inbox = ? WHERE id = ?");
+  const snoozes = w.db.prepare("SELECT login, until_at FROM question_snoozes WHERE question_id = ? ORDER BY login");
+  await update.run(JSON.stringify(["LEE", "mia"]), id);
+  assert.deepEqual((await snoozes.all(id)).map((row) => [row.login, row.until_at]), [["lee", LATER]]);
+
+  await update.run("{", id);
+  assert.deepEqual(await snoozes.all(id), []);
 });
 
 test("the candidates are the people who may answer the repository, and a decision of another item is not found", async () => {

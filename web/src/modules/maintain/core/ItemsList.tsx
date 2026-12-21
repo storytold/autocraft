@@ -3,15 +3,18 @@
 // the Filters panel holds the common searches and changes one qualifier each, and the active qualifiers show as removable chips.
 // Pasted text only filters; a command goes to the ticked rows through the same request call as everywhere, from the command bar
 // that shows while rows are ticked. The pane owns its scroll: the search block sticks to its top, the command bar sits under it.
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FunnelIcon, XIcon } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { t } from "../../../../../src/i18n/index.ts";
 import {
   COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, PRIORITIES, QUICK_VIEWS, STEPS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
 } from "../../../../../src/core/item-query.ts";
 import { useApi, useQuery } from "../../../api/client";
-import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
+import { itemsSnoozeRevision, readLaterItemPages, subscribeItemsSnoozes, type ItemPage } from "../../../api/itemPagination";
+import { usePageProject, withProject } from "../../../api/scope";
+import type { ItemKey, ItemsResponse, ItemsRow, ViewLabel } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
 import { Chip } from "../../../ui/atoms/Chip";
 import { GithubButton } from "../../../ui/atoms/GithubButton";
@@ -145,45 +148,94 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const api = useApi();
+  const cache = useQueryClient();
+  const project = usePageProject();
+  const parsed = parseItemQuery(q);
+  const asked = parsed.terms.some((term) => term.key === "flag" && term.values.includes("asked"));
+  const snoozeRevision = useSyncExternalStore(subscribeItemsSnoozes, itemsSnoozeRevision);
+  const revision = asked ? snoozeRevision : 0;
+  const queryKey = `v2:items:${revision}:${label ?? ""}:${q}`;
   const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
-  const { data, error, refetch } = useQuery(`v2:items:${label ?? ""}:${q}`, (a) => a.v2.items(filter));
-  // Later pages are fetched on request and kept beside the live first page; they restart when the filter changes.
-  const [more, setMore] = useState<{ rows: ItemsRow[]; next: string | null } | null>(null);
+  const { data, error, loading: firstLoading, refetch } = useQuery(queryKey, (a) => a.v2.items(filter), { project });
+  const snoozeKey = asked ? data?.snoozeKey : undefined;
+  const lastSnoozeRevision = useRef(snoozeRevision);
+  // Every view includes preset counts. A same-key refetch keeps the other views' pages and selection.
+  useEffect(() => {
+    if (snoozeRevision === lastSnoozeRevision.current || (!asked && firstLoading)) return;
+    lastSnoozeRevision.current = snoozeRevision;
+    if (!asked) refetch();
+  }, [snoozeRevision, asked, firstLoading, refetch]);
+  // Old cursors and selections belong to the previous result set.
+  const [more, setMore] = useState<(ItemPage<ItemsRow> & { snoozeKey: string | undefined }) | null>(null);
   const [loading, setLoading] = useState(false);
+  const request = useRef<symbol | null>(null);
   const list = useRef<HTMLUListElement>(null);
   const timer = useRef<number | undefined>(undefined);
-  useEffect(() => { setMore(null); setPicked(new Set()); }, [label, q]);
+  useLayoutEffect(() => {
+    setMore(null);
+    setLoading(false);
+    setPicked(new Set());
+    return () => { request.current = null; };
+  }, [revision, label, q, project, snoozeKey]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
-  const next = more ? more.next : data?.next ?? null;
+  const later = more?.snoozeKey === snoozeKey ? more : null;
+  const next = firstLoading ? null : later ? later.next : data?.next ?? null;
+  const firstPageKey = [queryKey, project];
+  const cachedFirst = () => cache.getQueryData<ItemsResponse>(firstPageKey);
+  const selectRows = (extra: ItemsRow[]) => {
+    // A same-key refetch may have replaced the first page while the cursor reads were pending.
+    const first = cachedFirst()?.rows ?? [];
+    setPicked(new Set([...first, ...extra].map((r) => openKey(r.item))));
+  };
   const loadMore = async (all: boolean) => {
-    if (!next || loading) return;
+    const sameRevision = () => !asked || revision === itemsSnoozeRevision();
+    const sameFirstPage = () => !asked || cachedFirst()?.snoozeKey === snoozeKey;
+    if (firstLoading || request.current || !sameRevision() || !sameFirstPage()) return;
+    if (!next) {
+      if (all) selectRows(later?.rows ?? []);
+      return;
+    }
+    const id = Symbol();
+    request.current = id;
+    const current = () => request.current === id && sameRevision() && sameFirstPage();
     setLoading(true);
     try {
-      let rowsNow = more?.rows ?? [];
-      let cursor: string | null = next;
-      for (let i = 0; cursor && (all ? i < 40 : i < 1); i++) {
-        const r = await api.v2.items({ ...filter, cursor });
-        rowsNow = [...rowsNow, ...r.rows];
-        cursor = r.next;
-      }
-      setMore({ rows: rowsNow, next: cursor });
-      return rowsNow;
+      const page = await readLaterItemPages({ rows: later?.rows ?? [], next }, all ? 40 : 1, async (cursor) => {
+        const result = await withProject(project, () => api.v2.items({ ...filter, cursor }));
+        if (!asked || result.snoozeKey === snoozeKey) return result;
+        if (current()) {
+          // The cursor was read with different snoozes. Restart at page one before accepting selections.
+          request.current = null;
+          setLoading(false);
+          setMore(null);
+          setPicked(new Set());
+          void cache.resetQueries({ queryKey: firstPageKey, exact: true });
+        }
+        return { rows: [], next: null };
+      }, current);
+      if (!page || !current()) return;
+      setMore({ ...page, snoozeKey });
+      if (all) selectRows(page.rows);
+    } catch (error) {
+      if (current()) throw error;
     } finally {
-      setLoading(false);
+      if (request.current === id) {
+        request.current = null;
+        setLoading(false);
+      }
     }
-  };
-  const selectAll = async () => {
-    const extra = next ? (await loadMore(true)) ?? more?.rows ?? [] : more?.rows ?? [];
-    setPicked(new Set([...(data?.rows ?? []), ...extra].map((r) => openKey(r.item))));
   };
   const set = (patch: Record<string, string | null>) => {
     const n = new URLSearchParams(params);
     for (const [k, v] of Object.entries(patch)) v ? n.set(k, v) : n.delete(k);
     setParams(n, { replace: true });
   };
-  const rows = useMemo(() => { const first = data?.rows ?? []; const seen = new Set(first.map((r) => openKey(r.item))); return [...first, ...(more?.rows ?? []).filter((r) => !seen.has(openKey(r.item)))]; }, [data, more]);
+  const rows = useMemo(() => { const first = data?.rows ?? []; const seen = new Set(first.map((r) => openKey(r.item))); return [...first, ...(later?.rows ?? []).filter((r) => !seen.has(openKey(r.item)))]; }, [data, later]);
   const chosen = useMemo(() => rows.filter((r) => picked.has(openKey(r.item))).map((r) => r.item), [rows, picked]);
-  const toggle = (k: string) => setPicked((p) => { const n = new Set(p); n.has(k) ? n.delete(k) : n.add(k); return n; });
+  const toggle = (k: string) => {
+    if (asked && firstLoading) return;
+    setPicked((p) => { const n = new Set(p); n.has(k) ? n.delete(k) : n.add(k); return n; });
+  };
 
   // j/k and arrows move focus between the rows' item links; with an item open, the focused row opens after a short pause.
   const onKey = (e: KeyboardEvent) => {
@@ -212,7 +264,6 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const chips = activeFilters(q, quick ? tokens(quick.query) : []);
   const one = (key: QueryKey) => termValues(q, key)[0] ?? "";
   const setOne = (key: QueryKey) => (v: string) => setQ(withTerm(q, key, v ? [v] : []));
-  const parsed = parseItemQuery(q);
   const sort = `${parsed.sort.by}${parsed.sort.asc ? "-asc" : ""}`;
   const any: [string, string] = ["", t("Any")];
   // Merged and closed items are not open: picking either drops the open-state term.
@@ -276,7 +327,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
           <>
             {staff && (
               <div className="flex items-center gap-3 px-4 pt-2 text-sm">
-                <TextButton disabled={loading} onClick={() => void selectAll()}>{next ? t("Select all in this result") : t("Select all")}</TextButton>
+                <TextButton disabled={firstLoading || loading} onClick={() => void loadMore(true)}>{next ? t("Select all in this result") : t("Select all")}</TextButton>
               </div>
             )}
             <ul ref={list} aria-label={t("Items")} className="divide-y divide-line">
@@ -286,7 +337,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
                 return (
                   <li key={k} className={cn("relative flex items-start gap-3 px-4 py-2.5 hover:bg-ink/[0.03]", on && "bg-accent/10 shadow-[inset_3px_0_0_rgb(var(--st-accent-rgb))]")}>
                     {staff && (
-                      <input type="checkbox" aria-label={t("Select {item}", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} checked={picked.has(k)} onChange={() => toggle(k)}
+                      <input type="checkbox" aria-label={t("Select {item}", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} checked={picked.has(k)} disabled={asked && firstLoading} onChange={() => toggle(k)}
                         className="relative z-10 mt-1 size-4 shrink-0 max-md:size-5" />
                     )}
                     <div className="flex min-w-0 flex-1 flex-col gap-1">

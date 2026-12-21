@@ -1,5 +1,7 @@
 // Reads and writes of the core's item tables (design 8.1): item_state, questions, item_events and effects, on SQLite and
 // Postgres. Rows come back as the contract's types; JSON columns are parsed here and nowhere else. T1.2.
+import { randomUUID } from "node:crypto";
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -9,7 +11,7 @@ import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type KeptAnswer, type AutoReviewMark, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
-  type State, type Via, type Wait,
+  type SnoozeChange, type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
@@ -902,15 +904,24 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
 /** Marks an open question answered; false when it was not open. */
 export async function answerQuestion(db: Db, id: number, who: By, text: string, commands: Command[]): Promise<boolean> {
   const q = queryDb(db);
-  return db.write(async () => (await q.run(q.k.updateTable("main.questions").set({
+  return finishQuestion(db, id, q.k.updateTable("main.questions").set({
     state: "answered", answered_by: who.login, answered_at: who.at, answered_via: who.via, answer_text: text, answer_commands: json(commands),
-  }).where("id", "=", id).where("state", "=", "open"))).changes === 1);
+  }).where("id", "=", id).where("state", "=", "open"));
 }
 
 export async function withdrawQuestion(db: Db, id: number, why: string, at: string): Promise<boolean> {
   const q = queryDb(db);
-  return db.write(async () => (await q.run(q.k.updateTable("main.questions").set({ state: "withdrawn", withdrawn_at: at, withdrawn_why: why })
-    .where("id", "=", id).where("state", "=", "open"))).changes === 1);
+  return finishQuestion(db, id, q.k.updateTable("main.questions").set({ state: "withdrawn", withdrawn_at: at, withdrawn_why: why })
+    .where("id", "=", id).where("state", "=", "open"));
+}
+
+async function finishQuestion(db: Db, id: number, update: Compilable<unknown>): Promise<boolean> {
+  const q = queryDb(db);
+  return db.write(async () => {
+    if ((await q.run(update)).changes !== 1) return false;
+    await q.run(q.k.deleteFrom("main.question_snoozes").where("question_id", "=", id));
+    return true;
+  });
 }
 
 /**
@@ -921,6 +932,28 @@ export async function moveOpenQuestion(db: Db, id: number, from: readonly string
   const q = queryDb(db);
   return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
     .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
+}
+
+/** Changes inbox visibility for just this recipient. Lock the question against resolution and reassignment. */
+export async function setQuestionSnooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, change: SnoozeChange): Promise<boolean> {
+  const q = queryDb(db);
+  return db.write(async () => {
+    const row = await q.get(q.k.selectFrom("main.questions").select(["inbox", "assignment_version"])
+      .where("id", "=", id).where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "open")
+      .$if(db.dialect === "postgres", (query) => query.forUpdate()));
+    if (row?.assignment_version !== assignmentVersion) return false;
+    const inbox = parse<unknown>(row.inbox, null);
+    if (!Array.isArray(inbox) || !inbox.some((name) => typeof name === "string" && name.toLowerCase() === login)) return false;
+    if (change.until === null) {
+      const result = await q.run(q.k.deleteFrom("main.question_snoozes")
+        .where("question_id", "=", id).where("login", "=", login).where("generation", "=", change.generation));
+      return result.changes === 1;
+    }
+    const snooze = { until_at: change.until, generation: randomUUID() };
+    await q.run(q.k.insertInto("main.question_snoozes").values({ question_id: id, login, ...snooze })
+      .onConflict((conflict) => conflict.columns(["question_id", "login"]).doUpdateSet(snooze)));
+    return true;
+  });
 }
 
 /** Open questions whose inbox names the login, oldest first. */

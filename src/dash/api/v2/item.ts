@@ -3,7 +3,7 @@
 import { loadCards } from "../../../data/views/core-items.ts";
 import { loadItems } from "../../../data/mirror/index.ts";
 import { loadDuplicatesOf } from "../../../data/triage/index.ts";
-import { markNotesRead, openQuestion } from "../../../data/item/index.ts";
+import { markNotesRead, questionsOf } from "../../../data/item/index.ts";
 import { reassignCandidates } from "../../../item/reassign.ts";
 import { loadHoldStatus } from "../../../data/intake/index.ts";
 import { talkFor } from "../../../runner/core-route.ts";
@@ -15,7 +15,7 @@ import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { mayRunRepo } from "../../repo-access.ts";
-import { reader, refOf, veilItem } from "./common.ts";
+import { questionHistory, reader, refOf, veilItem, veiled } from "./common.ts";
 import { itemRunnerReasons } from "./runners.ts";
 import { itemState } from "../shown.ts";
 import type { ItemDuplicate, ItemQuestionShape, ItemResponse } from "./shapes.ts";
@@ -55,21 +55,25 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   const v = await view(db, item, { waits: true });
   if (!v) throw new HttpError(404, `no item ${shownRef(item.repo, item.number)} on the core`);
   const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
-  const [talk, runners, reassign] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : null, r.staff ? itemRunnerReasons(db, item) : undefined, reassignOf(db, req, item, canAct)]);
-  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null, runners, reassign });
+  const [talk, runners, history] = await Promise.all([
+    canAct ? talkFor(db, req.user.login, item) : null, r.staff ? itemRunnerReasons(db, item) : undefined,
+    v.question && !veiled(r, item) ? questionsOf(db, item) : [],
+  ]);
+  const open = history.find((q) => q.state === "open" && q.id === v.question?.id);
+  const reassign = canAct && open ? await reassignOf(db, req, open) : null;
+  const result = veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, duplicates, heldOutside: holds.get(refOf(item))?.reason != null, runners, reassign });
+  if (result.question && open) result.question.prior = questionHistory(r, open, history);
+  return result;
 }
 
 /**
  * The reader's reassignment of the item's open decision (src/item/reassign.ts): whether they may move it and the logins it may move
  * to. Null when there is no open decision; the candidates are shown only to a reader who may move it.
  */
-async function reassignOf(db: Db, req: Req, item: ItemKey, canAct: boolean): Promise<ItemResponse["reassign"]> {
-  if (!canAct) return null;
-  const open = await openQuestion(db, item);
-  if (!open) return null;
+async function reassignOf(db: Db, req: Req, open: Question): Promise<ItemResponse["reassign"]> {
   const mine = open.inbox.some((l) => l.toLowerCase() === req.user.login.toLowerCase());
   const mayReassign = mine || req.user.role === "operator" || req.user.role === "maintainer";
-  return { with: open.inbox, mayReassign, candidates: mayReassign ? await reassignCandidates(db, item.repo) : [] };
+  return { with: open.inbox, mayReassign, candidates: mayReassign ? await reassignCandidates(db, open.item.repo) : [] };
 }
 
 /** The partners of the item's `duplicate` pairs that the mirror holds, the one kept as the main item first, then by number. */
