@@ -36,6 +36,7 @@ export function commandText(c: Command): string {
     case "yes": return "yes";
     case "review": return c.investigate ? "investigate" : "review";
     case "deep-review": return "deep review";
+    case "stop-deep-review": return "stop deep review";
     case "merge": return c.fullReview ? "review and merge" : "merge";
     case "implement": return `${c.investigate ? "investigate and " : c.reviewFirst ? "review and " : ""}${c.thenMerge ? "implement and merge" : "implement"}`;
     case "plan": return c.reviewFirst ? `${c.investigate ? "investigate" : "review"} and plan${c.thenMerge ? " and merge" : ""}` : c.instructions ? `plan ${oneLine(c.instructions, 80)}` : "plan";

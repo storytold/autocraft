@@ -122,7 +122,7 @@ function blindLine(x: unknown, i: number): string {
   const file = line(o!.file, PATH_CHARS);
   const at = file ? ` (${file}${typeof o!.line === "number" ? `:${o!.line}` : ""})` : "";
   const r = reproOf(o!.repro);
-  return `${i + 1}. ${title}${at}${r ? `\n   Ran: ${r.command}` : "\n   No run shows it yet: it is left out unless you report it again with one."}`;
+  return `${i + 1}. ${title}${at}${r ? `\n   Ran: ${r.command}` : "\n   No run shows it yet: run its case and report it again with its run, under the same title, file and line, or it is left out."}`;
 }
 
 /** The second turn's data block: the first turn's findings and build, the pull request's text, the parts so far and the assumptions. */
@@ -220,18 +220,22 @@ export function mergedReport(blind: BlindReport, report: SessionReport, parts: r
 /**
  * A deep report's findings: each kept as a review's finding (`read`, findingsOf for one entry) only with its run (reproOf), its
  * detail then carrying the reproduction (withRepro) and its suggestion dropped. A known one keeps the part's number; the others
- * are numbered from `first` in order. `left`: findings left out for want of a run.
+ * are numbered from `first` in order. `left`: findings left out for want of a run, not counting one reported again with a run (the
+ * same title, file and line: the second turn ran a first-turn finding's case).
  */
 export function deepFindings(v: unknown, first: number | undefined, head: string | null, read: (x: unknown) => Finding | undefined, max: number): { findings: Finding[]; left: number } {
   const out: Finding[] = [];
+  const all = Array.isArray(v) ? v : [];
+  const keyOf = (f: Finding): string => `${f.title}\u0000${f.file ?? ""}\u0000${f.line ?? ""}`;
+  const ran = new Set(all.flatMap((x) => { const f = read(x); return f && reproOf(obj(x)?.repro) ? [keyOf(f)] : []; }));
   let left = 0, next = first;
-  for (const x of Array.isArray(v) ? v : []) {
+  for (const x of all) {
     if (out.length >= max) break;
     const f = read(x);
     if (!f) continue;
     const o = obj(x)!;
     const repro = reproOf(o.repro);
-    if (!repro) { left++; continue; }
+    if (!repro) { if (!ran.has(keyOf(f))) left++; continue; }
     const knownPart = typeof o.knownPart === "number" ? o.knownPart : undefined;
     const n = knownPart ?? (next !== undefined ? next++ : undefined);
     const { suggestion: _, n: _n, ...kept } = f;

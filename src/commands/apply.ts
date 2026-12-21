@@ -291,7 +291,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
       case "review":
         if (c.investigate && row.kind === "pr") return no(t("{ref} is a pull request; investigate is for issues. Send review.", { ref }));
         break;
-      case "deep-review":
+      case "deep-review": case "stop-deep-review":
         if (row.kind === "issue") return no(t("{ref} is an issue; a deep review is for pull requests. Send investigate.", { ref }));
         break;
       case "implement":
@@ -519,7 +519,19 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       item: row.item, kind: "review", scope: "deep", pushes: pushesOf("review", "deep"), instruction: null,
       trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
     });
-    lines.push(t("Deep review started by {login}: AutoCraft builds the pull request and runs its cases, which can take a few hours, and posts what it finds. A merge waits for it.", who));
+    lines.push(t("Deep review started by {login}: AutoCraft builds the pull request and runs its cases, which can take a few hours, and posts what it finds. A merge waits for it; stop deep review stops it.", who));
+  };
+  /** `stop deep review`: the live deep review, queued or running, is cancelled; nothing else changes. */
+  const stopDeepReview = (): void => {
+    const live = o.live.readOnly.filter((x) => x.task.kind === "review" && x.task.scope === "deep" && !replaced.includes(x.task.id));
+    const queuedNow = tasks.findIndex((x) => x.kind === "review" && x.scope === "deep");
+    if (queuedNow >= 0) tasks.splice(queuedNow, 1);
+    if (!live.length) {
+      lines.push(queuedNow >= 0 ? t("The deep review was not queued.") : t("No deep review of {ref} is queued or running.", { ref: refText(row) }));
+      return;
+    }
+    replaced.push(...live.map((x) => x.task.id));
+    lines.push(t("Deep review task {id} stopped by {login}.", { id: live.map((x) => x.task.id).join(", "), login: by.login }));
   };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
@@ -548,6 +560,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       case "deep-review":
         deepReview();
+        break;
+      case "stop-deep-review":
+        stopDeepReview();
         break;
       case "merge":
         if (row.kind === "issue") {

@@ -676,7 +676,7 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   const takeovers: { id: number; trigger: TaskTrigger }[] = [];
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
-    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
+    const key = triesKey({ kind: t.kind as TaskKind, scope: t.scope, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
     if (t.kind === "do" && trigger.preset === "takeover" && trigger.takeover) {

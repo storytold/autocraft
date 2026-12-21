@@ -22,6 +22,8 @@ export type Command =
    * approval.
    */
   | { word: "deep-review" }
+  /** Stops the pull request's live deep review, queued or running; nothing else changes. */
+  | { word: "stop-deep-review" }
   /** `merge`: approved, no full review. `review and merge`: approved, a full review first. */
   | { word: "merge"; fullReview: boolean }
   /**

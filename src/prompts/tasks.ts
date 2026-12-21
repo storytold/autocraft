@@ -322,7 +322,7 @@ What to do:
 1. The description's list of states, when it has one: each state with how the author checked it (a test, a run, or reading). Treat every state as a claim. Run each one marked reading, and each one your first turn did not cover, as a case. A claim a run shows false is a finding.
 2. The earlier review's assumptions: answers that rest on the behaviour of an operating system, a toolkit or a dependency. Check each one by a run where this workspace can show it. One that needs another system (another operating system, a display, hardware, a network service) goes in "platform": the check a person runs, and on which system.
 3. AutoCraft's earlier findings: a finding of your first turn that is the same defect as a listed part goes in "known" with the finding's number in your first turn's list (from 1) and the part's number. Run a listed part's case when the reading left it unsure, and report what the run shows.
-4. Report only new findings in "findings"; your first turn's findings are kept as they are.
+4. Report only new findings in "findings"; your first turn's findings are kept as they are. A first-turn finding listed below with no run is left out unless you run its case now: then report it again in "findings" with its run, under the same title, file and line.
 
 ${DEEP_RUNS}
 

@@ -8,7 +8,7 @@ import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../commands/parsed.ts";
 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
-export type CommandWord = "review" | "investigate" | "deep-review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
+export type CommandWord = "review" | "investigate" | "deep-review" | "stop-deep-review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
 
 export type SkillId = CommandWord | "plan" | "weight" | "after";
 export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "investigate and implement" | "investigate and implement and merge" | "fix-up and merge" | "implement and merge";
@@ -122,6 +122,15 @@ export const SKILLS: readonly SkillDef[] = [
     example: "deep review",
     routerHint: "Builds the pull request and runs cases against it (tests, scenarios, direct calls) to find bugs a reading review misses, then posts the findings with the commands that show them. People say: deep review, review with build, build it and test it properly, run the cases, try to break it. Pull requests only; it takes hours. Not the ordinary review (review), not a question (ask), not a fix (fix-up).",
     applies: { kinds: PR }, takes: [], steps: [{ task: "deep review", back: true }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "stop-deep-review", word: "stop-deep-review", name: "stop deep review", usage: "stop deep review", aliases: ["stop deep review", "cancel deep review", "stop the deep review", "cancel the deep review"], entry: null, more: true,
+    summary: tk("Stop the pull request's deep review."),
+    does: tk("Stops the pull request's deep review, queued or running, and nothing else: its findings so far are not posted, and a merge that waited for it goes on."),
+    back: tk("At once, with the task it stopped."),
+    example: "stop deep review",
+    routerHint: "Stops the deep review of the pull request that is queued or running. People say: stop the deep review, cancel the deep review, never mind the deep review. Not a hold of the whole item (hold), and not a stop of other work.",
+    applies: { kinds: PR }, takes: [], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
   {
     kind: "skill", id: "plan", word: "plan", name: "plan", usage: "plan", aliases: [], entry: "review",

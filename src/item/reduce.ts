@@ -1028,6 +1028,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
   if (end.end === "outcome") personDrops(row, task, end.result, at);
   if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.outcome === "failed") {
+    if (task.kind === "review" && task.scope === "deep" && deepFailed(it, task, end, tries, at, fns, stops)) return;
     if (end.end === "outcome" && end.cannot) {
       // A block with no detail says the run's why or summary instead, else that the task gave no reason: a question always has text.
       // cannotText puts the detail inside its own sentence, so the stand-in ends without a period.
@@ -1551,6 +1552,37 @@ function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string,
     item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null },
     own: { replyRef: to?.via === "discord" ? to.ref ?? null : null },
   });
+}
+
+/**
+ * A person's deep review (review scope `deep`) ends after one failed try, with no question: a work failure, a progress stop that
+ * does not go on, or an infra end the retry rule would ask about (repeated infra failures) ends it failed, and the person who
+ * started it hears why where they asked. Nothing then holds the merge. An infra end the retry rule tries again (a backoff, an infra
+ * wait, AutoCraft's own fault) and a stop that goes on are left to it: false.
+ */
+function deepFailed(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | PackagesMissingEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops): boolean {
+  const d = end.end === "outcome" ? null : fns.retryRule(tries, end, at, stops.wentOn, task.id);
+  const work = end.end === "outcome" || end.end === "stopped";
+  if (d && (d.type === "continue" || (!work && d.type !== "cannot" && d.type !== "failed-twice"))) return false;
+  const why = end.end === "outcome" ? textOr(end.cannot?.detail, end.why, end.result?.summary) ?? noDetail(task)
+    : d?.type === "cannot" ? d.block.detail : d?.type === "failed-twice" ? d.why : "error" in end ? end.error : noDetail(task);
+  const result: TaskResult = end.end === "outcome" ? { ...(end.result ?? { summary: why }) } : { summary: why };
+  it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result, tries: task.tries + (work ? 1 : 0) } });
+  if (task.requestedBy) postReply(it, task, {}, t("The deep review (task {id}) could not be done: {why} Send deep review to start a new one.", { id: task.id, why: sentence(why) }));
+  return true;
+}
+
+/** `s` ended with a full stop when it has no closing punctuation. */
+const sentence = (s: string): string => (/[.!?…]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
+
+/** The reply to the person who started a deep review that a push, a merge or a close cancelled: where they asked, with the reason. */
+function deepCancelledReply(item: ItemKey, task: Task, why: string): Effect[] {
+  const body = t("The deep review (task {id}) was cancelled: {why}. Send deep review to start a new one.", { id: task.id, why });
+  const to = task.trigger.replyTo;
+  return [
+    { item, as: null, key: `deep-cancelled:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: null } },
+    ...(to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard") ? [{ item, as: null, key: `deep-cancelled-to:${itemId(item)}:${task.id}`, kind: "reply" as const, via: to.via, ref: to.ref ?? null, body }] : []),
+  ];
 }
 
 /**
@@ -2713,6 +2745,18 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
+    }
+    // A person's deep review that a push, a merge or a close cancelled answers them with the reason; one a command stopped (stop
+    // deep review, hold, close, a withdraw) is answered by that command's own line.
+    for (const lt of facts0.live.readOnly) {
+      const tk = lt.task;
+      if (!cancelled.includes(tk.id) || tk.kind !== "review" || tk.scope !== "deep" || !tk.requestedBy) continue;
+      const why = entering("merged") ? t("the pull request was merged") : entering("closed") ? t("the pull request was closed")
+        : dropCause?.kind === "head-moved" ? (lt.claimed
+          ? t("a push moved the head to {head}, which does not hold the head it was building", { head: short(dropCause.head) })
+          : t("a push moved the head to {head} before a Task Runner took it", { head: short(dropCause.head) }))
+        : null;
+      if (why) effects.push(...deepCancelledReply(item, tk, why));
     }
     // The task whose run ended, when this step ended it done, is as read but for its state.
     const doneTask = task && endedDone.includes(task.id) && !cancelled.includes(task.id) ? new Map([[task.id, { ...task, state: "done" as const }]]) : undefined;
