@@ -157,7 +157,7 @@ function pushedAgain(f: PrFacts, q: Question): Next | null {
   const p = f.review.personPush;
   if (!p || p.at <= q.askedAt) return null;
   const said = `Since this was asked, ${p.login}'s ${p.kind} task pushed ${short(p.to)}; the head is now ${short(f.github.head)}. `;
-  const ask: Ask = { kind: q.kind, text: `${said}${q.text.replace(PUSHED_SINCE, "")}`, recommendation: q.recommendation, options: q.options, cause: q.cause, inbox: q.inbox, keepInbox: true };
+  const ask: Ask = { kind: q.kind, text: `${said}${q.text.replace(PUSHED_SINCE, "")}`, recommendation: q.recommendation, options: q.options, cause: q.cause, inbox: q.inbox, keepInbox: true, ...(q.normalInbox ? { normalInbox: q.normalInbox } : {}) };
   return { type: "ask", ask, why: `${p.login}'s ${p.kind} task (task ${p.taskId}) pushed ${short(p.to)} after question ${q.id} was asked, and its cause still holds` };
 }
 

@@ -525,7 +525,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_decision_assignee",
-    description: "Sets the person every new decision of one repository is shown to, instead of its normal assignee, as the repository page does: the decision lands with them alone, and they must have write access to the repository and a role above viewer to be set (refused otherwise). Clearing it (no `login`) restores the normal assignment. Decisions already open do not move. If the person later loses that access, a new decision falls back to the normal assignment and the fallback is audited. Operators, and maintainers with write access to the repository. list_repos shows the decision assignee of each repository.",
+    description: "Sets the person every new decision of one repository is shown to, instead of its normal assignee, as the repository page does: the decision lands with them alone, and they must have write access to the repository and a role above viewer to be set (refused otherwise). Clearing it (no `login`) restores the normal assignment. Decisions already open do not move, except one shown to them alone: if they later lose that access, a new decision falls back to the normal assignment, and such an open decision goes back to the normal inbox within about ten minutes. Both are audited. Operators, and maintainers with write access to the repository. list_repos shows the decision assignee of each repository.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: { repo: { type: "string", description: REPO_HELP }, login: { type: "string", maxLength: 39, description: "The GitHub login new decisions go to. Leave it out to clear the decision assignee." } },

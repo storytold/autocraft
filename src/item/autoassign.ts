@@ -2,8 +2,10 @@
 // its normal assignees (questions.ts inboxOf). Off by default; clearing it restores the normal assignment. The person must pass the
 // reassignment's eligibility test (write access and a role above viewer, withWriteAccess) when it is set, and again when each decision
 // is asked: a person who has lost it gets the normal assignment, recorded (`decision-autoassign-lapsed`), rather than a decision queued
-// to someone who cannot answer it. Decisions already open do not move. Each auto-assignment is audited (`decision-autoassign`: the item,
-// the decision, the person and the normal assignees), and a change of the setting is audited as `decision-assignee`.
+// to someone who cannot answer it. Decisions already open do not move, except one the assignee alone is shown when they lose it: the
+// sweep restores its normal inbox (questions.ts restoreLapsedDecisions, audited `decision-autoassign-restored`). Each auto-assignment is
+// audited (`decision-autoassign`: the item, the decision, the person and the normal assignees), and a change of the setting is audited
+// as `decision-assignee`.
 import type { Db } from "../db/index.ts";
 import { addAudit, listSettings, loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey } from "../data/control/index.ts";
 import { withWriteAccess } from "../data/item/index.ts";
@@ -13,6 +15,8 @@ import type { ItemKey } from "./contract.ts";
 
 export const AUTO_ASSIGN_AUDIT = "decision-autoassign";
 export const AUTO_ASSIGN_LAPSED_AUDIT = "decision-autoassign-lapsed";
+/** An open decision the assignee alone was shown, moved back to its normal inbox when they lost the access to answer it. */
+export const AUTO_ASSIGN_RESTORED_AUDIT = "decision-autoassign-restored";
 export const AUTO_ASSIGN_SET_AUDIT = "decision-assignee";
 
 const def = REPO_SETTINGS.decisionAssignee;

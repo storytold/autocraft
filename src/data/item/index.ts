@@ -812,7 +812,7 @@ type QuestionDbRow = {
   id: number | string; repo: string; number: number | string; kind: string; text: string; recommendation: string; options: string; cause: string;
   task_id: number | string | null; asked_at: string; inbox: string; state: string;
   answered_by: string | null; answered_at: string | null; answered_via: string | null; answer_text: string | null; answer_commands: string | null;
-  withdrawn_at: string | null; withdrawn_why: string | null;
+  withdrawn_at: string | null; withdrawn_why: string | null; normal_inbox: string | null;
 };
 const QUESTION_COLS = kx.cols("questions");
 
@@ -822,6 +822,7 @@ function questionOf(r: QuestionDbRow): Question {
     recommendation: parse<Command[]>(r.recommendation, []), options: parse<QuestionOption[]>(r.options, []), cause: parse<Cause>(r.cause, null as never),
     taskId: r.task_id === null ? null : Number(r.task_id), askedAt: r.asked_at, inbox: parse<string[]>(r.inbox, []), state: r.state as Question["state"],
   };
+  if (r.normal_inbox !== null) q.normalInbox = parse<string[]>(r.normal_inbox, []);
   const answeredBy = by(r.answered_by, r.answered_at, r.answered_via);
   if (answeredBy) q.answer = { by: answeredBy, text: r.answer_text ?? "", commands: parse<Command[]>(r.answer_commands, []) };
   if (r.withdrawn_at !== null) q.withdrawn = { at: r.withdrawn_at, why: r.withdrawn_why ?? "" };
@@ -877,6 +878,15 @@ export async function answeredQuestionsSince(db: Db, repo: string, kind: Questio
   return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
+/** The open questions of any of `repos`, oldest first. 1 statement. */
+export async function openQuestionsOfRepos(db: Db, repos: readonly string[]): Promise<Question[]> {
+  if (!repos.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.inList(db, "repo", repos)).orderBy("id"),
+    { label: "item.openQuestionsOfRepos" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
 /** The open questions of `kind` in `repo`, oldest first. 1 statement. */
 export async function openQuestionsIn(db: Db, repo: string, kind: Question["kind"]): Promise<Question[]> {
   const q = queryDb(db);
@@ -892,10 +902,11 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
     const r = await q.get(q.k.insertInto("main.questions").values({
       repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
       cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
+      normal_inbox: q0.normalInbox === undefined ? null : json(q0.normalInbox),
     }).returning("id"));
     // As the table gives it back (questionOf): its JSON columns read back as JSON reads them.
     const back = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), id: Number(r?.id), state: "open" } satisfies Question;
+    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), ...(q0.normalInbox ? { normalInbox: back(q0.normalInbox) } : {}), id: Number(r?.id), state: "open" } satisfies Question;
   });
 }
 

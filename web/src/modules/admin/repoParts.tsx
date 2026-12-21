@@ -154,8 +154,9 @@ export function DecisionAssignee({ r, write }: { r: TrackedRepo; write: Write })
             : <>New decisions go to <span className="num">{r.decisionAssignee}</span> alone.</>}
       </p>
       <p className="mt-1 text-sm text-ink/60">
-        Decisions already open do not move. The person needs write access to the repository and a role above viewer; a new decision
-        whose assignee has lost that falls back to the normal assignees, and the fallback is audited.
+        Decisions already open do not move, except one shown to them alone: once they lose write access or a role above viewer, it goes
+        back to the normal inbox within about ten minutes. The person needs that access to be set; a new decision whose assignee has lost
+        it falls back to the normal assignees. Each change is audited.
       </p>
       {r.canManage && (
         <form className="mt-3 flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); const v = login.trim(); if (v) void set(v); }}>

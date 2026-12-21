@@ -1,6 +1,7 @@
 // A repo's decision assignee (src/item/autoassign.ts) on a real database: a new decision lands with the configured person alone, clearing
 // it restores the normal assignment, a person who may not answer is refused at set time, a person who loses that access falls back to the
-// normal assignment with a record, decisions already open do not move, and each change and each auto-assignment is audited.
+// normal assignment with a record, decisions already open do not move (except an open one shown to a lapsed assignee alone, which goes
+// back to its normal inbox, audited), and each change and each auto-assignment is audited.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { addLogin } from "../src/access.ts";
@@ -10,7 +11,8 @@ import { queryDb } from "../src/db/query-db.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { decisionAssigneeOf, decisionAssigneesOf, lapsedAssigneesOf, setDecisionAssignee } from "../src/item/autoassign.ts";
 import type { Ask } from "../src/item/contract.ts";
-import { ask, withdraw } from "../src/item/questions.ts";
+import { answer, ask, inboxOf, restoreLapsedDecisions, withdraw } from "../src/item/questions.ts";
+import { reassignDecision } from "../src/item/reassign.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -171,4 +173,77 @@ test("a decision assignee who may no longer answer is reported as lapsed", async
   assert.equal((await lapsedAssigneesOf(w.db, assignees)).has("app"), false);
   await setPermission(w, { lee: "read" });
   assert.equal((await lapsedAssigneesOf(w.db, assignees)).has("app"), true);
+});
+
+test("an open decision its sole assignee may no longer answer goes back to the normal inbox, audited, and can be answered", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  // Opened before the setting: not routed, so a later lapse leaves it alone.
+  const unrouted = await w.db.write(() => ask(w.db, { repo: "app", number: 3 }, askSpec(["ann"]), AT));
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const on = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann", "mia"]), LATER));
+  assert.deepEqual(on.inbox, ["lee"]);
+  assert.deepEqual(on.normalInbox, ["ann", "mia"], "the normal inbox it would have had is kept with it");
+  const kept = await w.db.write(() => ask(w.db, { repo: "app", number: 2 }, askSpec(["ann"]), LATER));
+
+  // While lee may answer, nothing moves.
+  assert.deepEqual(await w.db.write(() => restoreLapsedDecisions(w.db, EVEN_LATER)), [], "an eligible assignee's decisions are unchanged");
+  assert.deepEqual((await loadQuestion(w.db, on.id))?.inbox, ["lee"]);
+
+  await setPermission(w, { lee: "read" });
+  const moved = await w.db.write(() => restoreLapsedDecisions(w.db, EVEN_LATER));
+  assert.deepEqual(moved.map((m) => [m.question, m.to]), [[on.id, ["ann", "mia"]], [kept.id, ["ann"]]], "each decision lapsed with lee goes back to its normal inbox");
+  assert.deepEqual((await loadQuestion(w.db, on.id))?.inbox, ["ann", "mia"]);
+  assert.deepEqual((await openQuestionsFor(w.db, "ann")).map((x) => x.id).sort(), [unrouted.id, on.id, kept.id].sort(), "the normal recipients see it");
+  assert.deepEqual((await openQuestionsFor(w.db, "mia")).map((x) => x.id), [on.id]);
+  assert.deepEqual((await openQuestionsFor(w.db, "lee")).map((x) => x.id), [], "the lapsed person no longer does");
+  assert.deepEqual((await loadQuestion(w.db, unrouted.id))?.inbox, ["ann"], "a decision the setting never routed is left as it was");
+
+  const rows = await listAudit(w.db, { actions: ["decision-autoassign-restored"] });
+  assert.equal(rows.length, 2);
+  const row = rows.find((r) => r.target === "app#1");
+  assert.equal(row?.login, "decision assignee", "the actor is the setting, as for the other auto-assignment records");
+  assert.deepEqual(row?.details, { item: "app#1", question: on.id, configured: "lee", to: ["ann", "mia"] }, "who it was with, and where it went back to");
+
+  // Answerable by the people it now shows to; a second pass finds nothing left to move.
+  const answered = await w.db.write(() => answer(w.db, on.id, { login: "ann", at: EVEN_LATER, via: "dashboard" }, "yes", []));
+  assert.equal(answered?.state, "answered");
+  assert.deepEqual(await w.db.write(() => restoreLapsedDecisions(w.db, EVEN_LATER)), []);
+});
+
+test("a restored decision whose row predates the stored normal inbox gets the item's normal inbox worked out when it is restored", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const legacy = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), AT));
+  const q = queryDb(w.db);
+  await q.run(q.k.updateTable("main.questions").set({ normal_inbox: null }).where("id", "=", legacy.id));
+  assert.equal((await loadQuestion(w.db, legacy.id))?.normalInbox, undefined, "stored before the normal inbox was kept");
+
+  await setPermission(w, { lee: "read" });
+  const [moved] = await w.db.write(() => restoreLapsedDecisions(w.db, LATER));
+  assert.deepEqual(moved?.to, await inboxOf(w.db, ITEM), "the item's normal inbox, worked out now");
+  assert.deepEqual((await loadQuestion(w.db, legacy.id))?.inbox, moved?.to);
+});
+
+test("a decision a maintainer reassigned is not moved back when its assignee lapses", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const open = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), AT));
+  const by = { login: "root", role: "operator", canWrite: async () => true };
+  const moved = await w.db.write(() => reassignDecision(w.db, { item: ITEM, questionId: open.id, to: "mia", by, at: LATER }));
+  assert.equal(moved.ok, true, moved.line);
+
+  await setPermission(w, { lee: "read" });
+  assert.deepEqual(await w.db.write(() => restoreLapsedDecisions(w.db, EVEN_LATER)), [], "it is with mia now, so it stays there");
+  assert.deepEqual((await loadQuestion(w.db, open.id))?.inbox, ["mia"]);
+});
+
+test("an ask that keeps an open decision keeps its normal inbox too", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  const again = await w.db.write(() => ask(w.db, ITEM, { ...askSpec(["ann"]), inbox: ["lee"], keepInbox: true, normalInbox: ["ann", "mia"] }, AT));
+  assert.deepEqual(again.inbox, ["lee"]);
+  assert.deepEqual(again.normalInbox, ["ann", "mia"]);
 });

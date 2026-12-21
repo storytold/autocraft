@@ -3974,7 +3974,8 @@ CREATE TABLE IF NOT EXISTS questions (
   answer_text TEXT,
   answer_commands TEXT,               -- JSON Command[] the answer ran
   withdrawn_at TEXT,
-  withdrawn_why TEXT
+  withdrawn_why TEXT,
+  normal_inbox TEXT                   -- JSON logins: the inbox without the repo's decision assignee, when inbox is that one person alone (src/item/questions.ts ask); NULL: none kept
 );
 CREATE INDEX IF NOT EXISTS questions_item ON questions(repo, number, id);
 CREATE UNIQUE INDEX IF NOT EXISTS questions_open ON questions(repo, number) WHERE state = 'open';
