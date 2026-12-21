@@ -24,6 +24,17 @@ async function open(t, serveGraph) {
       close() {}
     };
   });
+  await page.addInitScript(() => {
+    const json = Response.prototype.json;
+    Response.prototype.json = async function () {
+      const data = await json.call(this);
+      if (this.headers.has("x-test-stale")) {
+        // Give the query and React a chance to handle the decoded response before checking the DOM.
+        requestAnimationFrame(() => requestAnimationFrame(() => { window.staleResponseConsumed = true; }));
+      }
+      return data;
+    };
+  });
   await page.route((url) => url.pathname.startsWith("/api/"), (route) => {
     const request = new URL(route.request().url());
     switch (request.pathname) {
@@ -76,18 +87,41 @@ test("the affected repository filter uses the graph's repositories if the reposi
   assert.equal(new URL(page.url()).searchParams.get("affected"), "lib");
 });
 
-test("a failed security refresh clears graph details and keeps repository choices", async (t) => {
+test("a failed filter change keeps repository choices from the last successful graph", async (t) => {
+  const page = await open(t, (route, repo) => repo === "lib"
+    ? route.fulfill({ status: 503, json: { error: "Graph refresh failed" } })
+    : route.fulfill({ json: quietGraph(null) }));
+  await page.route("**/api/repos", (route) => route.fulfill({ status: 503, json: { error: "Repository list unavailable" } }));
+  await page.goto(url.href);
+  const row = page.getByText("On hold · lib#2");
+  await row.waitFor();
+  const select = page.getByRole("combobox", { name: "Affected repository" });
+  await select.selectOption("lib");
+  await page.getByRole("alert").filter({ hasText: "Graph refresh failed" }).waitFor();
+  assert.equal(await row.count(), 0);
+  assert.deepEqual(await select.locator("option").evaluateAll((options) => options.map((o) => o.value)), ["", ...repos]);
+  await select.selectOption({ label: "All repos" });
+  await row.waitFor();
+});
+
+test("failed security refreshes clear cached graph details and repository choices", async (t) => {
   let refresh = false;
   const page = await open(t, (route) => refresh
     ? route.fulfill({ status: 503, json: { error: "Graph refresh failed" } })
     : route.fulfill({ json: quietGraph(60_000) }));
   const repoPath = "**/api/repos";
-  await page.route(repoPath, (route) => route.fulfill({ status: 503, json: { error: "Repository list unavailable" } }));
-  const firstRepoFailure = page.waitForResponse(repoPath);
-  await page.goto(url.href);
-  await firstRepoFailure;
+  await page.route(repoPath, (route) => refresh
+    ? route.fulfill({ status: 503, json: { error: "Repository list unavailable" } })
+    : route.fulfill({ json: repos }));
+  const firstRepos = page.waitForResponse(repoPath);
+  const filteredUrl = new URL(url);
+  filteredUrl.searchParams.set("affected", "app");
+  await page.goto(filteredUrl.href);
+  assert.equal((await firstRepos).status(), 200);
   const row = page.getByText("On hold · lib#2");
   await row.waitFor();
+  const select = page.getByRole("combobox", { name: "Affected repository" });
+  await select.getByRole("option", { name: "app", exact: true }).waitFor({ state: "attached" });
 
   refresh = true;
   const retriedRepos = page.waitForResponse(repoPath);
@@ -95,8 +129,36 @@ test("a failed security refresh clears graph details and keeps repository choice
   assert.equal((await retriedRepos).status(), 503);
   await page.getByRole("alert").filter({ hasText: "Graph refresh failed" }).waitFor();
   assert.equal(await row.count(), 0);
+  assert.deepEqual(await select.locator("option").allTextContents(), ["All repos", "Repository unavailable"]);
+  await select.selectOption({ label: "All repos" });
+  await page.waitForURL((next) => !next.searchParams.has("affected"));
+  await select.locator("option[value=app]").waitFor({ state: "detached" });
+  assert.deepEqual(await select.locator("option").allTextContents(), ["All repos"]);
+});
+
+test("a visibility reset replaces a pending repository list request", async (t) => {
+  const page = await open(t, (route) => route.fulfill({ json: { ...empty, repos: ["app"] } }));
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let reads = 0;
+  await page.route("**/api/repos", async (route) => {
+    if (++reads === 1) {
+      await release.promise;
+      return route.fulfill({ headers: { "x-test-stale": "1" }, json: repos });
+    }
+    return route.fulfill({ json: ["app"] });
+  });
+  const pending = page.waitForRequest("**/api/repos");
+  await page.goto(url.href);
+  await pending;
+  await page.getByText("No merge bottlenecks recorded.").waitFor();
+  const replacement = page.waitForResponse("**/api/repos");
+  await page.evaluate(() => window.emitChange(["security"]));
+  await replacement;
+  release.resolve();
+  await page.waitForFunction(() => window.staleResponseConsumed === true);
   const select = page.getByRole("combobox", { name: "Affected repository" });
-  assert.deepEqual(await select.locator("option").evaluateAll((options) => options.map((o) => o.value)), ["", ...repos]);
+  assert.deepEqual(await select.locator("option").evaluateAll((options) => options.map((o) => o.value)), ["", "app"]);
 });
 
 test("a permission downgrade refreshes past an earlier in-flight graph request", async (t) => {
@@ -107,22 +169,11 @@ test("a permission downgrade refreshes past an earlier in-flight graph request",
       case 1: return route.fulfill({ json: quietGraph(60_000) });
       case 2:
         await release.promise;
-        return route.fulfill({ headers: { "x-test-stale-graph": "1" }, json: quietGraph(60_000) });
+        return route.fulfill({ headers: { "x-test-stale": "1" }, json: quietGraph(60_000) });
       default: return route.fulfill({ json: empty });
     }
   });
   t.after(() => release.resolve());
-  await page.addInitScript(() => {
-    const json = Response.prototype.json;
-    Response.prototype.json = async function () {
-      const data = await json.call(this);
-      if (this.headers.has("x-test-stale-graph")) {
-        // Give the query and React a chance to handle the decoded response before checking the DOM.
-        requestAnimationFrame(() => requestAnimationFrame(() => { window.staleGraphConsumed = true; }));
-      }
-      return data;
-    };
-  });
   await page.goto(url.href);
   await page.getByText("On hold · lib#2").waitFor();
   const path = "**/api/v2/bottlenecks";
@@ -135,7 +186,7 @@ test("a permission downgrade refreshes past an earlier in-flight graph request",
   await page.getByText("No merge bottlenecks recorded.").waitFor();
   assert.equal(reads, 3, "the burst should share one replacement read");
   release.resolve();
-  await page.waitForFunction(() => window.staleGraphConsumed === true);
+  await page.waitForFunction(() => window.staleResponseConsumed === true);
   assert.equal(await page.getByText("On hold · lib#2").count(), 0);
 });
 

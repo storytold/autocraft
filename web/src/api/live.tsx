@@ -28,8 +28,9 @@ export function invalidateTopics(qc: QueryClient, topics: string[] | null, befor
   const per = slots.get(qc) ?? slots.set(qc, new Map()).get(qc)!;
   const now = Date.now();
   for (const q of qc.getQueryCache().findAll()) {
-    if (visibilityChanged && String(q.queryKey[0]).startsWith("v2:bottlenecks:")) {
-      // This includes the first hello. Clear the graph and cancel its fetch before coalescing the replacement.
+    const key = String(q.queryKey[0]);
+    if (visibilityChanged && (key === "repos" || key.startsWith("v2:bottlenecks:"))) {
+      // This includes the first hello. Clear visibility-dependent data and cancel its fetch before coalescing the replacement.
       q.reset();
     } else {
       if (before !== undefined && q.state.dataUpdatedAt >= before) continue;

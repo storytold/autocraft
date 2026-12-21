@@ -83,9 +83,10 @@ function Bottlenecks() {
   const repo = params.get("affected") ?? "";
   const project = usePageProject();
   const { data: visibleRepos, error: reposError } = useQuery("repos", (a) => a.repos(), { project: null });
-  const lastGraphRepos = useRef(new Map<string | null, string[]>());
   const key = `v2:bottlenecks:${repo}`;
   const qc = useQueryClient();
+  // Remember the filter, leaving its repository list in the cache that visibility changes reset.
+  const lastGraphKey = useRef(new Map<string | null, string>());
   const { data, error, loading } = useQuery(key, async (a) => {
     // Start the remaining lifetime at request start to account for transit and a different server clock.
     const requestedAt = Date.now();
@@ -93,8 +94,7 @@ function Bottlenecks() {
     return { groups: graph.groups, repos: graph.repos, expiresAt: graph.quietGrantMs == null ? null : requestedAt + graph.quietGrantMs };
   }, { keepPreviousData: false });
   useEffect(() => {
-    // Keep the selector usable if the graph is cleared and both reads fail.
-    if (data) lastGraphRepos.current.set(project, data.repos);
+    if (data) lastGraphKey.current.set(project, key);
     if (!data || data.expiresAt === null) return;
     const queryKey = [key, project];
     const expiresAt = data.expiresAt;
@@ -113,7 +113,9 @@ function Bottlenecks() {
     };
   }, [data, key, project, qc]);
   const graph = data && (data.expiresAt === null || data.expiresAt > Date.now()) ? data : undefined;
-  const listedRepos = (reposError ? undefined : visibleRepos) ?? data?.repos ?? lastGraphRepos.current.get(project) ?? visibleRepos;
+  const lastKey = lastGraphKey.current.get(project);
+  const cachedGraphRepos = lastKey ? qc.getQueryData<typeof data>([lastKey, project])?.repos : undefined;
+  const listedRepos = (reposError ? undefined : visibleRepos) ?? data?.repos ?? cachedGraphRepos ?? visibleRepos;
   const repos = project && listedRepos?.includes(project) ? [project] : listedRepos ?? [];
   const titleCounts = new Map<string, number>();
   const groups = (graph?.groups ?? []).map((group) => {

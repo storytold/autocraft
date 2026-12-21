@@ -95,7 +95,8 @@ export function createHttpApi(): Api {
         put: (body: Partial<MySettingsChange>) => put<MySettings>("/api/me/settings", body),
       },
     }),
-    repos: () => get("/api/repos"),
+    // A visibility reset must not reuse a repository list requested under earlier permissions.
+    repos: () => call("GET", "/api/repos", undefined, requestProject()),
     repoOwners: () => get("/api/repos/owners"),
     // Outside `call`: a report must not send the page to sign-in or refresh the views.
     reportError: async (report: WebErrorReport) => {
