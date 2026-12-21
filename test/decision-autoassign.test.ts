@@ -8,9 +8,9 @@ import { listAudit } from "../src/data/control/index.ts";
 import { openDecisionsOf, openQuestionsFor, loadQuestion } from "../src/data/item/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
-import { decisionAssigneeOf, setDecisionAssignee } from "../src/item/autoassign.ts";
+import { decisionAssigneeOf, decisionAssigneesOf, lapsedAssigneesOf, setDecisionAssignee } from "../src/item/autoassign.ts";
 import type { Ask } from "../src/item/contract.ts";
-import { ask } from "../src/item/questions.ts";
+import { ask, withdraw } from "../src/item/questions.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -64,6 +64,7 @@ test("a repo's decision assignee takes every new decision alone, and clearing it
 
   const [row] = await listAudit(w.db, { actions: ["decision-autoassign"] });
   assert.equal(row?.target, "app#2");
+  assert.equal(row?.login, "decision assignee", "the actor is the setting, not the automatic merge rule");
   assert.deepEqual(row?.details, { item: "app#2", question: on.id, to: "lee", normal: ["ann", "mia"] }, "why it landed with lee, and who it would have gone to");
 
   // Cleared: the normal assignment again, with no auto-assignment recorded.
@@ -148,4 +149,26 @@ test("the MCP tool sets and clears the decision assignee through the dashboard's
   assert.equal(cleared.isError, false, cleared.text);
   assert.match(cleared.text, /normal assignees/);
   assert.equal(await decisionAssigneeOf(w.db, "app"), null);
+});
+
+test("an open decision asked again keeps the inbox it had, whatever the setting says now", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  const open = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), AT));
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  // As the reducer replaces it (pushedAgain): the open one is withdrawn and asked again with the inbox it had.
+  await w.db.write(() => withdraw(w.db, open, "asked again", LATER));
+  const again = await w.db.write(() => ask(w.db, ITEM, { ...askSpec(["ann"]), inbox: open.inbox, keepInbox: true }, LATER));
+  assert.deepEqual(again.inbox, open.inbox, "the setting does not move a decision that is open");
+  assert.equal((await listAudit(w.db, { actions: ["decision-autoassign"] })).length, 0, "and no auto-assignment is recorded for it");
+});
+
+test("a decision assignee who may no longer answer is reported as lapsed", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const assignees = await decisionAssigneesOf(w.db);
+  assert.equal((await lapsedAssigneesOf(w.db, assignees)).has("app"), false);
+  await setPermission(w, { lee: "read" });
+  assert.equal((await lapsedAssigneesOf(w.db, assignees)).has("app"), true);
 });

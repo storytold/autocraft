@@ -16,7 +16,7 @@ import type { TripRow } from "../data/control/types.ts";
 import { activeBatchCounts } from "../data/merge/index.ts";
 import { loadLiveAccess } from "../data/access/index.ts";
 import { loadQuestion, openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision } from "../data/item/index.ts";
-import { decisionAssigneeOf, decisionAssigneesOf, setDecisionAssignee } from "../item/autoassign.ts";
+import { decisionAssigneeOf, decisionAssigneesOf, lapsedAssigneesOf, setDecisionAssignee } from "../item/autoassign.ts";
 import type { Db } from "../db/index.ts";
 import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
 import { t } from "../i18n/index.ts";
@@ -56,6 +56,8 @@ export type RepoBoard = {
   decisions: DecisionRepo | null;
   /** The person the repo's new decisions go to alone (src/item/autoassign.ts); null: the normal assignment. */
   decisionAssignee: string | null;
+  /** The decision assignee may no longer answer (write access or role lost), so new decisions go to the normal assignees. */
+  decisionAssigneeLapsed: boolean;
 };
 
 export type Board = { repos: RepoBoard[]; logins: DecisionLogin[]; decisionTotal: number };
@@ -72,6 +74,7 @@ export async function loadBoard(db: Db): Promise<Board> {
   const [tracked, switches, trips, queue, open, assignees] = await db.together(() => Promise.all([
     loadTrackedRepos(db), loadRepoSwitches(db, "all"), loadTrips(db, { active: true }), activeBatchCounts(db), openDecisions(db), decisionAssigneesOf(db),
   ]));
+  const lapsed = await lapsedAssigneesOf(db, assignees);
   const repos = [...tracked.keys()].sort().map((repo): RepoBoard => {
     const sw = switches.get(repo);
     const trip: TripRow | undefined = trips.get(mergeBreakerKey(repo));
@@ -89,6 +92,7 @@ export async function loadBoard(db: Db): Promise<Board> {
       queue: queue.get(repo) ?? 0,
       decisions: open.repos.get(repo) ?? null,
       decisionAssignee: assignees.get(repo) ?? null,
+      decisionAssigneeLapsed: lapsed.has(repo),
     };
   });
   return { repos, logins: open.logins, decisionTotal: open.total };
@@ -185,7 +189,9 @@ export function renderRepoView(board: Board, repo: string, notice?: string): Mes
     ? `Open decisions: ${r.decisions.count}, oldest ${ago(r.decisions.oldestAt)}, ${r.decisions.kinds.join(", ")}`
     : "Open decisions: none");
   lines.push(r.decisionAssignee
-    ? t("New decisions go to {login} alone.", { login: r.decisionAssignee })
+    ? r.decisionAssigneeLapsed
+      ? t("New decisions are set to go to {login} (may no longer answer: new decisions go to the normal assignees).", { login: r.decisionAssignee })
+      : t("New decisions go to {login} alone.", { login: r.decisionAssignee })
     : t("New decisions go to their normal assignees."));
   if (notice) lines.push("", notice);
   // The custom ids carry repoId, which fits Discord's 100 characters whatever the repo's name.

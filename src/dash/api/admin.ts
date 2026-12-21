@@ -35,7 +35,7 @@ import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 import { repoKeyOf } from "./item-ref.ts";
-import { AUTO_ASSIGN_LAPSED_AUDIT, AUTO_ASSIGN_AUDIT, AUTO_ASSIGN_SET_AUDIT, decisionAssigneesOf, setDecisionAssignee } from "../../item/autoassign.ts";
+import { AUTO_ASSIGN_LAPSED_AUDIT, AUTO_ASSIGN_AUDIT, AUTO_ASSIGN_SET_AUDIT, decisionAssigneesOf, lapsedAssigneesOf, setDecisionAssignee } from "../../item/autoassign.ts";
 
 const NOTE_MAX = 300;
 const ACCESS_NOTE_MAX = 500;
@@ -299,6 +299,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
     listAll(db, only), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
     loadRepoSwitches(db, tracked), decisionAssigneesOf(db),
   ]));
+  const lapsed = await lapsedAssigneesOf(db, new Map([...assignees].filter(([repo]) => only === undefined || repo === only)));
   return await Promise.all(rows.map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
     const c = countPlan(plans.get(r.name) ?? []);
@@ -316,6 +317,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
       canManage: canSwitch,
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
       decisionAssignee: t ? assignees.get(r.name) ?? null : null,
+      decisionAssigneeLapsed: t && lapsed.has(r.name),
     };
   }));
 }

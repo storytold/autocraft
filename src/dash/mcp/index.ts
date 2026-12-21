@@ -1038,7 +1038,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
     return {
       repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r?.canManage ?? false,
       fixRedMain: r?.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
-      optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [], decisionAssignee: r?.decisionAssignee ?? null,
+      optionalChecks: r?.optionalChecks ?? [], seenChecks: r?.seenChecks ?? [], decisionAssignee: r?.decisionAssignee ?? null, decisionAssigneeLapsed: r?.decisionAssigneeLapsed ?? false,
       buildFeatures: (r?.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
       merge: merge.get(repo) ?? null,
       ...(trip && { mergeTrainOff: { by: pulledBy(trip) ?? "AutoCraft", reason: trip.reason, since: trip.trippedAt, until: trip.expiresAt } }),

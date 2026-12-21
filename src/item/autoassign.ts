@@ -9,7 +9,7 @@ import { addAudit, listSettings, loadTrackedRepos, readConfig, REPO_SETTINGS, sa
 import { withWriteAccess } from "../data/item/index.ts";
 import { shownRepo } from "../owners.ts";
 import { t } from "../i18n/index.ts";
-import { AUTO_RULE, type ItemKey } from "./contract.ts";
+import type { ItemKey } from "./contract.ts";
 
 export const AUTO_ASSIGN_AUDIT = "decision-autoassign";
 export const AUTO_ASSIGN_LAPSED_AUDIT = "decision-autoassign-lapsed";
@@ -32,6 +32,15 @@ export async function decisionAssigneesOf(db: Db): Promise<Map<string, string>> 
     if (login) out.set(r.repo, login);
   }
   return out;
+}
+
+/** The repos whose decision assignee may no longer answer (`assignees`: login by repo), so that their new decisions fall back to the normal assignees. */
+export async function lapsedAssigneesOf(db: Db, assignees: ReadonlyMap<string, string>): Promise<Set<string>> {
+  const lapsed = new Set<string>();
+  await Promise.all([...assignees].map(async ([repo, login]) => {
+    if ((await withWriteAccess(db, repo, [login])).length === 0) lapsed.add(repo);
+  }));
+  return lapsed;
 }
 
 /**
@@ -63,11 +72,14 @@ export async function autoAssignOf(db: Db, repo: string, normal: string[]): Prom
   return { configured, to: who ?? null, normal };
 }
 
+/** The actor of the auto-assignment's audit rows: the repo's decision assignee setting, not a person or the merge rule. */
+export const AUTO_ASSIGN_ACTOR = "decision assignee";
+
 /** Audits a new decision's auto-assignment, or its fallback, in the same write that opened the decision. */
 export async function recordAutoAssign(db: Db, item: ItemKey, question: number, a: AutoAssign, at: string): Promise<void> {
   const target = `${item.repo}#${item.number}`;
   const row = a.to !== null
-    ? { login: AUTO_RULE, action: AUTO_ASSIGN_AUDIT, target, at, details: { item: target, question, to: a.to, normal: a.normal } }
-    : { login: AUTO_RULE, action: AUTO_ASSIGN_LAPSED_AUDIT, target, at, details: { item: target, question, configured: a.configured, normal: a.normal } };
+    ? { login: AUTO_ASSIGN_ACTOR, action: AUTO_ASSIGN_AUDIT, target, at, details: { item: target, question, to: a.to, normal: a.normal } }
+    : { login: AUTO_ASSIGN_ACTOR, action: AUTO_ASSIGN_LAPSED_AUDIT, target, at, details: { item: target, question, configured: a.configured, normal: a.normal } };
   await addAudit(db, [row]);
 }

@@ -146,7 +146,13 @@ export function DecisionAssignee({ r, write }: { r: TrackedRepo; write: Write })
   };
   return (
     <Block className="mt-4" title="Decision assignee">
-      <p className="text-sm">{r.decisionAssignee ? <>New decisions go to <span className="num">{r.decisionAssignee}</span> alone.</> : "New decisions go to their normal assignees."}</p>
+      <p className="text-sm">
+        {!r.decisionAssignee
+          ? "New decisions go to their normal assignees."
+          : r.decisionAssigneeLapsed
+            ? <><span className="num">{r.decisionAssignee}</span> (may no longer answer: new decisions go to the normal assignees)</>
+            : <>New decisions go to <span className="num">{r.decisionAssignee}</span> alone.</>}
+      </p>
       <p className="mt-1 text-sm text-ink/60">
         Decisions already open do not move. The person needs write access to the repository and a role above viewer; a new decision
         whose assignee has lost that falls back to the normal assignees, and the fallback is audited.
@@ -155,7 +161,7 @@ export function DecisionAssignee({ r, write }: { r: TrackedRepo; write: Write })
         <form className="mt-3 flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); const v = login.trim(); if (v) void set(v); }}>
           <Input value={login} onChange={(e) => setLogin(e.target.value)} maxLength={39} placeholder="GitHub login" aria-label="GitHub login for new decisions" className="w-full sm:w-44" />
           <Button size="sm" type="submit" loading={write.busy === key} disabled={!login.trim()}>Set</Button>
-          {r.decisionAssignee && <Button size="sm" variant="ghost" loading={write.busy === key} onClick={() => void set(null)}>Clear</Button>}
+          {r.decisionAssignee && <Button size="sm" variant="ghost" type="button" loading={write.busy === key} onClick={() => void set(null)}>Clear</Button>}
         </form>
       )}
     </Block>

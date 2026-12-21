@@ -649,9 +649,11 @@ export type Question = {
 
 /**
  * What `next()` asks for; `ask()` (src/item/questions.ts) stores it. `inbox`: people beside the item's own starter, approver
- * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers).
+ * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers). `keepInbox`: the ask
+ * replaces the same open question (pushedAgain), so `inbox` is stored as given and no auto-assignment applies: whoever held the
+ * decision keeps it.
  */
-export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[] };
+export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[]; keepInbox?: true };
 
 /** The sender of an open question that proposes the router's reading of their unclear message, or null for any other question. */
 export const proposalOf = (q: Question | null | undefined): { from: string; via?: Via } | null =>

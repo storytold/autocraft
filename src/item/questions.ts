@@ -14,9 +14,16 @@ import { autoAssignOf, recordAutoAssign } from "./autoassign.ts";
 
 /**
  * Opens the item's one question (inside the reducer's transaction). A repo with a decision assignee shows it to that person alone
- * (src/item/autoassign.ts), when they may still answer; otherwise it goes to the normal inbox, and either way is audited.
+ * (src/item/autoassign.ts), when they may still answer; otherwise it goes to the normal inbox, and either way is audited. An ask that
+ * replaces the same open decision (`keepInbox`) keeps the inbox it was given: an open decision does not move.
  */
 export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Question> {
+  if (a.keepInbox && a.inbox) {
+    return await insertQuestion(db, {
+      item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: a.options ?? [], cause: a.cause,
+      taskId: a.cause.taskId ?? null, askedAt: at, inbox: a.inbox,
+    });
+  }
   const normal = await inboxOf(db, item, a.inbox);
   const auto = await autoAssignOf(db, item.repo, normal);
   const q = await insertQuestion(db, {
