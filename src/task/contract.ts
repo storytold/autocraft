@@ -316,12 +316,13 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
- * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
+ * finding that names a part the fix targeted and did not actually make. `recurs`: a fix-check's finding that is another case of the class or cause of
+ * that part, fixed earlier on the item (src/item/reduce.ts fixCheckEnds makes the next fix-up of it a rule round). `stop`: why it stops the merge for a person's decision (StopClass).
  * `fix`: how to fix it, in the review's words. `suggestion`: the exact replacement of lines `start` to `end` of `file` at the reviewed
  * head, for a small fix inside the diff; posted as a suggested change.
  */
 export type Finding = {
-  title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass;
+  title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; recurs?: number; severity?: Severity; stop?: StopClass;
   fix?: string; suggestion?: Suggestion;
 };
 /** A finding's replacement for lines `start` to `end` (1-based, inclusive) of its file at the reviewed head. */

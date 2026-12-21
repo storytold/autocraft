@@ -130,11 +130,12 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     const why = cls ? text(o.why, WHY_CHARS) : "";
     // A fix-check names the part a finding says the fix did not make (reviewEnd keeps it only for a part the fix targeted).
     const part = typeof o.part === "number" && Number.isInteger(o.part) && o.part > 0 ? o.part : undefined;
+    const recurs = typeof o.recurs === "number" && Number.isInteger(o.recurs) && o.recurs > 0 ? o.recurs : undefined;
     const severity = severityOf(o.severity);
     const stop = stopOf(o.stop);
     const fix = prose(o.fix, DETAIL_CHARS);
     const suggestion = file ? suggestionOf(o.suggestion) : undefined;
-    out.push({ title, detail: prose(o.detail, DETAIL_CHARS), blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }), ...(stop && { stop }), ...(fix && { fix }), ...(suggestion && { suggestion }) });
+    out.push({ title, detail: prose(o.detail, DETAIL_CHARS), blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(recurs !== undefined && { recurs }), ...(severity && { severity }), ...(stop && { stop }), ...(fix && { fix }), ...(suggestion && { suggestion }) });
   }
   return out;
 }
@@ -330,7 +331,7 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
  * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
  * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
- * targeted that part.
+ * targeted that part; its `recurs` is checked when the check ends (src/item/reduce.ts fixCheckEnds). Other scopes drop `recurs`.
  */
 function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
   if (scope === "pre-merge") {
@@ -343,7 +344,8 @@ function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], dif
     return findings.filter((f) => f.blocking || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
   }
   const verifying = scope === "final" ? task.trigger.verify : undefined;
-  return findings.map(({ part, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));
+  // Only a fix-check names a recurring class (fixCheckEnds).
+  return findings.map(({ part, recurs: _r, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));
 }
 
 function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {

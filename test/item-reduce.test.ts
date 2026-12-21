@@ -6,7 +6,9 @@ import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { AUTO_RULE, infraRetryMs, itemId, triesKey } from "../src/item/contract.ts";
 import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, Part, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait, WaitLink } from "../src/item/contract.ts";
-import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
+import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionInput, type SessionReport, type Task, type TaskResult, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
+import { fixText } from "../src/task/kinds/prompt-text.ts";
+import { reviewPrompt } from "../src/task/review/prompts.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -970,6 +972,47 @@ test("a pre-merge review plans its blocking and in-file findings, and a failed f
   const madeAgain = { ...first.row, parts: first.row.parts.map((p) => (p.n === 4 ? { ...p, state: "fixed" as const } : p)) };
   const next: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Breaks the tests", detail: "", blocking: true, file: "src/table.rs", line: 6 }] } };
   assert.equal(applyIntent(madeAgain, ended, { facts: null, task: task("fix-check", { fixTask: 13, parts: [4] }), end: next }).failedTwice?.ask.kind, "failed-twice");
+});
+
+test("a fix-check finding that recurs a fixed part's class makes the next fix-up a rule round, whose check reviews the rule with every lens", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const task = (scope: Task["scope"], trigger: Task["trigger"] = {}, kind: Task["kind"] = "review"): Task => ({
+    id: 9, item: key(1), kind, scope, pushes: kind !== "review", instruction: null, trigger, requestedBy: null, headAtStart: "h2",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const part = (n: number, title: string, state: Part["state"]): Part => ({ n, title, source: "review", blocking: true, class: "regression", file: "src/tabs.rs", line: n * 10, taskId: 1, state });
+  const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h2", parts: [part(1, "A double click after a strip press minimises", "fixed"), part(2, "A close press keeps the old pick", "fixed"), part(3, "Unrelated label", "listed")] });
+  const check = task("fix-check", { fixTask: 12, parts: [2] });
+  const end = (findings: NonNullable<TaskResult["findings"]>): RunEnd => ({ end: "outcome", outcome: "replied", result: { summary: "s", findings } });
+
+  // Part 2 half made, as another case of part 1's class; and a new case in the fix's own diff, of the same class.
+  const out = applyIntent(row, ended, { facts: null, task: check, end: end([
+    { title: "A menu press still keeps the old pick", detail: "", blocking: true, file: "src/tabs.rs", line: 22, part: 2, recurs: 1 },
+    { title: "A modifier press keeps the old pick", detail: "", blocking: true, file: "src/tabs.rs", line: 40, recurs: 2 },
+  ]) });
+  const byN = new Map(out.row.parts.map((p) => [p.n, p]));
+  assert.deepEqual([byN.get(2)?.state, byN.get(2)?.recurs, byN.get(2)?.checkFailed], ["planned", 1, 1], "the half-made part's next fix-up is a rule round, within the check-failure bound");
+  const added = out.row.parts.find((p) => p.n > 3)!;
+  assert.deepEqual([added.state, added.recurs], ["planned", 2], "a new case of a fixed part's class is a rule round too");
+  assert.match(out.line ?? "", /rule round/, "the item's history says so");
+  assert.ok(!out.failedTwice && !out.asks.length);
+  // "recurs" counts only for a part a fix made: one never fixed makes no rule round.
+  const unfixed = applyIntent(row, ended, { facts: null, task: check, end: end([{ title: "Still keeps it", detail: "", blocking: true, part: 2, recurs: 3 }]) });
+  assert.equal(unfixed.row.parts.find((p) => p.n === 2)?.recurs, undefined);
+  assert.doesNotMatch(unfixed.line ?? "", /rule round/);
+
+  // The fix-up of the rule round asks for the rule and a table test; its check is not narrow and gets the lenses.
+  const input = (t: Task, parts: Part[]): SessionInput => ({ task: t, item: { title: "Tabs", body: "", comments: [] }, diff: null, ciLogs: [], instruction: "", parts, ownerStatements: [], earlier: null, context: null });
+  const fixPrompt = fixText(input(task(null, { parts: [2] }, "fix"), out.row.parts));
+  assert.match(fixPrompt, /rule round/);
+  assert.match(fixPrompt, /"recursClassOf"[\s\S]*A double click after a strip press minimises/, "the fix-up sees which fixed part's class recurred");
+  const fixed = out.row.parts.map((p) => (p.n === 2 ? { ...p, state: "fixed" as const } : p));
+  const ruleCheck = reviewPrompt("fix-check", input(task("fix-check", { fixTask: 13, parts: [2] }), fixed), null);
+  assert.ok(ruleCheck.includes("## A rule round") && ruleCheck.includes("## Lenses"));
+  assert.match(ruleCheck, /## Parts fixed earlier on this item[\s\S]*- 1 \[fixed/, "the check sees the fixed parts it may name as recurring");
+  const plain = reviewPrompt("fix-check", input(task("fix-check", { fixTask: 12, parts: [2] }), row.parts), null);
+  assert.ok(!plain.includes("## A rule round") && !plain.includes("## Lenses"), "an ordinary fix-check stays narrow");
 });
 
 test("a fix that finds made a part its check found not made is no failure: a check of the claim at the head settles it", () => {

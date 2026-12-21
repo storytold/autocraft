@@ -1820,10 +1820,16 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
  * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
  * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
+ * A finding that `recurs` a part fixed on the item (another case of its class or cause) makes the next fix-up of the part it plans a
+ * rule round (Part.recurs), within the same `checkFailed` bound; the history line says so.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
   const targeted = new Set(task.trigger.parts ?? []);
+  // A recurring class counts only against a part a fix made: the targeted parts are fixed by the fix-up's push or claim.
+  const fixedBefore = new Set(row.parts.filter((p) => p.state === "fixed").map((p) => p.n));
+  const recursOf = (f: { recurs?: number }): number | undefined => (f.recurs !== undefined && fixedBefore.has(f.recurs) ? f.recurs : undefined);
+  const rounds = new Map<number, number>();
   const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
   // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the
@@ -1838,10 +1844,13 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
     const had = new Set(row.parts.map((p) => p.n));
     addFindings(row, task, { ...result, findings: loose });
+    const looseRecurs = new Map(loose.flatMap((f) => { const r = recursOf(f); return r === undefined ? [] : [[partKey(f), r] as const]; }));
     row.parts = row.parts.map((p) => {
       if (had.has(p.n) || p.state !== "planned") return p;
       if (depth >= 2) twice.push(p.n);
-      return { ...p, checkFailed: depth };
+      const recurs = looseRecurs.get(partKey(p));
+      if (recurs !== undefined && depth < 2) rounds.set(p.n, recurs);
+      return { ...p, checkFailed: depth, ...(recurs !== undefined && { recurs }) };
     });
   }
   // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
@@ -1852,6 +1861,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
     if (!titles.has(f.part) && f.title.trim()) titles.set(f.part, f.title.trim());
   }
+  const named = new Map(findings.flatMap((f) => { const r = recursOf(f); return f.part === undefined || r === undefined ? [] : [[f.part, r] as const]; }));
   const doHead = task.trigger.doHead;
   if (doHead !== undefined) {
     // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
@@ -1875,8 +1885,14 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
-      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+      const recurs = named.get(p.n);
+      if (recurs !== undefined && failed < 2) rounds.set(p.n, recurs);
+      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n), ...(recurs !== undefined && { recurs }) };
     });
+  }
+  if (rounds.size) {
+    const cases = [...rounds].map(([n, of]) => (n === of ? `part ${n}` : `part ${n}, of part ${of}'s class`)).join("; ");
+    it.line = `Task ${task.id} ended: its check found another case of a fixed part's class (${cases}); the next fix-up is a rule round`;
   }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
 }

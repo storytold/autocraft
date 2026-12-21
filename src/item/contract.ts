@@ -192,6 +192,13 @@ export type Part = {
   /** What the last check of a fix-up found not made, in its words: the fix that makes the part again reads it. */
   notMade?: string;
   /**
+   * A fix-up check found this part as another case of the class or cause of part `recurs`, which a fix on the item had made
+   * (Finding.recurs): its next fix-up is a rule round. The fix restates the rule, fixes it as that rule and adds one table-driven
+   * test over the class's inputs (src/task/kinds/prompt-text.ts fixText), and that fix-up's check reviews the rule with every
+   * review lens instead of narrowly (src/task/review/prompts.ts). The round counts against checkFailed like any other.
+   */
+  recurs?: number;
+  /**
    * Planned only because a review of an item approved for merge recommended fixing it (it does not block): the full review's
    * recommendation names it, or the pre-merge review found it in a file the PR changes. A fix of it that will not be tried again
    * at the head lists it again, as a follow-up, and the merge goes on.
