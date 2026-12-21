@@ -39,7 +39,7 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["repo-switch:", ["repos", "access"]],
   ["discord-setup", ["discord", "discord-links"]],
   ["discord-account", ["discord-links"]],
-  ["repos", ["repos"]],
+  ["repos", ["repos", "security", "access", "remote-room"]],
   ["repo-admin", ["repos", "sync", "settings", "build-features", "envs"]],
   // A repo's trusted users: their table moves the access topic.
   ["trusted:", ["access"]],

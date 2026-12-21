@@ -76,6 +76,29 @@ test("the affected repository filter uses the graph's repositories if the reposi
   assert.equal(new URL(page.url()).searchParams.get("affected"), "lib");
 });
 
+test("a failed security refresh clears graph details and keeps repository choices", async (t) => {
+  let refresh = false;
+  const page = await open(t, (route) => refresh
+    ? route.fulfill({ status: 503, json: { error: "Graph refresh failed" } })
+    : route.fulfill({ json: quietGraph(60_000) }));
+  const repoPath = "**/api/repos";
+  await page.route(repoPath, (route) => route.fulfill({ status: 503, json: { error: "Repository list unavailable" } }));
+  const firstRepoFailure = page.waitForResponse(repoPath);
+  await page.goto(url.href);
+  await firstRepoFailure;
+  const row = page.getByText("On hold · lib#2");
+  await row.waitFor();
+
+  refresh = true;
+  const retriedRepos = page.waitForResponse(repoPath);
+  await page.evaluate(() => window.emitChange(["security"]));
+  assert.equal((await retriedRepos).status(), 503);
+  await page.getByRole("alert").filter({ hasText: "Graph refresh failed" }).waitFor();
+  assert.equal(await row.count(), 0);
+  const select = page.getByRole("combobox", { name: "Affected repository" });
+  assert.deepEqual(await select.locator("option").evaluateAll((options) => options.map((o) => o.value)), ["", ...repos]);
+});
+
 test("a permission downgrade refreshes past an earlier in-flight graph request", async (t) => {
   const release = Promise.withResolvers();
   let reads = 0;
