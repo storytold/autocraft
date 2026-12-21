@@ -80,8 +80,8 @@ export function priorQuestions(current: Question, history: readonly Question[]):
 }
 
 /** A personal preference only. The question and its ability to be answered remain unchanged. */
-export async function snooze(db: Db, item: ItemKey, id: number, login: string, until: string | null): Promise<boolean> {
-  return await setQuestionSnooze(db, item, id, login.toLowerCase(), until);
+export async function snooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, until: string | null): Promise<boolean> {
+  return await setQuestionSnooze(db, item, id, login.toLowerCase(), assignmentVersion, until);
 }
 
 /** Records an answer; a second answer to an answered question is refused (null). */

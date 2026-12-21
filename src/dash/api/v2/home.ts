@@ -47,7 +47,7 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
     if (!Array.isArray(current?.inbox) || !current.inbox.some((login) => typeof login === "string" && login.toLowerCase() === req.user.login.toLowerCase())) continue;
     const question = questionShape(v.question);
     question.prior = questionHistory(r, current, past);
-    const result = { item: k, ...entry(k), question, blockedPrs: count(row) };
+    const result = { item: k, ...entry(k), question, blockedPrs: count(row), assignmentVersion: row.assignmentVersion };
     if (splitSnoozed && row.snoozedUntil) snoozed.push({ ...result, until: row.snoozedUntil });
     else inbox.push(result);
   }

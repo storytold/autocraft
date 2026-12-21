@@ -3987,14 +3987,6 @@ CREATE TABLE IF NOT EXISTS question_snoozes (
   PRIMARY KEY (question_id, login)
 );
 
--- Reassignment can update the inbox directly during a rolling deploy.
-CREATE TRIGGER IF NOT EXISTS questions_inbox_snoozes AFTER UPDATE OF inbox ON questions BEGIN
-  DELETE FROM question_snoozes WHERE question_id = NEW.id AND NOT EXISTS (
-    SELECT 1 FROM json_each(CASE WHEN json_valid(NEW.inbox) THEN CASE json_type(NEW.inbox) WHEN 'array' THEN NEW.inbox END END) j
-    WHERE j.type = 'text' AND lower(j.value) = question_snoozes.login
-  );
-END;
-
 -- What happened to an item: one row per state change (invariant I9) and per event worth a history line.
 CREATE TABLE IF NOT EXISTS item_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

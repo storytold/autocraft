@@ -40,7 +40,7 @@ export function DecisionInbox({ inbox, snoozed, order, onOrder }: Pick<HomeRespo
     setMessage("");
     setError("");
     try {
-      const result = await api.v2.snooze(repo, number, { question: row.question.id, until });
+      const result = await api.v2.snooze(repo, number, { question: row.question.id, assignmentVersion: row.assignmentVersion, until });
       if (document.activeElement === button || (!button.isConnected && document.activeElement === document.body)) sort.current?.focus();
       setMessage(result.until
         ? t("Decision snoozed until {time}.", { time: wakeTime(result.until) })

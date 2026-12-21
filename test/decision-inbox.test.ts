@@ -73,7 +73,8 @@ test("snoozes are personal, expire without writes and disappear on move or resol
   const open = await question(w, 1, cause, "Check CI.", at(1));
   const independent = await question(w, 2, cause, "Check CI.", at(2));
   const until = new Date(Date.now() + 60 * 60_000).toISOString();
-  const post = (login: string, id: number, end: string | null) => setSnooze(w.db, req(login, "", { json: { question: id, until: end } }));
+  const post = (login: string, id: number, end: string | null, assignmentVersion = 0) =>
+    setSnooze(w.db, req(login, "", { json: { question: id, assignmentVersion, until: end } }));
   const splitHome = (login = "ann") => home(w.db, req(login, "splitSnoozed=1"));
   assert.deepEqual(await post("ann", open.id, until), { until });
   const legacy = await home(w.db, req());
@@ -98,16 +99,45 @@ test("snoozes are personal, expire without writes and disappear on move or resol
   await w.db.write(() => moveOpenQuestion(w.db, open.id, ["Ann", "lee"], ["lee"]));
   await assert.rejects(post("ann", open.id, until), { status: 409 });
   await w.db.write(() => moveOpenQuestion(w.db, open.id, ["lee"], ["ann"]));
-  assert.equal((await splitHome()).snoozed.length, 0);
-  await post("ann", open.id, until);
+  const returned = await splitHome();
+  assert.equal(returned.snoozed.length, 0);
+  const assignmentVersion = returned.inbox.find((r) => r.question.id === open.id)!.assignmentVersion;
+  await post("ann", open.id, until, assignmentVersion);
   assert.ok(await withdrawQuestion(w.db, open.id, "Obsolete.", at(3)));
   const fresh = await question(w, 1, cause, "Check the new run.", at(4));
-  assert.equal(await snooze(w.db, item(1), open.id, "ann", until), false);
+  assert.equal(await snooze(w.db, item(1), open.id, "ann", assignmentVersion, until), false);
   assert.ok((await splitHome()).inbox.some((r) => r.question.id === fresh.id));
   assert.equal((await splitHome()).snoozed.length, 0);
   await post("ann", fresh.id, until);
   assert.ok(await answerQuestion(w.db, fresh.id, { login: "lee", at: at(5), via: "dashboard" }, "Done", []));
   assert.equal((await splitHome()).snoozed.length, 0);
+});
+
+test("snooze requests from before a reassignment cannot change a returned decision", async () => {
+  const w = (current = await (await world()).repo());
+  await coreIssue(w, 1);
+  const open = await question(w, 1, { kind: "cannot", rule: "ci-silent", head: null }, "Check CI.", at(1), ["ann"]);
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  const read = () => home(w.db, req("ann", "splitSnoozed=1"));
+  const post = (assignmentVersion: number, end: string | null) =>
+    setSnooze(w.db, req("ann", "", { json: { question: open.id, assignmentVersion, until: end } }));
+
+  const [before] = (await read()).inbox;
+  assert.ok(before);
+  const update = w.db.prepare("UPDATE questions SET inbox = ? WHERE id = ?");
+  await update.run(JSON.stringify(["lee"]), open.id);
+  await update.run(JSON.stringify(["ann"]), open.id);
+
+  await assert.rejects(setSnooze(w.db, req("ann", "", { json: { question: open.id, until } })), { status: 400 });
+  await assert.rejects(post(before.assignmentVersion, until), { status: 409 });
+  const [returned] = (await read()).inbox;
+  assert.equal(returned?.question.id, open.id);
+  assert.deepEqual(await post(returned.assignmentVersion, until), { until });
+
+  await assert.rejects(post(before.assignmentVersion, null), { status: 409 });
+  const [snoozed] = (await read()).snoozed;
+  assert.equal(snoozed?.question.id, open.id);
+  assert.deepEqual(await post(snoozed.assignmentVersion, null), { until: null });
 });
 
 test("the combined inbox keeps snoozed questions in its legacy order and cap", async () => {
@@ -120,7 +150,7 @@ test("the combined inbox keeps snoozed questions in its legacy order and cap", a
     ids.push((await question(w, n, cause, "Check CI.", askedAt)).id);
   }
   const until = new Date(Date.now() + 60 * 60_000).toISOString();
-  assert.ok(await snooze(w.db, item(1), ids[0]!, "ann", until));
+  assert.ok(await snooze(w.db, item(1), ids[0]!, "ann", 0, until));
 
   const legacy = await home(w.db, req());
   assert.deepEqual(legacy.inbox.map((r) => r.question.id), ids.slice(0, 20));

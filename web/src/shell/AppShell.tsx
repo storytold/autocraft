@@ -1,7 +1,6 @@
 // The app's frame: a left rail per role on desktop (collapsible), a header with search, Main CI, the live state, health warnings
 // and the user menu, and on phones a header, a drawer and bottom tabs.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
 import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, PlugsConnectedIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, TrainIcon, XIcon, type Icon } from "@phosphor-icons/react";
@@ -10,6 +9,7 @@ import { modules } from "../registry";
 import { can } from "../registry/permissions";
 import type { Permission, RouteDef } from "../registry/types";
 import { pollAt, useQuery } from "../api/client";
+import { recordSnoozeExpiry } from "../api/itemPagination";
 import type { User } from "../api/types";
 import { LiveDot, MainCiDots, NoRoute, RouteView, ShortcutSheet, UserMenu } from "./parts";
 import { redirectRoutes } from "./redirects";
@@ -96,17 +96,14 @@ type Rail = ReturnType<typeof useRail>;
 
 /** Open questions addressed to the reader, for the Home entry. */
 function useNeedsCount(): number | undefined {
-  const cache = useQueryClient();
   const { data } = useQuery("maintain-asked", (a) => a.maintain.asked(), { project: null, pollMs: (d) => pollAt(d?.nextSnooze) });
   const next = data?.nextSnooze;
   const previous = useRef(next);
   useEffect(() => {
     const at = previous.current;
     previous.current = next;
-    if (at && at !== next && Date.parse(at) <= Date.now()) {
-      void cache.invalidateQueries({ predicate: (q) => String(q.queryKey[0]).startsWith("v2:items:") });
-    }
-  }, [cache, next]);
+    if (at && at !== next && Date.parse(at) <= Date.now()) recordSnoozeExpiry(at);
+  }, [next]);
   return data?.count || undefined;
 }
 

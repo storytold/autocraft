@@ -124,13 +124,16 @@ const REASSIGN_STATUS: Record<Extract<Awaited<ReturnType<typeof reassignDecision
 /** Set or clear the caller's snooze. The browser sends the instant of its next local midnight. */
 export async function setSnooze(db: Db, req: Req): Promise<SnoozeReply> {
   const number = Number(req.params.n);
-  const { question, until } = obj(req.json);
+  const { question, assignmentVersion, until } = obj(req.json);
   if (!Number.isSafeInteger(number) || number <= 0 || typeof question !== "number" || !Number.isSafeInteger(question) || question <= 0) {
     throw new HttpError(400, t("Choose a valid open decision."));
   }
   const item = { repo: req.params.repo!, number };
   await needVisible(db, req, item.repo);
   if ((await quietHidden(db, req, [itemId(item)])).size) throw new HttpError(404, t("Decision unavailable."));
+  if (typeof assignmentVersion !== "number" || !Number.isSafeInteger(assignmentVersion) || assignmentVersion < 0) {
+    throw new HttpError(400, t("Refresh Home to update this decision's snooze."));
+  }
   let wakeAt: string | null = null;
   if (until !== null) {
     const now = Date.now();
@@ -139,8 +142,8 @@ export async function setSnooze(db: Db, req: Req): Promise<SnoozeReply> {
     wakeAt = new Date(end).toISOString();
     if (wakeAt !== until) throw new HttpError(400, t("Use a UTC timestamp for the resurfacing time."));
   }
-  if (!(await snooze(db, item, question, req.user.login, wakeAt))) {
-    throw new HttpError(409, t("This decision is no longer open in your inbox."));
+  if (!(await snooze(db, item, question, req.user.login, assignmentVersion, wakeAt))) {
+    throw new HttpError(409, t("This decision changed or is no longer open in your inbox."));
   }
   return { until: wakeAt };
 }

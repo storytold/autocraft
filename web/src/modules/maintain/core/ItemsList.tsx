@@ -3,7 +3,7 @@
 // the Filters panel holds the common searches and changes one qualifier each, and the active qualifiers show as removable chips.
 // Pasted text only filters; a command goes to the ticked rows through the same request call as everywhere, from the command bar
 // that shows while rows are ticked. The pane owns its scroll: the search block sticks to its top, the command bar sits under it.
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FunnelIcon, XIcon } from "@phosphor-icons/react";
 import { t } from "../../../../../src/i18n/index.ts";
@@ -11,6 +11,8 @@ import {
   COMMON_SEARCHES, DEFAULT_QUERY, itemOfValue, KINDS, parseItemQuery, presetOf, PRIORITIES, QUICK_VIEWS, STEPS, termValues, tokens, VIEWER_QUERY, withTerm, type Preset, type QueryKey, type QueryTerm,
 } from "../../../../../src/core/item-query.ts";
 import { useApi, useQuery } from "../../../api/client";
+import { itemsSnoozeExpiry, readLaterItemPages, subscribeItemsSnoozeExpiry, type ItemPage } from "../../../api/itemPagination";
+import { usePageProject, withProject } from "../../../api/scope";
 import type { ItemKey, ItemsRow, ViewLabel } from "../../../api/v2";
 import { Button } from "../../../ui/atoms/Button";
 import { Chip } from "../../../ui/atoms/Chip";
@@ -145,36 +147,49 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const api = useApi();
+  const project = usePageProject();
+  const expiry = useSyncExternalStore(subscribeItemsSnoozeExpiry, itemsSnoozeExpiry);
   const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
-  const { data, error, refetch } = useQuery(`v2:items:${label ?? ""}:${q}`, (a) => a.v2.items(filter));
-  // Later pages are fetched on request and kept beside the live first page; they restart when the filter changes.
-  const [more, setMore] = useState<{ rows: ItemsRow[]; next: string | null } | null>(null);
+  const { data, error, loading: firstLoading, refetch } = useQuery(`v2:items:${expiry}:${label ?? ""}:${q}`, (a) => a.v2.items(filter), { project });
+  // An expired snooze restarts pagination, since old cursors were issued for a different result.
+  const [more, setMore] = useState<ItemPage<ItemsRow> | null>(null);
   const [loading, setLoading] = useState(false);
+  const request = useRef<symbol | null>(null);
   const list = useRef<HTMLUListElement>(null);
   const timer = useRef<number | undefined>(undefined);
-  useEffect(() => { setMore(null); setPicked(new Set()); }, [label, q]);
+  useLayoutEffect(() => {
+    setMore(null);
+    setLoading(false);
+    return () => { request.current = null; };
+  }, [expiry, label, q, project]);
+  useEffect(() => setPicked(new Set()), [label, q, project]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
-  const next = more ? more.next : data?.next ?? null;
+  const next = firstLoading ? null : more ? more.next : data?.next ?? null;
+  const selectRows = (extra: ItemsRow[]) => setPicked(new Set([...(data?.rows ?? []), ...extra].map((r) => openKey(r.item))));
   const loadMore = async (all: boolean) => {
-    if (!next || loading) return;
+    if (firstLoading || request.current || expiry !== itemsSnoozeExpiry()) return;
+    if (!next) {
+      if (all) selectRows(more?.rows ?? []);
+      return;
+    }
+    const id = Symbol();
+    request.current = id;
+    const current = () => request.current === id && expiry === itemsSnoozeExpiry();
     setLoading(true);
     try {
-      let rowsNow = more?.rows ?? [];
-      let cursor: string | null = next;
-      for (let i = 0; cursor && (all ? i < 40 : i < 1); i++) {
-        const r = await api.v2.items({ ...filter, cursor });
-        rowsNow = [...rowsNow, ...r.rows];
-        cursor = r.next;
-      }
-      setMore({ rows: rowsNow, next: cursor });
-      return rowsNow;
+      const page = await readLaterItemPages({ rows: more?.rows ?? [], next }, all ? 40 : 1,
+        (cursor) => withProject(project, () => api.v2.items({ ...filter, cursor })), current);
+      if (!page || !current()) return;
+      setMore(page);
+      if (all) selectRows(page.rows);
+    } catch (error) {
+      if (current()) throw error;
     } finally {
-      setLoading(false);
+      if (request.current === id) {
+        request.current = null;
+        setLoading(false);
+      }
     }
-  };
-  const selectAll = async () => {
-    const extra = next ? (await loadMore(true)) ?? more?.rows ?? [] : more?.rows ?? [];
-    setPicked(new Set([...(data?.rows ?? []), ...extra].map((r) => openKey(r.item))));
   };
   const set = (patch: Record<string, string | null>) => {
     const n = new URLSearchParams(params);
@@ -276,7 +291,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
           <>
             {staff && (
               <div className="flex items-center gap-3 px-4 pt-2 text-sm">
-                <TextButton disabled={loading} onClick={() => void selectAll()}>{next ? t("Select all in this result") : t("Select all")}</TextButton>
+                <TextButton disabled={firstLoading || loading} onClick={() => void loadMore(true)}>{next ? t("Select all in this result") : t("Select all")}</TextButton>
               </div>
             )}
             <ul ref={list} aria-label={t("Items")} className="divide-y divide-line">

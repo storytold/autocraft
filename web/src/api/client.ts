@@ -115,7 +115,7 @@ export interface Api {
     withdraw(repo: RepoName, number: number, key: string): Promise<WithdrawReply>;
     /** Moves the open decision `question` (the id the page showed) to the login `to`; see ReassignShape for who may. */
     reassign(repo: RepoName, number: number, body: { question: number; to: string }): Promise<ReassignReply>;
-    snooze(repo: RepoName, number: number, body: { question: number; until: string | null }): Promise<SnoozeReply>;
+    snooze(repo: RepoName, number: number, body: { question: number; assignmentVersion: number; until: string | null }): Promise<SnoozeReply>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
     /** Merges per day and the period's reviews, implementations and backlog change, for the last 7 or 30 days. */

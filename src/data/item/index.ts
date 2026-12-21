@@ -934,13 +934,14 @@ export async function moveOpenQuestion(db: Db, id: number, from: readonly string
 }
 
 /** Changes inbox visibility for just this recipient. Lock the question against resolution and reassignment. */
-export async function setQuestionSnooze(db: Db, item: ItemKey, id: number, login: string, until: string | null): Promise<boolean> {
+export async function setQuestionSnooze(db: Db, item: ItemKey, id: number, login: string, assignmentVersion: number, until: string | null): Promise<boolean> {
   const q = queryDb(db);
   return db.write(async () => {
-    const row = await q.get(q.k.selectFrom("main.questions").select("inbox")
+    const row = await q.get(q.k.selectFrom("main.questions").select(["inbox", "assignment_version"])
       .where("id", "=", id).where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "open")
       .$if(db.dialect === "postgres", (query) => query.forUpdate()));
-    const inbox = parse<unknown>(row?.inbox, null);
+    if (row?.assignment_version !== assignmentVersion) return false;
+    const inbox = parse<unknown>(row.inbox, null);
     if (!Array.isArray(inbox) || !inbox.some((name) => typeof name === "string" && name.toLowerCase() === login)) return false;
     if (until === null) {
       await q.run(q.k.deleteFrom("main.question_snoozes").where("question_id", "=", id).where("login", "=", login));

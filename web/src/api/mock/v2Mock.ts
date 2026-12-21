@@ -188,7 +188,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       },
       home: () => {
         const now = new Date().toISOString();
-        const decisions = rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question!, blockedPrs: 0 }));
+        const decisions = rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question!, blockedPrs: 0, assignmentVersion: 0 }));
         const snoozed = decisions.flatMap((r) => {
           const until = snoozes.get(r.question.id);
           return until && until > now ? [{ ...r, until }] : [];

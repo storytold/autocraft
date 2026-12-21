@@ -225,7 +225,7 @@ export type ItemEventsResponse = {
 
 // ---- Home --------------------------------------------------------------------------------------------------------------------------
 
-export type InboxEntry = ItemFacts & StateFields & { item: ItemKey; question: QuestionShape; blockedPrs: number };
+export type InboxEntry = ItemFacts & StateFields & { item: ItemKey; question: QuestionShape; blockedPrs: number; assignmentVersion: number };
 
 /** `GET /api/v2/home`: what needs the caller, what is stuck, and the work in flight. */
 export type HomeResponse = {

@@ -23,6 +23,7 @@ helper-usage-reads.test.ts
 install-token.test.ts
 investigate.test.ts
 item-chat-rows.test.ts
+items-pagination.test.ts
 jev-cloudflare.test.ts
 kube-exec.test.ts
 lock.test.ts

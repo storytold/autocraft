@@ -197,7 +197,7 @@ export async function loadWaitingItems(db: Db, repos: readonly string[], limit: 
   return rows.map((r) => ({ repo: r.repo as string, number: Number(r.number) }));
 }
 
-export type InboxQuestion = { id: number; item: ItemKey; snoozedUntil: string | null };
+export type InboxQuestion = { id: number; item: ItemKey; assignmentVersion: number; snoozedUntil: string | null };
 
 /** Current questions for `login`, oldest first, with any snooze that is still in effect. */
 export async function loadInboxItems(db: Db, repos: readonly string[], login: string, now: string): Promise<InboxQuestion[]> {
@@ -205,7 +205,7 @@ export async function loadInboxItems(db: Db, repos: readonly string[], login: st
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("questions as q")
     .leftJoin("main.question_snoozes as s", (j) => j.onRef("s.question_id", "=", "q.id").on("s.login", "=", login.toLowerCase()).on("s.until_at", ">", now))
-    .select(["q.repo", "q.number", "q.id", "s.until_at"])
+    .select(["q.repo", "q.number", "q.id", "q.assignment_version", "s.until_at"])
     .where("q.state", "=", "open").where(kx.inList(db, "q.repo", repos))
     .where((eb) => {
       const valid = eb.case().when(kx.jsonValid(db, "q.inbox")).then(eb.ref("q.inbox")).end();
@@ -214,7 +214,7 @@ export async function loadInboxItems(db: Db, repos: readonly string[], login: st
         .where(kx.ciEq(db, "recipient.value", eb.val(login))));
     })
     .orderBy("q.asked_at").orderBy("q.id"));
-  return rows.map((r) => ({ id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, snoozedUntil: r.until_at }));
+  return rows.map((r) => ({ id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, assignmentVersion: r.assignment_version, snoozedUntil: r.until_at }));
 }
 
 export async function loadInboxQuestions(db: Db, items: readonly ItemKey[]): Promise<Map<string, Question[]>> {
