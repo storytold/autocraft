@@ -492,7 +492,8 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
 
   // I2: working exactly while a claimed run or a merge call in flight decides it (next() check 4).
   const p = pushing[0];
-  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running");
+  // A running deep review holds only the merge step (src/item/next.ts deepHold): the row may wait on something else meanwhile.
+  const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running" && !(t.kind === "review" && t.scope === "deep"));
   const runs = p ? p.state === "running" : runningReadOnly;
   const running = tasks.filter((t) => t.state === "running");
   const endPending = running.length > 0 && running.every((t) => live.pendingEnd.has(t.id));

@@ -293,6 +293,7 @@ export function planCommands(p: RunPlan, o: { repo: string; key?: (written: stri
         if (on.length) out.push({ word: "after", on });
         break;
       }
+      case "deep-review": case "stop-deep-review": out.push({ word: s.skill }); break;
       case "hold": case "resume": case "backlog": case "take": case "release": out.push({ word: s.skill }); break;
       case "weight": break;
     }

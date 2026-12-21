@@ -987,11 +987,14 @@ export type Tries = {
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
  * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries, or `ci-fix:main` for an ejected PR's CI fix on the
- * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base.
+ * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base, or `review:deep`
+ * for a person's deep review (review scope `deep`), which never counts toward the pipeline's own reviews and ends after one failed
+ * try (src/item/reduce.ts deepFailed).
  */
-export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main";
+export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main" | "review:deep";
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
-export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown } }): TriesKey | null {
+export function triesKey(task: { kind: TaskKind; scope?: string | null; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown } }): TriesKey | null {
+  if (task.kind === "review" && task.scope === "deep") return "review:deep";
   if (task.kind === "ci-fix" && task.trigger?.carFix) return "ci-fix:car";
   if (task.kind === "ci-fix" && task.trigger?.onMain) return "ci-fix:main";
   if (task.kind !== "do") return task.kind;

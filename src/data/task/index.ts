@@ -230,7 +230,7 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
     const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
       .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
       .where("kind", "=", "review").where("state", "=", "done").where("restricted", "=", 0).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
-      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
+      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate", "deep"])])).orderBy("id"), { label: "task.reviewsAt" });
     // Oldest first: the newest of each PR stays.
     for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
   }
@@ -676,7 +676,7 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   const takeovers: { id: number; trigger: TaskTrigger }[] = [];
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
-    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
+    const key = triesKey({ kind: t.kind as TaskKind, scope: t.scope, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
     if (t.kind === "do" && trigger.preset === "takeover" && trigger.takeover) {

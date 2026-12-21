@@ -26,6 +26,7 @@ import { steerTracker } from "../review/steer.ts";
 import { RunRows } from "../run-rows.ts";
 import { carriedReview, reviewPasses } from "../review/variant.ts";
 import { investigationOf, investigationRecommendation } from "../investigate.ts";
+import { deepBlindPrompt, deepFindings, deepPasses, deepResult, savedDeep } from "../review/deep.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -320,7 +321,7 @@ function questionOf(v: unknown, repo: string, kind: "decision" | "author-work"):
  */
 function posts(scope: ReviewScope, r: TaskResult): boolean {
   switch (scope) {
-    case "full": case "issue": case "investigate": return true;
+    case "full": case "issue": case "investigate": case "deep": return true;
     case "final": case "pre-merge": return !!r.findings?.length;
     case "delta": return r.accepted === false || !!r.findings?.length;
     case "post-merge": case "fix-check": return false;
@@ -362,6 +363,10 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
     }
   }
   if (scope === "delta" && r.accepted === false) return t("The commits after {from} need a maintainer's decision.", { from: short(task.trigger.from) || t("the reviewed head") });
+  if (scope === "deep") {
+    if ((r.findings ?? []).some((f) => f.blocking)) return t("Deep review, built and run. Blocking problems found:");
+    return r.findings?.length ? t("Deep review, built and run. Nothing found that blocks the merge. Other findings:") : t("Deep review, built and run. No blocking problems found.");
+  }
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Blocking problems found:");
   return r.findings?.length ? t("Nothing found that blocks the merge. Other findings:") : t("No blocking problems found.");
 }
@@ -378,6 +383,8 @@ function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?:
   if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Recommendation: fix the blocking problems above before the merge.");
+  // A deep review is an extra check: the review of record gives the merge recommendation.
+  if (scope === "deep") return t("Recommendation: nothing the runs showed blocks the merge.");
   // A pre-merge review's non-blocking findings in the PR's files are fixed in one fix-up before the merge (reduce.ts addFindings).
   if (scope === "pre-merge" && (r.findings ?? []).some((f) => f.inPr && !f.placement)) return t("Recommendation: AutoCraft fixes the findings in this pull request's files before the merge.");
   return t("Recommendation: merge after CI passes.");
@@ -535,9 +542,11 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
     run = [];
   }
   const checked = r.checked ? block(r.checked) : "";
+  // A deep review's checks for a person on another system are shown, as they are left to a person.
+  const platform = r.platformChecks?.length ? whole([`**${t("Checks for a person")}**`, r.platformChecks.map((c) => `- ${clean(c)}`).join("\n")]) : "";
   // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply, commentPieces), fenced and
   // folded blocks closed and reopened.
-  const body = [...parts, whole(run), fold(t("What was checked"), checked && whole([checked])), whole([foot]), laterPushes(task, standing), whole([closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
+  const body = [...parts, whole(run), platform, fold(t("What was checked"), checked && whole([checked])), whole([foot]), laterPushes(task, standing), whole([closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
   return { body, comments };
 }
 
@@ -603,7 +612,11 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";
-  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined, input?.context?.upstreams ?? []), input?.diff);
+  const first = input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined;
+  const upstreams = input?.context?.upstreams ?? [];
+  // A deep review keeps only findings a run shows, each with its reproduction (src/task/review/deep.ts).
+  const deep = scope === "deep" ? deepFindings(raw.findings, first, task.headAtStart, (x) => findingsOf([x], undefined, upstreams)[0], FINDINGS_MAX) : null;
+  const findings = ofIssue ? [] : scopedFindings(scope, task, deep?.findings ?? findingsOf(raw.findings, first, upstreams), input?.diff);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
@@ -612,7 +625,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const verifiedClear = (task.trigger.verify ?? []).filter((n) => clear.has(n));
   const checked = prose(raw.checked, PROSE_CHARS);
   const result: TaskResult = {
-    summary, ...(checked && { checked }), ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
+    summary, ...(checked && { checked }), ...(deep && deepResult(raw, deep.left, checked)), ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
     ...(breaks.length && { breaks }), ...(verifiedClear.length && { verifiedClear }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
     ...(input?.standing?.fixesOff && !ofIssue && { suggestions: true as const }),
   };
@@ -645,7 +658,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     if (rec) result.recommendation = rec;
   }
   if (report.outcome === "needs-decision") {
-    if (ofIssue || scope === "post-merge" || scope === "pre-merge" || scope === "fix-check") return failed(`a ${scope} review asked for a decision`, result);
+    if (ofIssue || scope === "post-merge" || scope === "pre-merge" || scope === "fix-check" || scope === "deep") return failed(`a ${scope} review asked for a decision`, result);
     const q = questionOf(raw.question, repo, scope === "delta" && accepted === false ? "author-work" : "decision");
     if (!q) return failed("the review asked for a decision without a readable question", result);
     result.question = q;
@@ -667,20 +680,23 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
 export const reviewKind: KindModule & { context: typeof reviewContext } = {
   kind: "review",
   seed: (task) => (scopeOf(task) === "issue" || scopeOf(task) === "investigate" ? { at: "default-head", ref: null } : { at: "head", ref: task.headAtStart }),
-  prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
+  prompt: (input) => (scopeOf(input.task) === "deep" ? deepBlindPrompt(input) : reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null)),
   scopeSentence: () => null,
   end: reviewEnd,
   beforeRun: (db, task, inputs) => reviewBeforeRun(db, task, { ...reviewContextDeps, prDiff: inputs.prDiff }),
   context: reviewContext,
   lint: (db, task, report, o) => lintReview(db, task, report, o),
   strip: stripReview,
-  // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
-  passes: async (db, c) => await reviewPasses(db, c, reviewKind),
-  carryPasses: carriedReview,
+  // A full review under a variant other than the baseline (setting review_variant) runs its passes first; a deep review runs its
+  // first turn as a pass, and the second as the plan's loop (src/task/review/deep.ts).
+  passes: async (db, c) => (c.task.scope === "deep" ? await deepPasses(c, reviewKind) : await reviewPasses(db, c, reviewKind)),
+  carryPasses: (saved) => savedDeep(saved) ?? carriedReview(saved),
   // A post-merge review's blocking findings without a class are classed before the reducer reads them. A review of a pull request
   // that someone else's push kept running is steered to the new head (src/task/review/steer.ts): its result says when it covers it.
   run: async (db, task, run, deps) => {
     if (task.scope === "post-merge" || isIssueReview(task)) return await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session));
+    // A deep review is not steered: it finishes at the head it built, and its post says which.
+    if (task.scope === "deep") return await runTask(db, task, run, reviewKind, deps.session);
     // The steering reads the run's steer record through the rows the run keeps: one look for each read.
     const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
     const steer = steerTracker(db, task, run.id, () => rows.steerRecord());

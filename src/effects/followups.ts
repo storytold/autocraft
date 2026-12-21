@@ -227,7 +227,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
     });
   }
   // The files the newest review before the merge did not read, which a person's approval merged as they were.
-  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "fix-check" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
+  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "fix-check" && t.scope !== "issue" && t.scope !== "investigate" && t.scope !== "deep").sort((a, b) => b.id - a.id)[0];
   if (review?.result?.uncovered?.length) {
     const u = uncoveredFollowUp(item, review.headAtStart, review.result.uncovered);
     add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null, "medium");

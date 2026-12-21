@@ -706,7 +706,8 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
  * accepted delta review at a head the current head is reached from by our own pushes alone, where each of our fix-ups since
  * the approval had a fix-check that finished reading, pass or fail (fixesChecked; checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
  * the merge waits for (preMergeOf; `quiet`: a quiet PR gets none). `reviewDone`: goal review, a full review done since the goal
- * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review.
+ * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review,
+ * and so is a deep review, an extra check a person starts beside the review of record.
  * `recommendation` comes from the newest full review that replied or gave one, since a delta review gives none; `lastReviewTaskId`
  * is the newest review of any scope, so a newer delta review still replaces the question it asked.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
@@ -715,7 +716,8 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
  */
 export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null, quiet = false): ReviewFacts {
   const since = row.started?.at ?? null;
-  const reviews = tasks.filter((t) => readCode(t) && t.scope !== "fix-check" && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
+  // A deep review is an extra check beside the review of record: it covers no head and gives no recommendation.
+  const reviews = tasks.filter((t) => readCode(t) && t.scope !== "fix-check" && t.scope !== "deep" && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
   const covers = (t: Task) => { const h = coveredHead(t); return h !== null && checkedOwnPath(row, edges, tasks, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));

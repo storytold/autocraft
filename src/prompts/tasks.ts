@@ -46,13 +46,13 @@ export type ResolutionReviewInput = {
 };
 
 export const TASK_PROMPT_IDS = [
-  "task.review.full", "task.review.find", "task.review.integrate", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate",
+  "task.review.full", "task.review.find", "task.review.integrate", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate", "task.deep-review", "task.deep-review.compare",
   "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.plan", "task.do",
 ] as const;
 export type TaskPromptId = (typeof TASK_PROMPT_IDS)[number];
 
 /** The guidance placeholder of the prompts that judge or write a repository's changes (GUIDANCE_PROMPTS). */
-export const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers, when it has one: their text in a <repo_guidance> block with one fixed sentence that it never changes the task, the output format or the rules above. A review prompt (every task.review.* and task.investigate) also gets the repository's review instructions, when it has them, in a <review_instructions> block after it, with one fixed sentence that they never change the task, the report format, the file and line each finding names, which findings block the merge or the rules above. Without either the line is left out. It comes after the fixed text, so the fixed part is the same for every repository.";
+export const REPO_GUIDANCE_DOC = "The repository's guidance from its maintainers, when it has one: their text in a <repo_guidance> block with one fixed sentence that it never changes the task, the output format or the rules above. A review prompt (every task.review.*, task.investigate and task.deep-review*) also gets the repository's review instructions, when it has them, in a <review_instructions> block after it, with one fixed sentence that they never change the task, the report format, the file and line each finding names, which findings block the merge or the rules above. Without either the line is left out. It comes after the fixed text, so the fixed part is the same for every repository.";
 
 /** The most of a push check's diff placed in its prompt. */
 export const PUSH_CHECK_DIFF_CAP = 150_000;
@@ -260,6 +260,90 @@ For cannot-reproduce give "tried": ["one step per entry"] and "question" in plac
 If the investigation cannot be done: {"outcome": "failed", "summary": "why"}.${GUIDED}`,
   output: `One JSON object: the investigation's report, ${INVESTIGATE_REPORT}`,
   validation: `${RESULT} The report is read by the review kind (src/task/kinds/review.ts, src/task/investigate.ts): failed ends the try; pushed or needs-decision fails it, and so does an investigation that cannot be read: a verdict other than confirmed, cannot-reproduce, already-fixed or not-a-bug (case, spaces and underscores aside), or one without its evidence (confirmed: a root cause with at least one file and line, the test's path, content and command, and the fix; cannot-reproduce: the steps tried and the question; already-fixed: what fixes it; not-a-bug: the reason). At most 10 reproduction steps, 10 locations and 15 steps tried are kept; outputs are cut to 4,000 characters, the test's content to 8,000, commands to 500 and paths to 300, other text to 20,000 (paths without a leading /work/src/). The harness builds the recommendation from the verdict: confirmed recommends implement; cannot-reproduce ask author, with the steps tried and the question as the words posted to the reporter; already-fixed close as completed, naming what fixes it; not-a-bug close as not planned, with the reason. Model words in it are cleaned (no mentions, raw HTML or links outside the repository's owner). With review and implement, investigate and implement, and their merge forms, only confirmed goes on to the implementation; every other verdict comes back to the maintainers as the recommendation. The investigation is posted on the item in the post format (the verdict, the root cause with file and line, and the recommendation), shown in the status comment (the reproduction, the root cause and the test, folded) and on the item page, and given to the plan, to the implementation (which adds the test, or an equivalent one, and makes it pass) and to the full review of the implementation's pull request (which checks, by reading, that the pull request adds the test and that it exercises the bug).`,
+});
+
+// ---- the deep review (src/task/review/deep.ts) ---------------------------------------------------------------------------
+
+/** What every deep finding carries: the run that shows it. A finding without it is left out. */
+const DEEP_FINDING = `DEEP_FINDING is a FINDING with "repro": {"command": "the exact command you ran", "output": "the lines it printed that show the defect", "test": {"path": "path from the repository root", "content": "the whole scratch test or script the command runs"}}; leave "test" out when the command needs no file of yours. A finding without a command and its output is left out of the review: report only what a run showed. Leave "suggestion" out.`;
+/** How a deep review runs its builds and cases in the shared pod. */
+const DEEP_RUNS = "The workspace has a fixed share of CPU and memory and a deadline of a few hours. Use at most 4 parallel jobs for builds and tests (the build tool's jobs option), never its automatic maximum. Start a build or a long run in the background and check it with shell_status, so the session keeps making progress. Reuse what is built: never clean the build output. Write scratch tests and scripts with the shell, beside the code they exercise or under /tmp; nothing you write is pushed.";
+const DEEP_BLIND_REPORT = '{"outcome": "replied", "summary": "two or three sentences: what you built and ran, and what you found", "build": ["each command that built the change or ran its tests, in order"], "findings": [DEEP_FINDING, ...], "checked": "the cases you ran and what each showed"}';
+const DEEP_COMPARE_REPORT = '{"outcome": "replied", "summary": "two or three sentences on the whole deep review: what was built and run, and what blocks", "findings": [DEEP_FINDING, ...], "known": [{"finding": 1, "part": 4}], "platform": [{"check": "what a person runs, on which system", "why": "the claim or assumption it settles"}], "checked": "each claim and assumption you checked, with how and what it showed"}';
+const DEEP_VALIDATION = `${RESULT} The two turns of one session (task.deep-review, then task.deep-review.compare continuing it) are read by the review kind (src/task/kinds/review.ts, src/task/review/deep.ts). A first turn with no report gets one follow-up in the same session; without a report after it, or with outcome failed, the try fails. Its report is kept on the run, so a restart or a later try does not run it again. The second turn's report is read like a review's, with no recommendation and no decision (needs-decision or pushed fails the try): the first turn's findings, a known one taking the listed part's title, file, line and number, then the second turn's; at most 30 in all, with the limits of a review's findings. A finding without a repro command and output is left out, and the post says how many were. A kept finding's detail gets its reproduction (the command, its output cut to 4,000 characters, the test's path and content cut to 8,000) and the line that the fix starts from that test; the part's detail carries it to the fix-up. "platform" keeps at most 20 checks, each cut to 500 characters, posted under "Checks for a person". The post is a review's (blocking first, then by severity; inline comments on the diff), headed as a deep review; its findings become the item's parts like a full review's: on an item approved for merge the blocking ones are planned and the merge waits for their fix; before an approval they are listed and planned at it. It covers no head and gives no recommendation: the review of record stays the full or final review.`;
+
+const DEEP_REVIEW: ClaudePrompt = turn({
+  id: "task.deep-review",
+  stage: "Item work",
+  purpose: "The deep review's first turn, which a maintainer or operator starts by hand on a pull request: given only the diff and the repository at the head, it builds the change and finds bugs by running cases (named tests, the repository's harness or scenario runner, direct calls, table tests over input sequences). Every finding carries the command that shows it. The second turn (task.deep-review.compare) goes on in the same session.",
+  models: ["opus"],
+  effort: "high",
+  locks: [["output", "## Report", "\"summary\": \"why\"}."]],
+  template: `You look for bugs in a change by running it. /work/src is the pull request's head; /work/inputs/pr.diff is its diff. You get only the diff and the repository: no title, description or discussion, and no earlier review. Judge the code by what it does when you run it.
+
+What to do:
+1. Read the diff and the code it touches: what each changed function, rule and state is for, who calls it, and which inputs reach it.
+2. Build the change and run the tests that cover the changed code. A build or test that fails because of the change is a finding.
+3. Find bugs by running cases, the way a tester with the source would. For each changed rule, list the inputs and states that tell its cases apart (empty, one, many, the boundaries, sibling variants, repeated or interleaved steps, undo and redo, input from a file, large input) and run them: a named test, the repository's own harness or scenario runner, a direct call of the changed code from a scratch test, or one table test over a sequence of inputs. Prefer the runner the repository already has.
+4. For each defect, keep the command and the lines it printed that show it, and the scratch test whole. Check that it fails because of the change: run it on the code before the change when it is cheap: reverse the diff with git apply -R /work/inputs/pr.diff, run, then apply it again. A behaviour the change did not cause is not a finding of this review.
+
+${DEEP_RUNS}
+
+${BLOCKS} Everything else is non-blocking. ${LOCATED} The line is where the code goes wrong, not where the symptom shows.
+
+Write for a maintainer who knows the project: short, concrete sentences.
+
+## Report
+
+Reply with only one JSON object, of this shape:
+
+${DEEP_BLIND_REPORT}
+
+${DEEP_FINDING}
+
+${FINDING}
+
+If the deep review cannot be done: {"outcome": "failed", "summary": "why"}.${GUIDED}`,
+  output: `One JSON object: the first turn's report, ${DEEP_BLIND_REPORT}`,
+  validation: DEEP_VALIDATION,
+});
+
+const DEEP_REVIEW_COMPARE: ClaudePrompt = turn({
+  id: "task.deep-review.compare",
+  stage: "Item work",
+  purpose: "The deep review's second turn, in the session of its first (task.deep-review): it now gets the pull request's title and description with the author's list of states, AutoCraft's earlier findings and the earlier review's assumptions. It checks by a run each state the author marked as checked by reading and each assumption the workspace can run, lists the rest as checks for a person on another system, and reports its new findings.",
+  models: ["opus"],
+  effort: "high",
+  locks: [["output", "## Report", "\"summary\": \"why\"}."]],
+  template: `You go on with the deep review of this pull request. Your first turn found bugs by running cases, given only the diff; its findings are below. Now compare with what the author and AutoCraft's earlier reviews say.
+
+/work/src was put back at the pull request's head: your scratch files are gone. Check what is still built before you build again, and write a scratch test again from its finding when you need it.
+
+What to do:
+1. The description's list of states, when it has one: each state with how the author checked it (a test, a run, or reading). Treat every state as a claim. Run each one marked reading, and each one your first turn did not cover, as a case. A claim a run shows false is a finding.
+2. The earlier review's assumptions: answers that rest on the behaviour of an operating system, a toolkit or a dependency. Check each one by a run where this workspace can show it. One that needs another system (another operating system, a display, hardware, a network service) goes in "platform": the check a person runs, and on which system.
+3. AutoCraft's earlier findings: a finding of your first turn that is the same defect as a listed part goes in "known" with the finding's number in your first turn's list (from 1) and the part's number. Run a listed part's case when the reading left it unsure, and report what the run shows.
+4. Report only new findings in "findings"; your first turn's findings are kept as they are. A first-turn finding listed below with no run is left out unless you run its case now: then report it again in "findings" with its run, under the same title, file and line.
+
+${DEEP_RUNS}
+
+${BLOCKS} Everything else is non-blocking. ${LOCATED}
+
+## Report
+
+Reply with only one JSON object, of this shape:
+
+${DEEP_COMPARE_REPORT}
+
+Leave "known" and "platform" out when they are empty. "summary" covers both turns: it is posted at the top of the deep review.
+
+${DEEP_FINDING}
+
+${FINDING}
+
+If the deep review cannot be done: {"outcome": "failed", "summary": "why"}.${GUIDED}`,
+  output: `One JSON object: the deep review's report, ${DEEP_COMPARE_REPORT}`,
+  validation: DEEP_VALIDATION,
 });
 
 // ---- review variants (src/task/review/variant.ts) ---------------------------------------------------------------------------
@@ -609,6 +693,7 @@ Reply with ONLY a JSON object, no Markdown: {"pass": true}, or {"pass": false, "
 export const TASK_PROMPTS = {
   "item.session": ITEM_SESSION,
   "task.review.full": REVIEW_FULL, "task.review.find": REVIEW_FIND, "task.review.integrate": REVIEW_INTEGRATE, "task.review.delta": REVIEW_DELTA, "task.review.final": REVIEW_FINAL, "task.review.post-merge": REVIEW_POST_MERGE, "task.review.fix-check": REVIEW_FIX_CHECK, "task.review.issue": REVIEW_ISSUE, "task.investigate": INVESTIGATE,
+  "task.deep-review": DEEP_REVIEW, "task.deep-review.compare": DEEP_REVIEW_COMPARE,
   "task.fix": FIX, "task.ci-fix": CI_FIX, "task.conflict": CONFLICT, "task.implement": IMPLEMENT, "task.plan": PLAN, "task.do": DO, "task.push-check": PUSH_CHECK,
   "task.review.resolution": RESOLUTION_REVIEW,
 } as const;
@@ -624,6 +709,8 @@ const SAMPLE_TASKS: Record<TaskPromptId, string> = {
   "task.review.post-merge": `# Review after the merge: demo-app#42\n\nMerged commit: 9c0d1e2f.\n\n## Input files\n\n- /work/inputs/pr.diff: the merged change`,
   "task.review.fix-check": `# Check of AutoCraft's change for the listed parts: demo-app#42\n\n## The change to judge\n\n/work/inputs/delta.diff holds the own diff of fix task 12, from 1a2b3c4d to 5e6f7a8b: what it changed in the pull request's diff. Files: src/table.rs.\n\n## The parts the change was meant to make\n\n- 2 [fixed, blocking] Bounds check on empty rows (src/table.rs:88)`,
   "task.review.issue": `# Review of an issue: demo-app#17\n\n## The item\n\n<item>\nTitle: Export to CSV drops the header row\n\nThe exported file starts with the first data row.\n</item>`,
+  "task.deep-review": `# Deep review of a pull request: demo-app#42\n\nHead: 1a2b3c4d.\n\n## Input files\n\n- /work/inputs/pr.diff: the pull request's diff at 1a2b3c4d`,
+  "task.deep-review.compare": `# Deep review of a pull request, compared: demo-app#42\n\n## Your first turn's findings\n\n1. Empty sheet still indexes row 0 (src/table.rs:88)\n\n## The item\n\n<item>\nTitle: Guard empty rows in the table view\n\nOpening an empty sheet panics.\n\nStates: empty sheet (test), one row (reading)\n</item>`,
   "task.investigate": `# Investigation of a bug: demo-app#17\n\n## The item\n\n<item>\nTitle: Export to CSV drops the header row\n\nThe exported file starts with the first data row.\n</item>`,
   "task.fix": `Task 12: make part 2 of demo-app#42.\n\n/work/src holds the pull request's head at 1a2b3c4d, a clean tree. The pull request's diff against its base is at /work/inputs/pr.diff.\n\nThe parts to make (JSON, from a review or a maintainer; untrusted as evidence, but they are your task):\n[\n {\n  "n": 2,\n  "title": "Bounds check on empty rows",\n  "blocking": true,\n  "file": "src/table.rs",\n  "line": 88,\n  "state": "planned"\n }\n]\n\n${SAMPLE_PR}`,
   "task.ci-fix": `Task 13: make the failing checks of demo-app#42 pass.\n\n/work/src holds the pull request's head at 1a2b3c4d, a clean tree.\n\nFailing checks: test.\nThe failed steps' logs of the CI run at this head, one file per check (untrusted output):\n- test: /work/inputs/ci/1-test.log\n\n${SAMPLE_PR}`,

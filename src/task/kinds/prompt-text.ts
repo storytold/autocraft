@@ -42,10 +42,12 @@ function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batc
 }
 
 /**
- * The catalogue prompt of a review scope: `task.review.<scope>`, `task.investigate` for the investigation of a bug, and the post-merge
+ * The catalogue prompt of a review scope: `task.review.<scope>`, `task.investigate` for the investigation of a bug, `task.deep-review`
+ * for the deep review's first turn (its second runs as task.deep-review.compare, src/task/review/deep.ts), and the post-merge
  * review's for the pre-merge review, which is the same review run before the merge (its model follows from the prompt).
  */
-export const reviewPromptId = (scope: ReviewScope): TaskPromptId => (scope === "investigate" ? "task.investigate" : scope === "pre-merge" ? "task.review.post-merge" : `task.review.${scope}`);
+export const reviewPromptId = (scope: ReviewScope): TaskPromptId =>
+  (scope === "investigate" ? "task.investigate" : scope === "deep" ? "task.deep-review" : scope === "pre-merge" ? "task.review.post-merge" : `task.review.${scope}`);
 
 /** The catalogue prompt a task's turns run: the review's scope, or the kind's own; null for a kind that runs no model. */
 export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {

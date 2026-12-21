@@ -291,6 +291,9 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
       case "review":
         if (c.investigate && row.kind === "pr") return no(t("{ref} is a pull request; investigate is for issues. Send review.", { ref }));
         break;
+      case "deep-review": case "stop-deep-review":
+        if (row.kind === "issue") return no(t("{ref} is an issue; a deep review is for pull requests. Send investigate.", { ref }));
+        break;
       case "implement":
         if (row.kind === "pr") return no(t("{ref} is a pull request; implement is for issues. Send merge or review.", { ref }));
         break;
@@ -496,6 +499,40 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     for (const x of o.live.readOnly) if (x.task.kind === "review" && x.task.scope === "investigate" && !replaced.includes(x.task.id)) replaced.push(x.task.id);
     for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i]!.kind === "review" && tasks[i]!.scope === "investigate") tasks.splice(i, 1);
   };
+  /**
+   * `deep review` on a pull request: its deep review is queued at the head the person saw, beside whatever the item does; the goal,
+   * the approval and the parts stay. One per item: while one is live, or one is queued in the same message, the reply says where it
+   * stands and nothing more is queued.
+   */
+  const deepReview = (): void => {
+    if (row.kind !== "pr") return;
+    const live = o.live.readOnly.find((x) => x.task.kind === "review" && x.task.scope === "deep" && !replaced.includes(x.task.id));
+    if (live) {
+      const at = live.task.createdAt.slice(11, 16);
+      lines.push(live.claimed
+        ? t("A deep review of {ref} is already running (task {id}, asked at {at} UTC); its findings are posted when it ends.", { ref: refText(row), id: live.task.id, at })
+        : t("A deep review of {ref} is already queued (task {id}, asked at {at} UTC).", { ref: refText(row), id: live.task.id, at }));
+      return;
+    }
+    if (tasks.some((x) => x.kind === "review" && x.scope === "deep")) return;
+    tasks.push({
+      item: row.item, kind: "review", scope: "deep", pushes: pushesOf("review", "deep"), instruction: null,
+      trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
+    });
+    lines.push(t("Deep review started by {login}: AutoCraft builds the pull request and runs its cases, which can take a few hours, and posts what it finds. A merge waits for it; stop deep review stops it.", who));
+  };
+  /** `stop deep review`: the live deep review, queued or running, is cancelled; nothing else changes. */
+  const stopDeepReview = (): void => {
+    const live = o.live.readOnly.filter((x) => x.task.kind === "review" && x.task.scope === "deep" && !replaced.includes(x.task.id));
+    const queuedNow = tasks.findIndex((x) => x.kind === "review" && x.scope === "deep");
+    if (queuedNow >= 0) tasks.splice(queuedNow, 1);
+    if (!live.length) {
+      lines.push(queuedNow >= 0 ? t("The deep review was not queued.") : t("No deep review of {ref} is queued or running.", { ref: refText(row) }));
+      return;
+    }
+    replaced.push(...live.map((x) => x.task.id));
+    lines.push(t("Deep review task {id} stopped by {login}.", { id: live.map((x) => x.task.id).join(", "), login: by.login }));
+  };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
     all = true;
@@ -520,6 +557,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         }
         issueReviewAsked();
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
+        break;
+      case "deep-review":
+        deepReview();
+        break;
+      case "stop-deep-review":
+        stopDeepReview();
         break;
       case "merge":
         if (row.kind === "issue") {

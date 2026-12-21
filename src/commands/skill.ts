@@ -59,6 +59,9 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
     case "investigate":
       out.push({ word: "review", investigate: true });
       break;
+    case "deep-review": case "stop-deep-review":
+      out.push({ word: e.id });
+      break;
     case "investigate and implement": case "investigate and implement and merge":
       out.push({ word: "implement", thenMerge: approved, reviewFirst: true, investigate: true, ...(words ? { instructions: words } : {}) });
       break;

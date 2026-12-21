@@ -1160,11 +1160,11 @@ function valuesOf<K extends ClaudePromptId>(id: K, input: ClaudeInput[K], remote
 
 /** The prompts that receive a repository's guidance, in the `{{repo_guidance}}` line above their first data block. */
 export const GUIDANCE_PROMPTS = [
-  "task.review.full", "task.review.find", "task.review.integrate", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate",
+  "task.review.full", "task.review.find", "task.review.integrate", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate", "task.deep-review", "task.deep-review.compare",
   "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.plan", "task.do",
 ] as const satisfies readonly ClaudePromptId[];
 /** The prompts that also receive a repository's review instructions (REVIEW_INSTRUCTIONS_ID), after its guidance in the same slot. */
-export const REVIEW_INSTRUCTION_PROMPTS = GUIDANCE_PROMPTS.filter((id) => id.startsWith("task.review.") || id === "task.investigate");
+export const REVIEW_INSTRUCTION_PROMPTS = GUIDANCE_PROMPTS.filter((id) => id.startsWith("task.review.") || id === "task.investigate" || id.startsWith("task.deep-review"));
 /** The prompt id of a repository's guidance in the revisions (its scope is the repo). */
 export const GUIDANCE_PROMPT_ID = "repo.guidance";
 /** The prompt id of a repository's review instructions in the revisions (its scope is the repo): Markdown, like its guidance. */
@@ -1402,7 +1402,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "areas.suggest": ([s]) => ({ repo: untrustedJson({ repo: shownRepo(s!.repo), areas: s!.areas, items: s!.items.map((i) => ({ ...i, ref: shownOf(i.ref), body: i.body.slice(0, AREA_SUGGEST_BODY) })) }) }),
   "item.session": (input) => ({ toolchain: TOOLCHAIN_RULES[input[0]?.toolchain ?? "rust"] }),
   "task.review.full": ([t]) => ({ task: t!.task }), "task.review.find": ([t]) => ({ task: t!.task }), "task.review.integrate": ([t]) => ({ task: t!.task }), "task.review.delta": ([t]) => ({ task: t!.task }), "task.review.final": ([t]) => ({ task: t!.task }),
-  "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.fix-check": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }), "task.investigate": ([t]) => ({ task: t!.task }),
+  "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.fix-check": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }), "task.investigate": ([t]) => ({ task: t!.task }), "task.deep-review": ([t]) => ({ task: t!.task }), "task.deep-review.compare": ([t]) => ({ task: t!.task }),
   "task.fix": ([t]) => ({ task: t!.task }), "task.ci-fix": ([t]) => ({ task: t!.task }), "task.conflict": ([t]) => ({ task: t!.task }),
   "task.implement": ([t]) => ({ task: t!.task }), "task.plan": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
   "task.push-check": ([c]) => ({ change: pushCheckValue(c!) }),
