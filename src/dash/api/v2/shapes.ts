@@ -60,6 +60,8 @@ export type ItemsResponse = {
   repos: string[];
   /** Pass as `cursor` for the next page; null on the last. */
   next: string | null;
+  /** The reader's visible active snoozes for staff searches using `is:asked` or `-is:asked`. */
+  snoozeKey?: string;
 };
 
 // ---- Item (one) ------------------------------------------------------------------------------------------------------------------

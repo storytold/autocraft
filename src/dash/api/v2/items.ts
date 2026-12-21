@@ -2,7 +2,7 @@
 // `q` is the Items search grammar (src/core/item-query.ts): its qualifiers filter and sort, its words match titles, and item
 // references in it (refs or GitHub links) make the list exactly those items.
 import { forReader, parseItemQuery, PRESETS, type ItemQuery, type QueryKey } from "../../../core/item-query.ts";
-import { loadCards, loadCoreList, loadLabelCounts, VIEW_LABELS } from "../../../data/views/core-items.ts";
+import { loadCards, loadCoreList, loadInboxItems, loadLabelCounts, VIEW_LABELS } from "../../../data/views/core-items.ts";
 import { coreTerms, countCorePresets, loadRowFacts } from "../../../data/views/core-query.ts";
 import { refsIn } from "../../../commands/read.ts";
 import { keyOfWritten, knownSlug } from "../../../owners.ts";
@@ -10,7 +10,8 @@ import type { ItemKey, ItemKind, ViewLabel } from "../../../item/contract.ts";
 import { views } from "../../../item/view.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
-import { visibleRepos } from "../visible.ts";
+import { summarizeInboxSnoozes } from "../repos.ts";
+import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader, refOf, veilRow, veiled } from "./common.ts";
 import type { ItemsResponse, ItemsRow } from "./shapes.ts";
@@ -83,11 +84,18 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
   if (text.length > Q_MAX) throw new HttpError(400, `q is longer than ${Q_MAX} characters`);
   const r = await reader(db, req);
   const { query, search, unknown } = readSearch(text, repos, repo, r.staff);
-  const who = { login: req.user.login ?? null, staff: r.staff };
-  const page = await loadCoreList(db, {
+  const who = { login: req.user.login ?? null, staff: r.staff, now: new Date().toISOString() };
+  const filter = {
     repos, label: labelParam(q.get("label")), kind: (kind as ItemKind | null) ?? undefined, mine: q.get("mine") === "1" ? req.user.login : undefined, cursor: q.get("cursor") ?? undefined, limit,
     query, reader: who, ...search,
-  });
+  };
+  const tracksSnoozes = r.staff && query.terms.some((t) => t.key === "flag" && t.values.includes("asked"));
+  const { page, snoozeKey } = tracksSnoozes ? await db.read(async () => {
+    const page = await loadCoreList(db, filter);
+    // Match the sidebar's visible repos even when Items is filtered or scoped to one repo.
+    const questions = await loadInboxItems(db, await allVisibleRepos(db, req), req.user.login, who.now);
+    return { page, snoozeKey: summarizeInboxSnoozes(questions, r).snoozeKey };
+  }) : { page: await loadCoreList(db, filter), snoozeKey: undefined };
   const presetQueries = PRESETS.map((p) => ({ id: p.id, query: forReader(parseItemQuery(p.query), r.staff) }));
   const [vs, cards, counts, presets, facts] = await Promise.all([
     views(db, page.items), loadCards(db, page.items), loadLabelCounts(db, all), countCorePresets(db, all, who, presetQueries), loadRowFacts(db, page.items, who),
@@ -101,5 +109,5 @@ export async function list(db: Db, req: Req): Promise<ItemsResponse> {
     if (veiled(r, item) && ((search && "title" in search) || probes)) continue;
     rows.push(veilRow(r, { v, card: cards.get(refOf(item)), facts: facts.get(refOf(item)) }));
   }
-  return { rows, counts, presets, unknown, repos: all, next: page.next };
+  return { rows, counts, presets, unknown, repos: all, next: page.next, ...(snoozeKey !== undefined && { snoozeKey }) };
 }

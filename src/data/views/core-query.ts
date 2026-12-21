@@ -13,8 +13,8 @@ import { heldExpr } from "../intake/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
 
-/** Who reads: `login` for is:mine and is:asked; `staff` sees the security-raised priority. */
-export type QueryReader = { login: string | null; staff: boolean };
+/** Who reads: `login` for is:mine and is:asked; `staff` sees the security-raised priority; `now` fixes the snooze cutoff. */
+export type QueryReader = { login: string | null; staff: boolean; now?: string };
 
 const MAINTAINER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
 const CI: Record<string, string[]> = { green: ["SUCCESS"], red: ["FAILURE", "ERROR"], pending: ["PENDING", "EXPECTED"] };
@@ -106,11 +106,11 @@ const liveTask = (eb: kx.AnyEb, kinds: string[], scopes?: string[]) => {
 };
 
 /** An open question of `x` whose inbox holds `login`, or a note to `login` on `x` they have not read. */
-const asks = (db: Db, eb: kx.AnyEb, login: string) => eb.or([
+const asks = (db: Db, eb: kx.AnyEb, login: string, now = new Date().toISOString()) => eb.or([
   eb.exists((eb as any).selectFrom(["main.questions as qa", kx.jsonEach(db, "qa.inbox", "qi")]).select(one(eb)).whereRef("qa.repo", "=", "x.repo").whereRef("qa.number", "=", "x.number")
     .where("qa.state", "=", "open").where(kx.ciEq(db, "qi.value", eb.val(login)))
     .where(eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.question_snoozes as snooze").select(one(eb))
-      .where("snooze.question_id", "=", eb.ref("qa.id")).where("snooze.login", "=", login.toLowerCase()).where("snooze.until_at", ">", new Date().toISOString()))))),
+      .where("snooze.question_id", "=", eb.ref("qa.id")).where("snooze.login", "=", login.toLowerCase()).where("snooze.until_at", ">", now))))),
   eb.exists((eb as any).selectFrom("main.item_notes as na").select(one(eb)).whereRef("na.repo", "=", "x.repo").whereRef("na.number", "=", "x.number")
     .where("na.read_at", "is", null).where(kx.ciEq(db, "na.to_login", eb.val(login)))),
 ]);
@@ -230,7 +230,7 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
           case "ready": return e.and([e("x.kind", "=", "pr"), e("x.gh_state", "=", "OPEN"), e.or([e("x.is_draft", "is", null), e("x.is_draft", "!=", 1)])]);
           case "outside": return e("x.outside", "=", 1);
           case "mine": return mine(db, eb, r.login);
-          case "asked": return r.login ? asks(db, eb, r.login) : (eb.lit(false) as unknown as Expression<SqlBool>);
+          case "asked": return r.login ? asks(db, eb, r.login, r.now) : (eb.lit(false) as unknown as Expression<SqlBool>);
           case "approved": return e("x.approved_by", "is not", null);
           case "duplicate": return isDuplicateClose(db, eb, "x.repo", "x.number");
           case "outside-held": return heldExpr(eb, "x.repo", "x.number");
@@ -323,7 +323,7 @@ export async function loadRowFacts(db: Db, items: readonly { repo: string; numbe
   const k = queryDb(db).k as any;
   const st = k.selectFrom(coreFacts(db, repos, r, () => [kx.tupleIn(db, ["s.repo", "s.number"], pairs, ["text", "bigint"])]).as("x")).select((eb: any) => [
     "x.repo", "x.number", "x.priority", "x.size", "x.ci_state", "x.comments", "x.reactions", "x.discord", "x.linked", "x.labels", "x.author", "x.outside", "x.state", "x.wait_kind",
-    eb.case().when(r.login ? asks(db, eb, r.login) : eb.lit(false)).then(1).else(0).end().as("asks_you"),
+    eb.case().when(r.login ? asks(db, eb, r.login, r.now) : eb.lit(false)).then(1).else(0).end().as("asks_you"),
     eb.case().when(isDuplicateClose(db, eb, "x.repo", "x.number")).then(1).else(0).end().as("dup"),
   ]);
   for (const row of (await queryDb(db).all(st)) as Record<string, unknown>[]) {

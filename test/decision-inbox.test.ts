@@ -3,6 +3,7 @@ import { afterEach, test } from "node:test";
 import { parseItemQuery } from "../src/core/item-query.ts";
 import { asked } from "../src/dash/api/repos.ts";
 import { get as home } from "../src/dash/api/v2/home.ts";
+import { list as items } from "../src/dash/api/v2/items.ts";
 import { setSnooze } from "../src/dash/api/v2/request.ts";
 import { myItemsV2 } from "../src/dash/mcp/v2.ts";
 import type { Req } from "../src/dash/types.ts";
@@ -205,6 +206,41 @@ test("the snooze key follows personal visibility even when the nearest deadline 
   assert.ok(snoozed?.snoozeGeneration);
   assert.ok(await snooze(w.db, item(2), second.id, "ann", 0, { until: null, generation: snoozed.snoozeGeneration }));
   assert.deepEqual(await asked(w.db, req()), before);
+});
+
+test("staff asked pages report the sidebar snooze key at the page's cutoff", async (t) => {
+  const w = (current = await (await world()).repo());
+  await coreIssue(w, 1);
+  await coreIssue(w, 2);
+  const open = await question(w, 1, { kind: "cannot", rule: "ci-silent", head: null }, "Check CI.", at(1));
+  await question(w, 2, { kind: "cannot", rule: "ci-silent", head: null }, "Check CI.", at(2));
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(at(2)) });
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  assert.ok(await snooze(w.db, item(1), open.id, "ann", 0, { until }));
+
+  const get = (search: string, role: Req["user"]["role"] = "maintainer", cursor?: string) => {
+    const request = req("ann", new URLSearchParams({ q: search, limit: "1", ...(cursor && { cursor }) }).toString());
+    request.user.role = role;
+    return items(w.db, request);
+  };
+  const before = await get("is:asked");
+  assert.deepEqual(before.rows.map((r) => r.item), [item(2)]);
+  assert.equal(before.next, null);
+  assert.ok(before.snoozeKey);
+  assert.equal(before.snoozeKey, (await asked(w.db, req())).snoozeKey);
+  const negated = await get("-is:asked");
+  assert.deepEqual(negated.rows.map((r) => r.item), [item(1)]);
+  assert.equal(negated.snoozeKey, before.snoozeKey);
+  assert.equal(Object.hasOwn(await get("is:open"), "snoozeKey"), false);
+  assert.equal(Object.hasOwn(await get("is:asked", "viewer"), "snoozeKey"), false);
+
+  t.mock.timers.setTime(Date.parse(until));
+  const after = await get("is:asked");
+  assert.equal(after.snoozeKey, "");
+  assert.ok(after.next);
+  const next = await get("is:asked", "maintainer", after.next);
+  assert.deepEqual(next.rows.map((r) => r.item), [item(1)]);
+  assert.equal(next.snoozeKey, after.snoozeKey);
 });
 
 test("the combined inbox keeps snoozed questions in its legacy order and cap", async () => {

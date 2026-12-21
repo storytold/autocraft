@@ -157,6 +157,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
   const queryKey = `v2:items:${revision}:${label ?? ""}:${q}`;
   const filter = { ...(label ? { label } : {}), ...(q ? { q } : {}) };
   const { data, error, loading: firstLoading, refetch } = useQuery(queryKey, (a) => a.v2.items(filter), { project });
+  const snoozeKey = asked ? data?.snoozeKey : undefined;
   const lastSnoozeRevision = useRef(snoozeRevision);
   // Every view includes preset counts. A same-key refetch keeps the other views' pages and selection.
   useEffect(() => {
@@ -165,7 +166,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
     if (!asked) refetch();
   }, [snoozeRevision, asked, firstLoading, refetch]);
   // Old cursors and selections belong to the previous result set.
-  const [more, setMore] = useState<ItemPage<ItemsRow> | null>(null);
+  const [more, setMore] = useState<(ItemPage<ItemsRow> & { snoozeKey: string | undefined }) | null>(null);
   const [loading, setLoading] = useState(false);
   const request = useRef<symbol | null>(null);
   const list = useRef<HTMLUListElement>(null);
@@ -175,30 +176,45 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
     setLoading(false);
     setPicked(new Set());
     return () => { request.current = null; };
-  }, [revision, label, q, project]);
+  }, [revision, label, q, project, snoozeKey]);
   useEffect(() => () => window.clearTimeout(timer.current), []);
-  const next = firstLoading ? null : more ? more.next : data?.next ?? null;
+  const later = more?.snoozeKey === snoozeKey ? more : null;
+  const next = firstLoading ? null : later ? later.next : data?.next ?? null;
+  const firstPageKey = [queryKey, project];
+  const cachedFirst = () => cache.getQueryData<ItemsResponse>(firstPageKey);
   const selectRows = (extra: ItemsRow[]) => {
     // A same-key refetch may have replaced the first page while the cursor reads were pending.
-    const first = cache.getQueryData<ItemsResponse>([queryKey, project])?.rows ?? [];
+    const first = cachedFirst()?.rows ?? [];
     setPicked(new Set([...first, ...extra].map((r) => openKey(r.item))));
   };
   const loadMore = async (all: boolean) => {
     const sameRevision = () => !asked || revision === itemsSnoozeRevision();
-    if (firstLoading || request.current || !sameRevision()) return;
+    const sameFirstPage = () => !asked || cachedFirst()?.snoozeKey === snoozeKey;
+    if (firstLoading || request.current || !sameRevision() || !sameFirstPage()) return;
     if (!next) {
-      if (all) selectRows(more?.rows ?? []);
+      if (all) selectRows(later?.rows ?? []);
       return;
     }
     const id = Symbol();
     request.current = id;
-    const current = () => request.current === id && sameRevision();
+    const current = () => request.current === id && sameRevision() && sameFirstPage();
     setLoading(true);
     try {
-      const page = await readLaterItemPages({ rows: more?.rows ?? [], next }, all ? 40 : 1,
-        (cursor) => withProject(project, () => api.v2.items({ ...filter, cursor })), current);
+      const page = await readLaterItemPages({ rows: later?.rows ?? [], next }, all ? 40 : 1, async (cursor) => {
+        const result = await withProject(project, () => api.v2.items({ ...filter, cursor }));
+        if (!asked || result.snoozeKey === snoozeKey) return result;
+        if (current()) {
+          // The cursor was read with different snoozes. Restart at page one before accepting selections.
+          request.current = null;
+          setLoading(false);
+          setMore(null);
+          setPicked(new Set());
+          void cache.resetQueries({ queryKey: firstPageKey, exact: true });
+        }
+        return { rows: [], next: null };
+      }, current);
       if (!page || !current()) return;
-      setMore(page);
+      setMore({ ...page, snoozeKey });
       if (all) selectRows(page.rows);
     } catch (error) {
       if (current()) throw error;
@@ -214,9 +230,12 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
     for (const [k, v] of Object.entries(patch)) v ? n.set(k, v) : n.delete(k);
     setParams(n, { replace: true });
   };
-  const rows = useMemo(() => { const first = data?.rows ?? []; const seen = new Set(first.map((r) => openKey(r.item))); return [...first, ...(more?.rows ?? []).filter((r) => !seen.has(openKey(r.item)))]; }, [data, more]);
+  const rows = useMemo(() => { const first = data?.rows ?? []; const seen = new Set(first.map((r) => openKey(r.item))); return [...first, ...(later?.rows ?? []).filter((r) => !seen.has(openKey(r.item)))]; }, [data, later]);
   const chosen = useMemo(() => rows.filter((r) => picked.has(openKey(r.item))).map((r) => r.item), [rows, picked]);
-  const toggle = (k: string) => setPicked((p) => { const n = new Set(p); n.has(k) ? n.delete(k) : n.add(k); return n; });
+  const toggle = (k: string) => {
+    if (asked && firstLoading) return;
+    setPicked((p) => { const n = new Set(p); n.has(k) ? n.delete(k) : n.add(k); return n; });
+  };
 
   // j/k and arrows move focus between the rows' item links; with an item open, the focused row opens after a short pause.
   const onKey = (e: KeyboardEvent) => {
@@ -318,7 +337,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
                 return (
                   <li key={k} className={cn("relative flex items-start gap-3 px-4 py-2.5 hover:bg-ink/[0.03]", on && "bg-accent/10 shadow-[inset_3px_0_0_rgb(var(--st-accent-rgb))]")}>
                     {staff && (
-                      <input type="checkbox" aria-label={t("Select {item}", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} checked={picked.has(k)} onChange={() => toggle(k)}
+                      <input type="checkbox" aria-label={t("Select {item}", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} checked={picked.has(k)} disabled={asked && firstLoading} onChange={() => toggle(k)}
                         className="relative z-10 mt-1 size-4 shrink-0 max-md:size-5" />
                     )}
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
