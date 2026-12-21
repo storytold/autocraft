@@ -65,6 +65,17 @@ test("an initial size limit and a failed switch leave the affected repository fi
   assert.deepEqual(await select.locator("option").evaluateAll((options) => options.map((o) => o.value)), ["", "lib"]);
 });
 
+test("the affected repository filter uses the graph's repositories if the repository request fails", async (t) => {
+  const page = await open(t, (route, repo) => route.fulfill({ json: repo === "lib" ? empty : quietGraph(null) }));
+  await page.route("**/api/repos", (route) => route.fulfill({ status: 503, json: { error: "Repository list unavailable" } }));
+  await page.goto(url.href);
+  await page.getByText("On hold · lib#2").waitFor();
+  const select = page.getByRole("combobox", { name: "Affected repository" });
+  await select.selectOption("lib");
+  await page.getByText("No merge bottlenecks recorded.").waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("affected"), "lib");
+});
+
 test("a permission downgrade refreshes past an earlier in-flight graph request", async (t) => {
   const release = Promise.withResolvers();
   let reads = 0;
@@ -73,22 +84,35 @@ test("a permission downgrade refreshes past an earlier in-flight graph request",
       case 1: return route.fulfill({ json: quietGraph(60_000) });
       case 2:
         await release.promise;
-        return route.fulfill({ json: quietGraph(60_000) });
+        return route.fulfill({ headers: { "x-test-stale-graph": "1" }, json: quietGraph(60_000) });
       default: return route.fulfill({ json: empty });
     }
   });
   t.after(() => release.resolve());
+  await page.addInitScript(() => {
+    const json = Response.prototype.json;
+    Response.prototype.json = async function () {
+      const data = await json.call(this);
+      if (this.headers.has("x-test-stale-graph")) {
+        // Give the query and React a chance to handle the decoded response before checking the DOM.
+        requestAnimationFrame(() => requestAnimationFrame(() => { window.staleGraphConsumed = true; }));
+      }
+      return data;
+    };
+  });
   await page.goto(url.href);
   await page.getByText("On hold · lib#2").waitFor();
   const path = "**/api/v2/bottlenecks";
   const started = page.waitForRequest(path);
   await page.evaluate(() => window.emitChange(["core"]));
   await started;
-  await page.evaluate(() => window.emitChange(["remote-room"]));
+  await page.evaluate(() => {
+    for (let i = 0; i < 5; i++) window.emitChange(["remote-room"]);
+  });
   await page.getByText("No merge bottlenecks recorded.").waitFor();
-  const oldResponse = page.waitForResponse(path);
+  assert.equal(reads, 3, "the burst should share one replacement read");
   release.resolve();
-  await (await oldResponse).finished();
+  await page.waitForFunction(() => window.staleGraphConsumed === true);
   assert.equal(await page.getByText("On hold · lib#2").count(), 0);
 });
 

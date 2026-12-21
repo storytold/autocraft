@@ -82,15 +82,14 @@ function Bottlenecks() {
   const [params, set] = useSearchParams();
   const repo = params.get("affected") ?? "";
   const project = usePageProject();
-  const { data: visibleRepos } = useQuery("repos", (a) => a.repos(), { project: null });
-  const repos = project && visibleRepos?.includes(project) ? [project] : visibleRepos ?? [];
+  const { data: visibleRepos, error: reposError } = useQuery("repos", (a) => a.repos(), { project: null });
   const key = `v2:bottlenecks:${repo}`;
   const qc = useQueryClient();
   const { data, error, loading } = useQuery(key, async (a) => {
     // Start the remaining lifetime at request start to account for transit and a different server clock.
     const requestedAt = Date.now();
     const graph = await a.v2.bottlenecks(repo || undefined);
-    return { groups: graph.groups, expiresAt: graph.quietGrantMs == null ? null : requestedAt + graph.quietGrantMs };
+    return { groups: graph.groups, repos: graph.repos, expiresAt: graph.quietGrantMs == null ? null : requestedAt + graph.quietGrantMs };
   }, { keepPreviousData: false });
   useEffect(() => {
     if (!data || data.expiresAt === null) return;
@@ -110,9 +109,11 @@ function Bottlenecks() {
       document.removeEventListener("visibilitychange", expire);
     };
   }, [data, key, project, qc]);
-  const graph = data && (data.expiresAt === null || data.expiresAt > Date.now()) ? data.groups : undefined;
+  const graph = data && (data.expiresAt === null || data.expiresAt > Date.now()) ? data : undefined;
+  const listedRepos = reposError ? graph?.repos ?? visibleRepos : visibleRepos ?? graph?.repos;
+  const repos = project && listedRepos?.includes(project) ? [project] : listedRepos ?? [];
   const titleCounts = new Map<string, number>();
-  const groups = (graph ?? []).map((group) => {
+  const groups = (graph?.groups ?? []).map((group) => {
     const reason = t(group.reason);
     const subject = group.target ? name(group.target) : group.repo ? repoLabel(group.repo) : null;
     const title = subject ? `${reason} · ${subject}` : reason;
@@ -134,8 +135,8 @@ function Bottlenecks() {
       </div>
       {error && <ErrorLine error={t("Could not refresh merge bottlenecks: {error}", { error: error.message })} />}
       <div role="status" className="text-sm">
-        {loading ? t("Loading bottlenecks…") : graph && (graph.length === 0 ? t("No merge bottlenecks recorded.")
-          : graph.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: graph.length }))}
+        {loading ? t("Loading bottlenecks…") : graph && (graph.groups.length === 0 ? t("No merge bottlenecks recorded.")
+          : graph.groups.length === 1 ? t("1 bottleneck") : t("{n} bottlenecks", { n: graph.groups.length }))}
       </div>
       {groups.map(({ group, reason, subject, title }) => {
         const first = group.affected[0]!.item;

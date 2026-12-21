@@ -28,16 +28,14 @@ export function invalidateTopics(qc: QueryClient, topics: string[] | null, befor
   const per = slots.get(qc) ?? slots.set(qc, new Map()).get(qc)!;
   const now = Date.now();
   for (const q of qc.getQueryCache().findAll()) {
-    // First hello may have missed an access change. Clear the graph even if the next fetch fails.
     if (visibilityChanged && String(q.queryKey[0]).startsWith("v2:bottlenecks:")) {
-      clearTimeout(per.get(q.queryHash)?.timer);
-      per.delete(q.queryHash);
-      void qc.resetQueries({ queryKey: q.queryKey, exact: true });
-      continue;
+      // This includes the first hello. Clear the graph and cancel its fetch before coalescing the replacement.
+      q.reset();
+    } else {
+      if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
+      const read = q.meta?.topics as string[] | null | undefined;
+      if (changed && read && !read.some((t) => changed.has(t))) continue;
     }
-    if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
-    const read = q.meta?.topics as string[] | null | undefined;
-    if (changed && read && !read.some((t) => changed.has(t))) continue;
     const slot = per.get(q.queryHash) ?? { last: 0 };
     per.set(q.queryHash, slot);
     const fire = () => {
