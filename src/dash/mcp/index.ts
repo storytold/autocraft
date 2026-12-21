@@ -194,7 +194,7 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
       continue;
     }
     if (t === "limit" || t === "reserve" || t === "count") {
-      const [lo, hi] = t === "limit" ? [1, LIST_MAX] : t === "reserve" ? [0, MAX_RESERVE] : k === "max_calls" ? [1, MAX_CALLS_MAX] : [0, 1_000_000];
+      const [lo, hi] = t === "limit" ? [1, LIST_MAX] : t === "reserve" ? [0, MAX_RESERVE] : k === "max_calls" ? [1, MAX_CALLS_MAX] : k === "expires_in_days" ? [1, 182] : [0, 1_000_000];
       if (!Number.isInteger(v) || (v as number) < lo || (v as number) > hi) throw new BadArgs(`"${k}" must be a whole number from ${lo} to ${hi}`);
       out[k] = v as number;
       continue;
@@ -697,10 +697,10 @@ export const TOKEN_TOOLS = [
 export const TOKEN_MAKE_TOOLS = [
   {
     name: "create_token",
-    description: "Makes an MCP Connector token for your user, as the Connect page does (the same limits; audited). The reply shows the token this once: hand it to your user, never store or repeat it. A read-only token lasts 90 days; one that sends commands lasts 7 days and can be made only with a credential that sends commands itself. A Task Runner credential makes none: use an MCP Connector token or the Connect page.",
+    description: "Makes an MCP Connector token for your user, as the Connect page does (the same limits; audited). The reply shows the token this once: hand it to your user, never store or repeat it. A read-only token lasts 90 days by default; one that sends commands lasts 14 days by default and can be made only with a credential that sends commands itself. expires_in_days chooses 1 to 182 days. A Task Runner credential makes none: use an MCP Connector token or the Connect page.",
     inputSchema: {
       type: "object", additionalProperties: false,
-      properties: { label: { type: "string", maxLength: 60, description: "A name to tell it apart, e.g. the machine." }, answer: { type: "boolean", description: "The token also sends commands (default false)." } },
+      properties: { label: { type: "string", maxLength: 60, description: "A name to tell it apart, e.g. the machine." }, answer: { type: "boolean", description: "The token also sends commands (default false)." }, expires_in_days: { type: "integer", minimum: 1, maximum: 182, description: "How long the token lasts in days, 1 to 182 (default 14 for a command token, 90 read-only)." } },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
@@ -2132,10 +2132,10 @@ async function listTokensTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** create_token: POST /api/mcp/tokens. Only a Connector token makes one, never one that may do more than itself: a command token needs a command credential. */
 async function createTokenTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { label: "text", answer: "flag" });
+  const a = args(raw, { label: "text", answer: "flag", expires_in_days: "count" });
   if (env.credential !== "connector") throw new HttpError(403, "a Task Runner credential makes no tokens: use an MCP Connector token or the dashboard's Connect page");
   if (a.answer && !env.canAnswer) throw new HttpError(403, "only a credential that sends commands makes a token that sends commands; make it on the dashboard's Connect page");
-  const r = await tokenApi.create(env.db, reqOf(await env.user(true), { method: "POST", json: { ...(a.label !== undefined && { label: a.label }), answer: a.answer === true } }), env.token);
+  const r = await tokenApi.create(env.db, reqOf(await env.user(true), { method: "POST", json: { ...(a.label !== undefined && { label: a.label }), answer: a.answer === true, ...(a.expires_in_days !== undefined && { expiresInDays: a.expires_in_days }) } }), env.token);
   return { text: `Made token ${r.id}. It is shown this once; give it to your user and do not repeat it:\n${r.token}\n\n${tokensText(r)}` };
 }
 
