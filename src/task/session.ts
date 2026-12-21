@@ -1022,7 +1022,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const restored = pc ? await pc.restoreTree() : false;
     if (passTurns > 0 && !restored && c.docs.length) await w.placeInputs(db, c.ws, c.input, c.docs);
     const base = plan ? withNotes(plan.prompt, c.ws) : own;
-    const end = await go({ ...c, prompt: first(base), taskPrompt: base, ...(plan && { kind: plan.kind, deps: { ...c.deps, turn: planTurn(c.deps, plan) } }), ...(plan?.finish && { finish: plan.finish }) });
+    const end = await go({ ...c, prompt: first(base), taskPrompt: base, ...(plan && { kind: plan.kind, deps: { ...c.deps, turn: planTurn(c.deps, plan) } }), ...(plan?.finish && { finish: plan.finish }), ...(plan?.resume && { resumeFirst: plan.resume }) });
     return plan?.finish ? (ended = plan.finish(end)) : end;
   };
   try {
@@ -1443,6 +1443,8 @@ type TurnsCtx = {
   taskPrompt: string;
   /** The run goes on from a progress stop: its first turn starts a harness session of its own, even in a pushing session. */
   fromStop?: boolean;
+  /** The call whose harness session the loop's first turn continues (PassPlan.resume), when the try takes back no call of its own. */
+  resumeFirst?: string;
   /** What the loop's plan adds to the try's end (PassPlan.finish), for the end a lint fix keeps (LintFix.end). */
   finish?: (end: RunEnd) => RunEnd;
   deps: SessionDeps; w: WorkspaceDeps; gateOf: (db: Db, i: GateInput) => Promise<GateResult>;
@@ -1526,7 +1528,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   let adoptAskAgain = c.first !== undefined && "adopt" in c.first && c.first.askAgain === true;
   // A try cut off at its gate stage goes on from it, with the counts it had then: the session is not asked again.
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
-  let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
+  let resume = ask ?? c.resumeFirst ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
   // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and sessionGoneNote: the
   // turn's fresh prompt, sent when its session's resume is refused or withdrawn (turnCall). Empty for a session's first turn (its

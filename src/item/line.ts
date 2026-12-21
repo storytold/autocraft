@@ -35,6 +35,7 @@ export function commandText(c: Command): string {
   switch (c.word) {
     case "yes": return "yes";
     case "review": return c.investigate ? "investigate" : "review";
+    case "deep-review": return "deep review";
     case "merge": return c.fullReview ? "review and merge" : "merge";
     case "implement": return `${c.investigate ? "investigate and " : c.reviewFirst ? "review and " : ""}${c.thenMerge ? "implement and merge" : "implement"}`;
     case "plan": return c.reviewFirst ? `${c.investigate ? "investigate" : "review"} and plan${c.thenMerge ? " and merge" : ""}` : c.instructions ? `plan ${oneLine(c.instructions, 80)}` : "plan";
@@ -145,6 +146,7 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
           case "fix-check": return t("Checking AutoCraft's fix-up");
           case "issue": return t("Reviewing the issue");
           case "investigate": return t("Investigating the bug");
+          case "deep": return t("Deep review: building the PR and running its cases");
           default: return t("Reviewing the PR");
         }
       case "fix": return t("Fixing the planned parts");

@@ -230,7 +230,7 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
     const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
       .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
       .where("kind", "=", "review").where("state", "=", "done").where("restricted", "=", 0).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
-      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
+      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate", "deep"])])).orderBy("id"), { label: "task.reviewsAt" });
     // Oldest first: the newest of each PR stays.
     for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
   }

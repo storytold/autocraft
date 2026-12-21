@@ -26,6 +26,7 @@ export const BODY_CHARS = 8000;
 const TITLE: Record<ReviewScope, string> = {
   full: "Review of a pull request", delta: "Review of new commits", final: "Check before the merge", "post-merge": "Review after the merge", issue: "Review of an issue",
   investigate: "Investigation of a bug", "pre-merge": "Review before the merge", "fix-check": "Check of AutoCraft's change for the listed parts",
+  deep: "Deep review of a pull request",
 };
 
 /** Untrusted text placed as data: `<` escaped, so it cannot close its block or pose as instructions. */
