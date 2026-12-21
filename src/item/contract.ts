@@ -195,7 +195,8 @@ export type Part = {
    * A fix-up check found this part as another case of the class or cause of part `recurs`, which a fix on the item had made
    * (Finding.recurs): its next fix-up is a rule round. The fix restates the rule, fixes it as that rule and adds one table-driven
    * test over the class's inputs (src/task/kinds/prompt-text.ts fixText), and that fix-up's check reviews the rule with every
-   * review lens instead of narrowly (src/task/review/prompts.ts). The round counts against checkFailed like any other.
+   * review lens instead of narrowly (src/task/review/prompts.ts). The round counts against checkFailed like any other. It is
+   * dropped once the part is fixed or listed, so a later plan of the part is an ordinary fix-up.
    */
   recurs?: number;
   /**
@@ -1238,7 +1239,7 @@ export type ReviewFacts = {
    * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
    * parts it answered.
    */
-  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true };
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true; ruleRound?: { part: number; of: number }[] };
   /**
    * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
    * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.

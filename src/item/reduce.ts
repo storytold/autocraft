@@ -415,6 +415,8 @@ export type Intent = {
   effects: Effect[];
   /** The history line, when the event has one of its own (a command's confirmation). */
   line: string | null;
+  /** Clauses appended to the history line, whichever line it is (a fix-check that starts a rule round). */
+  notes?: string[];
   /** The merge call returned merged, with this commit: the item is merged whatever the mirror says yet. */
   merged: string | null;
   /** The event was refused or read as nothing (an answer to a question that is not open, an ambiguous answer): it changes nothing. */
@@ -480,6 +482,8 @@ export function foldIntents(a: Intent, b: Intent): Intent {
     moves: [...a.moves, ...b.moves.filter((m) => !moved.has(m.id))], asks: [...a.asks, ...b.asks], effects: [...a.effects, ...b.effects],
     line: b.line, merged: b.merged ?? a.merged, refused: b.refused, release: b.release ?? a.release,
   };
+  const notes = [...(a.notes ?? []), ...(b.notes ?? [])];
+  if (notes.length) out.notes = notes;
   const withdraws = b.withdraws ?? a.withdraws, failedTwice = b.failedTwice ?? a.failedTwice, dropWhy = b.dropWhy ?? a.dropWhy, steer = b.steer ?? a.steer;
   return { ...out, ...(withdraws !== undefined ? { withdraws } : {}), ...(failedTwice ? { failedTwice } : {}), ...(dropWhy !== undefined ? { dropWhy } : {}), ...(steer ? { steer } : {}) };
 }
@@ -1063,7 +1067,8 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // A car's CI fix is kept on AutoCraft's side: the PR's branch stays where it was.
       if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
-      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
+      // A rule round's mark ends with the fix (Part.recurs): a later plan of the part is an ordinary fix-up.
+      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...withoutRecurs(p), state: "fixed", fixedAt: head ?? undefined } : p));
       outsideEnds(it, task, result, head, at);
       if (result.openedPr !== undefined && row.kind === "issue") {
         row.prNumber = result.openedPr;
@@ -1114,7 +1119,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // earlier fix-up found not made (checkFailed) is fixed on that claim too, and owes a fix-check of the claim at the head
       // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
-      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
+      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...withoutRecurs(p), state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
       outsideEnds(it, task, result, task.headAtStart, at);
       describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
@@ -1820,14 +1825,19 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
  * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
  * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
- * A finding that `recurs` a part fixed on the item (another case of its class or cause) makes the next fix-up of the part it plans a
- * rule round (Part.recurs), within the same `checkFailed` bound; the history line says so.
+ * A finding that `recurs` a part an earlier fix made (another case of its class or cause; not a part this fix-up targeted) makes the
+ * next fix-up of the part it plans a rule round (Part.recurs), within the same `checkFailed` bound; the history line says so, unless
+ * the same check asks failed-twice. The check of a rule round (TaskTrigger.ruleRound) is not narrow: it starts no rule round of its
+ * own, its non-blocking findings are listed, and a blocking finding that names no part starts its own round count (1), apart from
+ * the rule's parts, whose second failed check stops the fix.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
   const targeted = new Set(task.trigger.parts ?? []);
-  // A recurring class counts only against a part a fix made: the targeted parts are fixed by the fix-up's push or claim.
-  const fixedBefore = new Set(row.parts.filter((p) => p.state === "fixed").map((p) => p.n));
+  const ruleCheck = (task.trigger.ruleRound?.length ?? 0) > 0;
+  // A recurring class counts only against a part an earlier fix made: the parts this fix-up targeted are fixed by its own push or
+  // claim, so a half-made one is an ordinary check failure. The check of a rule round starts none.
+  const fixedBefore = new Set(ruleCheck ? [] : row.parts.filter((p) => p.state === "fixed" && !targeted.has(p.n)).map((p) => p.n));
   const recursOf = (f: { recurs?: number }): number | undefined => (f.recurs !== undefined && fixedBefore.has(f.recurs) ? f.recurs : undefined);
   const rounds = new Map<number, number>();
   const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
@@ -1841,15 +1851,17 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   if (loose.length) {
     // A part a check added is itself checked once its fix-up is made: a chain of loose findings counts one more `checkFailed` at
     // each link, so the second link stops as a part found not made twice does.
-    const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
+    // A rule round's check reviews beyond the fix's diff: what it finds beside the rule starts a count of its own.
+    const depth = ruleCheck ? 1 : 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
     const had = new Set(row.parts.map((p) => p.n));
     addFindings(row, task, { ...result, findings: loose });
     const looseRecurs = new Map(loose.flatMap((f) => { const r = recursOf(f); return r === undefined ? [] : [[partKey(f), r] as const]; }));
     row.parts = row.parts.map((p) => {
       if (had.has(p.n) || p.state !== "planned") return p;
       if (depth >= 2) twice.push(p.n);
-      const recurs = looseRecurs.get(partKey(p));
-      if (recurs !== undefined && depth < 2) rounds.set(p.n, recurs);
+      // A part whose fix stops here gets no rule round.
+      const recurs = depth < 2 ? looseRecurs.get(partKey(p)) : undefined;
+      if (recurs !== undefined) rounds.set(p.n, recurs);
       return { ...p, checkFailed: depth, ...(recurs !== undefined && { recurs }) };
     });
   }
@@ -1885,16 +1897,23 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
-      const recurs = named.get(p.n);
-      if (recurs !== undefined && failed < 2) rounds.set(p.n, recurs);
+      const recurs = failed < 2 ? named.get(p.n) : undefined;
+      if (recurs !== undefined) rounds.set(p.n, recurs);
       return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n), ...(recurs !== undefined && { recurs }) };
     });
   }
-  if (rounds.size) {
-    const cases = [...rounds].map(([n, of]) => (n === of ? `part ${n}` : `part ${n}, of part ${of}'s class`)).join("; ");
-    it.line = `Task ${task.id} ended: its check found another case of a fixed part's class (${cases}); the next fix-up is a rule round`;
-  }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
+  if (rounds.size && !it.failedTwice) {
+    const cases = [...rounds].map(([n, of]) => `part ${n} (part ${of}'s class)`).join(", ");
+    it.notes = [...(it.notes ?? []), `another case of a fixed part's class: ${cases}; the next fix-up is a rule round`];
+  }
+}
+
+/** A part without its rule-round mark (Part.recurs). */
+function withoutRecurs(p: Part): Part {
+  if (p.recurs === undefined) return p;
+  const { recurs: _, ...rest } = p;
+  return rest;
 }
 
 /** The fix whose parts failed twice a check of its fix-up (or of its claim that such a part was made already) stops like one that failed twice. */
@@ -1950,7 +1969,7 @@ function listRecommended(row: ItemRow, task: Pick<Task, "kind" | "trigger">): { 
     if (!scope.has(p.n) || p.state !== "planned") return p;
     if (!p.recommended) { others = true; return p; }
     listed = true;
-    const { recommended: _r, ...rest } = p;
+    const { recommended: _r, recurs: _c, ...rest } = p;
     return { ...rest, state: "listed" };
   });
   return { listed, others };
@@ -1973,7 +1992,7 @@ function listNotInPr(row: ItemRow, task: Pick<Task, "kind" | "trigger">, notInPr
   const note = notInPrNote();
   row.parts = row.parts.map((p) => {
     if (!outside.has(p.n) || p.state !== "planned") return p;
-    const { recommended: _r, checkFailed: _c, notMade: _m, ...rest } = p;
+    const { recommended: _r, checkFailed: _c, notMade: _m, recurs: _rr, ...rest } = p;
     const detail = p.detail?.includes(note) ? p.detail : [p.detail, note].filter(Boolean).join("\n\n");
     return { ...rest, blocking: false, ...(p.blocking && p.severity === "low" && { severity: "medium" as const }), detail, state: "listed" };
   });
@@ -2467,7 +2486,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       if (answered) { wrote = true; plan.questions.push(answered); }
       else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
     }
-    const notes: string[] = [];
+    const notes: string[] = [...(it.notes ?? [])];
     // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.
     const lows: string[] = [];
     // Those not filed because another follow-up of the item points to the same place: noted too, as they may be other defects.

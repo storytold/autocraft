@@ -389,9 +389,9 @@ export function nextPr(f: PrFacts): Next {
   // or made follow-ups, whatever the approval (src/item/facts.ts fixCheckOf).
   const fixCheck = goal === "merge" || goal === "review" ? f.review.fixCheck : undefined;
   if (fixCheck) {
-    const { fixTask, parts, doHead, outsideLast } = fixCheck;
+    const { fixTask, parts, doHead, outsideLast, ruleRound } = fixCheck;
     const what = doHead ? `AutoCraft's change for the answer to the review (task ${fixTask})` : `AutoCraft's fix-up (task ${fixTask})`;
-    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }), ...(outsideLast && { outsideLast }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
+    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }), ...(outsideLast && { outsideLast }), ...(ruleRound && { ruleRound }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
   }
   // A classed blocker a person asked to merge as is or to drop is checked afresh at the head before anything else is decided about it
   // (Part.verify): a final review that names it (TaskTrigger.verify) confirms it or drops it (src/item/reduce.ts verifyEnds).
@@ -416,7 +416,9 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length && ruleFixesOff(f)) return { type: "ask", ask: fixesOffAsk(f, planned), why: `Automatic fixes are off for ${f.item.repo}: parts ${planned.join(", ")} are not fixed by AutoCraft on its own` };
   // A fix-up after OUTSIDE_ROUNDS_MAX rounds for outside findings since the approval changes no file for them (ReviewFacts.outside).
   const outsideLast = goal === "merge" && f.review.outside?.capped ? { outsideLast: true as const } : {};
-  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  // A planned part a fix-up check found as another case of a fixed part's class is made as a rule round (Part.recurs).
+  const ruleRound = f.row.parts.flatMap((p) => (planned.includes(p.n) && p.recurs !== undefined ? [{ part: p.n, of: p.recurs }] : []));
+  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast, ...(ruleRound.length && { ruleRound }) }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
   // go first, and the merge waits for the answer.
   const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];

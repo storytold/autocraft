@@ -79,7 +79,7 @@ const outsidePartJson = (p: Part, o: NonNullable<Part["outside"]>) => {
 
 const outsideJson = (p: OutsidePart) => ({ n: p.n, from: `${p.kind === "thread" ? "review thread" : "review"} by ${p.login}`, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), text: p.text });
 
-/** The note of a rule round (Part.recurs): a fix-up check found a part as another case of a class a fix already made. */
+/** The note of a rule round (TaskTrigger.ruleRound): a fix-up check found a part as another case of a class a fix already made. */
 const RULE_ROUND_NOTE = "This fix-up is a rule round for each part with \"recursClassOf\": a check found it as another case of the class or cause of that earlier part, which a fix on this item already made, so fixing it case by case has not held. For each such part, restate the rule in one sentence: the condition that must hold for every input that reaches the code. Fix the code as that rule, and add one table-driven test over every input sequence of the class, written and run before the fix as above. The summary gives the rule and names the test.";
 
 /** The task line of a fix-up that changes no file for outside findings (TaskTrigger.outsideLast). */
@@ -127,8 +127,9 @@ export function fixText(i: SessionInput): string {
   const last = outside.length && i.task.trigger.outsideLast ? [OUTSIDE_LAST_NOTE] : [];
   // A rule round names the earlier part whose class recurs, with its title, which the parts list below leaves out.
   const earlier = (n: number) => { const e = i.parts.find((p) => p.n === n); return e ? { n, title: e.title } : { n }; };
-  const shown = parts.map((p) => (p.recurs !== undefined ? { ...partJson(p), recursClassOf: earlier(p.recurs) } : partJson(p)));
-  const rule = parts.some((p) => p.recurs !== undefined);
+  const rounds = new Map((i.task.trigger.ruleRound ?? []).map((r) => [r.part, r.of] as const));
+  const shown = parts.map((p) => { const of = rounds.get(p.n); return of !== undefined ? { ...partJson(p), recursClassOf: earlier(of) } : partJson(p); });
+  const rule = parts.some((p) => rounds.has(p.n));
   return turnText("task.fix", i.task.item, [
     `Task ${i.task.id}: ${[make, check].filter(Boolean).join(" and ")} of ${ref(i)}.`,
     ...(last.length ? ["", ...last] : []),

@@ -1,5 +1,5 @@
 // Task kind `fix` (design 3.3): make the planned parts. The session starts at the PR's head; the push check holds it to
-// "Fixes parts n… and nothing else."; a push marks the trigger's parts fixed, and so does a nothing-to-do (the session found
+// "Fixes parts n…, each as one rule over its class, and nothing else."; a push marks the trigger's parts fixed, and so does a nothing-to-do (the session found
 // them made at this head, design 3.4): the next review or the final check covers them.
 // A part that changes only the PR's title or description is no file change: the report gives that change (`description`) beside
 // the push or the nothing-to-do, and the reducer edits AutoCraft's own PR with it or shows it on a contributor's.

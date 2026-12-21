@@ -696,7 +696,8 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
   const last = due.kind === "fix" && due.trigger.outsideLast ? { outsideLast: true as const } : {};
   if (!owed(due)) return { fixTask: due.id, parts: unfixed(due), ...last };
   if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: [...claimed(due), ...outside(due)], ...last };
-  return { fixTask: due.id, parts: [...(due.trigger.parts ?? []), ...outside(due)], ...last, ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
+  const rule = due.kind === "fix" && due.trigger.ruleRound?.length ? { ruleRound: due.trigger.ruleRound } : {};
+  return { fixTask: due.id, parts: [...(due.trigger.parts ?? []), ...outside(due)], ...last, ...rule, ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
 }
 
 /**

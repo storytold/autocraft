@@ -74,7 +74,7 @@ export const KIND_STAGES: Record<TaskKind, readonly KindStage[]> = {
 
 /** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
 export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
-  fix: "Fixes parts {parts} and nothing else.",
+  fix: "Fixes parts {parts}, each as one rule over its class, and nothing else.",
   "ci-fix": "Makes the failing checks pass without weakening what they test.",
   conflict: "The PR's own change is the same as before the merge.",
   implement: "Implements the issue as planned.",
@@ -135,6 +135,12 @@ export type TaskTrigger = {
    * make (fixCheckEnds).
    */
   outsideLast?: true;
+  /**
+   * `fix`: the parts it makes as a rule round (Part.recurs), each with the fixed part whose class recurred (`of`); src/item/next.ts
+   * sets it from the planned parts at the start. Its fix-check carries it too: that check is not narrow, keeps non-blocking
+   * findings, and its findings beside the rule start their own round count (src/item/reduce.ts fixCheckEnds).
+   */
+  ruleRound?: { part: number; of: number }[];
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];

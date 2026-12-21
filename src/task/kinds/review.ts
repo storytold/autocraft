@@ -331,20 +331,22 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
  * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
  * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
- * targeted that part; its `recurs` is checked when the check ends (src/item/reduce.ts fixCheckEnds). Other scopes drop `recurs`.
+ * targeted that part; its `recurs` is judged when the check ends (src/item/reduce.ts fixCheckEnds). The check of a rule round
+ * (TaskTrigger.ruleRound) reviews beyond the fix's diff, so it keeps its non-blocking findings too: they become listed parts. A final
+ * review keeps `part` only for a part it verifies. Every scope but a fix-check drops `recurs`.
  */
-function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
+export function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
   if (scope === "pre-merge") {
     const changed = new Set(diff ? splitDiff(diff).map((f) => f.path) : []);
-    return findings.map((f) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
+    return findings.map(({ recurs: _r, ...f }) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
   }
   if (scope === "fix-check") {
     const targeted = new Set(task.trigger.parts ?? []);
     const names = (f: Finding): boolean => f.part !== undefined && targeted.has(f.part);
-    return findings.filter((f) => f.blocking || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
+    const rule = (task.trigger.ruleRound?.length ?? 0) > 0;
+    return findings.filter((f) => f.blocking || rule || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
   }
   const verifying = scope === "final" ? task.trigger.verify : undefined;
-  // Only a fix-check names a recurring class (fixCheckEnds).
   return findings.map(({ part, recurs: _r, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));
 }
 
