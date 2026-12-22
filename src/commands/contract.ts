@@ -17,6 +17,13 @@ export type Command =
    * review is the investigation of a bug (review scope `investigate`), whatever the issue's classification.
    */
   | { word: "review"; investigate?: true }
+  /**
+   * A pull request's deep review (review scope `deep`): queued once, beside whatever the item does; it sets no goal and changes no
+   * approval.
+   */
+  | { word: "deep-review" }
+  /** Stops the pull request's live deep review, queued or running; nothing else changes. */
+  | { word: "stop-deep-review" }
   /** `merge`: approved, no full review. `review and merge`: approved, a full review first. */
   | { word: "merge"; fullReview: boolean }
   /**

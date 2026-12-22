@@ -416,6 +416,8 @@ export type Intent = {
   effects: Effect[];
   /** The history line, when the event has one of its own (a command's confirmation). */
   line: string | null;
+  /** Clauses appended to the history line, whichever line it is (a fix-check that starts a rule round). */
+  notes?: string[];
   /** The merge call returned merged, with this commit: the item is merged whatever the mirror says yet. */
   merged: string | null;
   /** The event was refused or read as nothing (an answer to a question that is not open, an ambiguous answer): it changes nothing. */
@@ -481,6 +483,8 @@ export function foldIntents(a: Intent, b: Intent): Intent {
     moves: [...a.moves, ...b.moves.filter((m) => !moved.has(m.id))], asks: [...a.asks, ...b.asks], effects: [...a.effects, ...b.effects],
     line: b.line, merged: b.merged ?? a.merged, refused: b.refused, release: b.release ?? a.release,
   };
+  const notes = [...(a.notes ?? []), ...(b.notes ?? [])];
+  if (notes.length) out.notes = notes;
   const withdraws = b.withdraws ?? a.withdraws, failedTwice = b.failedTwice ?? a.failedTwice, dropWhy = b.dropWhy ?? a.dropWhy, steer = b.steer ?? a.steer;
   return { ...out, ...(withdraws !== undefined ? { withdraws } : {}), ...(failedTwice ? { failedTwice } : {}), ...(dropWhy !== undefined ? { dropWhy } : {}), ...(steer ? { steer } : {}) };
 }
@@ -1029,6 +1033,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
   if (end.end === "outcome") personDrops(row, task, end.result, at);
   if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.outcome === "failed") {
+    if (task.kind === "review" && task.scope === "deep" && deepFailed(it, task, end, tries, at, fns, stops)) return;
     if (end.end === "outcome" && end.cannot) {
       // A block with no detail says the run's why or summary instead, else that the task gave no reason: a question always has text.
       // cannotText puts the detail inside its own sentence, so the stand-in ends without a period.
@@ -1064,7 +1069,8 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // A car's CI fix is kept on AutoCraft's side: the PR's branch stays where it was.
       if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
-      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
+      // A rule round's mark ends with the fix (Part.recurs): a later plan of the part is an ordinary fix-up.
+      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...withoutRecurs(p), state: "fixed", fixedAt: head ?? undefined } : p));
       outsideEnds(it, task, result, head, at);
       if (result.openedPr !== undefined && row.kind === "issue") {
         row.prNumber = result.openedPr;
@@ -1115,7 +1121,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // earlier fix-up found not made (checkFailed) is fixed on that claim too, and owes a fix-check of the claim at the head
       // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
-      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
+      if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...withoutRecurs(p), state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
       outsideEnds(it, task, result, task.headAtStart, at);
       describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
@@ -1555,6 +1561,37 @@ function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string,
 }
 
 /**
+ * A person's deep review (review scope `deep`) ends after one failed try, with no question: a work failure, a progress stop that
+ * does not go on, or an infra end the retry rule would ask about (repeated infra failures) ends it failed, and the person who
+ * started it hears why where they asked. Nothing then holds the merge. An infra end the retry rule tries again (a backoff, an infra
+ * wait, AutoCraft's own fault) and a stop that goes on are left to it: false.
+ */
+function deepFailed(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | PackagesMissingEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops): boolean {
+  const d = end.end === "outcome" ? null : fns.retryRule(tries, end, at, stops.wentOn, task.id);
+  const work = end.end === "outcome" || end.end === "stopped";
+  if (d && (d.type === "continue" || (!work && d.type !== "cannot" && d.type !== "failed-twice"))) return false;
+  const why = end.end === "outcome" ? textOr(end.cannot?.detail, end.why, end.result?.summary) ?? noDetail(task)
+    : d?.type === "cannot" ? d.block.detail : d?.type === "failed-twice" ? d.why : "error" in end ? end.error : noDetail(task);
+  const result: TaskResult = end.end === "outcome" ? { ...(end.result ?? { summary: why }) } : { summary: why };
+  it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result, tries: task.tries + (work ? 1 : 0) } });
+  if (task.requestedBy) postReply(it, task, {}, t("The deep review (task {id}) could not be done: {why} Send deep review to start a new one.", { id: task.id, why: sentence(why) }));
+  return true;
+}
+
+/** `s` ended with a full stop when it has no closing punctuation. */
+const sentence = (s: string): string => (/[.!?…]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
+
+/** The reply to the person who started a deep review that a push, a merge or a close cancelled: where they asked, with the reason. */
+function deepCancelledReply(item: ItemKey, task: Task, why: string): Effect[] {
+  const body = t("The deep review (task {id}) was cancelled: {why}. Send deep review to start a new one.", { id: task.id, why });
+  const to = task.trigger.replyTo;
+  return [
+    { item, as: null, key: `deep-cancelled:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: null } },
+    ...(to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard") ? [{ item, as: null, key: `deep-cancelled-to:${itemId(item)}:${task.id}`, kind: "reply" as const, via: to.via, ref: to.ref ?? null, body }] : []),
+  ];
+}
+
+/**
  * The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. An
  * infra end or an own fault while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's
  * session, so the run after the wait still goes on from that stop's workspace. `liveHead`: a PR's head now.
@@ -1821,10 +1858,21 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
  * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
  * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
+ * A finding that `recurs` a part an earlier fix made (another case of its class or cause; not a part this fix-up targeted) makes the
+ * next fix-up of the part it plans a rule round (Part.recurs), within the same `checkFailed` bound; the history line says so, unless
+ * the same check asks failed-twice. The check of a rule round (TaskTrigger.ruleRound) is not narrow: it starts no rule round of its
+ * own, its non-blocking findings are listed, and a blocking finding that names no part starts its own round count (1), apart from
+ * the rule's parts, whose second failed check stops the fix.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
   const targeted = new Set(task.trigger.parts ?? []);
+  const ruleCheck = (task.trigger.ruleRound?.length ?? 0) > 0;
+  // A recurring class counts only against a part an earlier fix made: the parts this fix-up targeted are fixed by its own push or
+  // claim, so a half-made one is an ordinary check failure. The check of a rule round starts none.
+  const fixedBefore = new Set(ruleCheck ? [] : row.parts.filter((p) => p.state === "fixed" && !targeted.has(p.n)).map((p) => p.n));
+  const recursOf = (f: { recurs?: number }): number | undefined => (f.recurs !== undefined && fixedBefore.has(f.recurs) ? f.recurs : undefined);
+  const rounds = new Map<number, number>();
   const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
   // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the
@@ -1836,13 +1884,18 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   if (loose.length) {
     // A part a check added is itself checked once its fix-up is made: a chain of loose findings counts one more `checkFailed` at
     // each link, so the second link stops as a part found not made twice does.
-    const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
+    // A rule round's check reviews beyond the fix's diff: what it finds beside the rule starts a count of its own.
+    const depth = ruleCheck ? 1 : 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
     const had = new Set(row.parts.map((p) => p.n));
     addFindings(row, task, { ...result, findings: loose });
+    const looseRecurs = new Map(loose.flatMap((f) => { const r = recursOf(f); return r === undefined ? [] : [[partKey(f), r] as const]; }));
     row.parts = row.parts.map((p) => {
       if (had.has(p.n) || p.state !== "planned") return p;
       if (depth >= 2) twice.push(p.n);
-      return { ...p, checkFailed: depth };
+      // A part whose fix stops here gets no rule round.
+      const recurs = depth < 2 ? looseRecurs.get(partKey(p)) : undefined;
+      if (recurs !== undefined) rounds.set(p.n, recurs);
+      return { ...p, checkFailed: depth, ...(recurs !== undefined && { recurs }) };
     });
   }
   // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
@@ -1853,6 +1906,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
     if (!titles.has(f.part) && f.title.trim()) titles.set(f.part, f.title.trim());
   }
+  const named = new Map(findings.flatMap((f) => { const r = recursOf(f); return f.part === undefined || r === undefined ? [] : [[f.part, r] as const]; }));
   const doHead = task.trigger.doHead;
   if (doHead !== undefined) {
     // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
@@ -1876,10 +1930,23 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
       }
       const failed = (p.checkFailed ?? 0) + 1;
       if (failed >= 2) twice.push(p.n);
-      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+      const recurs = failed < 2 ? named.get(p.n) : undefined;
+      if (recurs !== undefined) rounds.set(p.n, recurs);
+      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n), ...(recurs !== undefined && { recurs }) };
     });
   }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
+  if (rounds.size && !it.failedTwice) {
+    const cases = [...rounds].map(([n, of]) => `part ${n} (part ${of}'s class)`).join(", ");
+    it.notes = [...(it.notes ?? []), `another case of a fixed part's class: ${cases}; the next fix-up is a rule round`];
+  }
+}
+
+/** A part without its rule-round mark (Part.recurs). */
+function withoutRecurs(p: Part): Part {
+  if (p.recurs === undefined) return p;
+  const { recurs: _, ...rest } = p;
+  return rest;
 }
 
 /** The fix whose parts failed twice a check of its fix-up (or of its claim that such a part was made already) stops like one that failed twice. */
@@ -1935,7 +2002,7 @@ function listRecommended(row: ItemRow, task: Pick<Task, "kind" | "trigger">): { 
     if (!scope.has(p.n) || p.state !== "planned") return p;
     if (!p.recommended) { others = true; return p; }
     listed = true;
-    const { recommended: _r, ...rest } = p;
+    const { recommended: _r, recurs: _c, ...rest } = p;
     return { ...rest, state: "listed" };
   });
   return { listed, others };
@@ -1958,7 +2025,7 @@ function listNotInPr(row: ItemRow, task: Pick<Task, "kind" | "trigger">, notInPr
   const note = notInPrNote();
   row.parts = row.parts.map((p) => {
     if (!outside.has(p.n) || p.state !== "planned") return p;
-    const { recommended: _r, checkFailed: _c, notMade: _m, ...rest } = p;
+    const { recommended: _r, checkFailed: _c, notMade: _m, recurs: _rr, ...rest } = p;
     const detail = p.detail?.includes(note) ? p.detail : [p.detail, note].filter(Boolean).join("\n\n");
     return { ...rest, blocking: false, ...(p.blocking && p.severity === "low" && { severity: "medium" as const }), detail, state: "listed" };
   });
@@ -2453,7 +2520,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       if (answered) { wrote = true; plan.questions.push(answered); }
       else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
     }
-    const notes: string[] = [];
+    const notes: string[] = [...(it.notes ?? [])];
     // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.
     const lows: string[] = [];
     // Those not filed because another follow-up of the item points to the same place: noted too, as they may be other defects.
@@ -2716,6 +2783,18 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
+    }
+    // A person's deep review that a push, a merge or a close cancelled answers them with the reason; one a command stopped (stop
+    // deep review, hold, close, a withdraw) is answered by that command's own line.
+    for (const lt of facts0.live.readOnly) {
+      const tk = lt.task;
+      if (!cancelled.includes(tk.id) || tk.kind !== "review" || tk.scope !== "deep" || !tk.requestedBy) continue;
+      const why = entering("merged") ? t("the pull request was merged") : entering("closed") ? t("the pull request was closed")
+        : dropCause?.kind === "head-moved" ? (lt.claimed
+          ? t("a push moved the head to {head}, which does not hold the head it was building", { head: short(dropCause.head) })
+          : t("a push moved the head to {head} before a Task Runner took it", { head: short(dropCause.head) }))
+        : null;
+      if (why) effects.push(...deepCancelledReply(item, tk, why));
     }
     // The task whose run ended, when this step ended it done, is as read but for its state.
     const doneTask = task && endedDone.includes(task.id) && !cancelled.includes(task.id) ? new Map([[task.id, { ...task, state: "done" as const }]]) : undefined;

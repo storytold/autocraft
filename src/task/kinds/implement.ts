@@ -155,6 +155,23 @@ export function implementBranch(number: number, title: string, login: string): s
   return `autocraft/impl-${number}${slug ? `-${slug}` : ""}`;
 }
 
+/** The most of the session's summary a PR body takes. */
+const DESCRIPTION_CHARS = 20_000;
+
+/**
+ * `text` cut to `max` characters, keeping its last "States" section (the session's state list, which reviews check) whole where it
+ * fits: the text before it is cut instead, with a note where.
+ */
+export function keepStates(text: string, max: number): string {
+  if (text.length <= max) return text;
+  // The section's heading line: "States", "States:", "## States" or "**States**".
+  const at = [...text.matchAll(/^[ \t#*]*States[ \t*:]*$/gim)].at(-1)?.index;
+  const states = at === undefined ? "" : text.slice(at);
+  const note = "\n[cut]\n\n";
+  if (!states || states.length + note.length >= max) return text.slice(0, max);
+  return `${text.slice(0, max - states.length - note.length).trimEnd()}${note}${states}`;
+}
+
 /**
  * Title and body of the PR from the commit message (the session's summary) and the issue. `found`: the security or data-loss
  * post-merge finding the issue follows up (src/effects/followups.ts onPostMergeFinding), named in the title and linked in the body.
@@ -164,7 +181,7 @@ export function prText(issue: { number: number; title: string }, message: string
   const subject = plainText(first).replace(/\s+/g, " ").trim().slice(0, 100);
   const plain = subject || `Implement issue ${issue.number}: ${plainText(issue.title).replace(/\s+/g, " ").trim().slice(0, 80)}`;
   const title = found ? classTitle(found.class, plain, 120) : plain;
-  const description = plainText(rest.join("\n").trim()).slice(0, 20_000);
+  const description = keepStates(plainText(rest.join("\n").trim()), DESCRIPTION_CHARS);
   const body = [
     `Fixes #${issue.number}.`,
     ...(found ? [`Follow-up to #${found.merged}: ${CLASS_FOUND[found.class]} its post-merge review found.`] : []),

@@ -9,6 +9,7 @@ import { HeadMovedError, isIssueReview, type KindContext, type RunEnd, type Task
 import { issueOfPr } from "../../data/item/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
+import { newestAssumptions } from "./deep.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
@@ -205,6 +206,10 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
   if (task.scope === "full" || task.scope === "final") {
     const [upstreams, investigation] = await Promise.all([deps.upstreams(db, task.item.repo), (deps.investigation ?? bugInvestigation)(db, task)]);
     return { text: null, files: [], ...(upstreams.length && { upstreams }), ...(investigation && { investigation }) };
+  }
+  if (task.scope === "deep") {
+    const assumptions = newestAssumptions(await tasksOf(db, task.item, { limit: 500 }));
+    return { text: null, files: [], ...(assumptions.length && { assumptions }) };
   }
   if (task.scope !== "delta" || !task.headAtStart) return { text: null, files: [] };
   const d = await deltaOf(db, task, deps);

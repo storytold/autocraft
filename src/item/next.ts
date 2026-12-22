@@ -81,6 +81,9 @@ function common(f: Facts): Next | null {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
     if (chat) return liveTask(f, chat, false);
+    // Nor has a deep review a person started on it: it holds the item while it is live (idle has no live task).
+    const deep = f.live.readOnly.find((t) => isDeep(t.task));
+    if (deep) return liveTask(f, deep.task, deep.claimed);
     // PRs on their way to a merge wait on this PR, which nobody started: it recommends review and merge to the repo's
     // maintainers, in the inbox of the dependants' starters and approvers (the one question an item with no goal asks, I5). A
     // draft is its author's to finish first.
@@ -252,7 +255,9 @@ export function afterUpdateDropped(f: Facts): { request: TaskSpec; why: string }
  * approved item goes on to merge while the answer arrives on its own.
  */
 function liveDecision(f: Facts): Next | null {
-  const { pushing, readOnly } = f.live;
+  // A deep review holds only the merge step (deepHold): the item's other work goes on beside it.
+  const { pushing } = f.live;
+  const readOnly = f.live.readOnly.filter((t) => !isDeep(t.task));
   if (pushing?.claimed) return liveTask(f, pushing.task, true);
   if (pushing && queuedHold(pushing.task, f) === "harness") return liveTask(f, pushing.task, false);
   if (f.kind === "pr" && f.merge.inFlight) return { type: "done", state: "working", why: `Merge call in flight at ${short(f.merge.inFlight.head)}` };
@@ -270,6 +275,22 @@ const runningWork = (f: Facts): boolean =>
   !!f.live.pushing?.claimed || f.live.readOnly.some((t) => t.claimed) || (f.kind === "pr" && f.merge.inFlight !== null);
 
 const isChat = (task: Task): boolean => task.kind === "do" && !task.pushes;
+
+/** A person's deep review (review scope `deep`), which holds only the merge step. */
+const isDeep = (task: Task): boolean => task.kind === "review" && task.scope === "deep";
+
+/**
+ * The merge step of a PR with a live deep review: the merge waits until it ends. A running one is the item's work; a queued one waits
+ * for what its task waits for (queuedHold: a Task Runner, a pod), so the wait names it. Null without one.
+ */
+function deepHold(f: PrFacts): Next | null {
+  const live = f.live.readOnly.find((t) => isDeep(t.task));
+  if (!live) return null;
+  const why = `The merge waits for deep review task ${live.task.id}`;
+  if (live.claimed) return { type: "done", state: "working", why: `${why}, which is running` };
+  const hold = queuedHold(live.task, f);
+  return hold === "harness" ? liveTask(f, live.task, false) : wait(hold, [], `${why}, which is queued`);
+}
 
 function queuedChat(f: Facts): Task | null {
   return oldestQueued(f.live.readOnly.filter((t) => !t.claimed && isChat(t.task)));
@@ -389,9 +410,9 @@ export function nextPr(f: PrFacts): Next {
   // or made follow-ups, whatever the approval (src/item/facts.ts fixCheckOf).
   const fixCheck = goal === "merge" || goal === "review" ? f.review.fixCheck : undefined;
   if (fixCheck) {
-    const { fixTask, parts, doHead, outsideLast } = fixCheck;
+    const { fixTask, parts, doHead, outsideLast, ruleRound } = fixCheck;
     const what = doHead ? `AutoCraft's change for the answer to the review (task ${fixTask})` : `AutoCraft's fix-up (task ${fixTask})`;
-    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }), ...(outsideLast && { outsideLast }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
+    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }), ...(outsideLast && { outsideLast }), ...(ruleRound && { ruleRound }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
   }
   // A classed blocker a person asked to merge as is or to drop is checked afresh at the head before anything else is decided about it
   // (Part.verify): a final review that names it (TaskTrigger.verify) confirms it or drops it (src/item/reduce.ts verifyEnds).
@@ -416,7 +437,9 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length && ruleFixesOff(f)) return { type: "ask", ask: fixesOffAsk(f, planned), why: `Automatic fixes are off for ${f.item.repo}: parts ${planned.join(", ")} are not fixed by AutoCraft on its own` };
   // A fix-up after OUTSIDE_ROUNDS_MAX rounds for outside findings since the approval changes no file for them (ReviewFacts.outside).
   const outsideLast = goal === "merge" && f.review.outside?.capped ? { outsideLast: true as const } : {};
-  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  // A planned part a fix-up check found as another case of a fixed part's class is made as a rule round (Part.recurs).
+  const ruleRound = f.row.parts.flatMap((p) => (planned.includes(p.n) && p.recurs !== undefined ? [{ part: p.n, of: p.recurs }] : []));
+  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast, ...(ruleRound.length && { ruleRound }) }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
   // go first, and the merge waits for the answer.
   const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];
@@ -572,6 +595,9 @@ export function nextPr(f: PrFacts): Next {
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
+  // A deep review a person started holds the merge until it ends; it holds nothing before this step.
+  const deep = deepHold(f);
+  if (deep) return deep;
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
@@ -934,7 +960,7 @@ function layersOf(task: Task | TaskSpec): InfraLayer[] {
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
   const f = facts;
   const id = "id" in task ? task.id : task.taskId;
-  const key = triesKey({ kind: task.kind, id, trigger: task.trigger });
+  const key = triesKey({ kind: task.kind, scope: task.scope, id, trigger: task.trigger });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
   // paused: the switches pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
@@ -1927,7 +1953,7 @@ function workTries(t: Tries | undefined): number {
  */
 function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskTrigger, why: string): Next {
   const head = headOf(f);
-  const key = triesKey({ kind, trigger });
+  const key = triesKey({ kind, scope, trigger });
   const t = key ? f.tries[key] : undefined;
   // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts).
   if (t && key !== "ci-fix:car" && workTries(t) >= WORK_TRIES_MAX) {

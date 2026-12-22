@@ -8,7 +8,7 @@ import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../commands/parsed.ts";
 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
-export type CommandWord = "review" | "investigate" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
+export type CommandWord = "review" | "investigate" | "deep-review" | "stop-deep-review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
 
 export type SkillId = CommandWord | "plan" | "weight" | "after";
 export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "investigate and implement" | "investigate and implement and merge" | "fix-up and merge" | "implement and merge";
@@ -30,7 +30,7 @@ export type Applies = { kinds: readonly ItemKind[]; needs?: "parts" | "held" | "
 export type Take = "instructions" | "parts" | "item" | "items" | "reason" | "words" | "weight";
 
 /** A task of a workflow, as the item's history and the confirmations name it. */
-export type Task = "review" | "investigate" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
+export type Task = "review" | "investigate" | "deep review" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
 
 /**
  * One task of an entry's workflow. `optional`: runs only when it is needed (a review when nothing was found yet, a fix-up when
@@ -113,6 +113,24 @@ export const SKILLS: readonly SkillDef[] = [
     example: "investigate",
     routerHint: "Investigates a bug report on an issue: reproduces it on the default branch, finds the root cause with file and line, and writes a test that fails, then comes back with one recommendation. People say: investigate this, reproduce it, find the root cause, can you reproduce this bug, dig into this crash. It changes no code. Issues only; not a review of a pull request, and not implement.",
     applies: { kinds: ISSUE }, takes: [], steps: [{ task: "investigate", back: true }], approvesMerge: false, risk: "low", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "deep-review", word: "deep-review", name: "deep review", usage: "deep review", aliases: ["deep review", "review with build"], entry: null, more: true,
+    summary: tk("Build the pull request and find bugs by running cases."),
+    does: tk("Pull requests only. Builds the pull request's head and looks for bugs by running cases: named tests, the repository's scenario runner, direct calls of the changed code and table tests, first given only the diff, then checked against the description's list of states and the earlier reviews' findings and assumptions. Every finding comes with the command that shows it, and blocking ones hold the merge until they are fixed. It changes nothing else on the item: a merge approved meanwhile waits for it. One runs at a time per pull request, and it takes up to a few hours."),
+    back: tk("When the deep review is posted. Its findings are listed; with the merge approved, the blocking ones are fixed before the merge."),
+    example: "deep review",
+    routerHint: "Builds the pull request and runs cases against it (tests, scenarios, direct calls) to find bugs a reading review misses, then posts the findings with the commands that show them. People say: deep review, review with build, build it and test it properly, run the cases, try to break it. Pull requests only; it takes hours. Not the ordinary review (review), not a question (ask), not a fix (fix-up).",
+    applies: { kinds: PR }, takes: [], steps: [{ task: "deep review", back: true }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "stop-deep-review", word: "stop-deep-review", name: "stop deep review", usage: "stop deep review", aliases: ["stop deep review", "cancel deep review", "stop the deep review", "cancel the deep review"], entry: null, more: true,
+    summary: tk("Stop the pull request's deep review."),
+    does: tk("Stops the pull request's deep review, queued or running, and nothing else: its findings so far are not posted, and a merge that waited for it goes on."),
+    back: tk("At once, with the task it stopped."),
+    example: "stop deep review",
+    routerHint: "Stops the deep review of the pull request that is queued or running. People say: stop the deep review, cancel the deep review, never mind the deep review. Not a hold of the whole item (hold), and not a stop of other work.",
+    applies: { kinds: PR }, takes: [], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
   {
     kind: "skill", id: "plan", word: "plan", name: "plan", usage: "plan", aliases: [], entry: "review",

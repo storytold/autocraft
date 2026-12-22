@@ -19,8 +19,11 @@ export type TaskKind = (typeof TASK_KINDS)[number];
  * `pre-merge`: the post-merge review's prompt and model on an approved PR's diff at its head, run before the merge beside CI
  * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, or of a push `do` that answered a
  * review's recommendation (TaskTrigger.doHead), which reads only that push's diff and the parts it targeted (TaskTrigger.fixTask).
+ * `deep`: the deep review a person starts on a PR (src/task/review/deep.ts): it builds the head and finds bugs by running cases,
+ * first given only the diff, then compared with the PR's state list and the earlier findings. An extra check beside the review of
+ * record: its findings are parts like any review's, but it covers no head (src/item/facts.ts reviewFacts).
  */
-export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate", "pre-merge", "fix-check"] as const;
+export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate", "pre-merge", "fix-check", "deep"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
 /** A review of an issue against its default branch: the issue review, or the investigation of a bug. */
 export const isIssueReview = (task: { kind: TaskKind; scope: TaskScope | null }): boolean => task.kind === "review" && (task.scope === "issue" || task.scope === "investigate");
@@ -74,7 +77,7 @@ export const KIND_STAGES: Record<TaskKind, readonly KindStage[]> = {
 
 /** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
 export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
-  fix: "Fixes parts {parts} and nothing else.",
+  fix: "Fixes parts {parts}, each as one rule over its class, and nothing else.",
   "ci-fix": "Makes the failing checks pass without weakening what they test.",
   conflict: "The PR's own change is the same as before the merge.",
   implement: "Implements the issue as planned.",
@@ -139,6 +142,12 @@ export type TaskTrigger = {
    * make (fixCheckEnds).
    */
   outsideLast?: true;
+  /**
+   * `fix`: the parts it makes as a rule round (Part.recurs), each with the fixed part whose class recurred (`of`); src/item/next.ts
+   * sets it from the planned parts at the start. Its fix-check carries it too: that check is not narrow, keeps non-blocking
+   * findings, and its findings beside the rule start their own round count (src/item/reduce.ts fixCheckEnds).
+   */
+  ruleRound?: { part: number; of: number }[];
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];
@@ -320,12 +329,13 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
- * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
+ * finding that names a part the fix targeted and did not actually make. `recurs`: a fix-check's finding that is another case of the class or cause of
+ * that part, fixed earlier on the item (src/item/reduce.ts fixCheckEnds makes the next fix-up of it a rule round). `stop`: why it stops the merge for a person's decision (StopClass).
  * `fix`: how to fix it, in the review's words. `suggestion`: the exact replacement of lines `start` to `end` of `file` at the reviewed
  * head, for a small fix inside the diff; posted as a suggested change.
  */
 export type Finding = {
-  title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass;
+  title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; recurs?: number; severity?: Severity; stop?: StopClass;
   fix?: string; suggestion?: Suggestion;
 };
 /** A finding's replacement for lines `start` to `end` (1-based, inclusive) of its file at the reviewed head. */
@@ -505,6 +515,11 @@ export type TaskResult = {
   plan?: Plan;
   /** Review scope `investigate`: the bug's investigation, from which the harness builds the recommendation. */
   investigation?: Investigation;
+  /**
+   * Review scope `deep`: the checks a person runs on another system (an operating system, a display, hardware) for a claim or an
+   * assumption the workspace could not run, posted under "Checks for a person".
+   */
+  platformChecks?: string[];
   /** The model the session ran on (`SessionPrompt.model`), for the note line of a reply posted on GitHub. */
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
@@ -1075,6 +1090,8 @@ export type KindContext = {
   whole?: true;
   /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
   upstreams?: string[];
+  /** A deep review's: the assumptions the newest review that listed any gave (src/task/review/deep.ts newestAssumptions). */
+  assumptions?: string[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
   planApprovedBy?: string | null;
   /**
@@ -1168,8 +1185,11 @@ export type PassContext = {
    */
   withdraw(keys: readonly string[], reason: string): Promise<void>;
 };
-/** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
-export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
+/**
+ * `as` absent: the plan's turns run with the task's own prompt, model and effort. `resume`: a pass call whose harness session the
+ * loop's first turn continues (the deep review's second turn); a resume the runner refuses starts a fresh session with `prompt`.
+ */
+export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; resume?: string; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
 /**
  * A run's passes as task_runs.pass_record keeps them: the kind's plan state (PassContext.save); each keyed pass's latest call
  * with the Task Runner login and model a sibling was routed to; and whether the tree was put back at the seed after the passes

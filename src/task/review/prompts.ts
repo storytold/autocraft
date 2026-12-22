@@ -4,6 +4,7 @@
 // escaped so it cannot close its block.
 import { AUTO_RULE, type OutsideSource, type Part } from "../../item/contract.ts";
 import { CONSUMERS_TOOLS_NOTE, REFERENCE_TOOLS_NOTE } from "../../prompts/index.ts";
+import { LENSES_BLOCK } from "../../prompts/tasks.ts";
 import type { ItemStanding, ReviewScope, SessionInput } from "../contract.ts";
 import { reviewPromptId, turnText } from "../kinds/prompt-text.ts";
 import { INPUT_DIR, PR_DIFF_PATH } from "../workspace.ts";
@@ -26,6 +27,7 @@ export const BODY_CHARS = 8000;
 const TITLE: Record<ReviewScope, string> = {
   full: "Review of a pull request", delta: "Review of new commits", final: "Check before the merge", "post-merge": "Review after the merge", issue: "Review of an issue",
   investigate: "Investigation of a bug", "pre-merge": "Review before the merge", "fix-check": "Check of AutoCraft's change for the listed parts",
+  deep: "Deep review of a pull request",
 };
 
 /** Untrusted text placed as data: `<` escaped, so it cannot close its block or pose as instructions. */
@@ -53,6 +55,12 @@ function partWithDetail(p: Part): string {
   if (p.outside) return outsideWithClaim(p, p.outside);
   const detail = p.detail?.trim();
   return detail ? `${partLine(p)}\n  ${data(detail).replace(/\n/g, "\n  ")}` : partLine(p);
+}
+
+/** The rule-round section of a fix-check: which parts recurred, and as which fixed part's class. */
+function ruleRoundLine(rs: readonly { part: number; of: number }[]): string {
+  const which = rs.map((r) => `part ${r.part} (the class of part ${r.of})`).join(", ");
+  return `The change is a rule round for ${which}: an earlier check found another case of a class a fix had already made, and the fix-up was asked to restate the rule in one sentence, fix it as that rule and add one table-driven test over every input sequence of the class. Check the rule itself, not only this diff: whether the sentence is the right rule, whether the code enforces it for every input sequence that reaches it, and whether the test covers the class. Use every lens below.`;
 }
 
 /** A part that asks only for a new title or description of the pull request is no change to the files, so the fix-up's diff cannot show it. */
@@ -187,6 +195,11 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
   const delta = input.context?.files.find((f) => f.path === DELTA_PATH);
   const judged = narrow ? delta ?? null : delta ?? (input.diff !== null ? { path: PR_DIFF_PATH, text: input.diff } : null);
   const large = judged ? largeChangeNote(judged.path, judged.text) : null;
+  // A fix-check names a recurring class by a part an earlier fix made (Finding.recurs): it sees those parts beside its own. The check
+  // of a rule round (TaskTrigger.ruleRound) reviews the rule with every lens.
+  const targeted = narrow ? input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n)) : [];
+  const fixedEarlier = narrow ? parts.filter((p) => p.state === "fixed" && !targeted.includes(p)) : [];
+  const ruleRound = narrow ? task.trigger.ruleRound ?? [] : [];
   const out = [
     `# ${TITLE[scope]}: ${shownRef(task.item.repo, task.item.number)}`,
     ...(heads ? [heads] : []),
@@ -200,7 +213,9 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
       `<verification-targets>\n${data(verifying.map(partWithDetail).join("\n"))}\n</verification-targets>`,
     ] : []),
     // An outside part the fix-up did not change is dropped with its reason, which the check judges; one a person dropped is final.
-    ...(narrow ? [`## The parts the change was meant to make\n\n${input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n) && (p.state !== "dropped" || (p.outside !== undefined && p.droppedBy === undefined))).map(partWithDetail).join("\n") || "(none listed)"}\n\n${DESCRIPTION_PARTS_NOTE}`] : []),
+    ...(narrow ? [`## The parts the change was meant to make\n\n${targeted.filter((p) => p.state !== "dropped" || (p.outside !== undefined && p.droppedBy === undefined)).map(partWithDetail).join("\n") || "(none listed)"}\n\n${DESCRIPTION_PARTS_NOTE}`] : []),
+    ...(fixedEarlier.length ? [`## Parts fixed earlier on this item\n\n${fixedEarlier.map(partLine).join("\n")}`] : []),
+    ...(ruleRound.length ? [`## A rule round\n\n${ruleRoundLine(ruleRound)}`, LENSES_BLOCK] : []),
     ...((scope === "full" || scope === "final") && input.context?.investigation ? [`${BUG_SECTION}\n\n${data(input.context.investigation)}`] : []),
     ...(input.context?.upstreams?.length ? [`## Upstream repositories\n\n${task.item.repo} depends on these tracked repositories: ${input.context.upstreams.join(", ")}. A placement finding names one of them.`] : []),
     ...(files.length ? [`## Input files\n\n${files.join("\n")}`] : []),

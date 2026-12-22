@@ -195,6 +195,14 @@ export type Part = {
   /** What the last check of a fix-up found not made, in its words: the fix that makes the part again reads it. */
   notMade?: string;
   /**
+   * A fix-up check found this part as another case of the class or cause of part `recurs`, which a fix on the item had made
+   * (Finding.recurs): its next fix-up is a rule round. The fix restates the rule, fixes it as that rule and adds one table-driven
+   * test over the class's inputs (src/task/kinds/prompt-text.ts fixText), and that fix-up's check reviews the rule with every
+   * review lens instead of narrowly (src/task/review/prompts.ts). The round counts against checkFailed like any other. It is
+   * dropped once the part is fixed or listed, so a later plan of the part is an ordinary fix-up.
+   */
+  recurs?: number;
+  /**
    * Planned only because a review of an item approved for merge recommended fixing it (it does not block): the full review's
    * recommendation names it, or the pre-merge review found it in a file the PR changes. A fix of it that will not be tried again
    * at the head lists it again, as a follow-up, and the merge goes on.
@@ -982,11 +990,14 @@ export type Tries = {
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
  * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries, or `ci-fix:main` for an ejected PR's CI fix on the
- * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base.
+ * moved default branch (TaskTrigger.onMain), whose tries count apart from those of the CI fix on the car's base, or `review:deep`
+ * for a person's deep review (review scope `deep`), which never counts toward the pipeline's own reviews and ends after one failed
+ * try (src/item/reduce.ts deepFailed).
  */
-export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main";
+export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car" | "ci-fix:main" | "review:deep";
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
-export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown } }): TriesKey | null {
+export function triesKey(task: { kind: TaskKind; scope?: string | null; id?: number; taskId?: number; trigger?: { carFix?: unknown; onMain?: unknown } }): TriesKey | null {
+  if (task.kind === "review" && task.scope === "deep") return "review:deep";
   if (task.kind === "ci-fix" && task.trigger?.carFix) return "ci-fix:car";
   if (task.kind === "ci-fix" && task.trigger?.onMain) return "ci-fix:main";
   if (task.kind !== "do") return task.kind;
@@ -1234,7 +1245,7 @@ export type ReviewFacts = {
    * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
    * parts it answered.
    */
-  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true };
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true; ruleRound?: { part: number; of: number }[] };
   /**
    * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
    * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.

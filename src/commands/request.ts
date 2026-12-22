@@ -418,6 +418,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       // A written `owner/repo` is resolved to a tracked repo, and `#n` (an empty repo here) to each item's own, before it applies (resolveAfter).
       case "after": out.push({ word: "after", on: x.on.map((k) => ({ repo: k.repo ?? "", number: k.number })) }); break;
       case "backlog": case "hold": case "resume": case "take": case "release": case "update": out.push({ word: x.word }); break;
+      case "deep-review": case "stop-deep-review": out.push({ word: x.word }); break;
     }
   }
   const implement = out.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
