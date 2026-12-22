@@ -532,13 +532,40 @@ test("a PR text the mirror sees saying it depends on another tracked repo's PR l
   }
 });
 
+test("a head move the mirror sees that AutoCraft did not make names no pusher, and still ends the author ask", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { authorAsk: { by, at: START } } } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const head = "d".repeat(40);
+    const { emitMirrorChanges, mirrorBefore } = await import("../src/mirror-events.ts");
+    await db.write(async () => {
+      const before = await mirrorBefore(db, [key(1)]);
+      await q.run(q.k.updateTable("main.items").set({ head_oid: head, updated_at: at(1) }).where("repo", "=", "app").where("number", "=", 1));
+      await emitMirrorChanges(db, [key(1)], before);
+    });
+    const row = await q.get(q.k.selectFrom("main.item_events").select(["actor", "data", "line"]).where("number", "=", 1).where("event_key", "=", `head:${head}`));
+    assert.ok(row, "the head move is in the item's history");
+    assert.equal(row.actor, null, "no one is named as its actor");
+    const data = JSON.parse(String(row.data)) as { pusher: string | null; own: boolean };
+    assert.equal(data.pusher, null);
+    assert.equal(data.own, false);
+    assert.ok(String(row.line).startsWith(`The branch moved to ${head.slice(0, 7)} (not pushed by AutoCraft)`), String(row.line));
+    assert.ok(!String(row.line).includes("someone"), "the PR author is not named as the pusher");
+    assert.equal((await loadItemRow(db, key(1)))?.authorAsk, null, "the move clears the author ask");
+  } finally {
+    await t.close();
+  }
+});
+
 test("a sweep a restart interrupted goes on after the last item it saved, and its report counts the earlier run", async () => {
   const items = Array.from({ length: 60 }, (_, i) => key(i + 1));
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
   const rerun: number[] = [];
   let stopAt = 40;
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    liftPostMergeTrips: async () => [], expireTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
     openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
@@ -569,7 +596,7 @@ test("the job's time slice ends a page's round: the items it gave no step are ne
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null, version: 1 }) as unknown as ItemRow;
   let late = false;
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    liftPostMergeTrips: async () => [], expireTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
     openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
@@ -599,7 +626,7 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
   const rerun: number[] = [], ended: number[] = [];
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    liftPostMergeTrips: async () => [], expireTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
     openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
     reduceItem: async (_db, event) => {
