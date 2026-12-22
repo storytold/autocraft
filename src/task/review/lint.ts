@@ -6,7 +6,8 @@
 // Problems go back to the session as one fix turn; what is left after it is removed from the report, and when the fix turn gives
 // no report (its call withdrawn or lost), the refused texts are removed from the report as it was (src/task/session.ts turns). A
 // finding's file and line must be a line of a file at a head the review read: one that is not goes back with the texts, and a
-// location the fix turn left is removed, so a follow-up issue never points at a place that does not exist (src/effects/followups.ts).
+// location the fix turn left is removed, so a follow-up issue never points at a place that does not exist (src/effects/followups.ts);
+// the finding keeps it apart (Finding.cited), only to tell which file and which part of the item it is about.
 import type { Db } from "../../db/index.ts";
 import { loadSteerRecord } from "../../data/task/index.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
@@ -52,7 +53,10 @@ export function reportTexts(report: SessionReport): PublicText[] {
 export type ReviewLintDeps = {
   dir(repo: string): Promise<string | undefined>;
   semantic(db: Db, ref: string, login: string | null): SemanticDeps;
-  /** The heads the review read: the task's head and, for a review steered to later pushes, the heads of those pushes. */
+  /**
+   * The heads the review read: the task's head and, for a review steered to later pushes, the heads of those pushes. None when the
+   * steer record cannot be read: a location may be of a pushed head nobody can name, so none is refused.
+   */
   heads(db: Db, task: Task, runId: number | undefined): Promise<string[]>;
   /**
    * The most lines `path` has at any of `heads`, so a line any head has counts; null when every head was read and none has it;
@@ -71,7 +75,8 @@ export const reviewLintDeps: ReviewLintDeps = {
   dir: referenceDir,
   semantic: (db, ref, login) => defaultSemanticDeps(db, ref, login ? { fallbackLogin: login } : {}),
   async heads(db, task, runId) {
-    const steer = runId === undefined ? null : await loadSteerRecord(db, runId).catch(() => null);
+    const steer = runId === undefined ? null : await loadSteerRecord(db, runId).catch(() => undefined);
+    if (steer === undefined) return [];
     return [...new Set([task.headAtStart, ...(steer?.earlier ?? []), steer?.to].filter((h): h is string => !!h))];
   },
   async lines(repo, heads, path) {
@@ -114,8 +119,9 @@ export async function locationProblems(task: Task, report: SessionReport, heads:
     const n = await count(file);
     if (n === undefined) continue;
     const where = line ? `${file}:${line}` : file;
+    // The session is not asked to leave the location out itself: the finding would lose what stripReview keeps of it (Finding.cited).
     if (n === null || (line !== undefined && line > n)) {
-      out.push({ field: `findings.${i}.file`, text: where, message: `${where} does not exist at ${at}${n !== null ? ` (the file has ${n} lines)` : ""}. Name a file and line that exist there, or leave out file and line.` });
+      out.push({ field: `findings.${i}.file`, text: where, message: `${where} does not exist at ${at}${n !== null ? ` (the file has ${n} lines)` : ""}. Name a file and line that exist there; when there is none, leave file and line as they are: AutoCraft removes them and keeps the finding.` });
     }
   }
   return out;
@@ -137,8 +143,9 @@ export async function lintReview(db: Db, task: Task, report: SessionReport, o: {
 /**
  * The report without the texts the fix turn left: a summary, what was checked, or a finding's detail or fix is emptied, its
  * suggested change dropped, a finding whose title is refused is dropped, a finding whose location is refused keeps its text
- * without file, line and suggested change, a recommendation keeps its commands as its text, an option or a conflict is dropped, and a question's text is emptied,
- * so the review kind fails the try as one with no readable question.
+ * without file, line and suggested change (the refused file and line stay in `cited`, which nothing posts), a recommendation keeps its
+ * commands as its text, an option or a conflict is dropped, and a question's text is emptied, so the review kind fails the try as one
+ * with no readable question.
  */
 export function stripReview(report: SessionReport, problems: TextProblem[]): SessionReport {
   const bad = new Set(problems.map((p) => p.field));
@@ -151,10 +158,10 @@ export function stripReview(report: SessionReport, problems: TextProblem[]): Ses
       const x = obj(f);
       if (!x || bad.has(`findings.${i}.title`)) return [];
       const { suggestion, ...rest } = x;
-      const kept = { ...rest, ...(bad.has(`findings.${i}.detail`) && { detail: "" }), ...(bad.has(`findings.${i}.fix`) && { fix: "" }), ...(suggestion !== undefined && !bad.has(`findings.${i}.suggestion.code`) && { suggestion }) };
+      const kept: Raw = { ...rest, ...(bad.has(`findings.${i}.detail`) && { detail: "" }), ...(bad.has(`findings.${i}.fix`) && { fix: "" }), ...(suggestion !== undefined && !bad.has(`findings.${i}.suggestion.code`) && { suggestion }) };
       if (!bad.has(`findings.${i}.file`)) return [kept];
-      const { file: _file, line: _line, suggestion: _suggestion, ...unplaced } = kept as Raw;
-      return [unplaced];
+      const { file, line, suggestion: _suggestion, ...unplaced } = kept;
+      return [{ ...unplaced, cited: { file, line } }];
     }) as SessionReport["findings"];
   }
   const rec = obj(r.recommendation);

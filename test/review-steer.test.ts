@@ -15,9 +15,9 @@ import { unlease } from "../src/data/runners/calls-unlease.ts";
 import { claimCall, enqueueCall, leaseHeartbeat, parseClaim, STEER_HELPER, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, STEER_TEXT_MAX, type TaskBundle } from "../src/remote/protocol.ts";
 import { steerState } from "../src/remote/steer.ts";
-import type { Task } from "../src/task/contract.ts";
+import type { SessionReport, Task } from "../src/task/contract.ts";
 import { NEW_COMMITS_PATH } from "../src/task/review/prompts.ts";
-import { reviewLintDeps } from "../src/task/review/lint.ts";
+import { lintReview, reviewLintDeps } from "../src/task/review/lint.ts";
 import { STEER_SENDER, steerKeptReviews, steerReview, steerReviewDeps, steerTracker, type SteerReviewDeps } from "../src/task/review/steer.ts";
 import type { TurnReply, TurnRequest } from "../src/task/session.ts";
 import type { InputFile } from "../src/task/workspace.ts";
@@ -160,6 +160,29 @@ test("commits that leave the own diff as it was are covered with no message; com
   for (const c of mixed.calls) await end(c.secret);
 });
 
+/** The database with every read of a steer record failing. */
+const steerUnreadable = () => new Proxy(db, { get(t, k) {
+  const v = Reflect.get(t, k, t);
+  if (k !== "get") return typeof v === "function" ? v.bind(t) : v;
+  return (q: { compile?: () => { sql: string } }, ...rest: unknown[]) => {
+    if (/^select "steer_record"/.test(q.compile?.().sql ?? "")) throw new Error("the record cannot be read");
+    return (v as (...a: unknown[]) => unknown).call(t, q, ...rest);
+  };
+} }) as typeof db;
+
+test("a steer record that cannot be read refuses no location; a review with no record is checked at its own head", async () => {
+  const r = await review();
+  const report = { outcome: "replied", summary: "s", findings: [{ title: "New code", detail: "d", blocking: false, file: "src/new.rs", line: 5 }] } as SessionReport;
+  // The file is at the pushed head only.
+  const lint = (on: typeof db) => lintReview(on, r.task, report, { stage: "fix", statements: [], login: null, runId: r.run.id },
+    { ...reviewLintDeps, dir: async () => undefined, lines: async (_repo, heads) => (heads.includes(B) ? 10 : null) });
+  assert.deepEqual((await lint(db)).map((p) => p.field), ["findings.0.file"], "no record: the review read its own head only");
+  await steerReview(db, r.task.id, B, deps().d);
+  assert.deepEqual(await lint(db), [], "the record names the pushed head");
+  assert.deepEqual(await lint(steerUnreadable()), [], "an unread record leaves the heads unknown");
+  for (const c of r.calls) await end(c.secret);
+});
+
 test("a later push's record keeps the heads earlier steers sent the review to, so a finding's location is checked at each", async () => {
   const twice = await review();
   const C = "d".repeat(40);
@@ -174,15 +197,7 @@ test("a later push's record keeps the heads earlier steers sent the review to, s
   // A record that cannot be read stops the steer: a new one saved without the earlier heads would lose them.
   const unread = await review();
   await steerReview(db, unread.task.id, B, deps().d);
-  const failing = new Proxy(db, { get(t, k) {
-    const v = Reflect.get(t, k, t);
-    if (k !== "get") return typeof v === "function" ? v.bind(t) : v;
-    return (q: { compile?: () => { sql: string } }, ...rest: unknown[]) => {
-      if (/^select "steer_record"/.test(q.compile?.().sql ?? "")) throw new Error("the record cannot be read");
-      return (v as (...a: unknown[]) => unknown).call(t, q, ...rest);
-    };
-  } }) as typeof db;
-  await assert.rejects(steerReview(failing, unread.task.id, C, deps().d), /cannot be read/);
+  await assert.rejects(steerReview(steerUnreadable(), unread.task.id, C, deps().d), /cannot be read/);
   assert.equal((await loadSteerRecord(db, unread.run.id))?.to, B, "the record and its head stay");
   for (const c of unread.calls) await end(c.secret);
 });

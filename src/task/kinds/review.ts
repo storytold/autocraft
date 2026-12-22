@@ -101,6 +101,10 @@ function suggestionOf(v: unknown): Suggestion | undefined {
   return code.length > SUGGESTION_CHARS || code.split("\n").length > SUGGESTION_LINES ? undefined : { start, end, code };
 }
 
+/** A location as a finding keeps it: the path (findingPath, empty when there is none) and a line that is a positive whole number. */
+const placeOf = (o: Record<string, unknown>): { file: string; line: number | undefined } =>
+  ({ file: findingPath(o.file), line: typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined });
+
 /**
  * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. With `first`, the first
  * new part number the prompt gave, each keeps the number its place in the report's list gives it (`n`). A class makes a finding
@@ -108,7 +112,7 @@ function suggestionOf(v: unknown): Suggestion | undefined {
  * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class. A placement that
  * names one of `upstreams` (the task's list) makes a finding without a blocking class a placement finding, which never blocks.
  * A severity is kept when it is high, medium or low (case aside), and a stop as stopOf reads it. `fix` keeps its paragraphs; a
- * suggestion is kept only on a finding with a file (suggestionOf).
+ * suggestion is kept only on a finding with a file (suggestionOf), and a location the lint refused (`cited`) only on one without.
  */
 export function findingsOf(v: unknown, first?: number, upstreams: readonly string[] = []): Finding[] {
   if (!Array.isArray(v)) return [];
@@ -119,8 +123,8 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     if (!o || typeof o !== "object") continue;
     const title = text(o.title, TITLE_CHARS);
     if (!title) continue;
-    const file = findingPath(o.file);
-    const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
+    const { file, line } = placeOf(o);
+    const cited = file ? undefined : placeOf((o.cited ?? {}) as Record<string, unknown>);
     const named = classOf(o.class);
     // A finding with a blocking class stays blocking: its placement is dropped.
     const placement = named && named !== "unknown" ? undefined : placementOf(o.placement, upstreams);
@@ -134,7 +138,7 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     const stop = stopOf(o.stop);
     const fix = prose(o.fix, DETAIL_CHARS);
     const suggestion = file ? suggestionOf(o.suggestion) : undefined;
-    out.push({ title, detail: prose(o.detail, DETAIL_CHARS), blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }), ...(stop && { stop }), ...(fix && { fix }), ...(suggestion && { suggestion }) });
+    out.push({ title, detail: prose(o.detail, DETAIL_CHARS), blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }), ...(stop && { stop }), ...(fix && { fix }), ...(suggestion && { suggestion }), ...(cited?.file && { cited: { file: cited.file, ...(cited.line && { line: cited.line }) } }) });
   }
   return out;
 }
@@ -328,14 +332,18 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
 
 /**
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
- * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
+ * fixed before the merge (src/item/reduce.ts addFindings), also when the lint refused its location (`cited`: a file the PR deletes, or
+ * a line past the file's end). A fix-check keeps the blocking findings and any finding that names a part
  * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
  * targeted that part.
  */
 function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
   if (scope === "pre-merge") {
     const changed = new Set(diff ? splitDiff(diff).map((f) => f.path) : []);
-    return findings.map((f) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
+    return findings.map((f) => {
+      const file = f.file ?? f.cited?.file;
+      return !f.blocking && file && changed.has(file) ? { ...f, inPr: true as const } : f;
+    });
   }
   if (scope === "fix-check") {
     const targeted = new Set(task.trigger.parts ?? []);

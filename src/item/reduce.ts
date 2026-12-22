@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
-import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
+import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type Finding, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -1083,8 +1083,8 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // findings judge the fix-up it read (fixCheckEnds).
       if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
       else if (!(task.kind === "review" && task.scope === "post-merge")) {
-        if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at, liveHead);
-        addFindings(row, task, result, result.recommendation);
+        const read = task.kind === "review" && task.trigger.verify?.length ? verifyEnds(row, task, result, at, liveHead) : result;
+        addFindings(row, task, read, result.recommendation);
       }
       reviewEnds(row, task, result, false);
       steeredOn(row, task, result);
@@ -1687,6 +1687,41 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
   checkStops(it, task, blocked, task.id, `its last fix-up for outside findings found part${blocked.length > 1 ? "s" : ""} ${blocked.join(", ")} blocking the merge`);
 }
 
+/** What tells a finding or a part from another: its title, file and line. */
+const placeKey = (title: string, at: { file?: string | null; line?: number | null } = {}): string => `${title}\u0000${at.file ?? ""}\u0000${at.line ?? ""}`;
+/** A finding's key: with the location its review gave, also one the lint refused (Finding.cited). */
+const findingKey = (f: Finding): string => placeKey(f.title, f.file === undefined ? f.cited : f);
+
+/**
+ * The parts of `parts` each finding restates, by its place in `findings`: those with its title, file and line. A finding whose location
+ * the lint refused (Finding.cited) is compared by that location. When no part has it, the part may come from an earlier review whose
+ * location was refused too, and was stored without one: the finding then restates a part with its title and no location. Such a part
+ * goes to one finding only, so two findings with one title and different refused locations stay two: not to one when another finding
+ * names it (Finding.part) or is counted as it, or when it is in `taken`. Of several, one in `first` goes first, then the item's order.
+ * A finding that restates several parts is counted as one of them, the one the caller takes (`use`, by default the last): the others
+ * stay free, or a refused finding with the same title would be a new part at every review. Pure.
+ */
+function restatedParts(findings: readonly Finding[], parts: readonly Part[], o: { first?: readonly number[]; taken?: readonly number[]; use?: (exact: Part[]) => Part | undefined } = {}): Part[][] {
+  const use = o.use ?? ((exact: Part[]) => exact.at(-1));
+  const byKey = Map.groupBy(parts, (p) => placeKey(p.title, p));
+  const out = findings.map((f) => byKey.get(findingKey(f)) ?? []);
+  const taken = new Set([...(o.taken ?? []), ...findings.flatMap((f, i) => f.part ?? use(out[i]!)?.n ?? [])]);
+  const given = new Map<string, Part[]>();
+  return findings.map((f, i) => {
+    // A finding that names its part (Finding.part) needs no guess.
+    if (out[i]!.length || !f.cited || f.part !== undefined) return out[i]!;
+    const key = findingKey(f);
+    const had = given.get(key);
+    if (had) return had;
+    const free = (byKey.get(placeKey(f.title)) ?? []).filter((p) => !taken.has(p.n));
+    const part = free.find((p) => o.first?.includes(p.n)) ?? free[0];
+    if (part) taken.add(part.n);
+    const got = part ? [part] : [];
+    given.set(key, got);
+    return got;
+  });
+}
+
 /**
  * A review's findings become parts, each numbered as the review's commands name it: the number its prompt gave (`Finding.n`),
  * or after the item's parts for a finding without one, or when a part added since the prompt holds that number (the commands
@@ -1695,9 +1730,10 @@ function outsideEnds(it: Intent, task: Task, result: TaskResult, head: string | 
  * pre-merge review's non-blocking findings in files the PR changes (`Finding.inPr`, not placement findings), which check 12 makes
  * in one fix-up before the merge: those that do not block are `recommended`. The rest are listed, and filed at the merge.
  * On an item the automatic merge rule approved, a part with a stop (Part.stop) is only listed, whatever blocks or recommends it:
- * nothing is fixed before a person answers the question next() asks about it.
+ * nothing is fixed before a person answers the question next() asks about it. `matched`: parts the caller already matched to findings
+ * (restatedParts).
  */
-function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
+function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"], matched: readonly number[] = []): void {
   const approved = row.goal === "merge" && row.approved !== null;
   const held = (p: Pick<Part, "stop">): boolean => approved && row.approved?.login === AUTO_RULE && p.stop !== undefined;
   // A person's fix-up sent before anything was listed, with no merge approval: the full review's findings are theirs to fix. An
@@ -1711,18 +1747,17 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   if (fixUp) row.parts = row.parts.map((p) => (p.state === "listed" && !p.placement && !p.outside ? plan(p) : p));
   else if (fixes.length) row.parts = row.parts.map((p) => (p.state === "listed" && !p.outside && recommends(p.n) && !held(p) ? plan(p) : p));
   if (!result.findings?.length) return;
-  const keyOf = (x: { title: string; file?: string; line?: number }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
-  // A finding a part already has (the same title, file and line) is that part, not a new one; a blocking one promotes it (promoted).
-  const known = new Map(row.parts.flatMap((p, i) => (p.state !== "dropped" ? [[keyOf(p), i] as const] : [])));
-  const promote = new Map<number, NonNullable<TaskResult["findings"]>[number]>();
   const verifying = task.trigger.verify ?? [];
+  // A finding a part already has (restatedParts) is that part, not a new one; a blocking one promotes it (promoted).
+  const known = restatedParts(result.findings, row.parts.filter((p) => p.state !== "dropped"), { first: verifying, taken: matched });
+  const promote = new Map<Part, Finding>();
   const taken = new Set(before);
   const free = () => nextFree(row, taken);
   const added: Part[] = [];
   const addedKeys = new Set<string>();
   result.findings.forEach((f, i) => {
-    const k = keyOf(f);
-    const at = known.get(k);
+    const k = findingKey(f);
+    const at = known[i]!.at(-1);
     if (at !== undefined) {
       if (f.blocking) promote.set(at, f);
       return;
@@ -1742,8 +1777,8 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
   });
   // Before an approval the part only takes on what the blocking finding says (blocking, class, stop); approval plans it (planBlockersAtApproval).
-  if (promote.size) row.parts = row.parts.map((p, i) => {
-    const finding = promote.get(i);
+  if (promote.size) row.parts = row.parts.map((p) => {
+    const finding = promote.get(p);
     if (!finding) return p;
     return row.approved !== null ? promoted(p, row.approved, task, finding) : escalated(p, finding);
   });
@@ -1782,18 +1817,27 @@ function promoted(p: Part, approval: By, task: Task, finding: NonNullable<TaskRe
  * The end of a fresh check (Part.verify): each part it decides is confirmed when the review reads its defect at the head, and
  * cleared (dropped, with the reason recorded: droppedWhy) when it verified the defect absent. A part it neither confirms nor clears
  * (not read, or left out of both lists) is held as a confirmed one (`unclear`). Parts a check did not name are left as they are.
+ * Returns the result for addFindings: a blocking finding whose location was refused (Finding.cited) names the part it confirmed
+ * (Finding.part), so addFindings, which also matches the findings that do not block, does not count it as another part.
  */
-function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, liveHead: string | null): void {
+function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, liveHead: string | null): TaskResult {
   const head = task.headAtStart;
   // A retained review can end after the head moved. Require a review started on the live head, with a usable report.
-  if (head === null || head !== liveHead || (result.steeredTo && result.steeredTo !== head) || result.reportLost || result.question) return;
+  if (head === null || head !== liveHead || (result.steeredTo && result.steeredTo !== head) || result.reportLost || result.question) return result;
   const named = new Set(task.trigger.verify ?? []);
-  const findings = result.findings ?? [];
+  // Only a blocking finding confirms a part, so no other finding takes one from it.
+  const findings = (result.findings ?? []).filter((f) => f.blocking);
+  const restated = restatedParts(findings, row.parts.filter((p) => p.state !== "dropped"), { first: [...named] });
+  const decides = (p: Part): boolean => named.has(p.n) && p.verify !== undefined && p.verify.verdict === undefined && (p.state === "listed" || p.state === "planned");
+  const confirms = new Map(findings.flatMap((f, i) => {
+    const p = f.cited && f.part === undefined ? restated[i]!.find(decides) : undefined;
+    return p ? [[f, p.n] as const] : [];
+  }));
   const uncovered = result.uncovered ?? [];
   row.parts = row.parts.map((p) => {
-    if (!named.has(p.n) || !p.verify || p.verify.verdict !== undefined || (p.state !== "listed" && p.state !== "planned")) return p;
+    if (!p.verify || !decides(p)) return p;
     const verify = { ...p.verify, head };
-    if (findings.some((f) => f.blocking && (f.part === p.n || (f.part === undefined && f.title === p.title && f.file === p.file && f.line === p.line)))) {
+    if (findings.some((f, i) => f.part === p.n || (f.part === undefined && restated[i]!.includes(p)))) {
       return { ...p, state: "listed" as const, verify: { ...verify, verdict: "confirmed" as const } };
     }
     // A check that could not read the part, or did not clear it, never clears it. It holds the part like a confirmed one: the same final
@@ -1803,6 +1847,7 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
     }
     return { ...p, state: "dropped" as const, droppedBy: p.verify.by, droppedAt: at, droppedWhy: t("a fresh check of {head} found no such defect", { head: short(head) }), verify };
   });
+  return confirms.size ? { ...result, findings: result.findings!.map((f) => (confirms.has(f) ? { ...f, part: confirms.get(f)! } : f)) } : result;
 }
 
 /**
@@ -1811,7 +1856,7 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * (`Finding.part`) plans that part again: the first time with `checkFailed` 1, so check 12 sends one more fix-up. A part whose check
  * failed before has failed twice, and its fix stops as one that failed twice does (fixStops): a part planned only as recommended is
  * listed again as a follow-up and the merge goes on; any other asks failed-twice about the fix, a question that holds while such a
- * part stays planned (next.ts causeHolds). A finding that restates a targeted part (its title, file and line) names it. A finding that
+ * part stays planned (next.ts causeHolds). A finding that restates a targeted part (restatedParts) names it. A finding that
  * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
  * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
@@ -1824,12 +1869,12 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
   const targeted = new Set(task.trigger.parts ?? []);
-  const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
-  // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
+  // A finding that restates a targeted part in its own words (restatedParts) names that part: addFindings would skip it.
   // One that restates a part a person dropped names it too, and such a part is never planned again (below); an outside part the
   // fix-up did not change is dropped with its reason, and a finding that names it plans it, unless a person dropped it since.
-  const restated = new Map(row.parts.filter((p) => targeted.has(p.n)).map((p) => [partKey(p), p.n] as const));
-  const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
+  const target = (parts: Part[]): Part | undefined => parts.findLast((p) => targeted.has(p.n));
+  const restated = restatedParts(result.findings ?? [], row.parts.filter((p) => targeted.has(p.n) || p.state !== "dropped"), { first: [...targeted], use: target });
+  const findings = (result.findings ?? []).map((f, i) => { const n = f.part === undefined ? target(restated[i]!)?.n : undefined; return n === undefined ? f : { ...f, part: n }; });
   const twice: number[] = [];
   const loose = findings.filter((f) => f.part === undefined);
   if (loose.length) {
@@ -1837,7 +1882,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     // each link, so the second link stops as a part found not made twice does.
     const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
     const had = new Set(row.parts.map((p) => p.n));
-    addFindings(row, task, { ...result, findings: loose });
+    addFindings(row, task, { ...result, findings: loose }, undefined, [...targeted]);
     row.parts = row.parts.map((p) => {
       if (had.has(p.n) || p.state !== "planned") return p;
       if (depth >= 2) twice.push(p.n);

@@ -318,11 +318,13 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
  * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
  * `fix`: how to fix it, in the review's words. `suggestion`: the exact replacement of lines `start` to `end` of `file` at the reviewed
- * head, for a small fix inside the diff; posted as a suggested change.
+ * head, for a small fix inside the diff; posted as a suggested change. `cited`: the location the review gave when its lint refused it
+ * as not in the tree and removed it (src/task/review/lint.ts stripReview), only on a finding without `file`. It says which file the
+ * finding is about (`inPr`) and which part it restates (src/item/reduce.ts restatedParts); it is never posted, shown, filed or kept on a part.
  */
 export type Finding = {
   title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass;
-  fix?: string; suggestion?: Suggestion;
+  fix?: string; suggestion?: Suggestion; cited?: { file: string; line?: number };
 };
 /** A finding's replacement for lines `start` to `end` (1-based, inclusive) of its file at the reviewed head. */
 export type Suggestion = { start: number; end: number; code: string };
