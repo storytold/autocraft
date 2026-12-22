@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { botRefusal, creditName, fileAsBot, fileIssue, forgetReporter, type FileHooks } from "../src/discord/file-issue.ts";
 import { setGithubIdentity } from "../src/github/identity.ts";
+import { RepoNotInInstallationError } from "../src/github/install-token.ts";
 import { readReporter } from "../src/discord/reporter.ts";
 import { TokenBox } from "../src/dash/server/crypto.ts";
 import type { Provider, Tokens } from "../src/dash/server/provider.ts";
@@ -148,5 +149,41 @@ describe("Submit for me", () => {
     assert.deepEqual(await fileAsBot(deps, ask, bot), { status: "filed", number: 5, url });
     assert.deepEqual((await db.all(db.k.selectFrom("discord_filed").select("number").where("reporter", "=", "rep3"))).map((r) => Number(r.number)), [5]);
     assert.equal(made.length, 1);
+  });
+
+  test("mints the installation token for the GitHub name, not the repo key, on renamed and allocated-key repos", async () => {
+    const cases = [
+      { key: "old-name", owner: "home-org", ghName: "new-name", reporter: "rep4", number: 12 },
+      { key: "other-org+shared-app", owner: "other-org", ghName: "shared-app", reporter: "rep5", number: 34 },
+    ];
+    await putRepos(db, cases.map((c) => ({ name: c.key, owner: c.owner, gh_name: c.ghName, visibility: "public" })));
+    await db.run(db.k.insertInto("tracked_repos").values(cases.map((c) => ({ name: c.key }))).onConflict((oc) => oc.doNothing()));
+
+    for (const c of cases) {
+      const minted: string[] = [];
+      const reposFlag: string[] = [];
+      const bot = {
+        judge: hooks.judge,
+        mint: async (owner: string, repo: string) => {
+          minted.push(`${owner}/${repo}`);
+          if (repo !== c.ghName) throw new RepoNotInInstallationError(owner, repo);
+          return "ghs_install";
+        },
+        exec: (async (_cmd, args) => {
+          reposFlag.push(args[args.indexOf("--repo") + 1]!);
+          return { code: 0, stdout: args[1] === "create" ? `https://github.com/${c.owner}/${c.ghName}/issues/${c.number}\n` : "", stderr: "" };
+        }) as NonNullable<FileHooks["exec"]>,
+      };
+      const ask = { ...req, repo: c.key, reporter: c.reporter, reporterName: "@ana_1", drafted: false };
+      assert.deepEqual(await fileAsBot(deps, ask, bot), {
+        status: "filed",
+        number: c.number,
+        url: `https://github.com/${c.owner}/${c.ghName}/issues/${c.number}`,
+      });
+      assert.deepEqual(minted, [`${c.owner}/${c.ghName}`, `${c.owner}/${c.ghName}`]);
+      assert.deepEqual(reposFlag, [`${c.owner}/${c.ghName}`, `${c.owner}/${c.ghName}`]);
+      const filed = await db.get(db.k.selectFrom("discord_filed").select("repo").where("reporter", "=", c.reporter));
+      assert.equal(filed?.repo, c.key);
+    }
   });
 });

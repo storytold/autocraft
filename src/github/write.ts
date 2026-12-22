@@ -95,7 +95,7 @@ const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Pro
  */
 async function appEnv(w: Writer, g: AnyGrant, scope?: TokenScope): Promise<Record<string, string>> {
   // A filing grant names its owner and GitHub name: a filing-only repo has no `repos` row.
-  const { owner, name } = g.scope === "filing" ? { owner: g.owner, name: g.repo } : ghRepo(g.repo);
+  const { owner, name } = g.scope === "filing" ? { owner: g.owner, name: g.ghName } : ghRepo(g.repo);
   const named = scope?.also && g.scope !== "filing" ? { ...scope, also: scope.also.map((r) => ghNameOf(r)) } : scope;
   try {
     return appChildEnv(await (w.mint ?? installationToken)(owner, name, named));
