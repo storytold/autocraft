@@ -31,12 +31,18 @@ const { values, positionals } = parseArgs({
   options: { concurrency: { type: "string" }, slowest: { type: "string" }, "file-timeout": { type: "string" } },
 });
 const guaranteed = guaranteedCpus();
-const auto = Math.max(2, Math.min(guaranteed?.cpus ?? Infinity, availableParallelism() - 1));
+const seen = availableParallelism();
+const load = loadavg()[0]!;
+// On a node already busier than it has CPUs (the load at the start is other pods' work), the container gets about its request
+// scaled by seen / load, not the whole request: more test files at once than that only slow each one, and a file that is
+// long on its own then passes the file timeout and the timer-bound tests their limits.
+const shared = guaranteed && load > seen ? Math.max(1, Math.floor((guaranteed.cpus * seen) / load)) : undefined;
+const auto = Math.max(2, Math.min(shared ?? guaranteed?.cpus ?? Infinity, seen - 1));
 const concurrency = Number(values.concurrency ?? process.env.AUTOCRAFT_TEST_CONCURRENCY ?? auto);
 // Tests that spread work over processes of their own (test/core-property.test.ts) use as many as the container has CPUs.
 if (guaranteed) process.env.AUTOCRAFT_TEST_CPUS ??= String(guaranteed.cpus);
 const concurrencyWhy = values.concurrency ? "--concurrency" : process.env.AUTOCRAFT_TEST_CONCURRENCY ? "AUTOCRAFT_TEST_CONCURRENCY"
-  : `${guaranteed ? `${guaranteed.why}, ` : ""}${availableParallelism()} CPUs seen`;
+  : `${guaranteed ? `${guaranteed.why}, ` : ""}${seen} CPUs seen${shared ? `, so about ${shared} to it at load ${load.toFixed(0)}` : ""}`;
 if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error("--concurrency needs a number of test files to run at once");
 const slowest = Number(values.slowest ?? 15);
 const fileTimeoutMin = Number(values["file-timeout"] ?? process.env.AUTOCRAFT_TEST_FILE_TIMEOUT ?? 10);
