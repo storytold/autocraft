@@ -137,7 +137,11 @@ test("a leader that stops renewing is replaced once its lease expires; its write
     await Promise.race([bWon, timeout(30_000 + RUNNING.leaseMs)]);
     const leaseB = b as Lease | null;
     assert.ok(leaseB && leaseB.epoch > epochA, "the standby leads under a later epoch");
-    await sleep(300); // B's first status write, which is not awaited
+    // B's first status write is not awaited by its election: it must have landed before the fence is swapped, or on a busy
+    // machine it commits under the old epoch's fence, is refused, and B reads that as another copy having taken over.
+    for (const end = Date.now() + 30_000; !String((await db.prepare("SELECT value FROM settings WHERE key = ?").get(leaderKey("runner")) as { value: string } | undefined)?.value).includes('"b"'); await sleep(20)) {
+      assert.ok(Date.now() < end, "the new leader wrote its status within 30 s");
+    }
     setFence({ role: "runner", epoch: epochA });
     await assert.rejects(db.prepare("INSERT INTO settings (key, value) VALUES ('x', 'a')").run(), (e) => isFenced(e));
     setFence({ role: "runner", epoch: leaseB.epoch });
