@@ -6,7 +6,10 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync, readSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
+import { inflateSync } from "node:zlib";
 
+// The most bytes a patch may hold, and the most a binary entry may materialize: the cap is shared by both, so a binary
+// result is no larger than the patch that carries it (binarySizeProblem sums the entries against it too).
 export const PATCH_MAX_BYTES = 1024 * 1024;
 
 // git runs on the host with the unpacked source as its working directory, and that tree is a contributor's. git must
@@ -72,7 +75,11 @@ export function scrubGitError(text: string, dirs: string[]): string {
 }
 
 const MISMATCH = "patch refused: binary content does not match the patch index";
-const NO_INDEX = "patch refused: a binary entry has no readable index line";
+const NO_INDEX = "patch refused: a binary entry has no index line with full object IDs";
+const NO_SIZE = "patch refused: a binary entry has no readable declared size";
+const BAD_BODY = "patch refused: a binary entry's body does not hold its declared size";
+const TOO_LARGE = `patch refused: a binary entry would materialize more than ${PATCH_MAX_BYTES} bytes`;
+const TOTAL = `patch refused: binary entries would materialize more than ${PATCH_MAX_BYTES} bytes together`;
 
 /** The path a `diff --git a/P b/P` header names when both sides are the same P; null for a rename, a quoted path or no path. */
 function headerPath(rest: string): string | null {
@@ -84,9 +91,10 @@ function headerPath(rest: string): string | null {
 }
 
 /**
- * The postimage hash (as the index line writes it, full or abbreviated to 7 or more hex digits) of each binary entry in
- * `patch`, keyed by the path the entry leaves in the tree (the source path for a deletion). Null when a binary entry has no
- * index line this reads, or two entries name one path.
+ * The postimage hash of each binary entry in `patch`, keyed by the path the entry leaves in the tree (the source path for a
+ * deletion). Both IDs of the index line must be full object names, 40 hex digits (SHA-1) or 64 (SHA-256): an abbreviated one
+ * is not read, so the patch never names a file by a prefix git could match in more than one way. A deletion's postimage is
+ * the full-length zeros. Null when a binary entry has no such index line, or two entries name one path.
  *
  * Only the header of a binary section is read: up to its first `@@`, `GIT binary patch` or `Binary files` line, so the
  * base85 body is never taken for a header. The path is the `rename to`/`copy to` line, else `+++ b/P`, else the `diff --git` header;
@@ -105,13 +113,13 @@ export function postimages(patch: string): Map<string, string> | null {
     let dst: string | undefined;
     for (const line of section.split("\n")) {
       if (/^(@@|GIT binary patch|Binary files )/.test(line)) break;
-      index ??= /^index [0-9a-f]+\.\.([0-9a-f]{7,})(?: [0-7]+)?$/.exec(line);
+      index ??= /^index ((?:[0-9a-f]{40}|[0-9a-f]{64}))\.\.((?:[0-9a-f]{40}|[0-9a-f]{64}))(?: [0-7]+)?$/.exec(line);
       renamed ??= /^(?:rename|copy) to (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
       src ??= /^--- (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
       dst ??= /^\+\+\+ (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
     }
     if (!index) return null;
-    const post = index[1]!;
+    const post = index[2]!;
     // `a/`/`b/` prefixes; "/dev/null" carries no prefix and yields undefined.
     const side = (v: string | undefined, prefix: string): string | undefined => (v?.startsWith(prefix) ? v.slice(prefix.length) : undefined);
     const path = /^0+$/.test(post) ? (side(src, "a/") ?? from) : (renamed ?? side(dst, "b/") ?? from);
@@ -121,21 +129,115 @@ export function postimages(patch: string): Map<string, string> | null {
   return out;
 }
 
+const BASE85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+
+/**
+ * The bytes of one base85 block, as git writes it: each line starts with a letter that gives its byte count (`A`-`Z` for
+ * 1 to 26, `a`-`z` for 27 to 52), then groups of five digits, each group four bytes. Null when a line is malformed.
+ */
+function base85(lines: string[]): Buffer | null {
+  const out: number[] = [];
+  for (const line of lines) {
+    const c = line.charCodeAt(0);
+    const n = c >= 0x41 && c <= 0x5a ? c - 0x40 : c >= 0x61 && c <= 0x7a ? c - 0x46 : 0;
+    const digits = line.slice(1);
+    if (n === 0 || digits.length !== Math.ceil(n / 4) * 5) return null;
+    const bytes: number[] = [];
+    for (let i = 0; i < digits.length; i += 5) {
+      let v = 0;
+      for (const ch of digits.slice(i, i + 5)) {
+        const d = BASE85.indexOf(ch);
+        if (d < 0) return null;
+        v = v * 85 + d;
+      }
+      if (v > 0xffffffff) return null;
+      bytes.push(v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);
+    }
+    out.push(...bytes.slice(0, n));
+  }
+  return Buffer.from(out);
+}
+
+/**
+ * The result size a git delta names in its header: the source size, then the result size, each a little-endian base-128
+ * number (seven bits a byte, the high bit set on every byte but the last). Null when the header is cut short.
+ */
+function deltaResult(delta: Buffer): number | null {
+  let p = 0;
+  const varint = (): number | null => {
+    let v = 0;
+    for (let shift = 0; p < delta.length && shift < 49; shift += 7) {
+      const c = delta[p++]!;
+      v += (c & 0x7f) * 2 ** shift;
+      if (!(c & 0x80)) return v;
+    }
+    return null;
+  };
+  varint(); // the source size: the tree file's own, which git checks
+  return varint();
+}
+
+/**
+ * Why the binary entries of `patch` would materialize more than PATCH_MAX_BYTES, or null. `git apply` writes each binary
+ * entry's forward block (the first of a section's two; it never applies the reverse block), so only that block is read.
+ * Its `literal <n>` or `delta <n>` line declares n. A literal block stores n result bytes, and git checks that its body
+ * inflates to n. A delta block stores n bytes of delta instructions, so its body is inflated here (it must give exactly
+ * n bytes) and the result size is read from its header. A declared size that is missing or over the cap is refused, and
+ * so is a delta body that does not hold. The sizes of all entries are summed against the same cap. A section with no
+ * `GIT binary patch` body (a `Binary files` line, as a deletion may carry) materializes nothing.
+ */
+export function binarySizeProblem(patch: string): string | null {
+  let total = 0;
+  for (const section of patch.split(/^(?=diff --git )/m)) {
+    const lines = section.split("\n");
+    const at = lines.indexOf("GIT binary patch");
+    if (at < 0) continue;
+    const declared = /^(literal|delta) (\d+)$/.exec(lines[at + 1] ?? "");
+    if (!declared) return NO_SIZE;
+    const size = Number(declared[2]);
+    if (size > PATCH_MAX_BYTES) return TOO_LARGE;
+    let result = size;
+    if (declared[1] === "delta") {
+      let end = at + 2;
+      while (end < lines.length && lines[end] !== "") end++;
+      const stored = base85(lines.slice(at + 2, end));
+      if (!stored) return BAD_BODY;
+      let inflated: Buffer;
+      try {
+        inflated = inflateSync(stored, { maxOutputLength: Math.max(size, 1) });
+      } catch {
+        return BAD_BODY;
+      }
+      if (inflated.length !== size) return BAD_BODY;
+      const named = deltaResult(inflated);
+      if (named === null) return BAD_BODY;
+      result = named;
+    }
+    if (result > PATCH_MAX_BYTES) return TOO_LARGE;
+    total += result;
+    if (total > PATCH_MAX_BYTES) return TOTAL;
+  }
+  return null;
+}
+
 /**
  * Why the file at `file` is not the binary content that the postimage `post` names, or null when it is. A zero postimage is
- * a deletion, so the file must be absent. lstat does not follow a symlink, so a link is refused rather than read. The bytes
- * are hashed the way git hashes a blob (`blob <len>\0`, then the bytes, SHA-1), with node:crypto: `git hash-object` would run
- * the tree's clean filters and line-ending conversion on the bytes, and the index line records the raw bytes git wrote.
+ * a deletion, so the file must be absent; a path whose parent is now a file is absent too (ENOTDIR). lstat does not follow a
+ * symlink, so a link is refused rather than read. A file larger than PATCH_MAX_BYTES cannot be the result of a checked patch
+ * (binarySizeProblem), so it is refused by its size before it is hashed. The bytes are hashed the way git hashes a blob
+ * (`blob <len>\0`, then the bytes, SHA-1), with node:crypto: `git hash-object` would run the tree's clean filters and
+ * line-ending conversion on the bytes, and the index line records the raw bytes git wrote.
  */
 export function binaryProblem(file: string, post: string): string | null {
   let st: Stats | null = null;
   try {
     st = lstatSync(file);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return MISMATCH;
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") return MISMATCH;
   }
   if (/^0+$/.test(post)) return st ? MISMATCH : null;
-  if (!st?.isFile()) return MISMATCH;
+  if (!st?.isFile() || st.size > PATCH_MAX_BYTES) return MISMATCH;
   // Streamed in chunks: a delta against a large file in the tree can leave a result far larger than the patch.
   const hash = createHash("sha1").update(`blob ${st.size}\0`);
   const fd = openSync(file, "r");
@@ -164,6 +266,8 @@ export async function applyPatch(patch: string, srcDir: string, scratch: string)
   if (repositoryShaped(srcDir)) return "patch refused: the source tree is shaped like a git repository";
   const indexed = postimages(patch);
   if (!indexed) return NO_INDEX;
+  const sized = binarySizeProblem(patch);
+  if (sized) return sized;
   const file = `${scratch}/change.patch`;
   writeFileSync(file, patch);
   const dirs = [srcDir, scratch];

@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyPatch, binaryProblem, patchProblem, postimages, repositoryShaped, UNTRUSTED_TREE } from "../src/worker/patch.ts";
+import { applyPatch, binaryProblem, binarySizeProblem, PATCH_MAX_BYTES, patchProblem, postimages, repositoryShaped, UNTRUSTED_TREE } from "../src/worker/patch.ts";
 
 const head = "diff --git a/x b/x\n";
 const change = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
@@ -75,12 +76,18 @@ const ADD_BYTES = bytes("new\0\0\0add\xff");
 const ADD_POST = "a30a4f5943e01525e9beca41522718686b17985f";
 const KEEP_BASE = bytes("a\0b\x01\x02\xff\0\0XYZ");
 const KEEP_NEW = bytes("a\0b\x01\x02\xff\0\0CHANGED\0");
+const KEEP_PRE = "68be6e75745097eeaa7338bb866a73f0215a598b";
 const KEEP_POST = "b9493a1e27257a99c6e26a3e76f7930310532943";
 const GONE_BASE = bytes("old\0\x01\x02\x03");
 const BIG_BASE = Buffer.from(Array.from({ length: 300 }, (_, i) => (i * 7 + 3) & 255));
 const BIG_NEW = Buffer.from(BIG_BASE);
 BIG_NEW[150] ^= 0x5a;
 const REFUSED_BINARY = /^patch refused: binary content does not match the patch index$/;
+const NO_INDEX_REFUSAL = /^patch refused: a binary entry has no index line with full object IDs$/;
+const NO_SIZE_REFUSAL = /^patch refused: a binary entry has no readable declared size$/;
+const BAD_BODY_REFUSAL = /^patch refused: a binary entry's body does not hold its declared size$/;
+const TOO_LARGE_REFUSAL = /^patch refused: a binary entry would materialize more than \d+ bytes$/;
+const TOTAL_REFUSAL = /^patch refused: binary entries would materialize more than \d+ bytes together$/;
 
 const BINARY_ADD = [
   "diff --git a/added.bin b/added.bin",
@@ -97,7 +104,7 @@ const BINARY_ADD = [
 
 const BINARY_MODIFY = [
   "diff --git a/keep.bin b/keep.bin",
-  `index 68be6e75745097eeaa7338bb866a73f0215a598b..${KEEP_POST} 100644`,
+  `index ${KEEP_PRE}..${KEEP_POST} 100644`,
   "GIT binary patch",
   "literal 16",
   "XcmYdfNMdCA&%og9;ppe?>cRj3ASDB^",
@@ -135,17 +142,47 @@ const BINARY_RENAME = [
   "",
 ].join("\n") + "\n";
 
+// A deletion git writes with no body: the file is `a\0b`, and its postimage is the zero ID.
+const DELETE_NO_BODY = [
+  "diff --git a/gone.bin b/gone.bin",
+  "deleted file mode 100644",
+  "index 20b5be91886d0b6f26dc98a225c0dac05fe2c86e..0000000000000000000000000000000000000000",
+  "Binary files a/gone.bin and /dev/null differ",
+  "",
+].join("\n") + "\n";
+
+// A delta against a 2 MiB file that leaves a 2 MiB result: one byte changed. Its header names the result size, which is over the cap
+// though the delta's own stored size is 110 bytes; the stored size alone would have passed.
+const BIG_DELTA = [
+  "diff --git a/big.bin b/big.bin",
+  "index 6a46de9dd6c6d71838d87ac07ee565b5570bb786..a2e6ffe5e646215b7f724071075342741df0b045 100644",
+  "GIT binary patch",
+  "delta 110",
+  "zcmWN=%MpSw06@WsQ4#-&8by$5>?<5zKVImG*8>OHnaw$eJpYX`e0wqA0wXSQg=;Ku",
+  "lgC%ZphkHEW5l?u=3tq9p8{YAO37`1F8sFGpi=V+RO@CINHPZk9",
+  "",
+  "delta 107",
+  "zcmWN=#}R@6006-uC_zOfOKkPvafR@(PS}|R0<Jp}NGOrSa+A9xl1e7IJme`aDda65",
+  "a`AR93)Y3>Ro%HgPK}MNmmgUdNv2g-PRVVTQ",
+  "",
+].join("\n") + "\n";
+
 test("a binary patch header is no longer refused by patchProblem", () => {
-  for (const patch of [BINARY_ADD, BINARY_MODIFY, BINARY_DELETE, BINARY_RENAME]) assert.equal(patchProblem(patch), null);
+  for (const patch of [BINARY_ADD, BINARY_MODIFY, BINARY_DELETE, BINARY_RENAME, DELETE_NO_BODY]) assert.equal(patchProblem(patch), null);
 });
 
-test("postimages reads each binary entry's postimage, keyed by the path it leaves in the tree", () => {
+test("postimages reads each binary entry's full postimage, keyed by the path it leaves in the tree", () => {
   assert.equal(postimages(BINARY_ADD)?.get("added.bin"), ADD_POST);
   assert.equal(postimages(BINARY_MODIFY)?.get("keep.bin"), KEEP_POST);
-  assert.equal(postimages(BINARY_MODIFY.replace(KEEP_POST, KEEP_POST.slice(0, 7)))?.get("keep.bin"), KEEP_POST.slice(0, 7));
   assert.equal(postimages(BINARY_DELETE)?.get("gone.bin"), "0".repeat(40));
+  assert.equal(postimages(DELETE_NO_BODY)?.get("gone.bin"), "0".repeat(40));
   assert.ok(postimages(BINARY_RENAME)?.has("big2.bin"));
   assert.equal(postimages(`${BINARY_ADD}diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n`), null);
+});
+
+test("postimages reads no abbreviated index line, for a preimage or a postimage", () => {
+  assert.equal(postimages(BINARY_MODIFY.replace(KEEP_POST, KEEP_POST.slice(0, 7))), null);
+  assert.equal(postimages(BINARY_MODIFY.replace(KEEP_PRE, KEEP_PRE.slice(0, 7))), null);
 });
 
 test("a binary file is applied byte for byte", async () => {
@@ -204,8 +241,21 @@ test("a binary entry with no index line is refused before git writes anything", 
   const t = taskDir(false);
   try {
     const noIndex = "diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n";
-    assert.match((await applyPatch(noIndex, t.src, t.dir)) ?? "", /^patch refused: a binary entry has no readable index line$/);
+    assert.match((await applyPatch(noIndex, t.src, t.dir)) ?? "", NO_INDEX_REFUSAL);
     assert.equal(existsSync(join(t.src, "x.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary entry whose index line is abbreviated, as preimage or postimage, is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    assert.match((await applyPatch(BINARY_ADD.replace(ADD_POST, ADD_POST.slice(0, 7)), t.src, t.dir)) ?? "", NO_INDEX_REFUSAL);
+    assert.equal(existsSync(join(t.src, "added.bin")), false);
+    writeFileSync(join(t.src, "keep.bin"), KEEP_BASE);
+    assert.match((await applyPatch(BINARY_MODIFY.replace(KEEP_PRE, KEEP_PRE.slice(0, 7)), t.src, t.dir)) ?? "", NO_INDEX_REFUSAL);
+    assert.deepEqual(readFileSync(join(t.src, "keep.bin")), KEEP_BASE);
   } finally {
     rmSync(t.dir, { recursive: true, force: true });
   }
@@ -239,6 +289,79 @@ test("a binary file must hash to the postimage its index names: a symlink is ref
     assert.match(binaryProblem(join(t.src, "missing.bin"), ADD_POST) ?? "", REFUSED_BINARY);
     assert.equal(binaryProblem(join(t.src, "missing.bin"), "0".repeat(40)), null);
     assert.match(binaryProblem(file, "0".repeat(40)) ?? "", REFUSED_BINARY);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a path whose parent is now a file is absent: a deletion verifies, and a postimage is a mismatch", () => {
+  const t = taskDir(false);
+  try {
+    writeFileSync(join(t.src, "parent"), "x");
+    assert.equal(binaryProblem(join(t.src, "parent", "gone.bin"), "0".repeat(40)), null);
+    assert.match(binaryProblem(join(t.src, "parent", "added.bin"), ADD_POST) ?? "", REFUSED_BINARY);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("an applied file over the cap is refused by its size, before it is hashed", () => {
+  const t = taskDir(false);
+  try {
+    // The postimage is the true hash of this file, so only the size check can refuse it.
+    const size = PATCH_MAX_BYTES + 1;
+    const file = join(t.src, "huge.bin");
+    writeFileSync(file, Buffer.alloc(size));
+    const post = createHash("sha1").update(`blob ${size}\0`).update(Buffer.alloc(size)).digest("hex");
+    assert.match(binaryProblem(file, post) ?? "", REFUSED_BINARY);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary deletion with no GIT binary patch body still deletes the file", async () => {
+  const t = taskDir(false);
+  try {
+    writeFileSync(join(t.src, "gone.bin"), bytes("a\0b"));
+    assert.equal(await applyPatch(DELETE_NO_BODY, t.src, t.dir), null);
+    assert.equal(existsSync(join(t.src, "gone.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary entry declaring a result over the cap is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    const literal = BINARY_ADD.replace("literal 10", `literal ${PATCH_MAX_BYTES + 1}`);
+    assert.match((await applyPatch(literal, t.src, t.dir)) ?? "", TOO_LARGE_REFUSAL);
+    assert.equal(existsSync(join(t.src, "added.bin")), false);
+    // A delta's stored size is 110 bytes, but its header names a 2 MiB result.
+    assert.match(binarySizeProblem(BIG_DELTA) ?? "", TOO_LARGE_REFUSAL);
+    assert.match((await applyPatch(BIG_DELTA, t.src, t.dir)) ?? "", TOO_LARGE_REFUSAL);
+    assert.equal(existsSync(join(t.src, "big.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("binary entries that each fit under the cap are refused together when their results add up over it", () => {
+  const near = Math.floor(PATCH_MAX_BYTES * 0.6);
+  const first = BINARY_ADD.replace("literal 10", `literal ${near}`);
+  const second = first.replaceAll("added.bin", "other.bin");
+  assert.equal(binarySizeProblem(first), null);
+  assert.equal(binarySizeProblem(second), null);
+  assert.match(binarySizeProblem(first + second) ?? "", TOTAL_REFUSAL);
+});
+
+test("a binary entry with no readable declared size, or a delta body that does not hold it, is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    assert.match((await applyPatch(BINARY_ADD.replace("literal 10\n", ""), t.src, t.dir)) ?? "", NO_SIZE_REFUSAL);
+    assert.match((await applyPatch(BIG_DELTA.replace("delta 110", "delta 109"), t.src, t.dir)) ?? "", BAD_BODY_REFUSAL);
+    assert.match((await applyPatch(BIG_DELTA.replace("zcmWN=%MpSw", "zcmWN=%MpSw "), t.src, t.dir)) ?? "", BAD_BODY_REFUSAL);
+    assert.equal(existsSync(join(t.src, "added.bin")), false);
+    assert.equal(existsSync(join(t.src, "big.bin")), false);
   } finally {
     rmSync(t.dir, { recursive: true, force: true });
   }
