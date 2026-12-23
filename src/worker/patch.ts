@@ -171,7 +171,9 @@ function base85(lines: string[]): Buffer | null {
 
 /**
  * The result size a git delta names in its header: the source size, then the result size, each a little-endian base-128
- * number (seven bits a byte, the high bit set on every byte but the last). Null when the header is cut short.
+ * number (seven bits a byte, the high bit set on every byte but the last). Null when either size is cut short or overlong (more
+ * than seven bytes): the result size is not read past a source size that did not end, so the cursor cannot land on bytes that
+ * belong to it.
  */
 function deltaResult(delta: Buffer): number | null {
   let p = 0;
@@ -184,7 +186,7 @@ function deltaResult(delta: Buffer): number | null {
     }
     return null;
   };
-  varint(); // the source size: the tree file's own, which git checks
+  if (varint() === null) return null; // the source size: the tree file's own, which git checks
   return varint();
 }
 

@@ -469,6 +469,24 @@ test("a binary entry with no readable declared size, or a delta body that does n
   }
 });
 
+// A delta whose source size is an overlong varint: seven continuation bytes, then a byte that ends the eighth. Its result size, the
+// 1 MiB + 1 that follows, is what the old reading skipped past: it read the trailing 00 as a result of 0 and so charged nothing.
+test("a delta whose source-size header is overlong is refused before git writes anything, though a result size follows it", async () => {
+  const t = taskDir(false);
+  try {
+    const overlong = Buffer.from([0x80, 0x80, 0x84, 0x80, 0x80, 0x80, 0x80, 0x00, ...deltaOf(PATCH_MAX_BYTES + 1).subarray(1)]);
+    const forward = entry("big.bin", block("delta", overlong), block("literal", Buffer.alloc(0)));
+    const reverse = entry("big.bin", block("literal", Buffer.alloc(0)), block("delta", overlong));
+    assert.match(binarySizeProblem(forward) ?? "", BAD_BODY_REFUSAL);
+    assert.match(binarySizeProblem(reverse) ?? "", BAD_BODY_REFUSAL);
+    assert.match((await applyPatch(forward, t.src, t.dir)) ?? "", BAD_BODY_REFUSAL);
+    assert.equal(existsSync(join(t.src, "big.bin")), false);
+    assert.equal(existsSync(join(t.dir, "change.patch")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
 test("a binary deletion whose reverse block declares a result over the cap is refused before git writes anything", async () => {
   const t = taskDir(false);
   try {
