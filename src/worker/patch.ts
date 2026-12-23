@@ -33,10 +33,12 @@ export function repositoryShaped(dir: string): boolean {
 }
 
 // The ceiling keeps git from finding a repository above the source dir, where it would skip every path outside the working directory's prefix.
-function git(args: string[], cwd: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+// `ran`: git ran to its end (it exited with a code, however it judged the patch); false when it could not start, was stopped for
+// time or output, or was killed, which says nothing about the patch.
+function git(args: string[], cwd: string): Promise<{ ok: boolean; ran: boolean; stdout: string; stderr: string }> {
   return new Promise((resolve) =>
     execFile("git", [...UNTRUSTED_TREE, ...args], { cwd, timeout: 60_000, maxBuffer: 8 * 1024 * 1024, env: { PATH: process.env.PATH ?? "", HOME: "/nonexistent", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ATTR_NOSYSTEM: "1", LC_ALL: "C", GIT_CEILING_DIRECTORIES: dirname(cwd) } }, (err, stdout, stderr) =>
-      resolve({ ok: !err, stdout: String(stdout), stderr: String(stderr || (err ? err.message : "")) }),
+      resolve({ ok: !err, ran: !err || (typeof err.code === "number" && !err.killed), stdout: String(stdout), stderr: String(stderr || (err ? err.message : "")) }),
     ),
   );
 }
@@ -146,6 +148,15 @@ export function binaryProblem(file: string, post: string): string | null {
   return hash.digest("hex").startsWith(post) ? null : MISMATCH;
 }
 
+/**
+ * The summary for a git that failed: `patch does not apply: <git's first error line>` when git ran to its end and judged the
+ * patch, so the same patch on the same base fails the same way again; else `patch could not be tried: <reason>` (git did not
+ * start, or was stopped for time or output), which the gate retries as an infrastructure failure, not as a refused patch.
+ */
+function gitFailure(r: { ran: boolean; stderr: string }, dirs: string[]): string {
+  return r.ran ? `patch does not apply: ${scrubGitError(r.stderr, dirs)}` : `patch could not be tried: git did not run to its end: ${scrubGitError(r.stderr, dirs)}`;
+}
+
 /** Applies `patch` in `srcDir`. `scratch` is a directory outside the tree for the patch file. Returns an error summary or null. */
 export async function applyPatch(patch: string, srcDir: string, scratch: string): Promise<string | null> {
   const problem = patchProblem(patch);
@@ -157,7 +168,7 @@ export async function applyPatch(patch: string, srcDir: string, scratch: string)
   writeFileSync(file, patch);
   const dirs = [srcDir, scratch];
   const names = await git(["apply", "--numstat", "-z", file], srcDir);
-  if (!names.ok) return `patch does not apply: ${scrubGitError(names.stderr, dirs)}`;
+  if (!names.ok) return gitFailure(names, dirs);
   if (!names.stdout) return "patch does not apply: patch changes no files";
   const parts = names.stdout.split("\0");
   const binary: string[] = [];
@@ -174,9 +185,9 @@ export async function applyPatch(patch: string, srcDir: string, scratch: string)
     }
   }
   const check = await git(["apply", "--check", file], srcDir);
-  if (!check.ok) return `patch does not apply: ${scrubGitError(check.stderr, dirs)}`;
+  if (!check.ok) return gitFailure(check, dirs);
   const done = await git(["apply", file], srcDir);
-  if (!done.ok) return `patch does not apply: ${scrubGitError(done.stderr, dirs)}`;
+  if (!done.ok) return gitFailure(done, dirs);
   // The check runs after git has written the files, so a mismatch leaves the applied bytes in the tree. That is safe because
   // the caller fails the task and discards the tree without running a step on it.
   for (const dest of binary) {

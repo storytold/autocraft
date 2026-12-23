@@ -243,3 +243,21 @@ test("a binary file must hash to the postimage its index names: a symlink is ref
     rmSync(t.dir, { recursive: true, force: true });
   }
 });
+
+test("a git that cannot start says nothing about the patch: it is not a refusal the gate asks a person about", async () => {
+  const t = taskDir(false);
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = join(t.dir, "no-such-bin");
+    const summary = (await applyPatch(change, t.src, t.dir)) ?? "";
+    assert.match(summary, /^patch could not be tried: /);
+    assert.doesNotMatch(summary, /^patch (?:refused|does not apply):/);
+    process.env.PATH = path;
+    // git ran and judged the patch: that stays a refusal of the patch.
+    writeFileSync(join(t.src, "a.txt"), "other\n");
+    assert.match((await applyPatch(change, t.src, t.dir)) ?? "", /^patch does not apply: /);
+  } finally {
+    process.env.PATH = path;
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
