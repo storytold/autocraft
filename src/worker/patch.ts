@@ -4,7 +4,7 @@
 // must hash to the postimage named in the patch's index line (binaryProblem).
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, writeFileSync, type Stats } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const PATCH_MAX_BYTES = 1024 * 1024;
@@ -87,7 +87,7 @@ function headerPath(rest: string): string | null {
  * index line this reads, or two entries name one path.
  *
  * Only the header of a binary section is read: up to its first `@@`, `GIT binary patch` or `Binary files` line, so the
- * base85 body is never taken for a header. The path is the `rename to` line, else `+++ b/P`, else the `diff --git` header;
+ * base85 body is never taken for a header. The path is the `rename to`/`copy to` line, else `+++ b/P`, else the `diff --git` header;
  * a deletion is keyed by `--- a/P`, else the same header. git writes no `---` or `+++` line for a binary entry, so the
  * `diff --git` header is the usual source; it names a path unambiguously only when both sides are equal, so a rename
  * without a `rename to` line gives no path and is refused. A path git quotes is refused earlier, by patchProblem.
@@ -104,7 +104,7 @@ export function postimages(patch: string): Map<string, string> | null {
     for (const line of section.split("\n")) {
       if (/^(@@|GIT binary patch|Binary files )/.test(line)) break;
       index ??= /^index [0-9a-f]+\.\.([0-9a-f]{7,})(?: [0-7]+)?$/.exec(line);
-      renamed ??= /^rename to (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
+      renamed ??= /^(?:rename|copy) to (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
       src ??= /^--- (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
       dst ??= /^\+\+\+ (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
     }
@@ -134,9 +134,16 @@ export function binaryProblem(file: string, post: string): string | null {
   }
   if (/^0+$/.test(post)) return st ? MISMATCH : null;
   if (!st?.isFile()) return MISMATCH;
-  const bytes = readFileSync(file);
-  const id = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-  return id.startsWith(post) ? null : MISMATCH;
+  // Streamed in chunks: a delta against a large file in the tree can leave a result far larger than the patch.
+  const hash = createHash("sha1").update(`blob ${st.size}\0`);
+  const fd = openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    for (let n = readSync(fd, buf, 0, buf.length, null); n > 0; n = readSync(fd, buf, 0, buf.length, null)) hash.update(buf.subarray(0, n));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex").startsWith(post) ? null : MISMATCH;
 }
 
 /** Applies `patch` in `srcDir`. `scratch` is a directory outside the tree for the patch file. Returns an error summary or null. */
