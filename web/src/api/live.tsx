@@ -24,12 +24,19 @@ const slots = new WeakMap<QueryClient, Map<string, Slot>>();
  */
 export function invalidateTopics(qc: QueryClient, topics: string[] | null, before?: number, windowMs = COALESCE_MS): void {
   const changed = topics && new Set(topics);
+  const visibilityChanged = !changed || changed.has("security") || changed.has("repos") || changed.has("access") || changed.has("remote-room");
   const per = slots.get(qc) ?? slots.set(qc, new Map()).get(qc)!;
   const now = Date.now();
   for (const q of qc.getQueryCache().findAll()) {
-    if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
-    const read = q.meta?.topics as string[] | null | undefined;
-    if (changed && read && !read.some((t) => changed.has(t))) continue;
+    const key = String(q.queryKey[0]);
+    if (visibilityChanged && (key === "repos" || key.startsWith("v2:bottlenecks:"))) {
+      // This includes the first hello. Clear visibility-dependent data and cancel its fetch before coalescing the replacement.
+      q.reset();
+    } else {
+      if (before !== undefined && q.state.dataUpdatedAt >= before) continue;
+      const read = q.meta?.topics as string[] | null | undefined;
+      if (changed && read && !read.some((t) => changed.has(t))) continue;
+    }
     const slot = per.get(q.queryHash) ?? { last: 0 };
     per.set(q.queryHash, slot);
     const fire = () => {

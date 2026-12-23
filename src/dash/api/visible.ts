@@ -94,11 +94,29 @@ const repoOfRef = (ref: string): string => ref.slice(0, ref.lastIndexOf("#"));
  * for a viewer, and for a maintainer by GitHub write access those of the repos outside scanRepos. `refs`: only these are looked up.
  */
 export async function quietHidden(db: Db, req: Pick<Req, "user">, refs?: readonly string[]): Promise<Set<string>> {
-  if (isAddedStaff(req.user)) return new Set();
+  return (await quietVisibility(db, req, refs)).hidden;
+}
+
+/** Quiet visibility and the deadlines of the repository grants used to compute it. */
+export async function quietVisibility(db: Db, req: Pick<Req, "user">, refs?: readonly string[]): Promise<{
+  hidden: Set<string>; deadlines: Map<string, number>;
+}> {
+  if (isAddedStaff(req.user)) return { hidden: new Set(), deadlines: new Map() };
   const all = refs ? await loadQuiet(db, [...refs]) : await listQuietPrs(db);
-  if (!canSeeInternals(req) || !all.size) return all;
-  const seen = new Set(await scanRepos(db, req, [...new Set([...all].map(repoOfRef))]));
-  return new Set([...all].filter((ref) => !seen.has(repoOfRef(ref))));
+  if (!canSeeInternals(req) || !all.size) return { hidden: all, deadlines: new Map() };
+  const deadlines = await writeDeadlines(db, req.user.login, [...new Set([...all].map(repoOfRef))]);
+  return { hidden: new Set([...all].filter((ref) => !deadlines.has(repoOfRef(ref)))), deadlines };
+}
+
+async function writeDeadlines(db: Db, login: string, repos: readonly string[]): Promise<Map<string, number>> {
+  const perms = await loadPermissionsForRepos(db, login, [...repos]);
+  const now = Date.now();
+  const deadlines = new Map<string, number>();
+  for (const [repo, p] of perms) {
+    const deadline = Date.parse(p.checkedAt) + HOLD_MAX;
+    if (isWrite(p.permission) && deadline > now) deadlines.set(repo, deadline);
+  }
+  return deadlines;
 }
 
 /**
@@ -110,9 +128,8 @@ export async function quietHidden(db: Db, req: Pick<Req, "user">, refs?: readonl
 export async function scanRepos(db: Db, req: Pick<Req, "user">, visible: readonly string[]): Promise<string[]> {
   if (!canSeeInternals(req)) return [];
   if (!req.user.auto) return [...visible];
-  const perms = await loadPermissionsForRepos(db, req.user.login, [...visible]);
-  const now = Date.now();
-  return visible.filter((r) => { const p = perms.get(r); return !!p && isWrite(p.permission) && now - Date.parse(p.checkedAt) < HOLD_MAX; });
+  const deadlines = await writeDeadlines(db, req.user.login, visible);
+  return visible.filter((r) => deadlines.has(r));
 }
 
 /**

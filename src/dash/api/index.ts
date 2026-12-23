@@ -40,6 +40,7 @@ import { mention } from "./mention.ts";
 import * as v2Items from "./v2/items.ts";
 import * as v2Item from "./v2/item.ts";
 import * as v2Home from "./v2/home.ts";
+import * as v2Bottlenecks from "./v2/bottlenecks.ts";
 import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
 import * as v2Stats from "./v2/stats.ts";
@@ -188,6 +189,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/v2/items/:repo/:n/notes/read", v2Item.notesRead),
     scoped(get("/api/v2/home", v2Home.get)),
     scoped(get("/api/v2/queue", v2Queue.get)),
+    scoped(heavy(get("/api/v2/bottlenecks", v2Bottlenecks.get))),
     scoped(get("/api/v2/agents", v2Agents.get)),
     scoped(get("/api/v2/stats", v2Stats.get)),
     scoped(get("/api/v2/stats/headline", v2Stats.headline)),

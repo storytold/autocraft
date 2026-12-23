@@ -95,7 +95,8 @@ export function createHttpApi(): Api {
         put: (body: Partial<MySettingsChange>) => put<MySettings>("/api/me/settings", body),
       },
     }),
-    repos: () => get("/api/repos"),
+    // A visibility reset must not reuse a repository list requested under earlier permissions.
+    repos: () => call("GET", "/api/repos", undefined, requestProject()),
     repoOwners: () => get("/api/repos/owners"),
     // Outside `call`: a report must not send the page to sign-in or refresh the views.
     reportError: async (report: WebErrorReport) => {
@@ -117,6 +118,8 @@ export function createHttpApi(): Api {
       asked: () => get("/api/maintain/asked"),
     },
     v2: {
+      // A visibility reset must recheck access even if the same graph is still in flight.
+      bottlenecks: (repo) => call("GET", `/api/v2/bottlenecks${qs({ repo })}`, undefined, requestProject()),
       enabled: () => get("/api/v2/enabled"),
       items: (q) => get(`/api/v2/items${qs(q)}`),
       item: (repo, number) => get(`/api/v2/items/${repoSegments(repo)}/${number}`),

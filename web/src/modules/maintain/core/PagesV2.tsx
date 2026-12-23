@@ -10,6 +10,7 @@ import { TimeAgo } from "../../../ui/atoms/TimeAgo";
 import { cn } from "../../../ui/cn";
 import { clock, costText } from "../../../lib/format";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
+import { MergeViews } from "./Bottlenecks";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
@@ -113,17 +114,24 @@ export function QueueV2View(_: ViewProps) {
   );
 }
 
-/** When the queued PRs land: each repo's merge train, with filters. */
 export function MergeTrainV2View(_: ViewProps) {
+  return (
+    <Page narrow title={t("Merge train")}>
+      <MergeViews><Train /></MergeViews>
+    </Page>
+  );
+}
+
+function Train() {
   const { data: d, error, refetch } = useQuery("v2:queue", (a) => a.v2.queue());
   if (!d) return <Pending error={error} />;
   const queued = d.repos.filter((r) => r.entries.length > 0);
   const idle = d.repos.filter((r) => r.entries.length === 0).map((r) => r.repo);
   return (
-    <Page narrow title={t("Merge train")}>
+    <>
       <MergeTrains repos={d.repos} onAdded={refetch} />
       {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
-    </Page>
+    </>
   );
 }
 

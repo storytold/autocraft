@@ -100,6 +100,7 @@ export interface Api {
   progress(): Promise<Progress>;
   /** The new core's reads and its one request call (src/dash/api/v2). */
   v2: {
+    bottlenecks(repo?: RepoName): Promise<import("./v2").BottlenecksResponse>;
     enabled(): Promise<V2Enabled>;
     items(query: ItemsQuery & { q?: string }): Promise<ItemsResponse>;
     item(repo: RepoName, number: number): Promise<ItemResponse>;
@@ -389,7 +390,7 @@ export interface Query<T> {
  * previous data stays while a refetch is in flight so lists don't flash. `pollMs` is for views that
  * change without a database write (a log file being written); it runs only while the tab is visible.
  */
-export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { pollMs?: number | false | ((data: T | undefined) => number | false); enabled?: boolean; project?: string | null; gcTime?: number; staleTime?: number } = {}): Query<T> {
+export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { pollMs?: number | false | ((data: T | undefined) => number | false); enabled?: boolean; project?: string | null; gcTime?: number; staleTime?: number; keepPreviousData?: boolean } = {}): Query<T> {
   const api = useApi();
   // The project (the page's unless `project` is given) is part of the key: the same view of another project is another entry.
   const page = usePageProject();
@@ -398,7 +399,7 @@ export function useQuery<T>(key: string, fn: (api: Api) => Promise<T>, opts: { p
     queryKey: [key, project],
     queryFn: () => withProject(project, () => fn(api)),
     meta: { topics: topicsFor(key) },
-    placeholderData: keepPreviousData,
+    placeholderData: opts.keepPreviousData === false ? undefined : keepPreviousData,
     enabled: opts.enabled ?? true,
     ...(opts.gcTime !== undefined ? { gcTime: opts.gcTime } : {}),
     // A topic change still refetches it (live.tsx invalidates), whatever its staleTime.

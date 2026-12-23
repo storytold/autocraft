@@ -62,13 +62,49 @@ const afterOf = (text: string | null | undefined): { after?: ItemKey[] } => {
 const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
   login === null || at === null ? null : { login, at, via: (via ?? "github") as Via, ...(head ? { head } : {}) };
 
+function waitOf(r: Pick<StateDbRow, "wait_kind" | "wait_ref" | "wait_since" | "wait_until" | "wait_detail">): Wait | null {
+  return r.wait_kind === null ? null : ({
+    kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
+  } as Wait);
+}
+
+/** An open wait or the known endpoint of a dependency. Neither carries task or question text. */
+export type MergeWaitRow = {
+  item: ItemKey; state: string | null; wait: Wait | null; since: string | null; parkedKind: Parked["kind"] | null;
+};
+
+const MERGE_WAIT_STATES = ["waiting", "asking", "parked"];
+
+export async function loadMergeWaits(db: Db,
+  scope: { repos: readonly string[]; quiet: ReadonlySet<string>; limit: number } | { items: readonly ItemKey[] }): Promise<MergeWaitRow[]> {
+  const q = queryDb(db);
+  const base = q.k.selectFrom("main.item_state as s")
+    .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .leftJoin("main.questions as q", (j) => j.onRef("q.repo", "=", "s.repo").onRef("q.number", "=", "s.number").on("q.state", "=", "open"))
+    .select(["s.repo", "s.number", "s.state", "s.parked_kind", "s.parked_at", "q.asked_at",
+      "s.wait_kind", "s.wait_ref", "s.wait_since", "s.wait_until", "s.wait_detail", "i.state as github_state"]);
+  const rows = "repos" in scope
+    ? await q.all(base.where(kx.inList(db, "s.repo", scope.repos))
+      .$if(scope.quiet.size > 0, (b) => b.where(kx.inList(db, kx.concat(kx.concat("s.repo", kx.literal("#")), "s.number"), [...scope.quiet], "text", true)))
+      .where("i.state", "=", "OPEN").where("s.state", "in", MERGE_WAIT_STATES)
+      .where("s.kind", "=", "pr").where((eb) => eb.or([eb("s.goal", "=", "merge"), eb("s.merge_head", "is not", null)])).limit(scope.limit))
+    : (await Promise.all(kx.chunks(scope.items.map((i) => [i.repo, i.number] as const))
+      .map((part) => q.all(base.where(kx.refIn(db, "s", part)))))).flat();
+  return rows.map((r) => {
+    const state = r.github_state === "OPEN" && MERGE_WAIT_STATES.includes(r.state) ? r.state : null;
+    return {
+      item: { repo: r.repo, number: Number(r.number) }, state, wait: state === null ? null : waitOf(r),
+      since: state === "asking" ? r.asked_at : state === "parked" ? r.parked_at : state === null ? null : r.wait_since,
+      parkedKind: r.parked_kind as MergeWaitRow["parkedKind"],
+    };
+  });
+}
+
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
   const started: MergeStarted | null = r.merge_started_head === null ? null
     : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
-  const wait = r.wait_kind === null ? null : ({
-    kind: r.wait_kind, ref: r.wait_ref, since: r.wait_since, detail: parse(r.wait_detail, {}), ...(r.wait_until === null ? {} : { until: r.wait_until }),
-  } as Wait);
+  const wait = waitOf(r);
   const parked: Parked | null = r.parked_kind === null ? null : { kind: r.parked_kind as Parked["kind"], by: r.parked_by as string, at: r.parked_at as string };
   const askBy = by(r.author_ask_by, r.author_ask_at, r.author_ask_via);
   return {
