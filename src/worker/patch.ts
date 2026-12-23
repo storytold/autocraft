@@ -1,8 +1,10 @@
 // Applies a task's patch to the unpacked source on the host. The patch comes
 // from a model or a PR, so it is checked before git sees it: no paths outside
-// the tree, no symlinks, no binary content.
+// the tree, no symlinks. A binary file is applied, and then checked: its bytes
+// must hash to the postimage named in the patch's index line (binaryProblem).
 import { execFile } from "node:child_process";
-import { lstatSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const PATCH_MAX_BYTES = 1024 * 1024;
@@ -48,7 +50,6 @@ export function patchProblem(patch: string): string | null {
   for (const line of patch.split("\n")) {
     const mode = /^(?:new file mode|deleted file mode|old mode|new mode) (\S+)\s*$/.exec(line) ?? /^index [0-9a-f.]+\.\.[0-9a-f.]+ (\S+)\s*$/.exec(line);
     if (mode && !/^100(644|755)$/.test(mode[1]!)) return "patch touches a symlink or special file";
-    if (/^(GIT binary patch|Binary files .* differ)$/.test(line)) return "patch has binary content";
     if (/^(rename|copy) (from|to) /.test(line) || /^(---|\+\+\+) /.test(line) || /^diff --git /.test(line)) {
       const rest = line.replace(/^(diff --git|---|\+\+\+|(rename|copy) (from|to)) /, "");
       for (const tok of line.startsWith("diff --git ") ? rest.split(/ (?=[ab]\/)/) : [rest]) {
@@ -68,11 +69,83 @@ export function scrubGitError(text: string, dirs: string[]): string {
   return line.replace(/[^\x20-\x7e]/g, "?").slice(0, 160);
 }
 
+const MISMATCH = "patch refused: binary content does not match the patch index";
+const NO_INDEX = "patch refused: a binary entry has no readable index line";
+
+/** The path a `diff --git a/P b/P` header names when both sides are the same P; null for a rename, a quoted path or no path. */
+function headerPath(rest: string): string | null {
+  if (!rest.startsWith("a/")) return null;
+  const n = (rest.length - 5) / 2;
+  if (!Number.isInteger(n) || n < 1) return null;
+  const p = rest.slice(2, 2 + n);
+  return rest === `a/${p} b/${p}` ? p : null;
+}
+
+/**
+ * The postimage hash (as the index line writes it, full or abbreviated to 7 or more hex digits) of each binary entry in
+ * `patch`, keyed by the path the entry leaves in the tree (the source path for a deletion). Null when a binary entry has no
+ * index line this reads, or two entries name one path.
+ *
+ * Only the header of a binary section is read: up to its first `@@`, `GIT binary patch` or `Binary files` line, so the
+ * base85 body is never taken for a header. The path is the `rename to` line, else `+++ b/P`, else the `diff --git` header;
+ * a deletion is keyed by `--- a/P`, else the same header. git writes no `---` or `+++` line for a binary entry, so the
+ * `diff --git` header is the usual source; it names a path unambiguously only when both sides are equal, so a rename
+ * without a `rename to` line gives no path and is refused. A path git quotes is refused earlier, by patchProblem.
+ */
+export function postimages(patch: string): Map<string, string> | null {
+  const out = new Map<string, string>();
+  for (const section of patch.split(/^(?=diff --git )/m)) {
+    if (!section.startsWith("diff --git ") || !/^(GIT binary patch|Binary files )/m.test(section)) continue;
+    const from = headerPath(section.split("\n", 1)[0]!.slice("diff --git ".length));
+    let index: RegExpExecArray | null = null;
+    let renamed: string | undefined;
+    let src: string | undefined;
+    let dst: string | undefined;
+    for (const line of section.split("\n")) {
+      if (/^(@@|GIT binary patch|Binary files )/.test(line)) break;
+      index ??= /^index [0-9a-f]+\.\.([0-9a-f]{7,})(?: [0-7]+)?$/.exec(line);
+      renamed ??= /^rename to (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
+      src ??= /^--- (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
+      dst ??= /^\+\+\+ (.+)$/.exec(line)?.[1]?.replace(/\t.*$/, "");
+    }
+    if (!index) return null;
+    const post = index[1]!;
+    // `a/`/`b/` prefixes; "/dev/null" carries no prefix and yields undefined.
+    const side = (v: string | undefined, prefix: string): string | undefined => (v?.startsWith(prefix) ? v.slice(prefix.length) : undefined);
+    const path = /^0+$/.test(post) ? (side(src, "a/") ?? from) : (renamed ?? side(dst, "b/") ?? from);
+    if (!path || out.has(path)) return null;
+    out.set(path, post);
+  }
+  return out;
+}
+
+/**
+ * Why the file at `file` is not the binary content that the postimage `post` names, or null when it is. A zero postimage is
+ * a deletion, so the file must be absent. lstat does not follow a symlink, so a link is refused rather than read. The bytes
+ * are hashed the way git hashes a blob (`blob <len>\0`, then the bytes, SHA-1), with node:crypto: `git hash-object` would run
+ * the tree's clean filters and line-ending conversion on the bytes, and the index line records the raw bytes git wrote.
+ */
+export function binaryProblem(file: string, post: string): string | null {
+  let st: Stats | null = null;
+  try {
+    st = lstatSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return MISMATCH;
+  }
+  if (/^0+$/.test(post)) return st ? MISMATCH : null;
+  if (!st?.isFile()) return MISMATCH;
+  const bytes = readFileSync(file);
+  const id = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+  return id.startsWith(post) ? null : MISMATCH;
+}
+
 /** Applies `patch` in `srcDir`. `scratch` is a directory outside the tree for the patch file. Returns an error summary or null. */
 export async function applyPatch(patch: string, srcDir: string, scratch: string): Promise<string | null> {
   const problem = patchProblem(patch);
   if (problem) return `patch refused: ${problem}`;
   if (repositoryShaped(srcDir)) return "patch refused: the source tree is shaped like a git repository";
+  const indexed = postimages(patch);
+  if (!indexed) return NO_INDEX;
   const file = `${scratch}/change.patch`;
   writeFileSync(file, patch);
   const dirs = [srcDir, scratch];
@@ -80,16 +153,28 @@ export async function applyPatch(patch: string, srcDir: string, scratch: string)
   if (!names.ok) return `patch does not apply: ${scrubGitError(names.stderr, dirs)}`;
   if (!names.stdout) return "patch does not apply: patch changes no files";
   const parts = names.stdout.split("\0");
+  const binary: string[] = [];
   for (let i = 0; i < parts.length; i++) {
     const m = /^(\S+)\t(\S+)\t([\s\S]*)$/.exec(parts[i]);
     if (!m) continue;
-    if (m[1] === "-" || m[2] === "-") return "patch refused: patch has binary content";
     const paths = m[3] === "" ? [parts[++i] ?? "", parts[++i] ?? ""] : [m[3]];
     if (paths.some(badPath)) return "patch refused: patch path outside the tree";
+    // A binary entry shows `-` counts. Its path is the last one: the new name of a rename, else the only one.
+    if (m[1] === "-" || m[2] === "-") {
+      const dest = paths[paths.length - 1]!;
+      if (!indexed.has(dest)) return NO_INDEX;
+      binary.push(dest);
+    }
   }
   const check = await git(["apply", "--check", file], srcDir);
   if (!check.ok) return `patch does not apply: ${scrubGitError(check.stderr, dirs)}`;
   const done = await git(["apply", file], srcDir);
   if (!done.ok) return `patch does not apply: ${scrubGitError(done.stderr, dirs)}`;
+  // The check runs after git has written the files, so a mismatch leaves the applied bytes in the tree. That is safe because
+  // the caller fails the task and discards the tree without running a step on it.
+  for (const dest of binary) {
+    const problem = binaryProblem(join(srcDir, dest), indexed.get(dest)!);
+    if (problem) return problem;
+  }
   return null;
 }

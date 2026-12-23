@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyPatch, patchProblem, repositoryShaped, UNTRUSTED_TREE } from "../src/worker/patch.ts";
+import { applyPatch, binaryProblem, patchProblem, postimages, repositoryShaped, UNTRUSTED_TREE } from "../src/worker/patch.ts";
 
 const head = "diff --git a/x b/x\n";
 const change = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+two\n";
@@ -65,4 +65,181 @@ test("a patch is refused unless every mode is a regular file mode", () => {
   assert.ok(patchProblem(`${head}new file mode 120000\n`));
   assert.ok(patchProblem(`${head}index e69de29..0123456 160000\n`));
   assert.ok(patchProblem(`${head}new mode 100666\n`));
+});
+
+// Binary patches. Each is the output of `git diff --binary --full-index --no-ext-diff` in a scratch repository whose files
+// hold the bytes below (our own test data, generated with git 2.43); the base files are written by each test. The rename
+// changes one byte of a 300-byte file, so git writes it as a delta.
+const bytes = (s: string): Buffer => Buffer.from(s, "latin1");
+const ADD_BYTES = bytes("new\0\0\0add\xff");
+const ADD_POST = "a30a4f5943e01525e9beca41522718686b17985f";
+const KEEP_BASE = bytes("a\0b\x01\x02\xff\0\0XYZ");
+const KEEP_NEW = bytes("a\0b\x01\x02\xff\0\0CHANGED\0");
+const KEEP_POST = "b9493a1e27257a99c6e26a3e76f7930310532943";
+const GONE_BASE = bytes("old\0\x01\x02\x03");
+const BIG_BASE = Buffer.from(Array.from({ length: 300 }, (_, i) => (i * 7 + 3) & 255));
+const BIG_NEW = Buffer.from(BIG_BASE);
+BIG_NEW[150] ^= 0x5a;
+const REFUSED_BINARY = /^patch refused: binary content does not match the patch index$/;
+
+const BINARY_ADD = [
+  "diff --git a/added.bin b/added.bin",
+  "new file mode 100644",
+  `index 0000000000000000000000000000000000000000..${ADD_POST}`,
+  "GIT binary patch",
+  "literal 10",
+  "Rcmc~xEoWe0NK8rj4*(Dn19JcX",
+  "",
+  "literal 0",
+  "HcmV?d00001",
+  "",
+].join("\n") + "\n";
+
+const BINARY_MODIFY = [
+  "diff --git a/keep.bin b/keep.bin",
+  `index 68be6e75745097eeaa7338bb866a73f0215a598b..${KEEP_POST} 100644`,
+  "GIT binary patch",
+  "literal 16",
+  "XcmYdfNMdCA&%og9;ppe?>cRj3ASDB^",
+  "",
+  "literal 11",
+  "ScmYdfNMdCA&%h8783h0j%mUE>",
+  "",
+].join("\n") + "\n";
+
+const BINARY_DELETE = [
+  "diff --git a/gone.bin b/gone.bin",
+  "deleted file mode 100644",
+  "index 4642185916d51b97dfd603403dc5c325798d3da6..0000000000000000000000000000000000000000",
+  "GIT binary patch",
+  "literal 0",
+  "HcmV?d00001",
+  "",
+  "literal 7",
+  "Ocmd1LNnv1QVg>*QmH|cp",
+  "",
+].join("\n") + "\n";
+
+const BINARY_RENAME = [
+  "diff --git a/big.bin b/big2.bin",
+  "similarity index 64%",
+  "rename from big.bin",
+  "rename to big2.bin",
+  "index d181296288e93124474842606367c3e2cfef0441..4c68188d4651684337986fe82bf072bd8db0d13a 100644",
+  "GIT binary patch",
+  "delta 11",
+  "TcmZ3(w1#QIG)DJ{)29Le8L9+`",
+  "",
+  "delta 11",
+  "TcmZ3(w1#QIG)CEp)29Le83F`e",
+  "",
+].join("\n") + "\n";
+
+test("a binary patch header is no longer refused by patchProblem", () => {
+  for (const patch of [BINARY_ADD, BINARY_MODIFY, BINARY_DELETE, BINARY_RENAME]) assert.equal(patchProblem(patch), null);
+});
+
+test("postimages reads each binary entry's postimage, keyed by the path it leaves in the tree", () => {
+  assert.equal(postimages(BINARY_ADD)?.get("added.bin"), ADD_POST);
+  assert.equal(postimages(BINARY_MODIFY)?.get("keep.bin"), KEEP_POST);
+  assert.equal(postimages(BINARY_MODIFY.replace(KEEP_POST, KEEP_POST.slice(0, 7)))?.get("keep.bin"), KEEP_POST.slice(0, 7));
+  assert.equal(postimages(BINARY_DELETE)?.get("gone.bin"), "0".repeat(40));
+  assert.ok(postimages(BINARY_RENAME)?.has("big2.bin"));
+  assert.equal(postimages(`${BINARY_ADD}diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n`), null);
+});
+
+test("a binary file is applied byte for byte", async () => {
+  const t = taskDir(false);
+  try {
+    assert.equal(await applyPatch(BINARY_ADD, t.src, t.dir), null);
+    assert.deepEqual(readFileSync(join(t.src, "added.bin")), ADD_BYTES);
+    writeFileSync(join(t.src, "keep.bin"), KEEP_BASE);
+    assert.equal(await applyPatch(BINARY_MODIFY, t.src, t.dir), null);
+    assert.deepEqual(readFileSync(join(t.src, "keep.bin")), KEEP_NEW);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary deletion removes the file, and a binary rename moves it with its new bytes", async () => {
+  const t = taskDir(false);
+  try {
+    writeFileSync(join(t.src, "gone.bin"), GONE_BASE);
+    assert.equal(await applyPatch(BINARY_DELETE, t.src, t.dir), null);
+    assert.equal(existsSync(join(t.src, "gone.bin")), false);
+    writeFileSync(join(t.src, "big.bin"), BIG_BASE);
+    assert.equal(await applyPatch(BINARY_RENAME, t.src, t.dir), null);
+    assert.equal(existsSync(join(t.src, "big.bin")), false);
+    assert.deepEqual(readFileSync(join(t.src, "big2.bin")), BIG_NEW);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary patch that makes a symlink is refused, and no link is written", async () => {
+  const t = taskDir(false);
+  try {
+    const link = BINARY_ADD.replace("new file mode 100644", "new file mode 120000");
+    assert.match(patchProblem(link) ?? "", /symlink or special file/);
+    assert.match((await applyPatch(link, t.src, t.dir)) ?? "", /^patch refused: patch touches a symlink or special file$/);
+    assert.equal(existsSync(join(t.src, "added.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary patch whose path leaves the tree is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    const escape = BINARY_ADD.replaceAll("added.bin", "../added.bin");
+    assert.match(patchProblem(escape) ?? "", /outside the tree/);
+    assert.match((await applyPatch(escape, t.src, t.dir)) ?? "", /^patch refused: patch path outside the tree$/);
+    assert.equal(existsSync(join(t.dir, "added.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary entry with no index line is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    const noIndex = "diff --git a/x.bin b/x.bin\nGIT binary patch\nliteral 0\nHcmV?d00001\n\n";
+    assert.match((await applyPatch(noIndex, t.src, t.dir)) ?? "", /^patch refused: a binary entry has no readable index line$/);
+    assert.equal(existsSync(join(t.src, "x.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary patch whose full postimage is wrong is refused, and the tree is left as it was", async () => {
+  const t = taskDir(false);
+  try {
+    writeFileSync(join(t.src, "keep.bin"), KEEP_BASE);
+    const wrong = BINARY_MODIFY.replace(KEEP_POST, "deadbeef".padEnd(40, "0"));
+    assert.match((await applyPatch(wrong, t.src, t.dir)) ?? "", /^patch does not apply: /);
+    assert.deepEqual(readFileSync(join(t.src, "keep.bin")), KEEP_BASE);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary file must hash to the postimage its index names: a symlink is refused and a deletion must leave nothing", () => {
+  const t = taskDir(false);
+  try {
+    const file = join(t.src, "added.bin");
+    const link = join(t.src, "link.bin");
+    writeFileSync(file, ADD_BYTES);
+    assert.equal(binaryProblem(file, ADD_POST), null);
+    assert.equal(binaryProblem(file, ADD_POST.slice(0, 7)), null);
+    writeFileSync(file, bytes("new\0\0\0add\xfe"));
+    assert.match(binaryProblem(file, ADD_POST) ?? "", REFUSED_BINARY);
+    symlinkSync(join(t.src, "added.bin"), link);
+    writeFileSync(file, ADD_BYTES);
+    assert.match(binaryProblem(link, ADD_POST) ?? "", REFUSED_BINARY);
+    assert.match(binaryProblem(join(t.src, "missing.bin"), ADD_POST) ?? "", REFUSED_BINARY);
+    assert.equal(binaryProblem(join(t.src, "missing.bin"), "0".repeat(40)), null);
+    assert.match(binaryProblem(file, "0".repeat(40)) ?? "", REFUSED_BINARY);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
 });
