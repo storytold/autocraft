@@ -239,7 +239,7 @@ export function binaryProblem(file: string, post: string): string | null {
   if (/^0+$/.test(post)) return st ? MISMATCH : null;
   if (!st?.isFile() || st.size > PATCH_MAX_BYTES) return MISMATCH;
   // Streamed in chunks: a delta against a large file in the tree can leave a result far larger than the patch.
-  const hash = createHash("sha1").update(`blob ${st.size}\0`);
+  const hash = createHash(post.length === 64 ? "sha256" : "sha1").update(`blob ${st.size}\0`);
   const fd = openSync(file, "r");
   try {
     const buf = Buffer.alloc(1024 * 1024);
