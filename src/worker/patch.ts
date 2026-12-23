@@ -10,7 +10,8 @@ import { inflateSync } from "node:zlib";
 
 // The most bytes a patch may hold, and the most a binary entry may materialize: the cap is shared by both, so a binary
 // result is no larger than the patch that carries it (binarySizeProblem sums the entries against it too). The same cap
-// bounds each block of an entry, forward and reverse, and the reverse blocks together (see binarySizeProblem).
+// bounds each block of an entry, forward and reverse, the reverse blocks together, and the data of all blocks together
+// (see binarySizeProblem): a change whose forward and reverse data together exceed it is refused before git runs.
 export const PATCH_MAX_BYTES = 1024 * 1024;
 
 // git runs on the host with the unpacked source as its working directory, and that tree is a contributor's. git must
@@ -51,11 +52,15 @@ function badPath(p: string): boolean {
   return p.startsWith("/") || p.includes("\0") || p.includes("\\") || /^[A-Za-z]:/.test(p) || p.split("/").some((s) => s === ".." || s === ".git");
 }
 
-/** Reason the patch text must be refused, or null. */
-export function patchProblem(patch: string): string | null {
+/**
+ * Reason the patch text must be refused, or null. A binary entry is refused unless `allowBinary` is set: only applyPatch, the
+ * worker's bounded apply path, sets it. Any other caller (the workspace open, which runs its own `git apply`) keeps the refusal.
+ */
+export function patchProblem(patch: string, allowBinary = false): string | null {
   for (const line of patch.split("\n")) {
     const mode = /^(?:new file mode|deleted file mode|old mode|new mode) (\S+)\s*$/.exec(line) ?? /^index [0-9a-f.]+\.\.[0-9a-f.]+ (\S+)\s*$/.exec(line);
     if (mode && !/^100(644|755)$/.test(mode[1]!)) return "patch touches a symlink or special file";
+    if (!allowBinary && /^(GIT binary patch|Binary files .* differ)$/.test(line)) return "patch has binary content";
     if (/^(rename|copy) (from|to) /.test(line) || /^(---|\+\+\+) /.test(line) || /^diff --git /.test(line)) {
       const rest = line.replace(/^(diff --git|---|\+\+\+|(rename|copy) (from|to)) /, "");
       for (const tok of line.startsWith("diff --git ") ? rest.split(/ (?=[ab]\/)/) : [rest]) {
@@ -83,6 +88,7 @@ const TOO_LARGE = `patch refused: a binary entry would materialize more than ${P
 const TOTAL = `patch refused: binary entries would materialize more than ${PATCH_MAX_BYTES} bytes together`;
 const REVERSE_TOO_LARGE = `patch refused: a binary entry's reverse block would hold more than ${PATCH_MAX_BYTES} bytes`;
 const REVERSE_TOTAL = `patch refused: binary entries' reverse blocks would hold more than ${PATCH_MAX_BYTES} bytes together`;
+const AGGREGATE = `patch refused: binary entries' blocks would decode to more than ${PATCH_MAX_BYTES} bytes together`;
 
 /** The path a `diff --git a/P b/P` header names when both sides are the same P; null for a rename, a quoted path or no path. */
 function headerPath(rest: string): string | null {
@@ -184,20 +190,36 @@ function deltaResult(delta: Buffer): number | null {
 
 /**
  * One block of a binary section, whose `literal <n>` or `delta <n>` header is `lines[at]`: where the next block starts (past
- * the blank line that ends this one), and the bytes the block materializes (`result`). A literal block stores its result,
- * so its result is n. A delta block stores n bytes of delta instructions, so its body is inflated here (it must give
- * exactly n bytes) and the result size is read from the inflated header. A declared n over the cap is refused before
- * anything is inflated, since a small body can inflate to a large one. A refusal is returned as its message; `tooLarge`
- * is the message for a declared size over the cap, which names the block's direction.
+ * the blank line that ends this one), and the bytes the block materializes (`result`).
+ *
+ * git deflates both kinds: the body is base85 text of a zlib stream, and it inflates to exactly n bytes. A literal's n bytes
+ * are its result, so its result is n. A delta's n bytes are its instructions, and the result size is read from their header.
+ * Each block counts against `budget`, the running total over every block of every entry, forward and reverse, the larger of
+ * its n and the length its body decodes to (read from the base85 line headers, before decoding): a body can decode to a zlib
+ * stream far larger than the n it inflates to, and git holds both. A block that would take the total over PATCH_MAX_BYTES is
+ * refused before its body is decoded or inflated, so the preflight never allocates past the budget. The inflate itself is
+ * capped at n, so a body that inflates to more is refused too.
+ * A declared n over the per-block cap is refused before the budget is charged, since a small body can inflate to a large one.
+ * A refusal is returned as its message; `tooLarge` is the message for a declared size over the cap, naming the block's direction.
  */
-function readBlock(lines: string[], at: number, tooLarge: string): { next: number; result: number } | string {
+function readBlock(lines: string[], at: number, tooLarge: string, budget: { used: number }): { next: number; result: number } | string {
   const header = /^(literal|delta) (\d+)$/.exec(lines[at] ?? "");
   if (!header) return NO_SIZE;
   const size = Number(header[2]);
   if (size > PATCH_MAX_BYTES) return tooLarge;
   let end = at + 1;
   while (end < lines.length && lines[end] !== "") end++;
-  if (header[1] === "literal") return { next: end + 1, result: size };
+  // The decoded length, from each line's leading letter (base85 gives the same counts); a line with no count is malformed.
+  let decoded = 0;
+  for (const line of lines.slice(at + 1, end)) {
+    const c = line.charCodeAt(0);
+    const n = c >= 0x41 && c <= 0x5a ? c - 0x40 : c >= 0x61 && c <= 0x7a ? c - 0x46 : 0;
+    if (n === 0) return BAD_BODY;
+    decoded += n;
+  }
+  const charge = Math.max(size, decoded);
+  if (budget.used + charge > PATCH_MAX_BYTES) return AGGREGATE;
+  budget.used += charge;
   const stored = base85(lines.slice(at + 1, end));
   if (!stored) return BAD_BODY;
   let inflated: Buffer;
@@ -207,6 +229,7 @@ function readBlock(lines: string[], at: number, tooLarge: string): { next: numbe
     return BAD_BODY;
   }
   if (inflated.length !== size) return BAD_BODY;
+  if (header[1] === "literal") return { next: end + 1, result: size };
   const named = deltaResult(inflated);
   if (named === null) return BAD_BODY;
   return { next: end + 1, result: named };
@@ -217,7 +240,13 @@ function readBlock(lines: string[], at: number, tooLarge: string): { next: numbe
  * it, or null. A binary section holds two blocks, the forward one and then the reverse one, and `git apply --numstat`
  * inflates the reverse one as well as applying the forward one, so both are bounded before git runs. Every block's
  * declared size is capped by PATCH_MAX_BYTES, and so is its result (a delta's named result size, which is read from its
- * header); a missing or malformed size, or a delta body that does not hold its size, is refused by readBlock.
+ * header); a missing or malformed size is refused by readBlock, and so is a body that is malformed base85 or does not inflate
+ * to exactly its declared size.
+ *
+ * All blocks, forward and reverse, of all entries are summed against the cap before each block's body is decoded (readBlock),
+ * each charged the larger of its declared size and the length its body decodes to. That bounds the data git materializes for
+ * the patch, so a patch whose blocks together hold more than the cap is refused, deterministically, before git runs, even when
+ * each block is under its own cap.
  *
  * The forward results of all entries are summed against the cap: that is what the patch materializes. The reverse results
  * are summed against the same cap too, and that bound is needed: a deletion materializes nothing forward, so the forward
@@ -229,16 +258,17 @@ function readBlock(lines: string[], at: number, tooLarge: string): { next: numbe
 export function binarySizeProblem(patch: string): string | null {
   let total = 0;
   let reverseTotal = 0;
+  const budget = { used: 0 };
   for (const section of patch.split(/^(?=diff --git )/m)) {
     const lines = section.split("\n");
     const at = lines.indexOf("GIT binary patch");
     if (at < 0) continue;
-    const forward = readBlock(lines, at + 1, TOO_LARGE);
+    const forward = readBlock(lines, at + 1, TOO_LARGE, budget);
     if (typeof forward === "string") return forward;
     if (forward.result > PATCH_MAX_BYTES) return TOO_LARGE;
     total += forward.result;
     if (total > PATCH_MAX_BYTES) return TOTAL;
-    const reverse = readBlock(lines, forward.next, REVERSE_TOO_LARGE);
+    const reverse = readBlock(lines, forward.next, REVERSE_TOO_LARGE, budget);
     if (typeof reverse === "string") return reverse;
     if (reverse.result > PATCH_MAX_BYTES) return REVERSE_TOO_LARGE;
     reverseTotal += reverse.result;
@@ -289,7 +319,7 @@ function gitFailure(r: { ran: boolean; stderr: string }, dirs: string[]): string
 
 /** Applies `patch` in `srcDir`. `scratch` is a directory outside the tree for the patch file. Returns an error summary or null. */
 export async function applyPatch(patch: string, srcDir: string, scratch: string): Promise<string | null> {
-  const problem = patchProblem(patch);
+  const problem = patchProblem(patch, true);
   if (problem) return `patch refused: ${problem}`;
   if (repositoryShaped(srcDir)) return "patch refused: the source tree is shaped like a git repository";
   const indexed = postimages(patch);

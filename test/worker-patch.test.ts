@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 import { applyPatch, binaryProblem, binarySizeProblem, PATCH_MAX_BYTES, patchProblem, postimages, repositoryShaped, UNTRUSTED_TREE } from "../src/worker/patch.ts";
 
 const head = "diff --git a/x b/x\n";
@@ -90,6 +91,52 @@ const TOO_LARGE_REFUSAL = /^patch refused: a binary entry would materialize more
 const TOTAL_REFUSAL = /^patch refused: binary entries would materialize more than \d+ bytes together$/;
 const REVERSE_TOO_LARGE_REFUSAL = /^patch refused: a binary entry's reverse block would hold more than \d+ bytes$/;
 const REVERSE_TOTAL_REFUSAL = /^patch refused: binary entries' reverse blocks would hold more than \d+ bytes together$/;
+const AGGREGATE_REFUSAL = /^patch refused: binary entries' blocks would decode to more than \d+ bytes together$/;
+
+// Blocks built the way git writes them: each body is base85 text of a zlib stream, in lines of up to 52 bytes, so a test
+// can make a block of any size with a valid body (our own test data, from this file's helpers).
+const B85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+
+function base85Line(bytes: Buffer): string {
+  const len = bytes.length;
+  let out = String.fromCharCode(len <= 26 ? 0x40 + len : 0x60 + len - 26);
+  const padded = Buffer.concat([bytes, Buffer.alloc((4 - (len % 4)) % 4)]);
+  for (let i = 0; i < padded.length; i += 4) {
+    let v = padded.readUInt32BE(i);
+    let digits = "";
+    for (let k = 0; k < 5; k++) {
+      digits = B85[v % 85]! + digits;
+      v = Math.floor(v / 85);
+    }
+    out += digits;
+  }
+  return out;
+}
+
+/** One block, `<kind> <declared>` then its base85 lines and the blank line that ends it; `data` is what the zlib stream holds. */
+function block(kind: "literal" | "delta", data: Buffer, declared = data.length): string[] {
+  const z = deflateSync(data);
+  const lines: string[] = [];
+  for (let i = 0; i < z.length; i += 52) lines.push(base85Line(z.subarray(i, i + 52)));
+  return [`${kind} ${declared}`, ...lines, ""];
+}
+
+/** The header of a git delta that names a result of `result` bytes: a source size of 1, then the result size, each little-endian base 128. */
+function deltaOf(result: number): Buffer {
+  const bytes = [1];
+  let v = result;
+  while (v >= 128) {
+    bytes.push((v % 128) | 128);
+    v = Math.floor(v / 128);
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+
+/** A binary section for `path`, with a full index line and the given blocks, forward then reverse. */
+function entry(path: string, ...blocks: string[][]): string {
+  return [`diff --git a/${path} b/${path}`, `index ${"0".repeat(40)}..${"1".repeat(40)} 100644`, "GIT binary patch", ...blocks.flat()].join("\n") + "\n";
+}
 
 const BINARY_ADD = [
   "diff --git a/added.bin b/added.bin",
@@ -169,8 +216,12 @@ const BIG_DELTA = [
   "",
 ].join("\n") + "\n";
 
-test("a binary patch header is no longer refused by patchProblem", () => {
-  for (const patch of [BINARY_ADD, BINARY_MODIFY, BINARY_DELETE, BINARY_RENAME, DELETE_NO_BODY]) assert.equal(patchProblem(patch), null);
+test("patchProblem refuses a binary entry by default, and admits one only when the worker's apply path opts in", () => {
+  for (const patch of [BINARY_ADD, BINARY_MODIFY, BINARY_DELETE, BINARY_RENAME, DELETE_NO_BODY]) {
+    assert.equal(patchProblem(patch), "patch has binary content");
+    assert.equal(patchProblem(patch, true), null);
+  }
+  assert.equal(patchProblem(`${head}new file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/x\n`), null);
 });
 
 test("postimages reads each binary entry's full postimage, keyed by the path it leaves in the tree", () => {
@@ -347,13 +398,62 @@ test("a binary entry declaring a result over the cap is refused before git write
   }
 });
 
-test("binary entries that each fit under the cap are refused together when their results add up over it", () => {
+// A literal's result is its declared size, which the aggregate sums, so two literals over the cap hit the aggregate first. A
+// delta's result is the size its header names, which can be far larger than its stored size, so only deltas reach the forward total.
+test("binary entries that each fit under the cap are refused together when their delta results add up over it", () => {
   const near = Math.floor(PATCH_MAX_BYTES * 0.6);
-  const first = BINARY_ADD.replace("literal 10", `literal ${near}`);
-  const second = first.replaceAll("added.bin", "other.bin");
+  const first = entry("first.bin", block("delta", deltaOf(near)), block("literal", Buffer.alloc(0)));
+  const second = entry("second.bin", block("delta", deltaOf(near)), block("literal", Buffer.alloc(0)));
   assert.equal(binarySizeProblem(first), null);
   assert.equal(binarySizeProblem(second), null);
   assert.match(binarySizeProblem(first + second) ?? "", TOTAL_REFUSAL);
+});
+
+test("the declared data of all blocks together over the cap is refused before git writes anything, though each block is under its caps", async () => {
+  const t = taskDir(false);
+  try {
+    const near = Buffer.alloc(Math.floor(PATCH_MAX_BYTES * 0.6));
+    const nothing = block("literal", Buffer.alloc(0));
+    const one = entry("a.bin", block("literal", near), nothing);
+    const two = entry("b.bin", block("literal", near), nothing);
+    assert.equal(binarySizeProblem(one), null);
+    assert.match(binarySizeProblem(one + two) ?? "", AGGREGATE_REFUSAL);
+    assert.match((await applyPatch(one + two, t.src, t.dir)) ?? "", AGGREGATE_REFUSAL);
+    assert.equal(existsSync(join(t.src, "a.bin")), false);
+    assert.equal(existsSync(join(t.dir, "change.patch")), false);
+    // The same across the reverse blocks, which are each under the cap too.
+    const reverse = entry("c.bin", nothing, block("literal", near));
+    assert.match(binarySizeProblem(reverse + entry("d.bin", nothing, block("literal", near))) ?? "", AGGREGATE_REFUSAL);
+    // A body that decodes to more than the cap counts at its decoded length, though it declares only 10 bytes.
+    const raw: string[] = ["literal 10"];
+    for (let i = 0; i < PATCH_MAX_BYTES + 52; i += 52) raw.push(base85Line(Buffer.alloc(52)));
+    raw.push("");
+    assert.match(binarySizeProblem(entry("e.bin", raw, nothing)) ?? "", AGGREGATE_REFUSAL);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a block whose body does not inflate to its declared size, or is malformed base85, is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    const empty = block("literal", Buffer.alloc(0));
+    const valid = entry("a.bin", block("literal", Buffer.alloc(10)), empty);
+    assert.equal(binarySizeProblem(valid), null);
+    const short = entry("a.bin", block("literal", Buffer.alloc(5), 10), empty);
+    const long = entry("a.bin", block("literal", Buffer.alloc(12), 10), empty);
+    const malformed = block("literal", Buffer.alloc(10));
+    malformed[1] = `${malformed[1]!.slice(0, 3)}"${malformed[1]!.slice(4)}`;
+    const bad = entry("a.bin", malformed, empty);
+    for (const patch of [short, long, bad]) {
+      assert.match(binarySizeProblem(patch) ?? "", BAD_BODY_REFUSAL);
+      assert.match((await applyPatch(patch, t.src, t.dir)) ?? "", BAD_BODY_REFUSAL);
+    }
+    assert.equal(existsSync(join(t.src, "a.bin")), false);
+    assert.equal(existsSync(join(t.dir, "change.patch")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
 });
 
 test("a binary entry with no readable declared size, or a delta body that does not hold it, is refused before git writes anything", async () => {
@@ -398,10 +498,10 @@ test("a binary entry whose reverse delta names a result over the cap is refused 
   }
 });
 
-test("reverse blocks that each fit under the cap are refused together when they add up over it", () => {
+test("reverse delta results that each fit under the cap are refused together when they add up over it", () => {
   const near = Math.floor(PATCH_MAX_BYTES * 0.6);
-  const first = BINARY_DELETE.replace("literal 7\n", `literal ${near}\n`);
-  const second = first.replaceAll("gone.bin", "other.bin");
+  const first = entry("gone.bin", block("literal", Buffer.alloc(0)), block("delta", deltaOf(near)));
+  const second = entry("other.bin", block("literal", Buffer.alloc(0)), block("delta", deltaOf(near)));
   assert.equal(binarySizeProblem(first), null);
   assert.equal(binarySizeProblem(second), null);
   assert.match(binarySizeProblem(first + second) ?? "", REVERSE_TOTAL_REFUSAL);
