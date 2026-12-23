@@ -624,9 +624,11 @@ export type Cause =
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources`, `stale-lock` and `base-unbuildable`, the default branch's head when it was asked;
    * on `patch-unbuildable` of a merge (not a merge train car's, or a CI fix's of a commit its CI named) or an issue's implementation, the default branch's
-   * head the pod built on. `mirror`: on a PR's `patch-unbuildable` with `defaultHead`, the default branch head the mirror still showed when the
-   * run ended, when that was another head: the pod read the default branch live, so the mirror may lag it, and the question holds while the
-   * mirror shows `mirror` too (next.ts causeHolds). Absent on questions stored before it, which hold on `defaultHead` alone.
+   * head the pod built on. `mirror`: on a PR's `patch-unbuildable` with `defaultHead`, the default branch head the mirror showed when the
+   * run ended, when that was another head. Its presence makes the question hold while the mirror shows an ancestor of `defaultHead`
+   * (facts `github.mirrorBehind`, read by git; next.ts causeHolds): the pod read the default branch live, so the mirror may lag it. The
+   * value itself does not hold anything, since a head past `defaultHead` is not behind it. Absent on questions stored before it, which
+   * hold on `defaultHead` alone.
    * `base`: on `base-unbuildable`, the merge train car base that takes no resolution; on `patch-unbuildable`, the one the pod refused the change on. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
    * accepts the refused head, which carrying needs; the question recommends it. `onHead`: on a `fork-workflows` refusal of a
@@ -729,8 +731,7 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * base (`needs-resolution`), as next() reads it (design 3.6). `retryAt`: the landing is tried again then, whatever else happens.
  * `main`: the default branch head the landing was refused at; the refusal stops counting once a poll after it reads another head. `conflict`: the head,
  * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
- * a resolution onto it. `batch`: the car whose landing was refused, or, with `conflict`, the car the PR was in when the train refused it onto
- * the base: the refusal counts only while the PR is in that car (facts.ts), and a PR that joins another car drops it (reduce.ts). `carFix`: car `batch` failed with no culprit in its log
+ * a resolution onto it. `batch`: the car whose landing was refused. `carFix`: car `batch` failed with no culprit in its log
  * (`needs-car-fix`), and the core starts its triage on the car's `tip`, whose clear fix is kept for the head onto `base`. `repin`: the
  * merge train's repin of the PR's pins failed again (src/merge/train/repin.ts): only a person can say how to go on (CannotRule
  * repin-failed).
@@ -1549,7 +1550,9 @@ export type PrFacts = FactsBase & {
   /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
   /** `ownHead`: the head repository is the pipeline account's fork (a PR AutoCraft opened on the legacy identity). */
   /** `ownPr`: the PR's GitHub author is one of AutoCraft's logins (its implementations, carries and red-main PRs alike). */
-  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean };
+  /** `mirrorBehind`: the open question's `defaultHead` (a patch-unbuildable question that recorded `mirror`), when the mirror's default head
+   * is an ancestor of it by git (facts.ts, the `mirror-behind` need); absent otherwise. */
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean; mirrorBehind?: string };
   /** AutoCraft writes as the GitHub App (src/github/identity.ts), which GitHub lets push no workflow change to a fork. */
   app?: boolean;
   /**

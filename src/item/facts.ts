@@ -1256,9 +1256,32 @@ export type TestedHolds = (repo: string, number: number, head: string, shas: rea
 const testedCache = new Map<string, boolean>();
 const testedKey = (item: ItemKey, head: string, sha: string): string => `${keyOf(item)}@${head}@${sha}`;
 
+/** Whether a default-branch head is an ancestor of a pod base, by `<repo>@<base>@<head>` (git ancestry holds for good, as testedCache's does). */
+const behindCache = new Map<string, boolean>();
+
 /** Tests and the simulator, which run several worlds in one process: forgets every answer the loader's caches keep. */
 export function forgetFactsCaches(): void {
-  for (const m of [workflowCache, sensitiveCache, diffUnread, knownBuildCache, reviewIdReads, testedCache]) m.clear();
+  for (const m of [workflowCache, sensitiveCache, diffUnread, knownBuildCache, reviewIdReads, testedCache, behindCache]) m.clear();
+}
+
+/**
+ * Whether the mirror's default-branch head `mirror` is an ancestor of the pod's base `base` (startsUnder asks which of `[mirror]` `base`
+ * holds), through the cache; `later` (inside a transaction) defers an uncached read and answers null. A read git cannot place answers
+ * false, as startsUnder gives no other answer for it: the question then releases, as it did before the mirror was recorded.
+ */
+async function mirrorBehindHolds(read: StartsUnder, repo: string, number: number, mirror: string, base: string, later?: (read: () => Promise<unknown>) => void): Promise<boolean | null> {
+  const key = `${repo}@${base}@${mirror}`;
+  const known = behindCache.get(key);
+  if (known !== undefined) return known;
+  if (later) {
+    later(() => mirrorBehindHolds(read, repo, number, mirror, base));
+    return null;
+  }
+  if (!SHA40.test(mirror) || !SHA40.test(base)) return false;
+  const holds = (await read(repo, number, base, [mirror]).catch(() => new Set<string>())).has(mirror);
+  if (behindCache.size >= CACHE_MAX) { const oldest = behindCache.keys().next().value; if (oldest !== undefined) behindCache.delete(oldest); }
+  behindCache.set(key, holds);
+  return holds;
 }
 
 /** `TestedHolds` through the cache; `later` (inside a transaction) defers an uncached read and answers null. */
@@ -1834,7 +1857,8 @@ type Need =
   | { kind: "questions"; item: ItemKey }
   | { kind: "from-default"; item: ItemKey; head: string; failing: FailingTest[]; current: string }
   | { kind: "merge-call"; item: ItemKey; started: MergeStarted }
-  | { kind: "history"; item: ItemKey };
+  | { kind: "history"; item: ItemKey }
+  | { kind: "mirror-behind"; item: ItemKey; mirror: string; base: string };
 
 /** What each kind of need reads. */
 type NeedValue = {
@@ -1853,6 +1877,7 @@ type NeedValue = {
   "from-default": Pick<CiFacts, "fromDefault" | "onDefault">;
   "merge-call": boolean;
   history: Task[];
+  "mirror-behind": boolean | null;
 };
 
 /** The assembly's view of the conditional reads: the value of a need. */
@@ -1867,6 +1892,7 @@ function needKey(n: Need): string {
     case "task": return `task:${n.id}`;
     case "questions": case "merge-call": case "history": return `${n.kind}:${keyOf(n.item)}`;
     case "triage": return `triage:${keyOf(n.item)}@${n.sum.head}`;
+    case "mirror-behind": return `mirror-behind:${n.item.repo}@${n.base}@${n.mirror}`;
     default: return `${n.kind}:${keyOf(n.item)}@${n.head}`;
   }
 }
@@ -2313,6 +2339,9 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
         return await mergeCallLive(db, n.started);
       }
       case "history": return asked("history", keyOf(n.item)) ? g.round!.history.get(keyOf(n.item)) ?? [] : await tasksOf(db, n.item);
+      case "mirror-behind":
+        return await mirrorBehindHolds(deps.startsUnder, n.item.repo, n.item.number, n.mirror, n.base,
+          deferred ? (read) => deps.readLater!(`mirror-behind:${n.item.repo}@${n.base}@${n.mirror}`, read) : undefined);
       case "ci-run": case "task": return await ciNeed(db, n, (l) => deps.layerHealthy(l, db));
     }
   };
@@ -2689,12 +2718,18 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       if (unbuildableTask(all, onto, head)) merge.unbuildable = unbuildableBase(all, ask({ kind: "questions", item: k }), onto, head, defaultHead);
     }
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
+    // A patch-unbuildable question that recorded the mirror's head holds while the mirror shows an ancestor of the pod's base (causeHolds):
+    // git tells which (the `mirror-behind` need). A question stored without `mirror` keeps the rule it was stored under.
+    const defaultNow = latestMain.get(k.repo)?.head_sha ?? null;
+    const lagBase = question?.cause.kind === "cannot" && question.cause.rule === "patch-unbuildable" && question.cause.mirror !== undefined ? question.cause.defaultHead : undefined;
+    const mirrorBehind = lagBase !== undefined && defaultNow !== null && defaultNow !== lagBase && ask({ kind: "mirror-behind", item: k, mirror: defaultNow, base: lagBase }) === true ? lagBase : undefined;
     const github: PrFacts["github"] = {
       state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
       authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
       maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
       // The mirror's author, who opened the PR on GitHub (`author` names the carried PR's author).
       ...(it.author && ours.has(plainLogin(it.author)) ? { ownPr: true } : {}),
+      ...(mirrorBehind !== undefined ? { mirrorBehind } : {}),
     };
     const facts: PrFacts = {
       ...base, kind: "pr",

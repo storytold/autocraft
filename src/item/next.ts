@@ -1221,8 +1221,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // same patch on the same base is refused the same way. A merge train car's conflict records the car base (`base`) instead:
         // it holds while the train still refuses the head onto it, so a train rebuilt on another base lets the PR in again. A CI fix
         // records neither when the CI named its base (a CI fix that merged the default branch's tip records `defaultHead`). An issue's implementation is held above, while the default branch's head is the seed the pod built on
-        // (`defaultHead`) or the head the task was queued at (`head`, which the mirror may still report).
-        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead || f.github.defaultHead === c.mirror)
+        // (`defaultHead`) or the head the task was queued at (`head`, which the mirror may still report). A question that recorded the
+        // mirror (`mirror`) also holds while the mirror shows an ancestor of `defaultHead`, a head the pod's base has moved past (git,
+        // facts `mirrorBehind`); a head past `defaultHead` releases it.
+        case "patch-unbuildable": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead
+          || (c.mirror !== undefined && f.github.mirrorBehind !== undefined && f.github.mirrorBehind === c.defaultHead))
           && (c.base === undefined || f.merge.refused?.conflict?.main === c.base);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base

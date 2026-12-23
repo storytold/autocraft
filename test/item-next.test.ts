@@ -391,37 +391,57 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q({ head: "m1" }), issueAt("m2")), false);
   });
 
-  test("a merge's patch-unbuildable question holds while the mirror lags the default head the pod built on; a newer base releases it", () => {
-    // The pod read the default branch live (m1) while the mirror still showed m0 when the run ended: a lag of the mirror alone holds
-    // the question, and only a default-branch head past both releases it.
+  test("a merge's patch-unbuildable question that recorded the mirror holds while the mirror is an ancestor of the pod's base, through intermediate heads; a head past it releases it", () => {
+    // The pod built on m2 while the mirror still showed m0 when the run ended. The mirror then moves through m1, an ancestor of m2
+    // (git: mirrorBehind), and reaches m2: all hold. A head past m2 (not behind it) releases the question.
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "patch-unbuildable" as const, detail: "the pod refused the change", defaultHead: "m2" };
+    const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
+    const at = (defaultHead: string, mirrorBehind?: string) => pr({ row: approved(), github: { ...pr().github, defaultHead, ...(mirrorBehind ? { mirrorBehind } : {}) } });
+    const it = applyIntent(approved(), ended, { facts: at("m0"), task: task("update", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    const ask = it.asks[0];
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.defaultHead === "m2" && ask.cause.mirror === "m0", JSON.stringify(it.asks));
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
+    assert.equal(causeHolds(q, at("m0", "m2")), true, "the mirror lags the pod's base: still held");
+    assert.equal(causeHolds(q, at("m1", "m2")), true, "an intermediate head behind the pod's base: still held");
+    assert.equal(causeHolds(q, at("m2")), true, "the mirror has caught up with the pod's base: still held");
+    assert.equal(causeHolds(q, at("m3")), false, "a genuinely newer default-branch head releases it");
+    assert.equal(causeHolds(q, at("m1")), false, "with no git answer that m1 is behind the base, the question is released");
+  });
+
+  test("a run that ends on a default-branch head past the pod's base does not hold its question: only a head behind the base does", () => {
+    // The mirror already showed m2, past the base m1 the pod built on, when the run ended: the question records that head (mirror), but
+    // it is not behind the base, so it releases as the question did before the mirror was recorded.
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
     const cannot = { rule: "patch-unbuildable" as const, detail: "the pod refused the change", defaultHead: "m1" };
     const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
     const at = (defaultHead: string) => pr({ row: approved(), github: { ...pr().github, defaultHead } });
-    const it = applyIntent(approved(), ended, { facts: at("m0"), task: task("update", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    const it = applyIntent(approved(), ended, { facts: at("m2"), task: task("update", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
     const ask = it.asks[0];
-    assert.ok(ask?.cause.kind === "cannot" && ask.cause.defaultHead === "m1", JSON.stringify(it.asks));
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.mirror === "m2", JSON.stringify(it.asks));
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
-    assert.equal(causeHolds(q, at("m0")), true, "the mirror has not reached the head the pod built on: still held");
-    assert.equal(causeHolds(q, at("m1")), true, "the mirror has caught up with it: still held");
-    assert.equal(causeHolds(q, at("m2")), false, "a genuinely newer default-branch head releases it");
+    assert.equal(causeHolds(q, at("m2")), false, "the newer head is not behind the pod's base");
+    assert.equal(causeHolds(q, at("m1")), true, "the pod's base itself still holds it");
   });
 
-  test("a car base's refusal holds a question only in the car it was made in: rebuilt into another car, the old refusal is dropped and the question released", () => {
-    // The train refuses the PR onto car 5's base b1 and asks for a resolution there; the question about b1 is asked with that refusal on
-    // the row. Re-joining car 5 keeps the refusal; the PR rebuilt into car 6 (whose base is b2) must not keep holding on b1.
+  test("a needs-resolution refusal is not tied to a car: it keeps the base's question held while the PR waits outside every car, and a join at the refused head clears it", () => {
+    // The train refuses the PR onto b1 while the PR is in car 5, then car 5 is replaced and the PR is in no car: the refusal must keep
+    // counting. A join at the same head, into a rebuilt car on another base, is the one that clears it; a join at another head does not.
     const head = pr().github.head;
-    const merged = (car: number, over: Partial<PrFacts> = {}) => pr({ row: approved(), merge: { ...pr().merge, batch: { id: car, ref: `car-${car}` } }, ...over });
+    const merged = (car: number) => pr({ row: approved(), merge: { ...pr().merge, batch: { id: car, ref: `car-${car}` } } });
     const mergeEvent = (event: Record<string, unknown>) => ({ item: { repo: REPO, number: 7 }, at: NOW, kind: "merge-event" as const, event: { item: { repo: REPO, number: 7 }, head, ...event } }) as never;
     const refused = applyIntent(approved(), mergeEvent({ kind: "needs-resolution", base: "b1" }), { facts: merged(5) });
     assert.equal(refused.row.mergeRefused?.conflict?.main, "b1");
+    assert.equal(refused.row.mergeRefused?.batch, undefined, "the refusal is not recorded against car 5");
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, cause: { kind: "cannot", rule: "patch-unbuildable", detail: "d", taskId: 41, head, base: "b1" } } as unknown as Question;
-    const at = (row: ItemRow, car: number) => merged(car, { row, merge: { ...merged(car).merge, refused: row.mergeRefused } });
-    const sameCar = applyIntent(refused.row, mergeEvent({ kind: "joined-car", car: 5, place: { in: "car", car: 5, index: 1, of: 2, minutesLeft: null } }), { facts: merged(5) });
-    assert.equal(causeHolds(q, at(sameCar.row, 5)), true, "still in car 5 with the refusal: held");
-    const rebuilt = applyIntent(sameCar.row, mergeEvent({ kind: "joined-car", car: 6, place: { in: "car", car: 6, index: 1, of: 2, minutesLeft: null } }), { facts: merged(6) });
-    assert.equal(rebuilt.row.mergeRefused, null, "the refusal onto car 5's base is not the rebuilt car's");
-    assert.equal(causeHolds(q, at(rebuilt.row, 6)), false, "the rebuilt car on another base releases the question about b1");
+    // The PR is in no car now: no membership, and the refusal still stands.
+    const waiting = (row: ItemRow) => pr({ row, merge: { ...pr().merge, batch: null, refused: row.mergeRefused } });
+    assert.equal(causeHolds(q, waiting(refused.row)), true, "car 5 ended with the PR outside every car: the refusal still holds the question");
+    const otherHead = applyIntent(refused.row, mergeEvent({ kind: "joined-car", head: "other", car: 6, place: { in: "car", car: 6, index: 1, of: 2, minutesLeft: null } }), { facts: merged(6) });
+    assert.equal(causeHolds(q, waiting(otherHead.row)), true, "a join at another head does not clear a refusal of this head");
+    const joined = applyIntent(refused.row, mergeEvent({ kind: "joined-car", car: 6, place: { in: "car", car: 6, index: 1, of: 2, minutesLeft: null } }), { facts: merged(6) });
+    assert.equal(joined.row.mergeRefused, null, "joining a car at the refused head: the train let the PR in, so the refusal is stale");
+    assert.equal(causeHolds(q, waiting(joined.row)), false, "the question about b1 is released once the PR is in a car");
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {

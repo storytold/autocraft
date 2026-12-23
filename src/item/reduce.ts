@@ -867,12 +867,11 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         // The head, or its resolution, does not merge onto a car's base: next() starts a conflict task onto that base (check 13).
         case "needs-resolution": {
           const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
-          // The car the PR was in when the train refused it onto the base: a refusal of a car counts only while the PR is in that car
-          // (facts.ts), so a PR rebuilt into another car is no longer held on this base.
+          // Not scoped to a car: the PR is often in no car when the train refuses it (a rebuild leaves it out), and the refusal must
+          // keep counting while it waits. It goes once the PR joins a car at this head (joined-car below).
           row.mergeRefused = {
             head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
             conflict: { main: m.base, commit: resolution?.commit ?? null },
-            ...(f?.kind === "pr" && f.merge.batch ? { batch: f.merge.batch.id } : {}),
           };
           break;
         }
@@ -903,9 +902,9 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
           break;
         // Read by this step's facts (withMergeEvent); the item's wait keeps the place.
-        // A PR that joins another car than the one its base refusal was made in (a rebuilt car) no longer holds that refusal.
+        // A PR that joins a car at the head its car-base refusal was made at has been let in by the train: the refusal is stale.
         case "joined-car":
-          if (row.mergeRefused?.conflict && row.mergeRefused.batch !== undefined && row.mergeRefused.batch !== m.car) row.mergeRefused = null;
+          if (row.mergeRefused?.conflict && row.mergeRefused.head === m.head) row.mergeRefused = null;
           break;
         case "car-place":
           break;
