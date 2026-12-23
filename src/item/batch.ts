@@ -54,7 +54,7 @@ export const FOLDS: readonly EventKind[] = ["opened", "reopened", "head-moved", 
 
 /**
  * Tests only: false sends every unit to its own locked step on the round's load, with no plan run and no round write: the path a
- * round must agree with (test/round-equal.test.ts).
+ * round must agree with (test/round-equal.ts).
  */
 let roundsOn = true;
 export function useRounds(on: boolean): void {

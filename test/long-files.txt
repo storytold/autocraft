@@ -1,5 +1,9 @@
 # Test files that run longest, longest first (scripts/test.ts starts them first when it has no times of a last run, as in a
 # CI pod). One path from test/ per line; a run's "slowest files" shows what belongs here.
+round-equal.test.ts
+round-equal-2.test.ts
+round-equal-3.test.ts
+round-equal-4.test.ts
 core-property.test.ts
 no-floating-promises.test.ts
 step-repo.test.ts
