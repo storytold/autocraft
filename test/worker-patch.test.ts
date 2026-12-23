@@ -88,6 +88,8 @@ const NO_SIZE_REFUSAL = /^patch refused: a binary entry has no readable declared
 const BAD_BODY_REFUSAL = /^patch refused: a binary entry's body does not hold its declared size$/;
 const TOO_LARGE_REFUSAL = /^patch refused: a binary entry would materialize more than \d+ bytes$/;
 const TOTAL_REFUSAL = /^patch refused: binary entries would materialize more than \d+ bytes together$/;
+const REVERSE_TOO_LARGE_REFUSAL = /^patch refused: a binary entry's reverse block would hold more than \d+ bytes$/;
+const REVERSE_TOTAL_REFUSAL = /^patch refused: binary entries' reverse blocks would hold more than \d+ bytes together$/;
 
 const BINARY_ADD = [
   "diff --git a/added.bin b/added.bin",
@@ -362,6 +364,63 @@ test("a binary entry with no readable declared size, or a delta body that does n
     assert.match((await applyPatch(BIG_DELTA.replace("zcmWN=%MpSw", "zcmWN=%MpSw "), t.src, t.dir)) ?? "", BAD_BODY_REFUSAL);
     assert.equal(existsSync(join(t.src, "added.bin")), false);
     assert.equal(existsSync(join(t.src, "big.bin")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary deletion whose reverse block declares a result over the cap is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    writeFileSync(join(t.src, "gone.bin"), GONE_BASE);
+    // The forward block is empty, as a deletion's is. git inflates the reverse block too, so its 64 MiB declaration is what it would allocate.
+    const bomb = BINARY_DELETE.replace("literal 7\n", "literal 67108864\n");
+    assert.match(binarySizeProblem(bomb) ?? "", REVERSE_TOO_LARGE_REFUSAL);
+    assert.match((await applyPatch(bomb, t.src, t.dir)) ?? "", REVERSE_TOO_LARGE_REFUSAL);
+    assert.deepEqual(readFileSync(join(t.src, "gone.bin")), GONE_BASE);
+    assert.equal(existsSync(join(t.dir, "change.patch")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("a binary entry whose reverse delta names a result over the cap is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    // BIG_DELTA's first block names a 2 MiB result. Here it is the reverse block, behind a small forward literal.
+    const reverse = BIG_DELTA.replace("GIT binary patch\ndelta 110", "GIT binary patch\nliteral 0\nHcmV?d00001\n\ndelta 110");
+    assert.match(binarySizeProblem(reverse) ?? "", REVERSE_TOO_LARGE_REFUSAL);
+    assert.match((await applyPatch(reverse, t.src, t.dir)) ?? "", REVERSE_TOO_LARGE_REFUSAL);
+    assert.equal(existsSync(join(t.src, "big.bin")), false);
+    assert.equal(existsSync(join(t.dir, "change.patch")), false);
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+test("reverse blocks that each fit under the cap are refused together when they add up over it", () => {
+  const near = Math.floor(PATCH_MAX_BYTES * 0.6);
+  const first = BINARY_DELETE.replace("literal 7\n", `literal ${near}\n`);
+  const second = first.replaceAll("gone.bin", "other.bin");
+  assert.equal(binarySizeProblem(first), null);
+  assert.equal(binarySizeProblem(second), null);
+  assert.match(binarySizeProblem(first + second) ?? "", REVERSE_TOTAL_REFUSAL);
+});
+
+test("a binary index line with 64-digit (SHA-256) IDs, as preimage or postimage, is refused before git writes anything", async () => {
+  const t = taskDir(false);
+  try {
+    const addWide = BINARY_ADD.replace(`index ${"0".repeat(40)}..${ADD_POST}`, `index ${"0".repeat(64)}..${"a".repeat(64)}`);
+    assert.notEqual(addWide, BINARY_ADD);
+    assert.equal(postimages(addWide), null);
+    assert.match((await applyPatch(addWide, t.src, t.dir)) ?? "", NO_INDEX_REFUSAL);
+    assert.equal(existsSync(join(t.src, "added.bin")), false);
+    writeFileSync(join(t.src, "keep.bin"), KEEP_BASE);
+    const preWide = BINARY_MODIFY.replace(KEEP_PRE, "b".repeat(64));
+    assert.notEqual(preWide, BINARY_MODIFY);
+    assert.equal(postimages(preWide), null);
+    assert.match((await applyPatch(preWide, t.src, t.dir)) ?? "", NO_INDEX_REFUSAL);
+    assert.deepEqual(readFileSync(join(t.src, "keep.bin")), KEEP_BASE);
   } finally {
     rmSync(t.dir, { recursive: true, force: true });
   }
