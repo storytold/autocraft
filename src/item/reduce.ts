@@ -867,9 +867,12 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         // The head, or its resolution, does not merge onto a car's base: next() starts a conflict task onto that base (check 13).
         case "needs-resolution": {
           const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
+          // The car the PR was in when the train refused it onto the base: a refusal of a car counts only while the PR is in that car
+          // (facts.ts), so a PR rebuilt into another car is no longer held on this base.
           row.mergeRefused = {
             head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
             conflict: { main: m.base, commit: resolution?.commit ?? null },
+            ...(f?.kind === "pr" && f.merge.batch ? { batch: f.merge.batch.id } : {}),
           };
           break;
         }
@@ -900,7 +903,11 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
           break;
         // Read by this step's facts (withMergeEvent); the item's wait keeps the place.
-        case "joined-car": case "car-place":
+        // A PR that joins another car than the one its base refusal was made in (a rebuilt car) no longer holds that refusal.
+        case "joined-car":
+          if (row.mergeRefused?.conflict && row.mergeRefused.batch !== undefined && row.mergeRefused.batch !== m.car) row.mergeRefused = null;
+          break;
+        case "car-place":
           break;
         case "dry-run":
           break;
@@ -1016,7 +1023,9 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.rule === "patch-unbuildable" && block.base && { base: block.base }), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
+  // A patch-unbuildable's `mirror`: the default branch head the mirror showed at the run's end, when it is not the one the pod built on.
+  const mirror = block.rule === "patch-unbuildable" && block.defaultHead && defaultHead && defaultHead !== block.defaultHead ? { mirror: defaultHead } : {};
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "stale-lock" || block.rule === "patch-unbuildable") && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...mirror, ...(block.rule === "patch-unbuildable" && block.base && { base: block.base }), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
