@@ -58,7 +58,7 @@ import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
+import { buildCarrying, carries, heldWith, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
 import { allFailing, CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { maxSuspects } from "../batch-blame.ts";
 import { baseLookup, CarUnreadError, forgetUnread, haveCars, readingCar, rebuildStart } from "./commits.ts";
@@ -655,7 +655,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const repin = input.rebuild?.build ? undefined : repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
   const fix = carFixLookup(ctx.db, ctx.repo, ctx.git, ctx.reads?.fixes);
   const ended = input.ends.map((e) => e.car);
-  const rides = new Set(ended.flatMap((c) => c.members.filter((m) => carries(ctx, c, m)).map((m) => m.number)));
+  const rides = new Map(ended.flatMap((c) => c.members.filter((m) => carries(ctx, c, m)).map((m) => [m.number, heldWith(c, m)] as const)));
   const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
   const asks = resolutionAsks(ctx.repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
   const news: NewCar[] = [];

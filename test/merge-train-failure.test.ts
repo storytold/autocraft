@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadCars, loadEjections, loadEndedCarPrs, loadTrain, openBurst, recordCars, recordEjections, replaceCars, retireCarPrs, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { addCarFix, carFixesAt } from "../src/data/landing/index.ts";
+import { addCarFix, addResolution, carFixesAt } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { FailingTest } from "../src/item/contract.ts";
@@ -479,6 +479,38 @@ test("a split and a rebuild take an approved version along that rides in the car
       assert.deepEqual(w.events.flatMap((e) => (e.kind === "left-car" ? [[e.item.number, e.car]] : e.kind === "needs-resolution" ? [[e.item.number, 0]] : [])), stays ? [] : [[1, red!.id]], "it leaves its car, and no resolution is asked for a head the PR moved past");
       assert.ok(w.events.every((e) => e.kind !== "left-car" || /approved version left the merge train/.test(e.reason)));
       assert.equal(w.ctx.riding!.get(1)?.car, holds?.id, "later steps of the pass find it there");
+    } finally {
+      await db.close();
+    }
+  }
+});
+
+test("a split and a rebuild keep an approved version that was pushed to since with the resolution and the CI fix its car holds, and it leaves where a new resolution would be needed", async () => {
+  // A builder in which #1 conflicts, and merges only with a resolution.
+  const build = async (git: BatchGit, i: Parameters<typeof withFixes>[1] & Pick<Parameters<typeof buildCar>[1], "resolution">) => {
+    const via = i.prs.some((p) => p.number === 1) ? await i.resolution(1, "head1", i.base) : null;
+    const r = await withFixes(git, via ? i : { ...i, prs: i.prs.filter((p) => p.number !== 1) });
+    return { ...r, merged: r.merged.map((m) => ({ ...m, resolved: m.number === 1 })), unresolved: via ? [] : i.prs.filter((p) => p.number === 1).map((p) => ({ ...p, base: i.base })) };
+  };
+  for (const [how, base, stays] of [["split", "main1", true], ["rebuild", "main2", true], ["rebuild", "main3", false]] as const) {
+    const db = await migrated();
+    try {
+      await addCarFix(db, REPO, { number: 2, head: "head2", base: `${base}+1`, tip: "tipA", commit: "fix2", jobs: ["docs"], remote: null, branch: null, car: 1, at: AT, taskId: null });
+      const [fix] = await carFixesAt(db, { repo: REPO, number: 2 }, "head2");
+      if (stays) await addResolution(db, { repo: REPO, number: 1, head: "head1" }, { base, commit: "res1", taskId: null, at: AT });
+      const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [{ ...member(1), resolved: true }, member(2)], carFixes: [fix!.id], state: "open" }], AT, "test");
+      const w = worldOf(db, [waiting(2)]);
+      w.ctx.git = tipsGit(w.ctx.git);
+      await rideIn(db, w, member(1), red!.id);
+      const train = await loadTrain(db, REPO);
+      const rebuild = { ...REBUILD, build: build as never };
+      if (how === "split") await applyVerdict(w.ctx, train, red!, failed(), noFacts(), { kind: "split", parts: [red!.members] }, { start: startLayers, rebuild });
+      else await rebuildFrom(w.ctx, train, 0, base, { text: "the default branch moved", cause: "outside" }, rebuild);
+      const [car] = (await loadTrain(db, REPO)).cars;
+      assert.deepEqual(car!.members.map((m) => [m.number, m.head, m.resolved]), stays ? [[1, "head1", true], [2, "head2", false]] : [[2, "head2", false]], how);
+      assert.deepEqual(car!.carFixes, stays ? [fix!.id] : [], how);
+      assert.equal((await rideOfRow(db, 1)).car, stays ? car!.id : red!.id, `${how}: the ride goes along`);
+      assert.deepEqual(w.events.filter((e) => e.kind === "left-car" || e.kind === "needs-resolution").map((e) => [e.kind, e.item.number]), stays ? [] : [["left-car", 1]], how);
     } finally {
       await db.close();
     }

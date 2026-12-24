@@ -1,12 +1,12 @@
 // Members whose PR was pushed to while they are in a car (ItemRow.mergeRiding): the car keeps the approved version it was built with,
 // tests it and lands exactly that one, and the PR stays open with its newer commits. A rebuild takes that version along like a queued
-// PR (carries), and the ride moves to the rebuilt car in the write that ends the old one (replaceWithRides), so it is never in two
-// cars. A version the rebuilt car cannot hold as it was approved (a conflict to resolve, a CI fix of the car) leaves the train then.
+// PR (carries), with the work of AutoCraft's for its landing its car holds (Held: the resolution of its conflict, the car's CI fixes),
+// and the ride moves to the rebuilt car in the write that ends the old one (replaceWithRides), so it is never in two cars. A version the
+// rebuilt car cannot hold so (a new conflict to resolve, a CI fix made without it) leaves the train then.
 import { replaceCars, type CarUpdate, type MainAccepted, type RideMove } from "../../data/merge/index.ts";
 import type { LandMember } from "../../github/guard.ts";
 import { automatic, itemId, mergeRowAt, type ItemRow } from "../../item/contract.ts";
 import { fixesOf, REPIN_BELOW, type BuildPr, type LaterPr } from "./build.ts";
-import { mayStay } from "./by-hand.ts";
 import type { BuiltCar, Car, CarFixLookup, CarMember, NewCar, PassCtx, ResolutionLookup } from "./types.ts";
 
 /** Why a version that rode in a car leaves it when the car is rebuilt without it. */
@@ -30,8 +30,9 @@ export const ridesIn = (ctx: Pick<PassCtx, "riding">, car: Pick<Car, "id">, m: P
 export const mayRide = (car: Pick<Car, "state" | "burstId" | "tip">, m: Pick<CarMember, "head">): boolean =>
   car.burstId !== null && (car.state === "open" || (car.state === "checking" && car.tip !== m.head));
 
-/** Whether a rebuild of car `car` may take the version of `m` that rides there along: not with work of AutoCraft's for its landing (mayStay), which a rebuilt car does not take for it. */
-const mayMove = (car: Pick<Car, "state" | "burstId" | "carFixes" | "tip">, m: Pick<CarMember, "head" | "resolved">): boolean => mayRide(car, m) && mayStay(car, m);
+/** The work of AutoCraft's a car holds with a version that rides there: whether it merged a resolution of its conflict, and the car's CI fixes (car_fixes ids). */
+export type Held = { resolved: boolean; fixes: readonly number[] };
+export const heldWith = (car: Pick<Car, "carFixes">, m: Pick<CarMember, "resolved">): Held => ({ resolved: m.resolved, fixes: car.carFixes });
 
 /**
  * Whether member `m` stays in car `car` as it is, by a version that rides there. A car whose CI has not started keeps none whose PR is
@@ -42,7 +43,7 @@ export const staysRiding = (ctx: Pick<PassCtx, "riding" | "queue">, car: Car, m:
 
 /** Whether a rebuild of car `car` takes member `m` along at the version that rides there: not while a merge pause holds it, as a queued PR's. */
 export const carries = (ctx: Pick<PassCtx, "riding" | "queue" | "paused" | "gone">, car: Car, m: CarMember): boolean =>
-  ridesIn(ctx, car, m) && mayMove(car, m) && ctx.paused?.get(m.number) !== m.head && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
+  ridesIn(ctx, car, m) && mayRide(car, m) && ctx.paused?.get(m.number) !== m.head && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
 
 /** What a car build gives (build.ts buildCar). */
 type Built = BuiltCar & { later: LaterPr[]; held?: string };
@@ -50,26 +51,42 @@ type Built = BuiltCar & { later: LaterPr[]; held?: string };
 /** What a car build looks up of AutoCraft's work for a PR's landing. */
 export type Lookups = { resolution: ResolutionLookup; fix: CarFixLookup };
 
-/** `look` for a car that holds the PRs of `rides` at versions that ride: they go in as they were approved, with no work of AutoCraft's. */
-export const lookupsBut = (rides: { has(number: number): boolean }, look: Lookups): Lookups => ({
-  resolution: async (number, head, onto) => (rides.has(number) ? null : await look.resolution(number, head, onto)),
-  fix: async (number, head, onto) => (rides.has(number) ? null : await look.fix(number, head, onto)),
+/** `look.fix` for the fixes `ids` alone. */
+const onlyFixes = (look: CarFixLookup, ids: ReadonlySet<number>): CarFixLookup => async (number, head, onto) => {
+  const f = ids.size ? await look(number, head, onto) : null;
+  return f && ids.has(f.id) ? f : null;
+};
+
+/** `look` for a car that holds the PRs of `rides` at versions that ride: they go in as they were approved, with the work of AutoCraft's their car holds and no other. */
+export const lookupsBut = (rides: ReadonlyMap<number, Held>, look: Lookups): Lookups => ({
+  resolution: async (number, head, onto) => (rides.get(number)?.resolved === false ? null : await look.resolution(number, head, onto)),
+  fix: async (number, head, onto) => {
+    const held = rides.get(number);
+    return await (held ? onlyFixes(look.fix, new Set(held.fixes)) : look.fix)(number, head, onto);
+  },
 });
+
+/** `look` for building a car again as it is, with those of `rides` at versions that ride: the CI fixes are the car's own. */
+export const lookupsAgain = (rides: ReadonlyMap<number, Held>, car: Pick<Car, "carFixes">, look: Lookups): Lookups =>
+  lookupsBut(rides, rides.size ? { ...look, fix: onlyFixes(look.fix, new Set(car.carFixes)) } : look);
 
 /**
  * Builds a car of `prs` with `build`, those of `rides` at the versions that ride (lookupsBut). `left` has those that
  * conflict (no resolution is asked for a head the PR has moved past), and all of them when the car takes a CI fix of another PR that
- * it also takes without them. A fix made with their commits is left out instead, as nothing would take it once they left.
+ * their car did not hold and that it also takes without them. Such a fix made with their commits is left out instead, as nothing would
+ * take it once they left.
  */
-export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlySet<number>, look: Lookups, build: (prs: readonly BuildPr[], look: Lookups) => Promise<Built>): Promise<{ built: Built; left: LaterPr[] }> {
+export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlyMap<number, Held>, look: Lookups, build: (prs: readonly BuildPr[], look: Lookups) => Promise<Built>): Promise<{ built: Built; left: LaterPr[] }> {
   const riding = prs.filter((p) => rides.has(p.number));
   if (!riding.length) return { built: await build(prs, look), left: [] };
   let built = await build(prs, lookupsBut(rides, look));
   const leaves = (ps: readonly BuildPr[], why: string): LaterPr[] => ps.map((p) => ({ number: p.number, head: p.head, why }));
-  if (fixesOf(built.merged).length) {
+  const held = new Set(riding.flatMap((p) => rides.get(p.number)!.fixes));
+  const takesNew = (b: Built): boolean => fixesOf(b.merged).some((id) => !held.has(id));
+  if (takesNew(built)) {
     const rest = await build(prs.filter((p) => !rides.has(p.number)), look);
-    if (fixesOf(rest.merged).length) return { built: rest, left: leaves(riding, "its rebuilt car takes a CI fix") };
-    built = await build(prs, { ...lookupsBut(rides, look), fix: async () => null });
+    if (takesNew(rest)) return { built: rest, left: leaves(riding, "its rebuilt car takes a CI fix") };
+    built = await build(prs, lookupsBut(rides, { ...look, fix: onlyFixes(look.fix, held) }));
   }
   return { built: { ...built, unresolved: built.unresolved.filter((u) => !rides.has(u.number)) }, left: leaves(riding.filter((p) => built.unresolved.some((u) => u.number === p.number)), "it conflicts where its rebuilt car merges it") };
 }
@@ -80,11 +97,11 @@ export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlySet<
  * rides (PassCtx.riding) are then those of the new cars: one that ended meanwhile is in none, so the car that holds it does not start.
  */
 export async function replaceWithRides(ctx: PassCtx, old: readonly Car[], ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string, accepted?: MainAccepted): Promise<Car[]> {
-  const from = new Map(old.flatMap((c) => c.members.flatMap((m) => (mayMove(c, m) ? [[`${m.number}@${m.head}`, c.id] as const] : []))));
-  const moves = cars.flatMap((c, to) => (c.carFixes?.length ? [] : c.members.flatMap((m): RideMove[] => {
+  const from = new Map(old.flatMap((c) => c.members.flatMap((m) => (mayRide(c, m) ? [[`${m.number}@${m.head}`, c.id] as const] : []))));
+  const moves = cars.flatMap((c, to) => c.members.flatMap((m): RideMove[] => {
     const car = from.get(`${m.number}@${m.head}`);
-    return car === undefined || m.resolved ? [] : [{ from: car, to, number: m.number, head: m.head }];
-  })));
+    return car === undefined ? [] : [{ from: car, to, number: m.number, head: m.head }];
+  }));
   let moved: ReadonlySet<number> = new Set();
   const opened = await replaceCars(ctx.db, ctx.repo, ended, cars, at, runId, accepted, { moves, moved: (numbers) => { moved = numbers; } });
   const gone = new Set(old.map((c) => c.id));

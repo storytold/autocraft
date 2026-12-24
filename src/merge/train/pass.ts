@@ -25,7 +25,7 @@ import { recalledRequired, rememberRequired } from "../required-checks.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
 import { allFailing, CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, TIP_MISSING, UNREPORTED_NOTE, type SilentVerdict } from "./ci.ts";
-import { allByHand, landingPart, loadMergedByHand, mayStay, mergedByHand, movedOffHead } from "./by-hand.ts";
+import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { endTriages, handleFailures, rebuildWithTriageFix, settleGreen, waitsForTriage, type FailureOptions } from "./failure.ts";
@@ -36,7 +36,7 @@ import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE,
 import { askForRuns, silenceOf } from "./silence.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
-import { lookupsBut, rebuildServes, ridesIn, staysRiding } from "./riding.ts";
+import { heldWith, lookupsAgain, rebuildServes, ridesIn, staysRiding } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
@@ -765,8 +765,8 @@ async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions, repin
     const repo = ctx.repo;
     const who = rebuild.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
     // A version that rides is built as the car took it: with the work of AutoCraft's the car holds for it, and no other (riding.ts buildCarrying).
-    const rides = new Set(car.members.filter((m) => ridesIn(ctx, car, m) && mayStay(car, m)).map((m) => m.number));
-    const look = lookupsBut(rides, { resolution: resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions), fix: rides.size ? async () => null : carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes) });
+    const rides = new Map(car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => [m.number, heldWith(car, m)] as const));
+    const look = lookupsAgain(rides, car, { resolution: resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions), fix: carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes) });
     const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
     const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, haveBase: baseLookup(ctx), prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, ...look, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
     return built.tip === car.tip && !built.later.length && !built.unresolved.length && !built.held && built.merged.length === car.members.length;

@@ -94,7 +94,7 @@ export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model 
 export const PAUSED_NOTE = "its CI was cancelled while a car below it is red";
 /** Whether the car's CI was cancelled for a red car below it. */
 export const isPaused = (car: Pick<Car, "summary">): boolean => !!car.summary?.startsWith(PAUSED_NOTE);
-/** Whether the car waits for its model triage or is paused for one: the triaged PR is out of the queue while its CI fix task runs. */
+/** Whether the car waits for its model triage or is paused for one. */
 export const heldForTriage = (car: Car): boolean => isPaused(car) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
 /** The summary of a car a required check never reports on: the repository's checks, not a PR, hold it. */
 export const UNREPORTED_NOTE = "a required check never reports on merge cars; the car waits for the repository's checks";

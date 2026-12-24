@@ -62,7 +62,7 @@ import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts
 import { baseLookup, haveTip, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
-import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
+import { buildCarrying, carries, type Held, heldWith, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
@@ -562,6 +562,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
     /** The approved versions the rebuild takes along, and the old car of each PR it takes: the one an event about its place names. */
     const carried = new Map<number, Waiting>();
+    const held = new Map<number, Held>();
     const oldCar = new Map(old.flatMap((c) => c.members.map((m) => [`${m.number}@${m.head}`, c.id] as const)));
     const outOf = (m: { number: number; head: string }, parent: Car): number => oldCar.get(`${m.number}@${m.head}`) ?? parent.id;
     const layers: { parent: Car; members: CarMember[]; carry?: CarCarry }[] = [];
@@ -583,7 +584,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       const members: CarMember[] = [];
       for (const m of c.members) {
         const rides = !o.drop?.has(m.number) && carries(ctx, c, m);
-        if (rides) carried.set(m.number, ctx.riding!.get(m.number)!);
+        if (rides) { carried.set(m.number, ctx.riding!.get(m.number)!); held.set(m.number, heldWith(c, m)); }
         if (c.id === source?.id && onTop.has(m.number)) continue;
         if (rides || (!o.drop?.has(m.number) && queued.get(m.number)?.head === m.head)) { members.push(m); continue; }
         await leave(m, c, o.drop?.has(m.number) ? reason : ridesIn(ctx, c, m) ? PUSHED_SINCE : "it left the merge queue");
@@ -614,7 +615,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     let tip = base;
     for (const [i, l] of layers.entries()) {
       const base = tip;
-      const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), new Set(carried.keys()), { resolution, fix },
+      const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), held, { resolution, fix },
         (prs, look) => build(ctx.git, { repo, base, haveBase: baseLookup(ctx), prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
       const { asks: ask, waits } = await asks.of(built);
       for (const e of ask) await ctx.emit(e);
