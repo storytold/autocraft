@@ -4,7 +4,7 @@
 // `car_fixes` holds the CI fixes of merge train cars: the car builder reads them, the PR's landing does not.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
-import { queryDb } from "../../db/query-db.ts";
+import { queryDb, type QueryDb } from "../../db/query-db.ts";
 
 type Key = { repo: string; number: number };
 type HeadKey = Key & { head: string };
@@ -125,18 +125,29 @@ const carFixOf = (r: { id: number | string; number: number | string; head: strin
   remote: r.remote, branch: r.branch, car: Number(r.car), at: r.at, retiredAt: r.retired_at,
 });
 
-/** The repo's car fixes the car builder may merge (none retired), newest first. 1 statement. */
+// A moved car can record the same fix on another base. Retirement excludes every copy of that commit at the PR's head.
+function usableCarFixes(q: QueryDb, repo: string) {
+  return q.k.selectFrom("car_fixes").selectAll().where("repo", "=", repo)
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("car_fixes as retired").select("retired.id")
+      .whereRef("retired.repo", "=", "car_fixes.repo")
+      .whereRef("retired.number", "=", "car_fixes.number")
+      .whereRef("retired.head", "=", "car_fixes.head")
+      .whereRef("retired.commit_sha", "=", "car_fixes.commit_sha")
+      .where("retired.retired_at", "is not", null))))
+    .orderBy("id", "desc");
+}
+
+/** The repo's car fixes the car builder may merge, newest first. 1 statement. */
 export async function carFixesOf(db: Db, repo: string): Promise<CarFix[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", repo).where("retired_at", "is", null).orderBy("id", "desc"), { label: "landing.car-fixes" });
+  const rows = await q.all(usableCarFixes(q, repo), { label: "landing.car-fixes" });
   return rows.map(carFixOf);
 }
 
-/** The car fixes of the PR at `head` that are not retired, newest first. 1 statement. */
+/** The usable car fixes of the PR at `head`, newest first. 1 statement. */
 export async function carFixesAt(db: Db, item: Key, head: string): Promise<CarFix[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).where("head", "=", head)
-    .where("retired_at", "is", null).orderBy("id", "desc"), { label: "landing.car-fixes-at" });
+  const rows = await q.all(usableCarFixes(q, item.repo).where("number", "=", item.number).where("head", "=", head), { label: "landing.car-fixes-at" });
   return rows.map(carFixOf);
 }
 

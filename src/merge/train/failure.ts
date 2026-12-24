@@ -822,11 +822,8 @@ async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions):
 }
 
 /**
- * Before moved car `car` is rebuilt with the fix of its triage `task`: the fix is recorded again onto the commit before its last PR's
- * merge in this car. The triage made it on the tip of the red car the car moved from, whose commit before that merge the rebuild on
- * this car's base does not have, so the car builder would not find it (resolve.ts carFixLookup). A fix that does not apply to
- * this car (resolve.ts madeWithOthers) is not recorded. Null when it is recorded there; else why it could not be, and the rebuild
- * would not find the fix.
+ * Record the triage fix on the commit before the moved car's last PR so carFixLookup prefers it on rebuild. Return null when
+ * recorded there, or the reason the fix is missing or does not apply to this car.
  */
 async function fixOntoMoved(ctx: PassCtx, car: Car, task: Task): Promise<string | null> {
   const last = car.members[car.members.length - 1];

@@ -28,10 +28,9 @@ export function resolutionLookup(db: Db, repo: string, git: BatchGit, known?: Pa
 }
 
 /**
- * The repo's car CI fixes (car_fixes, keyed by number, head and base), as the car builder reads them for every PR it merges: the
- * newest made onto `base` itself, else the newest made onto an ancestor of `base` (the PRs ahead of it in the car are the ones the
- * fix was made with, and maybe more). The repo's fixes are read once per lookup; a fix commit the cache lost is fetched from
- * AutoCraft's branch that holds it, and one that is gone from there, or does not apply to the car (madeWithOthers), is passed over.
+ * Look up car CI fixes (car_fixes) by PR number and head. Try fixes made onto `base` itself first, then fixes made onto other bases,
+ * newest first in each group. Read the repo's fixes once per lookup and fetch missing fix commits from the AutoCraft branch that
+ * holds them. Return the first fix that applies to the car (madeWithOthers).
  */
 export function carFixLookup(db: Db, repo: string, git: BatchGit, known?: PassReads["fixes"]): CarFixLookup {
   let all: Promise<readonly CarFix[]> | null = known ? Promise.resolve(known) : null;
@@ -39,7 +38,7 @@ export function carFixLookup(db: Db, repo: string, git: BatchGit, known?: PassRe
     const mine = (await (all ??= carFixesOf(db, repo))).filter((f) => f.number === number && f.head === head);
     if (!mine.length) return null;
     const onto = mine.filter((f) => f.base === base);
-    for (const f of mine) if (f.base !== base && (await git.git(["merge-base", "--is-ancestor", f.base, base])).code === 0) onto.push(f);
+    for (const f of mine) if (f.base !== base) onto.push(f);
     for (const f of onto) if (!await madeWithOthers(git, f, base)) return { id: f.id, commit: f.commit };
     return null;
   };
