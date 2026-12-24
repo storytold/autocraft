@@ -144,7 +144,7 @@ export type TipRules = { optional: (name: string) => boolean; required: Readonly
  * (`passed`), or all were skipped or neutral (`skipped`). `infra`: a failed tip's failures, when GitHub or its machines
  * ended a job of it. `open`: CarCiReading `open`.
  */
-export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[]; untested?: "passed" | "skipped"; infra?: InfraFailures; open: number[] };
+export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[]; untested?: "passed" | "skipped"; infra?: InfraFailures; open: number[]; failed?: string[] };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
@@ -260,7 +260,8 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     if (r.status !== "completed") {
       // A run that goes on only for optional jobs does not hold the tip.
       const left = (jobs ?? []).filter((j) => j.status !== "completed");
-      const onlyOptional = !!jobs && jobs.length > 0 && left.every((j) => optional(j.name) || (j.status === WAITS && leftOut(j.name, r.createdAt)));
+      // With every listed job ended, the run has more jobs to come, or is about to end.
+      const onlyOptional = left.length > 0 && left.every((j) => optional(j.name) || (j.status === WAITS && leftOut(j.name, r.createdAt)));
       if (!onlyOptional) pending.push(`${r.name}: ${r.status || "not started"}`);
       if (!onlyOptional && r.status !== WAITS && !(left.length > 0 && left.every((j) => optional(j.name) || j.status === WAITS))) open.push(r.id);
       continue;
@@ -284,7 +285,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   const first = failures.length ? failures.reduce((a, b) => (b.at < a.at ? b : a)) : null;
   if (first) {
     const infra = infraFailures(f, failures.map((x) => x.job));
-    return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported, ...(infra ? { infra } : {}), open };
+    return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported, ...(infra ? { infra } : {}), open, failed: [...new Set(failures.map((x) => x.job))] };
   }
   if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}`, ended, open };
   if (!any) return { state: "none", first: null, why: "no check has reported", ended, open };
@@ -318,6 +319,14 @@ export function carChecksOf(f: TipFacts, rules: TipRules): CarCheck[] {
 
 /** A failing check whose log names nothing to compare: it is identified by its name and always counts as new. */
 export const uncomparable = (check: string): FailingTest => ({ id: `check:${check}`, check });
+/**
+ * The tip's failing set `failing` (CarCi.failing) with every failure of its reading that the set does not know as uncomparable: a
+ * status, a job GitHub ended, a run with no job, or a check whose log was not read in time. Nothing excuses those.
+ */
+export const allFailing = (failing: readonly FailingTest[], reading: Pick<CarCiReading, "failed">): FailingTest[] => {
+  const known = new Set(failing.map((t) => t.check));
+  return [...failing, ...(reading.failed ?? []).filter((n) => !known.has(n)).map(uncomparable)];
+};
 const bare = (k: string): string => (k.startsWith("test ") ? k.slice(5) : k);
 
 /** The failing tests and locations of a head's parsed failed logs, per check; a check that cannot be compared stands as itself. */
@@ -452,7 +461,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const linear = m.code === 0 && /^(true|false)$/.test(m.stdout.trim()) ? m.stdout.trim() === "false" : null;
     const sides = [ruleStrict, classicStrict, linear];
     const strict = sides.includes(true) ? true : sides.every((x) => x === false) ? false : failed ? null : memo?.strict ?? true;
-    rememberRequired(repo, failed ? 0 : now().getTime(), names, strict, workflows);
+    rememberRequired(repo, failed ? 0 : now().getTime(), names, strict, workflows, !failed);
     return recalledRequired(repo)!;
   }
 
@@ -647,11 +656,17 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   }
 
   /** Whether the car's runs were cancelled (or none was open); false when nothing could be asked of GitHub (no fork, no grant, refused). */
-  async function cancel(car: Car): Promise<boolean> {
+  async function cancel(car: Car, force = false): Promise<boolean> {
     if (car.buildState === "pending" && car.taskId !== null) await cancelTasks(db, { ids: [car.taskId] }, ACTOR);
     if (!car.fork) return false;
     const g = await closeOwnGrant(car.repo);
     if (!g) return false;
+    if (force) {
+      const going = await openRunsAt(w, g, deps.exec, { repo: car.repo, head: car.tip });
+      const f = "off" in going ? { ended: [], off: { r: going.off } } : await ghForceCancelRuns(w, g, deps.exec, { repo: car.repo, head: car.tip }, going.runs, { run: runId(car.repo), batch: car.branch });
+      log(`  ${car.branch}: ${f.off ? `could not force-cancel its CI runs: ${oneLine(failReason(f.off.r))}` : `force-cancelled ${f.ended.length} CI run${f.ended.length === 1 ? "" : "s"} still going after the cancel`}`);
+      return !f.off;
+    }
     const c = await ghCancelOwnRuns(w, g, deps.exec, { id: car.id, repo: car.repo, commit_sha: car.tip }, { run: runId(car.repo), batch: car.branch });
     if ("off" in c) { log(`  ${car.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`); return false; }
     if (!c.cancelled.length) return true;
@@ -750,7 +765,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
     for (const [i, { car, judged: j, untested }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
-      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}), ...(j.infra ? { infra: j.infra } : {}), ...(j.state === "failed" ? { open: j.open } : {}) });
+      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}), ...(j.infra ? { infra: j.infra } : {}), ...(j.state === "failed" ? { open: j.open } : {}), ...(j.failed ? { failed: j.failed } : {}) });
     }
     return out;
   }
@@ -1128,9 +1143,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       // A read made before the last rerun describes the jobs the rerun replaced.
       const current = !car.ciRerunAt || (stored !== null && stored.readAt >= car.ciRerunAt);
       // The read is made at the first failed job: a check that failed after it ends the read's turn, once.
-      const later = stored?.state === "read" && (await loadCarChecks(db, [car.id])).get(car.id)?.some((c) =>
-        c.role !== "optional" && FAILED_RESULTS.has(c.conclusion ?? "") && !(c.name in stored.keys) && c.completedAt !== null && Date.parse(c.completedAt) > Date.parse(stored.readAt));
-      if (stored?.state === "read" && current && !later) return failingOf(stored.keys);
+      const later = stored?.state === "read" ? ((await loadCarChecks(db, [car.id])).get(car.id) ?? []).flatMap((c) =>
+        (c.role !== "optional" && c.status === "completed" && !PASSED.has(c.conclusion ?? "") && c.conclusion !== APPROVAL && !(c.name in stored.keys) && c.completedAt !== null && Date.parse(c.completedAt) > Date.parse(stored.readAt) ? [Date.parse(c.completedAt)] : [])) : [];
+      if (stored?.state === "read" && current && !later.length) return failingOf(stored.keys);
       const r = await read(db, car.repo, car.tip);
       const stamp = at();
       if (r.kind === "failure") {
@@ -1138,7 +1153,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         await savePrHeadFailures(db, { repo: car.repo, headSha: car.tip, state: "read", keys, reason: null, readAt: stamp });
         return failingOf(keys);
       }
-      if (stored?.state === "read" && current) return failingOf(stored.keys);
+      // The check that failed later is not in the stored read: its log is tried again for a while, then it counts as it is (allFailing).
+      if (stored?.state === "read" && current) return r.kind === "unread" && !r.permanent && now().getTime() - Math.max(...later) < CAR_LOG_READ_MS ? "unread" : failingOf(stored.keys);
       // Only optional checks failed: nothing that counts. Any other skip (a status or a held run failed it) names no test to compare.
       if (r.kind === "skip") return /gate checks passed/.test(r.why) ? [] : [uncomparable(car.failedJob ?? "unknown")];
       const names = r.failure.checks.map((c) => c.name);

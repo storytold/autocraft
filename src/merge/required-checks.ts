@@ -8,9 +8,10 @@ export const REQUIRED_KEEP_MS = 10 * 60_000;
 /**
  * `names`: the required checks, null while they were never read. `strict`: the rules require branches to be up to date
  * before merging (a ruleset's strict required-checks policy, classic protection's `strict`, or classic required checks whose
- * `strict` cannot be read), or allow no merge commits; null while it was never read in full. `workflows`: a ruleset requires a workflow of another repo, so GitHub runs it on every PR; null while it was never read.
+ * `strict` cannot be read), or allow no merge commits; null while it was never read in full. `workflows`: a ruleset requires a workflow of another repo, so GitHub runs it on every PR; null while it was never read. `full`: every part of this reading
+ * was answered; otherwise `names` holds those read before too, since a part that failed may require more.
  */
-export type RequiredReading = { at: number; names: Set<string> | null; strict: boolean | null; workflows: boolean | null };
+export type RequiredReading = { at: number; names: Set<string> | null; strict: boolean | null; workflows: boolean | null; full?: boolean };
 
 const memo = new Map<string, RequiredReading>();
 
@@ -20,6 +21,7 @@ export function recalledRequired(repo: string): RequiredReading | undefined {
 }
 
 /** Stores a reading; what could not be read (null) keeps what was read before. */
-export function rememberRequired(repo: string, at: number, names: Set<string> | null, strict: boolean | null = null, workflows: boolean | null = null): void {
-  memo.set(repo, { at, names: names ?? memo.get(repo)?.names ?? null, strict: strict ?? memo.get(repo)?.strict ?? null, workflows: workflows ?? memo.get(repo)?.workflows ?? null });
+export function rememberRequired(repo: string, at: number, names: Set<string> | null, strict: boolean | null = null, workflows: boolean | null = null, full = true): void {
+  const had = memo.get(repo)?.names;
+  memo.set(repo, { at, full, names: names && had && !full ? new Set([...had, ...names]) : names ?? had ?? null, strict: strict ?? memo.get(repo)?.strict ?? null, workflows: workflows ?? memo.get(repo)?.workflows ?? null });
 }

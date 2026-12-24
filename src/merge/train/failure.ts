@@ -8,8 +8,9 @@
 //    waited for: optional jobs, runs and jobs that wait for a person's approval, checks of other apps, whose log is not read. A car of
 //    one PR has nobody else to name, so its traced failure is acted on at once.
 // 1. GitHub or its machines ended every failed job (infraOf): the failed jobs are rerun in place, after each CAR_INFRA_RERUN_MIN period
-//    in turn. Jobs none of whose code ran are tried on at the last period, however long an outage lasts: the car says so and waits. When
-//    code may have run in one, which a change that hangs also brings about, the failure is an ordinary one after the last period.
+//    in turn when none of the repo's code ran in them. Past the last period the failure is an ordinary one, since a PR can break the
+//    setup itself, unless the same jobs fail so outside the train: then the car says so and goes on at the last period, however long the
+//    outage lasts. When code may have run in one, which a change that hangs also brings about, it is an ordinary one after one rerun.
 // 2. Culprits named (the blame trace, then the triage session of case 5, else one queued model call over the red car and the failed
 //    cars above it): eject them, end the red car and every car above it, and build each again without them, on the red car's base,
 //    started at once. No rebuilt car takes a new PR: waiting PRs go into a car above.
@@ -39,8 +40,8 @@
 import { addCarFix, carFixesAt, carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { endedCarPrs, resolvingNow, TRIAGE_VERDICT_MS, triagesDone, triagesSince } from "./reads.ts";
-import { CAR_FIX_WAIT_MIN_MS, CAR_INFRA_RERUN_MIN, CAR_LOG_READ_MS, CAR_RUNS_WAIT_MIN_MS } from "../../stages/registry.ts";
-import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
+import { CAR_FIX_WAIT_MIN_MS, CAR_INFRA_RERUN_MIN, CAR_LOG_READ_MS, CAR_OUTAGE_SEEN_MS, CAR_RUNS_WAIT_MIN_MS, CAR_STOPPED_RERUNS } from "../../stages/registry.ts";
+import { infraChecksSince, loadCars, loadEjections, loadPrHeadFailures, loadTrain, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
@@ -57,7 +58,7 @@ import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
+import { allFailing, CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { maxSuspects } from "../batch-blame.ts";
 import { baseLookup, CarUnreadError, forgetUnread, haveCars, readingCar, rebuildStart } from "./commits.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceable, traceCulprits, type CulpritCalls } from "./culprit.ts";
@@ -151,6 +152,9 @@ const lastEnd = (reading: CarCiReading): number => Math.max(...reading.runs.flat
 /** How long a red car waits for its runs to end, from its first failed job; past it they are cancelled. */
 export const carRunsWaitMs = (ciMs: number): number => Math.max(CAR_RUNS_WAIT_MIN_MS, 3 * ciMs);
 
+/** How long past that a cancel of them may take before they are force-cancelled. */
+const CANCEL_GRACE_MS = 10 * 60_000;
+
 /** Whether red car `car` waits for its runs to end (rerunBlocked), within carRunsWaitMs. */
 const waitsForRuns = (car: Car, reading: CarCiReading, ciMs: number): boolean =>
   rerunBlocked(reading) && Date.parse(reading.at) - Date.parse(car.firstFailedAt ?? reading.first?.at ?? reading.at) < carRunsWaitMs(ciMs);
@@ -182,7 +186,7 @@ export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFac
     const old = new Set(reading.runs.filter((r) => r.completedAt !== null && r.completedAt <= car.ciRerunAt!).map((r) => r.runId));
     const rest = rerunIds(reading).filter((id) => old.has(id));
     if (rest.length && (car.rerunRefusedAt === null || now - Date.parse(car.rerunRefusedAt) < RERUN_REFUSED_MAX_MS)) return { kind: "rerun", why: "rest", runIds: rest };
-    if (reading.runs.some((r) => r.conclusion === null)) return { kind: "wait", why: "rerun-running" };
+    if (runsGo(reading)) return { kind: "wait", why: "rerun-running" };
   }
   if (facts.failing === "unread") return { kind: "wait", why: facts.belowRunning ? "below-running" : "log-unread" };
   // Nothing new against the baseline: the car's run counts by the red-main rule, which landing reads.
@@ -193,7 +197,7 @@ export function decideFailure(car: Car, reading: CarCiReading, facts: FailureFac
   if (traced && (alone || !waits)) return { kind: "eject", culprits: facts.culprits as Culprit[] };
   if (waits) return { kind: "wait", why: "runs-going" };
   const runIds = rerunIds(reading);
-  if (facts.infra) return now < lastEnd(reading) + infraWaitMs(car) ? { kind: "wait", why: "infra" } : { kind: "rerun", why: "infra", runIds };
+  if (facts.infra) return now < lastEnd(reading) + infraWaitMs(car) ? { kind: "wait", why: facts.infra === "outage" ? "outage" : "infra" } : { kind: "rerun", why: "infra", runIds };
   if (facts.logUnread) return { kind: "wait", why: "log-unread" };
   if (car.ciReruns === 0) return { kind: "rerun", why: facts.knownFlake ? "known-flake" : "untraced", runIds };
   if (!facts.wrong.length) {
@@ -252,22 +256,29 @@ async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): P
   if (o.newFailuresOf) return o.newFailuresOf(ctx, train, car);
   const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car, o.readings)]);
   if (tip === "unread" || base.failing === "unread") return "unread";
-  return newFailures(tip, base.failing, targetsOf(ctx, car));
+  return newFailures(r ? allFailing(tip, r) : tip, base.failing, targetsOf(ctx, car));
 }
 
 /**
  * Whether GitHub or its machines ended every job behind the new failures `failing` of red car `car`: `setup` when none of the repo's code
  * ran in any, `stopped` when it may have. By what GitHub reports of the jobs (ci.ts infraFailures), by a network or runner error in the
- * log with no error in the code (ci-triage.ts), or by a job with no log to read. Null for any other failure, once `stopped` jobs used up
- * CAR_INFRA_RERUN_MIN, and when GitHub starts no rerun of the car.
+ * log with no error in the code (ci-triage.ts), or by a job with no log to read. A PR can break the setup itself (a lockfile, a toolchain
+ * file, a service image): once `setup` jobs used up CAR_INFRA_RERUN_MIN they are GitHub's doing only while the default branch or a PR in no
+ * car of the train fails one of them with such an error too (`outage`). Null for any other failure, once `stopped` jobs were rerun
+ * CAR_STOPPED_RERUNS times, and when GitHub starts no rerun of the car.
  */
-async function infraOf(ctx: PassCtx, car: Car, reading: CarCiReading, failing: readonly FailingTest[]): Promise<"setup" | "stopped" | null> {
+async function infraOf(ctx: PassCtx, train: Train, car: Car, reading: CarCiReading, failing: readonly FailingTest[]): Promise<FailureFacts["infra"] | null> {
   if ((car.ciReruns > 0 && car.ciRerunAt === null) || !reading.runs.length || neverRan(reading)) return null;
   if (failing.some((t) => namedFailure(t) || !t.check)) return null;
   const setup = new Set(reading.infra?.setup ?? []), stopped = new Set(reading.infra?.stopped ?? []);
   const checks = [...new Set(failing.map((t) => t.check!))].filter((c) => !setup.has(c));
-  if (!checks.length) return "setup";
-  if (car.infraReruns >= CAR_INFRA_RERUN_MIN.length) return null;
+  if (!checks.length) {
+    if (car.infraReruns < CAR_INFRA_RERUN_MIN.length) return "setup";
+    const seen = await infraChecksSince(ctx.db, ctx.repo, new Date(Date.parse(reading.at) - CAR_OUTAGE_SEEN_MS).toISOString(), train.cars.flatMap((c) => c.members.map((m) => m.head)));
+    const elsewhere = new Set([...seen].map(checkFamily));
+    return failing.some((t) => elsewhere.has(checkFamily(t.check!))) ? "outage" : null;
+  }
+  if (car.infraReruns >= CAR_STOPPED_RERUNS) return null;
   const unknown = checks.filter((c) => !stopped.has(c));
   if (!unknown.length) return "stopped";
   const stored = await loadPrHeadFailures(ctx.db, ctx.repo, car.tip);
@@ -528,7 +539,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   // Nothing is read for a verdict before the runs that may name another culprit ended.
   if (!alone && waitsForRuns(car, reading, ctx.params.ciMs)) return facts;
   // Before the ejections behind the car are judged: a job GitHub or its machines ended says nothing about them.
-  const infra = await infraOf(ctx, car, reading, failing);
+  const infra = await infraOf(ctx, train, car, reading, failing);
   if (infra) return { ...facts, infra };
   // A PR merged by hand in a car above is no culprit: nothing takes it out of the default branch.
   const open = (cs: Culprit[]): Culprit[] => cs.filter((c) => !mergedByHand(ctx, c));
@@ -622,6 +633,7 @@ const WAIT_NOTE: Record<Extract<FailureVerdict, { kind: "wait" }>["why"], string
   "rerun-running": "its failed jobs were rerun; it waits for the rerun",
   "runs-going": "its CI failed; its failures are judged together once its other jobs ended",
   infra: "GitHub or its machines ended its failed jobs, with no error in the code; they are rerun after a while",
+  outage: "GitHub or its machines ended its failed jobs, and end the same jobs outside the merge train too; they are rerun once an hour until that ends",
   "tip-run": "its CI failed with nothing new against its base",
   // Starts with OUTSIDE_NOTE: the car stays marked as sent to the red-main check.
   "main-rerun": `${OUTSIDE_NOTE}; it waits for CI on the default branch's tip`,
@@ -956,7 +968,9 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     // went on past the car's whole wait for them are (waitsForRuns), and a later pass reruns them once the cancel went through (GitHub
     // refuses a rerun while a run is still being cancelled).
     if (cause !== "rest" && rerunBlocked(reading)) {
-      const cancelled = await ctx.ci.cancel(car);
+      // Runs the cancel did not end within a while of the wait's end are force-cancelled.
+      const over = Date.parse(reading.at) - Date.parse(car.firstFailedAt ?? reading.first?.at ?? reading.at) - carRunsWaitMs(ctx.params.ciMs);
+      const cancelled = await ctx.ci.cancel(car, over >= CANCEL_GRACE_MS);
       await note(cancelled
         ? `its CI failed (${why}); its runs still going after ${Math.round(carRunsWaitMs(ctx.params.ciMs) / 3_600_000)} h are cancelled, and its failed jobs are rerun once they ended`
         : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
@@ -1087,16 +1101,17 @@ async function outsideOf(ctx: PassCtx, car: Car, facts: RedFacts): Promise<Faili
 }
 
 /**
- * For the highest car that reads green and the cars below it, whose PRs it holds: the ejections of the eject that built them are
- * settled `held` once the highest car of that rebuild is among them (the failure left with the PRs). A green car whose failed jobs were
+ * For the highest car that reads green (or counts so: `green`) and the cars below it, whose PRs it holds: the ejections out of the car
+ * each rebuilt are settled `held`, and once the highest car of that rebuild is among them, all of that eject (the failure left with the PRs). A green car whose failed jobs were
  * rerun and passed teaches its failures as flakes; a red one under a green one teaches none, since a PR above it may have mended it.
  */
-export async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>): Promise<void> {
+export async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, green: ReadonlySet<number> = new Set()): Promise<void> {
   if (ctx.dryRun) return;
-  const top = train.cars.findLastIndex((c) => readings.get(c.id)?.state === "green");
+  const top = train.cars.findLastIndex((c) => green.has(c.id) || readings.get(c.id)?.state === "green");
   for (const car of train.cars.slice(0, top + 1)) {
-    if (car.parentId !== null && topOfLineage(train, car)) {
-      const lineage = await lineageOf(ctx, car);
+    if (car.parentId !== null) {
+      const whole = topOfLineage(train, car);
+      const lineage = (await lineageOf(ctx, car)).filter((e) => whole || e.car === car.parentId);
       if (lineage.length) { await settleEjections(ctx.db, ctx.repo, lineage.map((e) => e.id), "held"); ctx.log(`  ${car.branch}: green without ${list(lineage.map((e) => e.number))}: their ejections held`); }
     }
     if (readings.get(car.id)?.state === "green" && car.ciReruns > 0) {
@@ -1157,7 +1172,7 @@ async function rerunEnded(ctx: PassCtx, before: Train, train: Train, readings: R
     const reading = readings.get(was.id)!;
     if (!car || isPaused(car) || !reading.infra || reading.infra.other.length) continue;
     const failing = [...reading.infra.setup, ...reading.infra.stopped].map(uncomparable);
-    const infra = await infraOf(ctx, car, reading, failing);
+    const infra = await infraOf(ctx, train, car, reading, failing);
     if (!infra) continue;
     const facts: RedFacts = { failing, knownFlake: false, culprits: "none", belowRunning: false, wrong: [], above: [], infra };
     const verdict = decideFailure(car, reading, facts, ctx.params);

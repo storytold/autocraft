@@ -12,7 +12,7 @@ import { queryDb } from "../src/db/query-db.ts";
 import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
-import { loadBatchMembership, saveMainFailures } from "../src/data/merge/index.ts";
+import { loadBatchMembership, saveMainFailures, savePrHeadFailures } from "../src/data/merge/index.ts";
 import type { buildCar } from "../src/merge/train/build.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
 import { carBaseline } from "../src/merge/train/redmain.ts";
@@ -998,7 +998,7 @@ async function setupWorld(db: Db) {
   return t;
 }
 
-test("a red car whose only new failure is a job's setup stays in place until its runs ended and reruns its failed jobs, again after a while each time it happens, and never goes to a triage for it", async () => {
+test("a red car whose only new failure is a job's setup stays in place until its runs ended and reruns its failed jobs, again after a while; past the last period only while the job fails so outside the train too, else a PR of it may have broken the setup", async () => {
   const db = await migrated();
   try {
     const t = await setupWorld(db);
@@ -1019,11 +1019,28 @@ test("a red car whose only new failure is a job's setup stays in place until its
     const again = setupFailed(false, [], "2026-12-01T10:40:00.000Z");
     await pass(again);
     assert.equal(t.w.reran.length, 1, "not at once a second time");
-    await updateCars(db, REPO, [{ id: t.red.id, at: AT, set: { infraReruns: 50 } }]);
-    await pass({ ...again, at: "2026-12-01T12:40:00.000Z" });
-    assert.equal(t.w.reran.length, 2);
-    const car = (await loadCars(db, [t.red.id])).get(t.red.id)!;
-    assert.deepEqual([car.ciReruns, car.infraReruns, t.w.events.length], [0, 51, 0], "its rerun for an untraced failure is still left");
+    // The reruns are used up. Another PR's head that failed the job lately shows an outage.
+    const late = { ...again, at: "2026-12-01T12:40:00.000Z" };
+    const broken = (headSha: string, readAt: string) => savePrHeadFailures(db, { repo: REPO, headSha, state: "read", keys: { build: { steps: [], tests: [], summary: null, bad: null, runId: 1, signals: { infra: true, build: false, places: [] } } }, reason: null, readAt });
+    const used = () => updateCars(db, REPO, [{ id: t.red.id, at: AT, set: { ciReruns: 0, infraReruns: 5, ciRerunAt: LATER } }]);
+    const carNow = async () => (await loadCars(db, [t.red.id])).get(t.red.id)!;
+    const counts = async () => { const c = await carNow(); return [c.ciReruns, c.infraReruns]; };
+    await used();
+    await broken("elsewhere", "2026-12-01T12:00:00.000Z");
+    await pass({ ...late, at: "2026-12-01T10:50:00.000Z" });
+    assert.match((await carNow()).summary ?? "", /outside the merge train/);
+    await pass(late);
+    assert.deepEqual(await counts(), [0, 6], "an outage goes on being waited out");
+
+    // One from long ago shows none, nor does the head of one of the car's own PRs, which may be what broke the setup.
+    await used();
+    await broken("elsewhere", "2026-12-01T09:00:00.000Z");
+    await broken("head2", "2026-12-01T12:00:00.000Z");
+    await pass(late);
+    assert.deepEqual([await counts(), t.w.events.length], [[1, 5], 0], "it gets the one rerun of any failure");
+    await updateCars(db, REPO, [{ id: t.red.id, at: AT, set: { ciRerunAt: "2026-12-01T12:40:00.000Z" } }]);
+    await pass(setupFailed(false, [], "2026-12-01T14:40:00.000Z"));
+    assert.ok(t.w.events.some((e) => e.kind === "needs-car-fix"), "then its triage");
   } finally {
     await db.close();
   }
@@ -1031,7 +1048,7 @@ test("a red car whose only new failure is a job's setup stays in place until its
 
 test("a setup failure beside a real one is rerun in place once as any untraced failure, then goes to the triage; a stopped job, which a hanging change also gives, does so after its reruns", async () => {
   const stopped: CarCiReading = { ...setupFailed(false), infra: { setup: [], stopped: ["build"], other: [] } };
-  for (const [failing, first, infraReruns] of [[[SETUP, CHANGED], setupFailed(false, ["test"]), 0], [[SETUP], stopped, 5]] as const) {
+  for (const [failing, first, infraReruns] of [[[SETUP, CHANGED], setupFailed(false, ["test"]), 0], [[SETUP], stopped, 1]] as const) {
     const db = await migrated();
     try {
       const t = await setupWorld(db);

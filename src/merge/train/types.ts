@@ -339,7 +339,7 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
  * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: other checks reported on the tip,
  * with whatever `state` they give, but its pull request CI did not run, in a repo not known to have none: the car lands only once it
- * did. `open`: the workflow runs still going that may still fail a job that counts, not one that only waits for a person's approval or
+ * did. `failed`: every failure of a red tip that counts, by the name of its job, check, status or run. `open`: the workflow runs still going that may still fail a job that counts, not one that only waits for a person's approval or
  * runs optional jobs (absent: every run still going). `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
  * not asked, or the PR is not open at the tip).
  */
@@ -357,7 +357,7 @@ export type OwnCi = { state: "running"; since: string } | { state: "ended"; sinc
  */
 export type InfraFailures = { setup: string[]; stopped: string[]; other: string[] };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; infra?: InfraFailures; open?: number[] };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; infra?: InfraFailures; open?: number[]; failed?: string[] };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
@@ -413,8 +413,8 @@ export interface CarCi {
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
   rerunFailed(car: Car, runIds: readonly number[], kind?: RerunKind): Promise<RerunStart>;
-  /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
-  cancel(car: Car): Promise<boolean>;
+  /** Cancels the car's runs still going (`force`: with GitHub's force-cancel, for runs a cancel did not end); whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
+  cancel(car: Car, force?: boolean): Promise<boolean>;
   /**
    * Ends the workflow runs still open at the tips of ended cars of one repo (reads.ts FirstReads `withRuns`): one its cancel did not end
    * is force-cancelled. Whether the next pass is to look again at once. Absent (a stand-in): no run is left open.
@@ -459,8 +459,11 @@ export type FailureFacts = {
   failing: FailingTest[] | "unread";
   /** The failures are all the repo's known flakes (src/merge/flakes.ts). */
   knownFlake: boolean;
-  /** GitHub or its machines ended every job that newly failed (InfraFailures: `stopped` when one of them may have run code). Absent: not so. */
-  infra?: "setup" | "stopped";
+  /**
+   * GitHub or its machines ended every job that newly failed (InfraFailures: `stopped` when one of them may have run code); `outage`: jobs
+   * fail so outside the train too. Absent: not so, or a rerun did not help.
+   */
+  infra?: "setup" | "stopped" | "outage";
   /** A failed job's log could not be read just now, so it is not known whether it names a PR. */
   logUnread?: true;
   /**
@@ -486,7 +489,7 @@ export type FailureFacts = {
  * fixes the car where the fix is clear, and the car is rebuilt with the fix. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
-  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "runs-going" | "infra" | "tip-run" | "main-rerun" }
+  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "runs-going" | "infra" | "outage" | "tip-run" | "main-rerun" }
   | { kind: "car-fix" }
   | { kind: "rerun"; why: "known-flake" | "untraced" | "model-flake" | "infra" | "rest"; runIds: number[] }
   | { kind: "eject"; culprits: Culprit[] }

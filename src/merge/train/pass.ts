@@ -24,7 +24,7 @@ import { mergeCheckOn } from "../check.ts";
 import { recalledRequired, rememberRequired } from "../required-checks.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
-import { CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
+import { allFailing, CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
@@ -133,10 +133,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // for every process), a pass over a train with cars rebuilds and lands nothing.
   const kept = reads.marks.rules;
   if (kept) marks.rules = kept;
-  if (kept && !recalledRequired(repo)) rememberRequired(repo, 0, new Set(kept.names), kept.strict, kept.workflows);
+  if (kept && !recalledRequired(repo)) rememberRequired(repo, 0, new Set(kept.names), kept.strict, kept.workflows, false);
   const rules = (await mergeCheckOn(db, repo)) || !ci.upToDate ? true : await ci.upToDate(repo).catch((e: unknown) => { if (e instanceof JobEndedError) throw e; return null; });
   const known = recalledRequired(repo);
-  const newRules = known?.names && known.strict !== null && known.workflows !== null ? { names: [...known.names].sort(), strict: known.strict, workflows: known.workflows } : null;
+  const newRules = known?.full && known.names && known.strict !== null && known.workflows !== null ? { names: [...known.names].sort(), strict: known.strict, workflows: known.workflows } : null;
   // Stored in the wave of the pass's last reads.
   const saveRules = !!newRules && JSON.stringify(newRules) !== JSON.stringify(kept);
   if (newRules) marks.rules = newRules;
@@ -255,7 +255,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     let head = mainHead;
     if (plan.kind === "car") {
       landing = true;
-      await settleGreen(ctx, train, readOf(tips));
+      await settleGreen(ctx, train, readOf(tips), green);
       const carried = stackOf(train).slice(0, plan.carried.length + 1);
       if (await endTriages(ctx, carried)) log(`merge ${repo}: ${carried.at(-1)!.branch} is green and lands once the pull requests in triage below it are back in the merge queue`);
       else train = await landNow(plan, green, readOf(tips));
@@ -1014,8 +1014,9 @@ async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<numbe
     // check reported. judgeTip calls a tip failed at its first failure, while the rest may still fail something new.
     if (r.state !== "failed" || !r.ended) continue;
     main ??= await MainView.load(ctx.db, ctx.repo);
-    const failing = await ctx.ci.failing(car);
-    if (failing === "unread") continue;
+    const read = await ctx.ci.failing(car);
+    if (read === "unread") continue;
+    const failing = allFailing(read, r);
     red.set(car.id, failing);
     const mainFailing = mainFailingIn(main, mainHead, ctx.now.getTime());
     if (mainFailing !== "unread" && !newAgainst(failing, mainFailing, targetsOf(ctx, car)).length) green.add(car.id);

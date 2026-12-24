@@ -1,6 +1,7 @@
 // The train's car CI on GitHub (src/merge/train/ci.ts): green only on the exact commit with every check ended and passed, the first
 // failed job found while its run still goes on, and a car's failing set compared with its base's. GitHub is a fake `gh api`.
 import { CAR_OTHER_CHECK_MS } from "../src/stages/registry.ts";
+import { recalledRequired } from "../src/merge/required-checks.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +15,7 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.ts";
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
-import { approvalText, githubCarCi, judgeTip, MEMBER_LEFT, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { allFailing, approvalText, githubCarCi, judgeTip, MEMBER_LEFT, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
 import { prTriggersIn } from "../src/merge/train/pr-workflows.ts";
 import { recordRuns, STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
@@ -263,6 +264,17 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   assert.equal(judge({ checks: [failed, build, pending("bot", NOW)] }).ended, false);
   assert.equal(judge({ checks: [failed, build, pending("bot", old)], statuses: [{ context: "deploy", state: "pending", at, createdAt: old }] }).ended, true);
   assert.equal(judge({ checks: [failed, pending("build", old)] }).ended, false);
+});
+
+test("every failure of a tip that the log read does not know counts as one nothing excuses, and a run whose listed jobs all ended still goes", () => {
+  const at = "2026-12-01T10:05:00Z";
+  const run: TipFacts["runs"][number] = { id: 1, name: "ci", key: "1/pull_request", event: "pull_request", status: "in_progress", conclusion: null, createdAt: at, startedAt: at, completedAt: null };
+  const job = (name: string, conclusion: string) => ({ name, status: "completed", conclusion, at });
+  const judge = (over: Partial<typeof run>, ...jobs: ReturnType<typeof job>[]) => judgeTip({ sha: sha("f"), checks: [{ ...job("lint", "success"), runId: 1 }], statuses: [{ context: "deploy", state: "failure", at }], runs: [{ ...run, ...over }], jobs: new Map([[1, jobs]]) },
+    { optional: () => false, required: new Set() }, NOW);
+  assert.equal(judge({}, job("lint", "success")).ended, false, "its later jobs are not listed yet");
+  const red = judge({ status: "completed", conclusion: "failure", completedAt: at }, job("test", "failure"), job("windows", "cancelled"));
+  assert.deepEqual(allFailing([{ id: "t1", check: "test" }], red).map((t) => t.id), ["t1", "check:deploy", "check:windows"]);
 });
 
 test("a run whose jobs were all skipped does not replace the run of the same workflow that runs or failed; a newer run that ran does", () => {
@@ -567,11 +579,11 @@ test("a repo requires up-to-date branches by a strict ruleset or strict classic 
   const db = await connectDb(join(tmpdir("train-ci-strict"), "t.db"));
   for (const name of ["ruleset", "classic", "flaky", "unread", "linear"]) await putRepos(db, { name, visibility: "public", default_branch: "main" });
   let t = Date.parse(NOW);
-  let down = false;
+  let down = false, partial = false;
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
   const gh = async (_cmd: string, args: string[]): Promise<ExecResult> => {
     const path = args[1] ?? "";
-    if (down) return { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" };
+    if (down || (partial && path.includes("/protection/"))) return { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" };
     if (path.includes("/rules/branches/")) {
       return ok(!path.includes("/ruleset/") ? [] : [{ type: "required_status_checks", parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: "test" }] } }]);
     }
@@ -590,4 +602,11 @@ test("a repo requires up-to-date branches by a strict ruleset or strict classic 
   assert.equal(await ci.upToDate!("unread"), null, "with nothing read yet it is unknown");
   down = false;
   assert.equal(await ci.upToDate!("unread"), false, "and is read again at once");
+  // One part of a later reading fails: what it cannot name stays required, and the reading does not count as a full one.
+  assert.equal(await ci.upToDate!("classic"), true);
+  assert.equal(recalledRequired("classic")!.full, true);
+  partial = true;
+  t += 60 * 60_000;
+  await ci.upToDate!("classic");
+  assert.deepEqual([[...recalledRequired("classic")!.names!], recalledRequired("classic")!.full], [["test"], false]);
 });

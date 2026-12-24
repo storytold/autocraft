@@ -136,6 +136,28 @@ export async function loadPrHeadFailuresMany(db: Db, repo: string, heads: readon
   return out;
 }
 
+/**
+ * The checks whose stored log read at or after `since` shows a network or runner error and no error in the code (CheckFailures
+ * `signals`), at the repo's default-branch heads and at its PR heads: not at `except`, nor at the tip of any merge car. The newest 100
+ * reads of each. One round trip.
+ */
+export async function infraChecksSince(db: Db, repo: string, since: string, except: readonly string[]): Promise<Set<string>> {
+  const q = queryDb(db);
+  const skip = new Set(except);
+  const [main, prs] = await db.together(() => Promise.all([
+    q.all(q.k.selectFrom("main_ci_failures as f").select(["f.head_sha", "f.keys"]).where("f.repo", "=", repo).where("f.state", "=", "read").where("f.read_at", ">=", since).orderBy("f.read_at", "desc").limit(100)),
+    q.all(q.k.selectFrom("pr_head_failures as f").select(["f.head_sha", "f.keys"]).where("f.repo", "=", repo).where("f.state", "=", "read").where("f.read_at", ">=", since)
+      .where((eb) => eb.not(eb.exists(eb.selectFrom("merge_batches as b").select(eb.lit(1).as("one")).whereRef("b.repo", "=", "f.repo").whereRef("b.commit_sha", "=", "f.head_sha"))))
+      .orderBy("f.read_at", "desc").limit(100)),
+  ]));
+  const out = new Set<string>();
+  for (const r of [...main, ...prs]) {
+    if (skip.has(r.head_sha)) continue;
+    for (const [check, c] of Object.entries(parse<Record<string, CheckFailures>>(r.keys, {}))) if (!c.passed && c.signals?.infra) out.add(check);
+  }
+  return out;
+}
+
 /** Stores the failures of a PR head, replacing the row there. */
 export async function savePrHeadFailures(db: Db, f: PrHeadFailures): Promise<void> {
   const q = queryDb(db);
