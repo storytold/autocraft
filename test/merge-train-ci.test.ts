@@ -484,7 +484,7 @@ test("a red car of one whose AutoCraft CI check failed reruns that check and wai
   await db.close();
 });
 
-test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved once per tip, then left to a person", async () => {
+test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved and rerun once per tip, then left to a person", async () => {
   const tip = sha("a"), member = sha("5");
   const w = await world();
   const db = w.db;
@@ -498,9 +498,11 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   const fork = { head_repository: { full_name: "pipeline-bot/app" }, repository: { full_name: "o/app" } };
   const tips: Record<string, Tip> = { [tip]: { runs: [{ ...run(1, "completed", "action_required"), ...fork }] } };
   const gh = fakeGh(tips);
-  let approvals = 0;
+  let approvals = 0, reruns = 0;
   const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
     if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    if (args[0] === "run" && args[1] === "rerun") { reruns++; return { code: 0, stdout: "", stderr: "" }; }
+    if (/actions\/runs\/1$/.test(args[1] ?? "")) return { code: 0, stdout: JSON.stringify({ head_sha: tip, status: "completed", run_attempt: 1 }), stderr: "" };
     return gh(cmd, args);
   };
   const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
@@ -512,7 +514,10 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   assert.equal((await read()).state, "approval");
   assert.equal(approvals, 1, "the waiting run is approved");
   assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
-  assert.equal(approvals, 1, "a run GitHub answered for at this tip is not approved again");
+  assert.deepEqual([approvals, reruns], [1, 1], "a run GitHub answered for at this tip is not approved again, but rerun");
+  assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "nobody is asked yet");
+  assert.equal((await read()).state, "approval");
+  assert.deepEqual([approvals, reruns], [1, 1]);
   assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car says a person acts on the run");
 
   tips[tip] = { runs: [{ ...run(1, "completed", "success"), ...fork }], checks: [check("test", "completed", "success")] };
@@ -554,6 +559,8 @@ test("a fork run GitHub answered 'not waiting' for is not approved again at the 
   let approvals = 0;
   const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
     if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    if (args[0] === "run" && args[1] === "rerun") return { code: 1, stdout: "", stderr: "run 1 cannot be rerun" };
+    if (/actions\/runs\/1$/.test(args[1] ?? "")) return { code: 0, stdout: JSON.stringify({ head_sha: tip, status: "completed", run_attempt: 1 }), stderr: "" };
     return gh(cmd, args);
   };
   const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
@@ -568,7 +575,7 @@ test("a fork run GitHub answered 'not waiting' for is not approved again at the 
   mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 3_600_000 + 60_000 });
   try {
     await recordRuns(db, [{ repo: "app", number: 9, head_oid: tip, state: "OPEN", cross_repo: true, suites: [{ id: 1, name: "CI", event: "pull_request", status: "COMPLETED", conclusion: "ACTION_REQUIRED" }] }]);
-    assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
+    for (let i = 0; i < 2; i++) assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
     assert.equal(approvals, 1, "the run GitHub answered 'not waiting' for at this tip is not approved again");
     assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car still says a person acts on the run");
   } finally {

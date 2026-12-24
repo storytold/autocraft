@@ -1681,6 +1681,15 @@ async function rerunOf(identity: string, exec: Exec, repo: string, runId: number
   }
 }
 
+/** Reruns, whole, one Actions run of a PR's head commit that GitHub keeps waiting for an approval it no longer takes. */
+export async function ghRerunHeld(w: Writer, exec: Exec, g: Guarded<"approve-ci">, runId: number, details: Details = {}): Promise<ExecResult> {
+  exec = await laneExec(w, g, exec);
+  const run = await rerunOf(await idOf(w, g), exec, g.repo, runId, g.head);
+  if ("off" in run) return run.off;
+  return viaGh(w, idOf(w, g), exec, "ci-rerun", refOf(g.repo, g.number), { ...details, run: runId, all: true },
+    ["run", "rerun", String(runId), "--repo", `${slugOf(g.repo)}`], undefined, run);
+}
+
 /** Reruns the failed jobs of one Actions run of a PR's head commit. */
 export async function ghRerunFailed(w: Writer, exec: Exec, g: Guarded<"cifix">, runId: number, details: Details = {}): Promise<ExecResult> {
   exec = await laneExec(w, g, exec);
