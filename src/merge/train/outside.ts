@@ -266,7 +266,7 @@ export function mergeUnchecked(ctx: Pick<PassCtx, "marks" | "byHand">, train: Tr
  * Why car `c`, which did not land in this pass, is held up by something its own CI does not end, so no car above it waits for its
  * landing; null when it is not. `r`: its reading, absent when its CI has not started or could not be read, or a required check never
  * reports (the pass before noted that on the car); `green`: its run counts green. A car whose CI did not run (`untested`) is not held up
- * by a check that did not report: the CI report bound rebuilds or fails it (pass.ts readCars). A pause does not count while the car's CI runs, which
+ * by a check that did not report: the CI report bound rebuilds or fails it (pass.ts judgeCars). A pause does not count while the car's CI runs, which
  * often outlasts it, nor while it holds every PR of the repo (riding.ts rebuildServes): a rebuild would start nothing and end the cars.
  */
 function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolean): string | null {
@@ -365,7 +365,7 @@ export type RebuildOptions = {
   /** The author and committer of the merge commits; the pipeline's actor when absent. */
   who?: { name: string; email: string };
   /**
-   * The old cars, by id, whose PR no rebuilt car reuses (pass.ts readCars): no CI ran on it, and GitHub starts none on a PR that did not
+   * The old cars, by id, whose PR no rebuilt car reuses (pass.ts judgeCars): no CI ran on it, and GitHub starts none on a PR that did not
    * change. Their PRs are closed and the cars rebuilt from them get new ones.
    */
   newPr?: ReadonlySet<number>;

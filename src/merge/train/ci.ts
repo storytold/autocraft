@@ -12,7 +12,7 @@
 // scan's, a workflow whose jobs were all skipped): neither green nor red. Only in a repo whose workflow files show that it runs none
 // (pr-workflows.ts) do the other checks decide. GitHub starts no pull request CI on a PR that conflicts with its base, and every car's PR
 // has the default branch as its base: such a reading says whether GitHub finds that conflict (`conflicts`), and the pass rebuilds the
-// car or lets it wait (pass.ts readCars).
+// car or lets it wait (pass.ts judgeCars).
 import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredReading } from "../required-checks.ts";
 import { cancelTasks, ciRunKey, loadCiRunsAt, loadTasks, type CiConclusion, type CiRunRow, type TaskRecord } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
@@ -315,7 +315,7 @@ export function failingOf(keys: Record<string, CheckFailures>): FailingTest[] {
 
 /** Summary prefix of a car on whose PR no check reported (CORE_TIMERS "Car CI report bound"). */
 export const SILENT_NOTE = "no check reported on the car's PR";
-/** Summary prefix of a car whose CI GitHub does not start because its PR conflicts with the default branch (pass.ts readCars). */
+/** Summary prefix of a car whose CI GitHub does not start because its PR conflicts with the default branch (pass.ts judgeCars). */
 export const CONFLICT_NOTE = `${SILENT_NOTE}: GitHub starts no CI on a PR that conflicts with the default branch`;
 
 export type SilentVerdict = { kind: "wait"; until: string; note: string } | { kind: "rebuild"; note: string } | { kind: "fail"; note: string };
@@ -707,7 +707,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
       if (j.first && car.firstFailedAt === null) { set.firstFailedAt = j.first.at; set.failedJob = j.first.job; }
       // A note about CI that did not report is true until it does. The note of a conflict tells, with the conflict gone, that the CI was
-      // never started (pass.ts readCars).
+      // never started (pass.ts judgeCars).
       if (j.state !== "none" && !j.unreported && !untested && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
       // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
       // the tip leaves `approval`.

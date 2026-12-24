@@ -1,5 +1,5 @@
-// Landing: a car lands when its own run is green (or has no new failures against its base); every car below lands with it, so none
-// of them may have failed. In a repo whose rules require branches up to date with the default branch (outside.ts strictOf), the
+// Landing: the highest car whose own run is green (or has no new failures against its base) lands, and every car below lands with it,
+// one whose own run failed too: the green tip holds all their PRs, tested together. In a repo whose rules require branches up to date with the default branch (outside.ts strictOf), the
 // default branch moves only by fast-forward to the tip of a car built on its head, with a compare-and-swap on the expected head.
 // Any other repo lands a car whose base the default branch has moved past without a new run: a merge commit of the default
 // branch's head and the car's tip (in that order), built in the cache from their clean merge, is pushed with the same
@@ -92,34 +92,30 @@ function landable(train: Train, mainHead: string, strict: boolean): Car[] {
 }
 
 /**
- * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
- * failed and does not count green) below it and no car in `paused` (ids with a member held by a merge pause, an unread check of its head or findings being judged) at or
- * below it, or none. A failed car is ejected or rebuilt, never carried in under a green car; a paused car stays in the train while
- * green cars below it still land. `strict`: the repo requires up-to-date branches (landable). Pure.
+ * The next landing: the highest car in `green` (ids whose run counts green) with no car in `held` (ids with a member held by a merge
+ * pause, an unread check of its head or findings being judged, or with one that left the merge queue) at or below it, or none. A red
+ * car below it lands with it: what failed there passed on the green tip, which holds the red car's PRs, so it was a flake or a PR
+ * above mended it. A held car stays in the train while green cars below it still land. `strict`: the repo requires up-to-date
+ * branches (landable). Pure.
  */
 export function planLanding(
   train: Train,
   green: ReadonlySet<number>,
   mainHead: string,
-  failed: ReadonlySet<number> = new Set(),
-  paused: ReadonlySet<number> = new Set(),
+  held: ReadonlySet<number> = new Set(),
   strict = true,
 ): LandPlan {
   const stack = landable(train, mainHead, strict);
   let top = -1;
   for (const [i, c] of stack.entries()) {
-    if (paused.has(c.id)) break;
-    if (failed.has(c.id) && !green.has(c.id)) break;
+    if (held.has(c.id)) break;
     if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
   }
   if (top < 0) return { kind: "none" };
   return { kind: "car", car: stack[top]!.id, tip: stack[top]!.tip, expected: mainHead, carried: stack.slice(0, top).map((c) => c.id) };
 }
 
-/**
- * The highest open green car strictly below index `from` in `cars`, or -1 when none can land.
- * Does not check `failed` because `cars` is the landing prefix already vetted by `planLanding`, which never includes a failed car.
- */
+/** The highest open green car strictly below index `from` in `cars` (the cars of a landing, bottom first), or -1 when there is none. */
 function lowerGreen(cars: readonly Car[], from: number, green: ReadonlySet<number>): number {
   for (let i = from - 1; i >= 0; i--) {
     const c = cars[i]!;
@@ -296,6 +292,14 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     ctx.log(`  ${cars[from]!.branch}: ${text}; left in its car until the triage of ${stack[held]!.branch} ends`);
     return true;
   };
+  /** The landing of the highest green car below `from`, or null when there is none. */
+  const landLower = (from: number): (() => Promise<Train>) | null => {
+    const lower = green ? lowerGreen(cars, from, green) : -1;
+    if (lower < 0) return null;
+    const c = cars[lower]!;
+    ctx.log(`  landing ${c.branch} below ${cars[from]!.branch} while it waits`);
+    return () => land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
+  };
   if (ctx.dryRun) {
     for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch moves from ${short(plan.expected)} to ${short(tip)}` });
     return train;
@@ -337,16 +341,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     const rider = cars[from]!.members.find((m) => m.number === g.number && ridesIn(ctx, cars[from]!, m));
     if (g.code === SWITCH_OFF && rider) ctx.paused = new Map([...(ctx.paused ?? []), [rider.number, rider.head]]);
     if (g.code === SWITCH_OFF || (await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
-      const lower = green ? lowerGreen(cars, from, green) : -1;
-      if (lower >= 0) {
-        const c = cars[lower]!;
-        ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; landing ${c.branch} below it while it waits`);
-        return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
-      }
-      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; the landing waits until it is back in the merge queue`);
-      return train;
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause, an unread check or findings being judged; it lands once that PR is back in the merge queue`);
+      return await landLower(from)?.() ?? train;
     }
-    if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return train;
+    if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return await landLower(from)?.() ?? train;
     return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the merge train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 
@@ -410,7 +408,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // REVIEW_READ_FAILURES failed at the head the PR lands without them; it never leaves for them. The approver's write access is read
     // last, since the landing is pushed as the app and GitHub checks nobody's. A PR that leaves does so as an ejected one does: the
     // cars from its own are rebuilt without it, and a car of one ends. Not under a car held for its triage (keptForTriage): the PR
-    // stays in its car and nothing lands until the triage ends.
+    // stays in its car until the triage ends, and the green cars below it land.
     const checked = plan.kind === "single" ? plan.item.number : cars[top]!.pr?.number ?? cars[top]!.members[cars[top]!.members.length - 1]!.number;
     const who = merge ? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot) : null;
     const seen = await liveReads(ctx, members, own, leases);
@@ -442,16 +440,19 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       }
       const from = Math.min(...[...blocks.unread.keys(), ...blocks.out.keys()].map((n) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
       if (blocks.unread.size) {
-        const lower = green ? lowerGreen(cars, from, green) : -1;
-        if (lower < 0) return train;
-        const c = cars[lower]!;
-        ctx.log(`  landing ${c.branch} below ${cars[from]!.branch} while it waits`);
+        const lower = landLower(from);
+        if (!lower) return train;
         await release();
-        return await land(ctx, train, { kind: "car", car: c.id, tip: c.tip, expected: plan.expected, carried: cars.slice(0, lower).map((x) => x.id) }, green);
+        return await lower();
       }
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
-      if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
+      if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) {
+        const lower = landLower(from);
+        if (!lower) return train;
+        await release();
+        return await lower();
+      }
       return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the merge train: ${why}`).join("; "), cause: "left" }, { drop: new Set(blocks.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };

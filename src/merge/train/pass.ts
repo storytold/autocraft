@@ -27,10 +27,10 @@ import { CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_G
 import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
-import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { endTriages, handleFailures, holdsNewCarsOff, inTriage, rebuildWithTriageFix, settleGreen, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { targetsOf } from "./redmain.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { acceptOutside, conflictAt, endHeldWait, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptOutside, conflictAt, endHeldWait, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, redHoldMs, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -38,7 +38,7 @@ import { lookupsBut, rebuildServes, ridesIn, staysRiding } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
-import type { Car, CarCi, CarCiReading, CarMember, CarStart, CloseDecision, InFlight, NewCar, Params, PassCtx, QueueWait, Riding, Train, TrainDeps, Waiting } from "./types.ts";
+import type { Car, CarCi, CarCiReading, CarMember, CarStart, CloseDecision, InFlight, LandPlan, NewCar, Params, PassCtx, QueueWait, Riding, Train, TrainDeps, Waiting } from "./types.ts";
 
 export type PassOptions = {
   /** The merge job that holds the repo's merge lane for this pass (PassCtx.lane). */
@@ -212,62 +212,77 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   let landing = false;
   // GitHub had no answer yet to whether a car's PR conflicts: nothing the quiet check sees tells when it has one.
   let asks = false;
+  const landNow = async (plan: LandPlan, green: ReadonlySet<number>, readings: ReadonlyMap<number, CarCiReading>): Promise<Train> => {
+    const from = events.length;
+    const pausedBefore = ctx.paused;
+    let after = await land(ctx, train, plan, green);
+    // A PR that left a car while it landed (pushed to meanwhile, or refused by the guard) stays out of new cars in this pass.
+    const heads = new Map(queue.map((w) => [w.item.number, w.head]));
+    for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
+    // Nor does one the landing's live read found merged by hand, which the queue snapshot still holds, go into a new car.
+    for (const [number, head] of ctx.byHand ?? []) gone.add(`${number}@${head}`);
+    // The landing found an approved version held by a switch turned off during the pass (land.ts): its car may hold up one above it.
+    if (ctx.paused !== pausedBefore) after = await endHeldWait(ctx, after, mainHead, readings, green, rebuild);
+    return after;
+  };
   if (!dryRun) {
-    // 2. A landing that pushed but did not record; cars a member left (it is no longer queued at its car head); cars whose CI did
-    // not start; every car's runs.
+    // 2. A landing that pushed but did not record, then every car's runs, and the landing: the highest car that counts green, with every
+    // car below it, whatever a run of these came to. It comes before anything that rebuilds or ends a car.
     train = await landedAlready(ctx, train, mainHead);
-    train = await leftQueue(ctx, train, rebuild);
-    train = await startPending(ctx, train, rebuild);
-    const read = await readCars(ctx, train, mainHead, rebuild);
-    train = read.train;
-    asks = read.asks;
-    // 3. Failures, with every car's reading, before the landing reads which cars count green.
-    const readTrain = train;
-    const handled = await handleFailures(ctx, train, read.readings, { ...o.failure, rebuild: { ...rebuild, newPr: read.newPr }, silent: read.silent });
-    train = handled.train;
-    red = handled.red;
-    // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch. A car the
-    // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
-    const still = stillRead(readTrain, train, read.readings);
-    const counted = await greenCars(ctx, train, still, mainHead);
+    const tips = await readTips(ctx, train, mainHead);
+    const counted = await greenCars(ctx, train, readOf(tips), mainHead);
     const { green } = counted;
-    if (handled.nothingNew) train = await rebuildOnRepairedHead(ctx, train, handled.nothingNew, counted, mainHead, rebuild);
-    // A car whose own CI failed this pass is not carried under a green car above it, also when the failure step reran it.
-    const failed = new Set([...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id));
     // The bottom cars whose PRs were all merged by hand have nothing to land: they go with a car above them that has.
     for (const c of stackOf(train)) {
       if (!allByHand(ctx, c)) break;
-      if (green.delete(c.id)) failed.delete(c.id);
+      green.delete(c.id);
     }
-    const paused = pausedCars(ctx, train);
-    let plan = planLanding(train, green, mainHead, failed, paused, upToDate);
-    if (plan.kind === "none" && !train.cars.length) {
+    const plan = planLanding(train, green, mainHead, await heldCars(ctx, train), upToDate);
+    // What the pass goes on with: the default branch's head, once a landing moved it.
+    let head = mainHead;
+    if (plan.kind === "car") {
+      landing = true;
+      await settleGreen(ctx, train, readOf(tips));
+      const carried = stackOf(train).slice(0, plan.carried.length + 1);
+      if (await endTriages(ctx, carried)) log(`merge ${repo}: ${carried.at(-1)!.branch} is green and lands once the pull requests in triage below it are back in the merge queue`);
+      else train = await landNow(plan, green, readOf(tips));
+      if (train.main?.by === "train" && !carried.some((c) => train.cars.some((x) => x.id === c.id))) head = train.main.sha;
+    }
+    // 3. Cars a member left (it is no longer queued at its car head); cars whose CI did not start; what each car left waits for.
+    train = await leftQueue(ctx, train, rebuild);
+    train = await startPending(ctx, train, rebuild);
+    const shielded = shieldedCars(ctx, train, green, landing);
+    const read = await judgeCars(ctx, train, tips, head, rebuild, shielded);
+    train = read.train;
+    asks = read.asks;
+    // 4. Failures, with every car's reading. A red car under a green one waits for that one's landing.
+    const readTrain = train;
+    const handled = await handleFailures(ctx, train, read.readings, { ...o.failure, rebuild: { ...rebuild, newPr: read.newPr }, silent: read.silent, shielded });
+    train = handled.train;
+    red = handled.red;
+    if (handled.nothingNew && head === mainHead) train = await rebuildOnRepairedHead(ctx, train, handled.nothingNew, counted, mainHead, rebuild);
+    if (landing) {
+      // The landing had its turn.
+    } else if (!train.cars.length) {
       // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.
       const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
-      if (await singleDue(ctx, first, mainHead)) plan = await singleLanding(ctx, train, mainHead, gone);
-    }
-    if (plan.kind !== "none") {
-      landing = true;
-      const from = events.length;
-      const pausedBefore = ctx.paused;
-      train = await land(ctx, train, plan, green);
-      // A PR that left a car while it landed (pushed to meanwhile, or refused by the guard) stays out of new cars in this pass.
-      const heads = new Map(queue.map((w) => [w.item.number, w.head]));
-      for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
-      // Nor does one the landing's live read found merged by hand, which the queue snapshot still holds, go into a new car.
-      for (const [number, head] of ctx.byHand ?? []) gone.add(`${number}@${head}`);
-      // The landing found an approved version held by a switch turned off during the pass (land.ts): its car may hold up one above it.
-      if (ctx.paused !== pausedBefore) train = await endHeldWait(ctx, train, mainHead, still, green, rebuild);
+      const single = await singleDue(ctx, first, mainHead) ? await singleLanding(ctx, train, mainHead, gone) : null;
+      if (single && single.kind !== "none") {
+        landing = true;
+        train = await landNow(single, green, read.readings);
+      }
     } else {
       // Only after the landing had its turn: a car that lands in this pass holds nothing up.
+      const still = stillRead(readTrain, train, read.readings);
+      const greenStill = new Set([...green].filter((id) => still.has(id)));
       const before = train;
-      const late = judgedTooLong(ctx, train, still, green);
+      const late = judgedTooLong(ctx, train, still, greenStill);
       if (late.length) {
         log(`merge ${repo}: ${late.map((m) => `#${m.number}`).join(", ")} held a car up for ${JUDGING_HOLD_MS / 60_000} min while other reviewers' findings were judged`);
         ctx.paused = new Map([...ctx.paused!].filter(([n]) => !late.some((m) => m.number === n)));
         train = await leftQueue(ctx, train, rebuild);
       }
-      if (train === before) train = await endHeldWait(ctx, train, mainHead, still, green, rebuild);
+      if (train === before) train = await endHeldWait(ctx, train, mainHead, still, greenStill, rebuild);
     }
   }
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed. A PR
@@ -499,7 +514,8 @@ function judgedTooLong(ctx: PassCtx, train: Train, readings: ReadonlyMap<number,
   const endOf = (c: Car): string => readings.get(c.id)?.runs.flatMap((r) => (r.completedAt && !r.cancelled ? [r.completedAt] : [])).sort().at(-1) ?? c.firstFailedAt ?? c.updatedAt;
   for (const [i, c] of stack.entries()) {
     const r = readings.get(c.id);
-    const failed = r?.state === "failed" && !green.has(c.id);
+    // A red car under a green one lands with it.
+    const failed = r?.state === "failed" && !stack.slice(i).some((x) => green.has(x.id));
     const held = c.members.filter((m) => pausedAt(ctx, m));
     if (!held.length) {
       if (failed) return [];
@@ -558,6 +574,8 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
     // An unstarted moved car with a triage task that lost one PR is the start step's: its triage may have taken the PR out of the queue.
     if (car.moved && car.fixTask !== null && car.state === "checking" && !car.pr && gone.length === 1) continue;
     const text = `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue`;
+    // Its triage's end is not read yet: the PR it took out comes back.
+    if (await inTriage(ctx, car, gone)) continue;
     if (stop >= 0 && !(await triageMoved(ctx, stack[stop]!))) {
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
       return train;
@@ -803,11 +821,51 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
 }
 
 /**
- * Reads every open car's runs. A car on whose PR no check reports waits for the CI report bound, is then rebuilt once, and then
+ * Reads every open car's runs, bottom first up to one that conflicts with the default branch (outside.ts conflictAt): those above are
+ * rebuilt whatever their CI says, and GitHub may run none on them.
+ */
+async function readTips(ctx: PassCtx, train: Train, mainHead: string): Promise<Map<number, CarCiReading | Error>> {
+  const conflict = conflictAt(ctx, train);
+  const stack = stackOf(train).slice(0, conflict < 0 ? undefined : conflict);
+  // Held runs are approved for the PRs a car still lands: one merged by hand is in no queue.
+  return await readEach(ctx, stack.filter((c) => c.state === "open").map((c) => landingPart(ctx, c)), mainHead);
+}
+
+/** The cars' readings, without those GitHub could not be read for. */
+const readOf = (tips: ReadonlyMap<number, CarCiReading | Error>): Map<number, CarCiReading> =>
+  new Map([...tips].flatMap(([id, r]) => (r instanceof Error ? [] : [[id, r] as const])));
+
+/**
+ * The cars that keep the landing at the cars below them: one with a PR held out of the queue only by a merge pause, an unread check or
+ * findings being judged (outside.ts pausedCars), and one a member left. A PR its car's triage took out has not left: the landing ends
+ * the triage (failure.ts endTriages).
+ */
+async function heldCars(ctx: PassCtx, train: Train): Promise<Set<number>> {
+  const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
+  const out = pausedCars(ctx, train);
+  for (const c of stackOf(train)) {
+    const left = leftOf(ctx, queued, c);
+    if (left.length && !await inTriage(ctx, c, left)) out.add(c.id);
+  }
+  return out;
+}
+
+/**
+ * The cars at and below the highest green one still in the train. They are to land with it, so nothing rebuilds or ends one of them for
+ * its own CI. When no landing could be tried (`tried`: a merge pause holds a PR there), a red one waits for that at most redHoldMs from its first failed job.
+ */
+function shieldedCars(ctx: PassCtx, train: Train, green: ReadonlySet<number>, tried: boolean): Set<number> {
+  const stack = stackOf(train);
+  const below = stack.slice(0, stack.findLastIndex((c) => green.has(c.id)) + 1);
+  const late = (c: Car): boolean => !green.has(c.id) && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs);
+  return new Set(!tried && below.some(late) ? [] : below.map((c) => c.id));
+}
+
+/**
+ * What each car's reading (readTips) asks for, before its failures are handled. A car on whose PR no check reports waits for the CI report bound, is then rebuilt once, and then
  * counts as failed with no culprit. A required check that never reports on the car is a setup problem of the repo, not a PR's: the
- * car waits with that named and is never ejected or split for it. A car whose read failed waits for the next pass. The cars from one
- * that conflicts with the default branch up (outside.ts conflictAt) are not read: they are rebuilt whatever their CI says, and GitHub
- * may run none on them. Those with no CI at their last read get CONFLICT_NOTE: when a later head ends the conflict instead, they are
+ * car waits with that named and is never ejected or split for it. A car whose read failed waits for the next pass. Of the cars from one
+ * that conflicts with the default branch up (outside.ts conflictAt), those with no CI at their last read get CONFLICT_NOTE: when a later head ends the conflict instead, they are
  * rebuilt at once on new PRs (below), where the report bound, which ran on meanwhile, would fail them. A read that finds their CI takes
  * the note off (ci.ts).
  *
@@ -826,18 +884,18 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
  * `asks`: GitHub had no answer yet, so the next pass asks again. While a merge pause holds every PR (riding.ts rebuildServes) nothing is
  * rebuilt or failed here: a rebuild would end the cars and start none. The pass after the pause does it.
  *
+ * A car under a green one (`shielded`) is left as it is: it lands with that one, whatever its own CI did.
+ *
  * The report bound does not count for a car paused for a red car below it (failure.ts pauseAbove), whose note took the place of the one
  * that said why no CI ran: failure.ts resumePaused brings it back, on a new PR since no CI ran on this one.
  */
-async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: RebuildOptions): Promise<{ train: Train; readings: Map<number, CarCiReading>; newPr: Set<number>; silent: Set<number>; asks: boolean }> {
+async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, CarCiReading | Error>, mainHead: string, rebuild: RebuildOptions, shielded: ReadonlySet<number> = new Set()): Promise<{ train: Train; readings: Map<number, CarCiReading>; newPr: Set<number>; silent: Set<number>; asks: boolean }> {
   const readings = new Map<number, CarCiReading>();
   const newPr = new Set<number>();
   const silent = new Set<number>();
   let asks = false;
   const conflict = conflictAt(ctx, train);
   const stack = stackOf(train).slice(0, conflict < 0 ? undefined : conflict);
-  // Held runs are approved for the PRs a car still lands: one merged by hand is in no queue.
-  const read = await readEach(ctx, stack.filter((c) => c.state === "open").map((c) => landingPart(ctx, c)), mainHead);
   for (const car of stack) {
     const r = read.get(car.id);
     if (!r || r instanceof Error || !(r.untested || r.state === "none")) continue;
@@ -866,6 +924,7 @@ async function readCars(ctx: PassCtx, train: Train, mainHead: string, rebuild: R
       continue;
     }
     let r: CarCiReading = got;
+    if (shielded.has(car.id)) { readings.set(car.id, r); continue; }
     if (r.conflicts === null) asks = true;
     // On a stack built on the head no tip conflicts: GitHub's answer is from before the branch or the PR moved.
     if (r.conflicts && stack[0]!.base !== mainHead) {

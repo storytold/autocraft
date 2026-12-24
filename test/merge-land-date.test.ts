@@ -93,13 +93,13 @@ test("a landing's merge commit is dated when it lands, and a retry after a refus
   const LAND1 = "2026-12-20T03:07:00.000Z", LAND2 = "2026-12-20T03:12:00.000Z";
   refuseNext = true;
   let train = await loadTrain(db, REPO);
-  await land(ctxAt(LAND1), train, planLanding(train, new Set([car!.id]), outside, undefined, undefined, false));
+  await land(ctxAt(LAND1), train, planLanding(train, new Set([car!.id]), outside, undefined, false));
   assert.equal(await remoteMain(), outside, "the first push was refused");
   assert.equal(pushes.length, 1);
   const first = pushes[0]!.find((a) => a.endsWith(":refs/heads/main"))!.split(":")[0]!.replace(/^\+/, "");
 
   train = await loadTrain(db, REPO);
-  await land(ctxAt(LAND2), train, planLanding(train, new Set([car!.id]), outside, undefined, undefined, false));
+  await land(ctxAt(LAND2), train, planLanding(train, new Set([car!.id]), outside, undefined, false));
   const landed = await remoteMain();
   assert.notEqual(landed, outside, "the retry landed");
   const parents = (await realExec("git", ["--git-dir", git.dir, "rev-list", "--parents", "-n", "1", landed])).stdout.trim().split(" ").slice(1);

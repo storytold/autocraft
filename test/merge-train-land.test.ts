@@ -186,7 +186,7 @@ test("a green upper car fast-forwards the default branch to its tip and lands ev
   const train = await loadTrain(w.db, REPO);
   const plan = planLanding(train, new Set([cars[1]!.id]), m0);
   assert.deepEqual(plan, { kind: "car", car: cars[1]!.id, tip: c2, expected: m0, carried: [cars[0]!.id] });
-  assert.deepEqual(planLanding(train, new Set([cars[1]!.id]), m0, new Set([cars[0]!.id])), { kind: "none" }, "a failed car below is not carried in");
+  assert.deepEqual(planLanding(train, new Set([cars[1]!.id]), m0, new Set([cars[0]!.id])), { kind: "none" }, "a held car below is not carried in");
 
   const after = await land(ctxOf(w, waiting, heads, ci, events), train, plan);
   assert.equal(await w.remoteMain(), c2, "the default branch is at the upper car's tip");
@@ -937,9 +937,9 @@ test("planLanding stops below a paused car and selects the highest green car ben
   const { m0, c1, cars } = await twoCars(w);
   const train = await loadTrain(w.db, REPO);
   const bothGreen = new Set(cars.map((c) => c.id));
-  assert.deepEqual(planLanding(train, bothGreen, m0, new Set(), new Set([cars[1]!.id])), { kind: "car", car: cars[0]!.id, tip: c1, expected: m0, carried: [] }, "a paused upper car stops the plan below it");
-  assert.deepEqual(planLanding(train, bothGreen, m0, new Set(), new Set([cars[0]!.id])), { kind: "none" }, "a paused bottom car holds back the whole stack");
-  assert.deepEqual(planLanding(train, new Set([cars[1]!.id]), m0, new Set(), new Set([cars[1]!.id])), { kind: "none" }, "no lower car lands when none below the paused car is green");
+  assert.deepEqual(planLanding(train, bothGreen, m0, new Set([cars[1]!.id])), { kind: "car", car: cars[0]!.id, tip: c1, expected: m0, carried: [] }, "a paused upper car stops the plan below it");
+  assert.deepEqual(planLanding(train, bothGreen, m0, new Set([cars[0]!.id])), { kind: "none" }, "a paused bottom car holds back the whole stack");
+  assert.deepEqual(planLanding(train, new Set([cars[1]!.id]), m0, new Set([cars[1]!.id])), { kind: "none" }, "no lower car lands when none below the paused car is green");
   await w.db.close();
 });
 
@@ -2012,6 +2012,36 @@ test("a car above the bottom that conflicts with the default branch waits while 
   assert.ok(!after.some((c) => c.id === two.id));
   assert.deepEqual([after[0]!.base, after[0]!.prs], [landed, [3]], "rebuilt on the landed head without the PR that conflicts with it");
   assert.ok(rebuilt.some((e) => e.kind === "needs-resolution" && e.item.number === 2));
+  await w.db.close();
+});
+
+test("the highest green car lands with a red car below it, before that one's failure, a member that left a car above or a red car above is handled", async () => {
+  for (const [name, queued, red] of [["PR 4 left", [1, 3], false], ["the car above is red", [1, 3, 4], true]] as const) {
+    const { w, one, car, pass, cars, last } = await conflictWorld();
+    const two = await car([3], one.tip, one.id);
+    const three = await car([4], two.tip, two.id);
+    const events = await pass([...queued], [two.id], [one.id, ...(red ? [three.id] : [])]);
+    assert.deepEqual(events.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 3], name);
+    assert.ok(!events.some((e) => e.kind === "ejected" || e.kind === "needs-car-fix"), `${name}: the red car that landed is not judged`);
+    assert.ok(!last.calls.some((c) => c.car === one.id || c.car === two.id), `${name}: no run of the landed cars is asked again`);
+    assert.deepEqual((await cars()).map((c) => c.prs), red ? [[4]] : [], `${name}: then the car above has its turn`);
+    await w.db.close();
+  }
+});
+
+test("a green car ends the triage of a red car below it and lands once the PR in triage is back in the merge queue; nothing is rebuilt meanwhile", async () => {
+  const { w, one, car, pass, cars } = await conflictWorld();
+  const two = await car([3], one.tip, one.id);
+  const member = (await loadTrain(w.db, REPO)).cars[0]!.members[0]!;
+  const task = await insertTask(w.db, { item: { repo: REPO, number: 1 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: one.id, tip: one.tip, base: one.tip, prs: [1] } }, requestedBy: null, headAtStart: member.head }, T0);
+  const hour = new Date(Date.parse(T0) + 60 * 60 * 3_600_000).toISOString();
+  await updateCars(w.db, REPO, [{ id: one.id, at: hour, set: { fixAt: hour, fixTask: task.id, firstFailedAt: hour, summary: `${CAR_FIX_NOTE}; it waits` } }]);
+  const ended = await pass([3], [two.id], [one.id]);
+  assert.deepEqual(ended.flatMap((e) => (e.kind === "car-fix-ended" ? [[e.item.number, e.car]] : [])), [[1, one.id]]);
+  assert.ok(!ended.some((e) => e.kind === "left-car" || e.kind === "merged"));
+  assert.deepEqual((await cars()).map((c) => c.id), [one.id, two.id], "both cars stay");
+  const landed = await pass([1, 3], [two.id], [one.id]);
+  assert.deepEqual(landed.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 3]);
   await w.db.close();
 });
 

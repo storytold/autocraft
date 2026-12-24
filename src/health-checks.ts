@@ -859,7 +859,7 @@ async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
 }
 
 /**
- * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts readCars): a setup problem of the
+ * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts judgeCars): a setup problem of the
  * repository, not of a PR, so a person sees the repo and the check here. Ok once no car waits for one.
  */
 async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {

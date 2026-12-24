@@ -110,8 +110,10 @@ export type FailureOptions = {
   start?: StartLayers;
   /** The car builder and merge identity of the rebuild after an ejection (outside.ts rebuildFrom). */
   rebuild?: Omit<RebuildOptions, "drop">;
-  /** The cars the CI report bound is over for (pass.ts readCars). */
+  /** The cars the CI report bound is over for (pass.ts judgeCars). */
   silent?: ReadonlySet<number>;
+  /** The cars under a green one (pass.ts shieldedCars): they land with it, so a failure of theirs is not handled. */
+  shielded?: ReadonlySet<number>;
   /** Every car's reading by id; failureFacts reads the cars below and above from it. */
   readings?: ReadonlyMap<number, CarCiReading>;
   /** A car's new failures against its baseline (default: its tip's failing set against redmain.ts carBaseline). */
@@ -1131,18 +1133,19 @@ async function outsideOf(ctx: PassCtx, car: Car, facts: RedFacts): Promise<Faili
 }
 
 /**
- * For the cars that read green: the ejections of the eject that built them are settled `held` once the highest car of that rebuild
- * is green (the failure left with the PRs), and a car whose failed jobs were rerun and passed teaches its failures as flakes.
+ * For the highest car that reads green and the cars below it, whose PRs it holds: the ejections of the eject that built them are
+ * settled `held` once the highest car of that rebuild is among them (the failure left with the PRs). A green car whose failed jobs were
+ * rerun and passed teaches its failures as flakes; a red one under a green one teaches none, since a PR above it may have mended it.
  */
-async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>): Promise<void> {
+export async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>): Promise<void> {
   if (ctx.dryRun) return;
-  for (const car of train.cars) {
-    if (readings.get(car.id)?.state !== "green") continue;
+  const top = train.cars.findLastIndex((c) => readings.get(c.id)?.state === "green");
+  for (const car of train.cars.slice(0, top + 1)) {
     if (car.parentId !== null && topOfLineage(train, car)) {
       const lineage = await lineageOf(ctx, car);
       if (lineage.length) { await settleEjections(ctx.db, ctx.repo, lineage.map((e) => e.id), "held"); ctx.log(`  ${car.branch}: green without ${list(lineage.map((e) => e.number))}: their ejections held`); }
     }
-    if (car.ciReruns > 0) {
+    if (readings.get(car.id)?.state === "green" && car.ciReruns > 0) {
       // What failed before the rerun is the read stored then; a read of the green tip now names nothing that failed.
       const stored = await loadPrHeadFailures(ctx.db, ctx.repo, car.tip);
       if (stored?.state !== "read" || !car.ciRerunAt || stored.readAt > car.ciRerunAt) continue;
@@ -1230,6 +1233,34 @@ export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarM
 }
 
 /**
+ * Whether the only member of `car` out of the merge queue (`left`) is the one its triage took out: the session runs, or has ended and
+ * the PR is not back yet, within the car's wait for it.
+ */
+export async function inTriage(ctx: PassCtx, car: Car, left: readonly CarMember[]): Promise<boolean> {
+  if (car.fixTask === null || car.fixAt === null || left.length !== 1 || ctx.now.toISOString() >= fixUntil(ctx, car.fixAt)) return false;
+  const task = await loadTask(ctx.db, car.fixTask);
+  return !!task && task.item.number === left[0]!.number && task.headAtStart === left[0]!.head;
+}
+
+/**
+ * Before `cars` land under a green tip, which proves the failure gone: ends their triages that still run (`car-fix-ended`). Whether a PR
+ * a triage took out of the merge queue is not back yet: the landing needs every PR queued, so it waits for the pass after.
+ */
+export async function endTriages(ctx: PassCtx, cars: readonly Car[]): Promise<boolean> {
+  let waits = false;
+  for (const car of cars) {
+    const task = car.fixAt !== null && car.fixTask !== null ? await loadTask(ctx.db, car.fixTask) : null;
+    if (!task) continue;
+    if (isLive(task) && !ctx.dryRun) {
+      await ctx.emit({ kind: "car-fix-ended", item: task.item, head: task.headAtStart, car: task.trigger.carFix?.car ?? car.id, reason: "a car above it, which holds its pull requests, is green" });
+    }
+    const m = car.members.find((x) => x.number === task.item.number && x.head === task.headAtStart);
+    waits ||= !!m && !queuedAt(ctx, m) && !ridesIn(ctx, car, m) && !mergedByHand(ctx, m);
+  }
+  return waits;
+}
+
+/**
  * When the hold of red car `car` started: its first failed job. A car failed through its build stores no firstFailedAt; its last update
  * stands in, so every hold ends. A moved car's hold counts from the red car it moved from: it carries no first failed job of its own
  * until its fresh CI fails.
@@ -1303,7 +1334,7 @@ async function withoutByHand(ctx: PassCtx, train: Train, car: Car, reading: CarC
 
 /** The lowest red car's turn in handleFailures. Returns the train after. */
 async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions): Promise<FailureOutcome> {
-  const idx = train.cars.findIndex((c) => c.burstId !== null && readings.get(c.id)?.state === "failed");
+  const idx = train.cars.findIndex((c) => c.burstId !== null && readings.get(c.id)?.state === "failed" && !o.shielded?.has(c.id));
   if (idx < 0) return { train, red: null };
   let car = train.cars[idx]!;
   let reading = readings.get(car.id)!;
@@ -1312,12 +1343,15 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
   if (car.fixAt !== null && !(last && mergedByHand(ctx, last))) {
     const fixing = await carFixed(ctx, train, car, o);
     if (fixing) return { train: fixing, red: fixing.cars.find((c) => c.id === car.id) ?? null };
+    // The verdict is carried out once the PR the triage took out is back in the merge queue: a rerun, a split and a rebuild need it there.
+    const out = car.members.filter((m) => !queuedAt(ctx, m) && !ridesIn(ctx, car, m));
+    if (!ctx.dryRun && await inTriage(ctx, car, out)) return { train, red: null };
   }
-  // A car whose CI never ran waits while every PR is paused (pass.ts readCars): only a triage it already had goes on.
+  // A car whose CI never ran waits while every PR is paused (pass.ts judgeCars): only a triage it already had goes on.
   if (neverRan(reading) && !rebuildServes(ctx) && !ctx.dryRun) return { train, red: null };
   let facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
   if (!(facts.failing !== "unread" && facts.failing.length) && reading.untested && !ctx.dryRun) {
-    // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts readCars),
+    // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts judgeCars),
     // unless the car is paused: resumePaused brings it back.
     if (isPaused(car)) return { train, red: null };
     const at = ctx.now.toISOString();
