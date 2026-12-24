@@ -24,7 +24,7 @@ import { mergeCheckOn } from "../check.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
 import { CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
-import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
+import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead, mayStay } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
@@ -737,8 +737,8 @@ async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions, repin
   try {
     const repo = ctx.repo;
     const who = rebuild.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
-    const rides = new Set(car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number));
-    // A car that holds a version that rides took no CI fix (riding.ts buildCarrying).
+    // A version that rides is built as the car took it: with the work of AutoCraft's the car holds for it, and no other (riding.ts buildCarrying).
+    const rides = new Set(car.members.filter((m) => ridesIn(ctx, car, m) && mayStay(car, m)).map((m) => m.number));
     const look = lookupsBut(rides, { resolution: resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions), fix: rides.size ? async () => null : carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes) });
     const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
     const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, haveBase: baseLookup(ctx), prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, ...look, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });

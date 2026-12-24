@@ -686,7 +686,7 @@ export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: numb
 const ridersOf = (ctx: PassCtx, car: Car): number[] => car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number);
 
 /**
- * Whether the fix of car `car`'s triage is not taken for the versions that ride there: a car with a fix holds none (riding.ts mayRide),
+ * Whether the fix of car `car`'s triage is not taken for the versions that ride there: a car takes no fix while it holds one,
  * and the fix was made with their commits, so the car goes on with them and without it. Told once the fixed PR is back in the merge
  * queue, so whatever becomes of the car finds it there; from then on, whether it is queued or not.
  */
