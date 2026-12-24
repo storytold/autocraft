@@ -108,9 +108,11 @@ test("no post-merge review runs when the merge landed the head the pre-merge rev
   // A conflict resolution or a car fix landed with it: only what it landed beyond the reviewed head is reviewed.
   assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", combined: true }), { reviewed: "bbb" });
   assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", carFixed: true }), { reviewed: "bbb" });
-  // A finding the pre-merge review planned and no fix-up made yet is filed by nobody at a hand merge: the whole merge is reviewed.
+  // A finding a review planned and no fix-up made before the merge is filed, so nothing is read again for it.
   const planned = { ...row, parts: [{ n: 2, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const }] };
-  assert.deepEqual(await postMergeReviewDue(db, planned, "m1", { reviewed: "bbb" }), {});
+  assert.deepEqual((await followUpEffects(db, ITEM, AT, [], [], [], { row: planned })).map((e) => (e.kind === "open-issue" ? e.title : e.kind)), ["Drops the last row"]);
+  // A full review a person asked for had not ended.
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", asked: true }), {});
   await tdb.close();
 });
 

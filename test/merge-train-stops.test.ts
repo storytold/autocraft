@@ -41,19 +41,17 @@ for (const [what, stop] of Object.entries(STOPS)) {
   }
 }
 
-test("a landing leaves a PR another running job works, and keeps no lease of the others", async () => {
+test("a landing does not wait for another running job that works one of its PRs", async () => {
   const w = await carWorld(2);
   await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (7, 'fixup', '{}', 'pipeline', 'running', ?, ?)").run(T0, T0);
   await takeLeases(w.db, ["pr:app#2"], { id: 7, step: "fixup" });
-  assert.deepEqual((await asJob(w.db, () => onePass(w.db, { green: true }))).calls.writes, []);
-  assert.deepEqual(await w.rows("SELECT key, job_id FROM work_leases"), [{ key: "pr:app#2", job_id: 7 }]);
-  assert.equal((await loadTrain(w.db, "app")).cars.length, 1, "its car waits");
+  assert.ok((await asJob(w.db, () => onePass(w.db, { green: true }))).calls.writes.some((x) => x.endsWith(":refs/heads/main")));
   await w.db.close();
 });
 
 test("a push that fails among the starts of a rebuild's cars leaves its car to the next pass; the others start and every write is recorded", async () => {
-  const w = await carWorld(31);
-  await leaveQueue(w.db, 31);
+  const w = await carWorld(9, 3);
+  await leaveQueue(w.db, 1);
   const { calls } = await asJob(w.db, () => onePass(w.db, { green: false, pushFails: (ref) => ref.endsWith("-2") }));
   const cars = (await loadTrain(w.db, "app")).cars;
   assert.ok(cars.length > 2);
@@ -67,8 +65,10 @@ test("a push that fails among the starts of a rebuild's cars leaves its car to t
 });
 
 test("once GitHub's secondary limit refuses the first integration PR of a rebuild, its other PRs are not asked for", async () => {
-  const w = await carWorld(31);
-  await leaveQueue(w.db, 31);
+  const w = await carWorld(9, 3);
+  // Only the bottom car has started.
+  await w.db.prepare("UPDATE merge_batches SET state = 'checking', pr_number = NULL, pr_url = NULL, pr_at = NULL, fork = NULL WHERE id > (SELECT min(id) FROM merge_batches)").run();
+  await leaveQueue(w.db, 1);
   const { calls } = await asJob(w.db, () => onePass(w.db, { green: false, createFails: "HTTP 403: You have exceeded a secondary rate limit" }));
   assert.ok((await loadTrain(w.db, "app")).cars.filter((c) => c.pr === null).length > 1, "more than one car needs a PR of its own");
   assert.equal(calls.writes.filter((x) => x === "pr create").length, 1);

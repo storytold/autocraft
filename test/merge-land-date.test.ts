@@ -15,6 +15,7 @@ import { AUTO_RULE } from "../src/item/contract.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { memberReads } from "./helpers/member-reads.ts";
 
 const REPO = "app";
 const T0 = "2026-12-01T10:00:00.000Z";
@@ -72,8 +73,8 @@ test("a landing's merge commit is dated when it lands, and a retry after a refus
   const querier = {
     query: async (q: string) => {
       const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)?.[1] ?? 0);
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      const members = memberReads(q);
+      if (members) return members;
       return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: pr1, mergeable: "MERGEABLE", maintainerCanModify: false } } };
     },
     spent: 0, remaining: 5000,
@@ -93,13 +94,13 @@ test("a landing's merge commit is dated when it lands, and a retry after a refus
   const LAND1 = "2026-12-20T03:07:00.000Z", LAND2 = "2026-12-20T03:12:00.000Z";
   refuseNext = true;
   let train = await loadTrain(db, REPO);
-  await land(ctxAt(LAND1), train, planLanding(train, new Set([car!.id]), outside, undefined, undefined, false));
+  await land(ctxAt(LAND1), train, planLanding(train, new Set([car!.id]), outside, undefined, false));
   assert.equal(await remoteMain(), outside, "the first push was refused");
   assert.equal(pushes.length, 1);
   const first = pushes[0]!.find((a) => a.endsWith(":refs/heads/main"))!.split(":")[0]!.replace(/^\+/, "");
 
   train = await loadTrain(db, REPO);
-  await land(ctxAt(LAND2), train, planLanding(train, new Set([car!.id]), outside, undefined, undefined, false));
+  await land(ctxAt(LAND2), train, planLanding(train, new Set([car!.id]), outside, undefined, false));
   const landed = await remoteMain();
   assert.notEqual(landed, outside, "the retry landed");
   const parents = (await realExec("git", ["--git-dir", git.dir, "rev-list", "--parents", "-n", "1", landed])).stdout.trim().split(" ").slice(1);

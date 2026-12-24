@@ -6,7 +6,7 @@ import { setCallContext } from "../../src/agents/call.ts";
 import { savePermissions } from "../../src/data/access/index.ts";
 import { claimMergeLane, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/data/merge/lanes.ts";
 import { addCarRepin } from "../../src/data/merge/repins.ts";
-import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
+import { openBurst, saveMainMark, saveTrainMarks, updateCars } from "../../src/data/merge/train.ts";
 import type { Db } from "../../src/db/index.ts";
 import type { ExecResult } from "../../src/github/exec.ts";
 import { runQueue, type ApplyMergeEvent } from "../../src/merge/adapter.ts";
@@ -17,6 +17,7 @@ import { JobScope } from "../../src/runner/job-scope.ts";
 import { slugOf } from "../../src/owners.ts";
 import { queuedSetup } from "./queue-world.ts";
 import { T0, tmpdir, type World } from "../world-db.ts";
+import { memberReads } from "./member-reads.ts";
 
 export const MAIN = "e".repeat(40);
 /** The tip and the branch of the car the world starts with. */
@@ -43,6 +44,8 @@ export async function carWorld(n: number, cars = 1): Promise<World> {
   })), at, "test");
   await updateCars(w.db, "app", opened.map((car, i) => ({ id: car.id, at, set: { pr: { number: 9000 + i, url: `https://github.com/o/app/pull/${9000 + i}` }, fork: "box/app", prAt: at } })));
   await saveMainMark(w.db, "app", { sha: MAIN, by: "train", at });
+  // As an earlier pass read them: a pass stores the repo's rules only when they changed.
+  await saveTrainMarks(w.db, "app", { version: null, unreadable: {}, single: {}, rules: { names: [], strict: false, workflows: false } }, at);
   // Read just now: how old a permission is goes by the wall clock.
   await savePermissions(w.db, [{ login: "maint", repo: "app", permission: "write", checkedAt: new Date().toISOString() }] as never);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'box') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
@@ -65,9 +68,9 @@ export async function lockfileDone(db: World["db"], tip: string): Promise<void> 
   await db.prepare("UPDATE merge_car_repins SET state = 'done', commit_sha = ?").run(tip);
 }
 
-/** PR `n`, in car 1, was pushed to: its approved version rides there, out of the queue. */
-export async function rideOn(db: World["db"], n: number): Promise<void> {
-  const ride = { car: 1, head: headOf(n), at: T0, approved: { login: "maint", at: T0, via: "github" }, since: T0, settled: [], outside: null, newer: [], listed: [], asked: [], fullReview: false };
+/** PR `n`, in car 1, was pushed to: its approved version rides there, out of the queue, on `login`'s approval. */
+export async function rideOn(db: World["db"], n: number, login = "maint"): Promise<void> {
+  const ride = { car: 1, head: headOf(n), at: T0, approved: { login, at: T0, via: "github" }, since: T0, settled: [], outside: null, newer: [], listed: [], asked: [], fullReview: false };
   await db.prepare("UPDATE item_state SET merge_riding = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(JSON.stringify(ride), n);
 }
 
@@ -81,27 +84,32 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
  * `heads`: the PRs GitHub shows at another head than headOf. `back`: what lands holds those heads (commits were taken back). `threads`: the review threads of a PR. `apply`: takes each event the pass tells.
  * `ended`: when the green CI ended (T0). `lost`: PR heads GitHub no longer has, which a rebuild cannot build.
+ * `main`: the default branch's head (MAIN).
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; /** With `red`: the tips it ended red on, else all. */ redTips?: ReadonlySet<string>; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; /** The PRs GitHub shows as drafts, which the tables do not know. */ drafts?: ReadonlySet<number>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; main?: string; /** The repo requires branches up to date with the default branch. */ strict?: boolean; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "redTips" | "during" | "pushFails" | "createFails" | "heads" | "drafts" | "threads" | "back" | "ended" | "strict"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
   const prs = new Map<string, number>([[FIRST_BRANCH, 9000]]);
   const urlOf = (n: number): string => `https://github.com/o/app/pull/${n}\n`;
-  const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null };
+  const runAt = (sha: string) => ({ status: green ? "completed" : "in_progress", conclusion: green ? "success" : null, ...(o.red && (!o.redTips || o.redTips.has(sha)) ? { status: "completed", conclusion: "failure" } : {}) });
   const exec: TrainDeps["exec"] = async (cmd, args) => {
     if (cmd !== "gh") {
       const of = args.indexOf("--is-ancestor");
       if (of >= 0 && !o.back && [...(o.heads?.values() ?? [])].includes(args[of + 1]!)) return { code: 1, stdout: "", stderr: "" };
+      // No car's tip is on the default branch the cars were built on.
+      if (of >= 0 && args[of + 2] === MAIN && args[of + 1] !== MAIN) return { code: 1, stdout: "", stderr: "" };
       if (args.includes("push") && o.pushFails?.(args[args.length - 1]!)) return { code: 1, stdout: "", stderr: "the remote end hung up unexpectedly" };
       if (args.includes("push")) calls.writes.push(`push ${args[args.length - 1]}`);
+      // The commit before a tip's last merge.
+      if (args.includes("rev-parse") && args[args.length - 1]!.endsWith("^1")) return ok("b".repeat(40));
       return ok("");
     }
     const path = args[1] ?? "";
@@ -118,14 +126,14 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
     if (o.silent && /actions\/runs\?head_sha=|commits\/\w+\/check-runs/.test(path)) return ok({ workflow_runs: [], check_runs: [] });
     if (/actions\/runs\?head_sha=/.test(path)) {
       const sha = /head_sha=(\w+)/.exec(path)![1];
-      return ok({ workflow_runs: [{ id: 5, name: "CI", workflow_id: 1, event: "pull_request", ...run, head_sha: sha, created_at: T0, run_started_at: T0, updated_at: o.ended ?? T0 }] });
+      return ok({ workflow_runs: [{ id: 5, name: "CI", workflow_id: 1, event: "pull_request", ...runAt(sha), head_sha: sha, created_at: T0, run_started_at: T0, updated_at: o.ended ?? T0 }] });
     }
-    if (/commits\/\w+\/check-runs/.test(path)) return ok({ check_runs: [{ name: "test", ...run, started_at: T0, completed_at: green ? o.ended ?? T0 : null, details_url: "https://github.com/o/app/actions/runs/5/job/1" }] });
+    if (/commits\/\w+\/check-runs/.test(path)) return ok({ check_runs: [{ name: "test", ...runAt(/commits\/(\w+)/.exec(path)![1]!), started_at: T0, completed_at: green ? o.ended ?? T0 : null, details_url: "https://github.com/o/app/actions/runs/5/job/1" }] });
     if (/commits\/\w+\/status/.test(path)) return ok({ statuses: [] });
     if (/actions\/runs\/\d+\/jobs/.test(path)) return ok({ jobs: [] });
-    if (path.includes("/rules/branches/")) return ok([]);
+    if (path.includes("/rules/branches/")) return ok(o.strict ? [{ type: "required_status_checks", parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: "test" }] } }] : []);
     const pr = Number(/\/pulls\/(\d+)$/.exec(path)?.[1]);
-    if (pr) return ok({ state: "open", user: { login: "box" }, head: { ref: [...prs].find(([, n]) => n === pr)?.[0], repo: { full_name: "box/app" } } });
+    if (pr) return ok({ state: "open", user: { login: "box" }, head: { ref: [...prs].find(([, n]) => n === pr)?.[0], ...(pr === 9000 ? { sha: TIP } : {}), repo: { full_name: "box/app" } } });
     if (/\/check-runs/.test(args.join(" "))) { calls.writes.push("check-run"); return ok({ id: 77 }); }
     if (args.includes("--jq") && args.includes(".parent.full_name")) return ok(slugOf("app"));
     return missing;
@@ -133,11 +141,11 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
   const querier: Querier = {
     spent: 0, remaining: 5000,
     async query(q: string, vars?: { number?: number }) {
+      const members = memberReads(q, (n) => ({ headRefOid: o.heads?.get(n) ?? headOf(n), reviewThreads: { nodes: o.threads?.get(n) ?? [] } }));
+      if (members) { await o.during?.(); return members; }
       if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, headRefOid: vars?.number === undefined ? undefined : o.heads?.get(vars.number) ?? headOf(vars.number), comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: o.threads?.get(vars?.number ?? 0) ?? [] } } } };
-      if (q.includes("latestOpinionatedReviews")) await o.during?.();
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));
-      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: o.heads?.get(n) ?? headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: o.heads?.get(n) ?? headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
+      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: !!o.drafts?.has(n), headRefOid: o.heads?.get(n) ?? headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: o.heads?.get(n) ?? headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
     },
   } as unknown as Querier;
   return { exec, querier };
@@ -149,7 +157,7 @@ export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<strin
   const told = new Map<string, number>();
   const tell = (kind: string, n = 1): void => { told.set(kind, (told.get(kind) ?? 0) + n); };
   const train: TrainDeps = {
-    ...outside(o.green, calls, o), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => MAIN,
+    ...outside(o.green, calls, o), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => o.main ?? MAIN,
     writer: { mint: async () => "installation-token" }, permission: async () => ({ kind: "ok", permission: "write" }),
     tell: async (events) => tell("outside-read", events.length),
   };
@@ -168,7 +176,7 @@ export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<strin
   };
   await new JobScope(JOB, () => {}).run(async () => {
     setCallContext({ jobId: JOB, step: "merge", stage: 6, cancelled: async () => false });
-    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => { tell(e.kind); await o.apply?.(e); } });
+    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild, ...(o.red ? { culprit: null, readLog: async () => null, newFailuresOf: async () => [{ id: "parses_flag", check: "test" }] } : {}) }, apply: async (e) => { tell(e.kind); await o.apply?.(e); } });
   });
   return { told, calls };
 }

@@ -9,7 +9,9 @@ import { ghCancelOwnRuns, ghRestartRuns } from "../src/github/write.ts";
 import type { Exec, ExecResult } from "../src/github/git.ts";
 import { openBurst, updateCars, type CarWithRuns } from "../src/data/merge/index.ts";
 import { githubCarCi, RUN_END_GRACE_MS } from "../src/merge/train/ci.ts";
+import { applyVerdict, carRunsWaitMs, decideFailure } from "../src/merge/train/failure.ts";
 import { firstReads } from "../src/merge/train/reads.ts";
+import type { CarCiReading, Params, PassCtx } from "../src/merge/train/types.ts";
 import type { Querier } from "../src/mirror.ts";
 import { ensureItemRow } from "../src/data/item/index.ts";
 import { setCallContext } from "../src/agents/call.ts";
@@ -218,6 +220,29 @@ test("an ended car's run still open after its cancel is force-cancelled once by 
     assert.equal(await w.pass(RUN_END_GRACE_MS * 8, gh.exec), false);
     assert.equal(gh.calls.length, read, "a car with no run left to end costs no read of GitHub");
   }
+});
+
+test("a red car's run that hangs past the car's wait for it is cancelled, and force-cancelled once the cancel had its time", async () => {
+  const tip = sha("b");
+  const w = await trainWorld([tip]);
+  const start = Date.parse("2026-12-01T10:00:00.000Z");
+  const params = { ciMs: 3_600_000, runs: 4 } as Params;
+  const gh = fakeGh(tip, [[{ id: 1, status: "in_progress" }]], {});
+  const car = { ...w.cars[0]!, members: [5, 6].map((number) => ({ number, head: sha("5"), resolved: false })), fork: "someone/app", firstFailedAt: new Date(start).toISOString() };
+  const facts = { failing: [{ id: "t", check: "test" }], knownFlake: false, culprits: "none" as const, belowRunning: false, wrong: [], above: [] };
+  const cancels = async (ms: number): Promise<(string | undefined)[]> => {
+    const now = new Date(start + ms), at = car.firstFailedAt;
+    const run = { workflow: "ci", createdAt: at, startedAt: at, cancelled: false };
+    const reading: CarCiReading = { state: "failed", first: { runId: 7, job: "test", at }, at: now.toISOString(), ended: false, runs: [{ ...run, runId: 7, completedAt: at, conclusion: "failure" }, { ...run, runId: 1, completedAt: null, conclusion: null }] };
+    const ci = githubCarCi(w.db, { exec: gh.exec, querier: {} as Querier, now: () => now, root: "", mainHead: async () => null });
+    gh.calls.length = 0;
+    await applyVerdict({ db: w.db, repo: "app", ci, params, queue: [], now, dryRun: false, log: () => {} } as unknown as PassCtx, { cars: [car], main: null } as never, car, reading, facts, decideFailure(car, reading, facts, params));
+    return gh.calls.filter((c) => c.endsWith("cancel")).map((c) => c.split("/runs/")[1]);
+  };
+  const wait = carRunsWaitMs(params.ciMs);
+  assert.deepEqual(await cancels(wait - 60_000), []);
+  assert.deepEqual(await cancels(wait + 60_000), ["1/cancel"]);
+  assert.deepEqual(await cancels(wait + 60 * 60_000), ["1/force-cancel"]);
 });
 
 test("a run is never force-cancelled at a tip an active or landed car has, and is cancelled first when no cancel was sent", async () => {

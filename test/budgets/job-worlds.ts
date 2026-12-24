@@ -55,6 +55,7 @@ import { PROTOCOL_VERSION } from "../../src/remote/protocol.ts";
 import { createToken } from "../../src/dash/mcp/tokens.ts";
 import type { Querier } from "../../src/mirror.ts";
 import { STEPS, type Params, type StepContext, type StepDef } from "../../src/runner/steps.ts";
+import { memberReads } from "../helpers/member-reads.ts";
 
 export interface JobWorld {
   w: Pick<World, "db" | "file">;
@@ -166,8 +167,8 @@ async function greenCar(k: number): Promise<JobWorld> {
   const querier = {
     spent: 0, remaining: 5000,
     query: async (q: string) => {
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      const members = memberReads(q);
+      if (members) return members;
       return { repository: Object.fromEntries([...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map(([, n]) => [`pr${n}`, { number: Number(n), state: "OPEN", isDraft: false, headRefOid: heads.get(Number(n)), mergeable: "MERGEABLE", maintainerCanModify: false }])) };
     },
   } as unknown as Querier;

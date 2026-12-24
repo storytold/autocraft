@@ -5,7 +5,7 @@ import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manife
 import { trackedDep } from "../owners.ts";
 import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
-import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, sameApproval, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { writtenRepo } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -27,10 +27,10 @@ export type Applied = {
   queuedBehind: number | null;
   /** The one-line confirmation, the same on every surface. */
   line: string;
-  /** Whether the row's approval is the one it had, or the automatic rule's taken over by the sender: no command withdrew it or gave another. */
+  /** Whether no command withdrew the merge approval the row had. A repeated or taken over approval stands. */
   approvalStands?: boolean;
-  /** The commands ask for a full review before the merge. */
-  asksReview?: boolean;
+  /** The commands ask for a change of the PR: parts to fix, an instruction, an update, or something of the author. A review, a question or a repeated merge asks for none. */
+  asksChange?: boolean;
   /** The parts a `fix` planned, also those that were planned already. */
   fixes?: number[];
 };
@@ -442,6 +442,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     return r.kind === "pr" && by.login !== AUTO_RULE && r.goal === "merge" && r.started?.login === AUTO_RULE && r.approved?.login === AUTO_RULE
       && !!head && (r.mergeQueued ?? r.mergePaused ?? r.mergeStarted)?.head === head ? { ...by, at: r.started.at } : null;
   };
+  /** Whether the approved version of the PR has its place in the merge queue or a car, at the PR's head or behind newer commits (ItemRow.mergeRiding). */
+  const inTrain = (): boolean => r.kind === "pr" && r.goal === "merge" && r.approved !== null && !r.parked && (!!r.mergeRiding || (!!o.head && (r.mergeQueued ?? r.mergePaused ?? r.mergeStarted)?.head === o.head));
   let pushingPlaced = false;
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
@@ -528,7 +530,9 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     if (r.carry && r.carry.off === undefined) r.carry = null;
   };
 
-  let stands = true, asksReview = false;
+  // `change`: a change of the PR is asked for (Applied.asksChange).
+  let stands = true, change = false;
+  const merges = list.some((c) => c.word === "merge");
   const fixes: number[] = [];
   for (const c of list) {
     const approved = r.approved;
@@ -537,6 +541,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "yes":
         break;
       case "review":
+        // A PR approved for merge whose approved version has its place in the merge train keeps the approval: the review runs beside it.
+        if (inTrain()) {
+          r.fullReview = true;
+          start("merge");
+          lines.push(t("Review started by {login}; the approved version stays in the merge queue.", who));
+          break;
+        }
         start("review");
         r.approved = null;
         r.fullReview = false;
@@ -556,7 +567,6 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           break;
         }
         r.fullReview = c.fullReview || fixUpBlind;
-        asksReview = r.fullReview;
         // A full review the person asks for is a new one: the rule's reviews do not count for it.
         if (!r.fullReview) r.started = ruleStart() ?? r.started;
         start("merge");
@@ -691,10 +701,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           planned.push(p.n);
         }
         fixes.push(...planned);
+        // A bare fix-up with a merge repeats the approval; parts named by number are a change asked for.
+        if (planned.length && (c.parts !== null || !merges)) change = true;
         const unstarted = r.goal === null;
         const nothing = c.parts === null && !planned.length && !done.length;
         if (unstarted) start("review");
-        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = asksReview = true;
+        else if (nothing && r.goal === "merge" && !(fixUpBlind && reviewEnded)) r.fullReview = true;
         if (planned.length) lines.push(t("Planned: part {parts}.", { parts: listOf(planned) }));
         if (done.length) lines.push(t("Part {parts} is fixed already.", { parts: listOf(done) }));
         if (nothing) {
@@ -746,6 +758,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
+        if (c.form === "push") change = true;
         const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? answeredParts() : {});
         if (c.form === "read-only") {
           tasks.push(spec);
@@ -762,6 +775,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           r.answers = [...(r.answers ?? []), { login: by.login, at: by.at, questionId: o.question?.id ?? null, words: c.instructions.trim() }].slice(-ANSWERS_KEPT);
         }
         if (!again) {
+          change = true;
           placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;
         }
@@ -775,7 +789,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           requestedBy: by, headAtStart: o.head,
         };
         const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login });
-        if (spec.pushes) placePushing(spec, what);
+        if (spec.pushes) { change = true; placePushing(spec, what); }
         else {
           tasks.push(spec);
           lines.push(t("Queued: {what}.", { what }));
@@ -783,6 +797,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       }
       case "update": {
+        change = true;
         // The conflict kind is the whole merge of the default branch: nothing to do when the branch holds it, a clean merge pushed
         // with no model, or conflicts a model resolves. Its key ties the work after it to this update, not to another message's.
         const key = `${by.via}:${by.login}:${by.at}:${++updates}`;
@@ -795,6 +810,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "autorepin": {
         const target = "target" in c && typeof c.target === "string" ? c.target : null;
         if (repinTarget(target) !== "off") {
+          change = true;
           placePushing(doSpec(target, "push", "autorepin"), target ? t("autorepin {target}", { target }) : t("autorepin"));
           break;
         }
@@ -811,6 +827,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       }
       case "ask-author":
+        change = true;
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
           // Words over GitHub's comment limit are posted whole in several comments (commentPieces); the mention starts the first.
@@ -906,7 +923,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         lines.push(t("Released by {login}; nothing is started.", who));
         break;
     }
-    if (approved !== r.approved && !sameApproval(approved, r.approved) && !(approved?.login === AUTO_RULE && r.approved)) stands = false;
+    if (approved && !r.approved) stands = false;
   }
   // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
   // its question.
@@ -947,6 +964,6 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   return {
     row: r, tasks: kept, effects, cancel: all ? "all" : replaced, queuedBehind: all ? null : queuedBehind,
     line: lines.join(" ") || t("Nothing changed on {ref}.", { ref: refText(row) }),
-    approvalStands: stands, asksReview, fixes,
+    approvalStands: stands, asksChange: change, fixes,
   };
 }

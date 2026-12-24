@@ -1744,17 +1744,6 @@ describe("next() on a pull request", () => {
     await db.close();
   });
 
-  test("a PR whose reviews the landing could not read stays held on the backoff until a read succeeds, however many periods pass", () => {
-    const covered = { ...pr().review, finalCovered: true };
-    const at = "2026-11-29T09:00:00.000Z";
-    const unread = (now: string) => decide(pr({ now, row: approved(), review: covered, merge: { ...pr().merge, reviewsUnread: { failures: 3, at } } }));
-    for (const now of ["2026-11-29T09:05:00.000Z", "2026-11-29T09:15:00.000Z", "2026-11-29T11:00:00.000Z"]) {
-      const held = unread(now);
-      assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now, `held at ${now}: ${JSON.stringify(held)}`);
-    }
-    assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge", "a successful read resets the failures and the PR goes on");
-  });
-
   test("a PR whose approver's write access the landing could not read waits on the backoff and asks nobody, until a read succeeds", () => {
     const covered = { ...pr().review, finalCovered: true };
     const at = "2026-11-29T09:00:00.000Z";
@@ -2113,7 +2102,7 @@ describe("next() on a pull request in a merge car", () => {
     working(riding({ live, row: approved({ mergeQueued: { ...at, head: "old0000" } }) }), "queued at another head");
   });
 
-  test("the PR's own CI at an unchanged head takes it out of its car only for a new failure of its own", () => {
+  test("the PR's own CI at an unchanged head does not take it out of the queue or its car while it shows no new failure of its own", () => {
     const open: Record<string, Partial<PrFacts["ci"]>> = {
       pending: { state: "pending", running: 2 }, unreported: { state: "unreported", total: 0 }, unread: { state: "unread", total: 0 },
       "still running": { ...red, running: 1 }, "log not read": { ...red, noNewFailures: "unknown" }, transient: { ...red, transient: true },
@@ -2123,21 +2112,21 @@ describe("next() on a pull request in a merge car", () => {
       const facts = (over: Partial<PrFacts> = {}) => riding({ ci: { ...pr().ci, ...ci }, ...over });
       const stays = decide(facts());
       assert.ok(stays.type === "merge" && stays.hold.ref === "batch:3", `${why}: ${JSON.stringify(stays)}`);
-      // The normal checks decide without the car: it ended, it holds another head, or the PR had left the queue.
-      const out = decide(facts({ merge: pr().merge }));
-      assert.notEqual(out.type, "merge", `${why}: its car ended`);
-      assert.notEqual(decide(facts({ merge: { ...inCar, batch: { ...inCar.batch, head: "old0000" } } })).type, "merge", `${why}: the car holds another head`);
-      assert.notEqual(decide(facts({ row: approved() })).type, "merge", `${why}: the PR left the queue`);
+      assert.equal(decide(facts({ merge: pr().merge })).type, "merge", `${why}: it waits for its next car`);
+      // The normal checks decide on a PR that is not queued.
+      const out = decide(facts({ row: approved() }));
+      assert.notEqual(out.type, "merge", `${why}: the PR left the queue`);
       assert.deepEqual(stays.effects ?? [], out.type === "wait" ? out.effects : [], `${why}: the same reruns are sent in the car`);
     }
     const fork = decide(riding({ ci: { ...pr().ci, forkRunsAwaiting: true } }));
-    assert.ok(fork.type === "wait" && fork.effects.some((e) => e.kind === "approve-runs"), "fork runs that wait for approval take it out");
+    assert.ok(fork.type === "merge" && fork.effects?.some((e) => e.kind === "approve-runs"), "fork runs that wait for approval are approved beside the car");
   });
 
-  test("a new failure of the PR's own takes it out of its car for a CI fix", () => {
-    const n = decide(riding({ ci: red }));
+  test("a new failure of the PR's own starts a CI fix only while no car tests the PR", () => {
+    assert.equal(decide(riding({ ci: red })).type, "merge", "its car decides");
+    const n = decide(riding({ ci: red, merge: pr().merge }));
     assert.ok(n.type === "start-task" && n.task.kind === "ci-fix", JSON.stringify(n));
-    const rerunFailed = decide(riding({ ci: { ...red, knownFlakes: { entries: ["t1"], reruns: 1 }, rerunsAtHead: 1 } }));
+    const rerunFailed = decide(riding({ merge: pr().merge, ci: { ...red, knownFlakes: { entries: ["t1"], reruns: 1 }, rerunsAtHead: 1 } }));
     assert.ok(rerunFailed.type === "start-task" && rerunFailed.task.kind === "ci-fix", "also a flake that failed its reruns");
   });
 });

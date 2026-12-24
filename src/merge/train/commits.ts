@@ -78,6 +78,20 @@ async function tipElsewhere(ctx: PassCtx, c: Car, known?: Parameters<typeof have
 }
 
 /**
+ * Whether the clone has the tip of car `c`: fetched from the branch it was pushed to when the clone lacks it, else taken from the kept
+ * commits or fetched by its id, since GitHub has a commit after its branch went or moved on.
+ */
+export async function haveTip(ctx: PassCtx, c: Car): Promise<boolean> {
+  try {
+    return await tipFromBranch(ctx, c) || await tipElsewhere(ctx, c);
+  } catch (e) {
+    if (e instanceof JobEndedError) throw e;
+    ctx.log(`  ${c.branch}: its tip ${short(c.tip)} could not be fetched: ${textOf(e)}`);
+    return false;
+  }
+}
+
+/**
  * Brings the tip, base and members' heads of each of `cars` into the clone where it lacks them, for car `car` (readingCar). The tip
  * comes first, from the branch it was pushed to: its history holds the others. A clone that has them all costs one git process, and the
  * database is read, once for all cars, only for tips and bases no branch brought. Returns the commits that are nowhere any more, or

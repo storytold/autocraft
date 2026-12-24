@@ -139,15 +139,15 @@ test("a hold close packs the other PRs in one layer under the risky ones", () =>
   assert.deepEqual(numbers(layers), [clean.map((w) => w.item.number), [99]]);
 });
 
-test("cars that keep failing to publish back off for a bounded series, then wait for a change since the last failure", () => {
+test("cars that keep failing to publish back off for a series, then try once per last period, or at once after a change since the last failure", () => {
   const now = Date.parse("2026-03-02T12:00:00Z");
   const last = "2026-03-02T11:50:00Z";
   const none = { mainAt: "2026-03-01T00:00:00Z", queuedAt: ["2026-03-01T00:00:00Z"], releasedAt: "2026-03-01T00:00:00Z" };
   const within = publishWait({ count: 2, inRow: 2, lastAt: last, lastInRowAt: last }, none, now);
   assert.ok(within?.until && within.until > new Date(now).toISOString(), "within the series the next car waits for a period");
   const past = { count: 9, inRow: 9, lastAt: last, lastInRowAt: last };
-  const waits = publishWait(past, none, now + 30 * 86_400_000);
-  assert.ok(waits && waits.until === undefined, "past the series no time ends the wait");
+  assert.ok(publishWait(past, none, now)?.until, "past the series the next car waits too");
+  assert.equal(publishWait(past, none, now + 30 * 86_400_000), null, "and no wait lasts for good");
   for (const change of [{ mainAt: "2026-03-02T11:55:00Z" }, { queuedAt: ["2026-03-02T11:55:00Z"] }, { releasedAt: "2026-03-02T11:55:00Z" }]) {
     assert.equal(publishWait(past, { ...none, ...change }, now), null, `a change after the last failure starts the next car: ${JSON.stringify(change)}`);
   }

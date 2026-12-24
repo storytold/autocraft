@@ -26,6 +26,7 @@ import { validating } from "../gql.ts";
 import { atSimTime } from "./clock.ts";
 import type { SimGithub } from "./github.ts";
 import { addCommit, holdsOf, pairKey, reaches, SIM_APP, SIM_CHECK, simRunId, type ItemSim, type SimJob, type SimRun, type SimState } from "./world.ts";
+import { memberReads } from "../helpers/member-reads.ts";
 
 const ok = (stdout = ""): ExecResult => ({ code: 0, stdout, stderr: "" });
 const fail = (stderr: string, code = 1): ExecResult => ({ code, stdout: "", stderr });
@@ -61,6 +62,8 @@ export function simQuerier(state: SimState): Querier {
       const item = (n: number) => state.items.get(itemId({ repo, number: n }));
       if (query.includes("viewer")) return { viewer: { login: SIM_APP, id: "U-sim" } };
       if (query.startsWith("mutation")) return {};
+      const members = memberReads(query);
+      if (members) return members;
       if (query.includes("reviewThreads")) return { repository: { pullRequest: { author: null, comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: [] } } } };
       if (query.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       if (query.includes("issueOrPullRequest")) {

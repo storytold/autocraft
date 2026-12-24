@@ -10,10 +10,10 @@ import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
-import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
+import { ejectionReleased, loadBatchMembership, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, automatic, itemId, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
+import { askedByPerson, AUTO_RULE, automatic, itemId, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoDisabledText, switchOffText, type AutoSwitch } from "../core/scope.ts";
@@ -67,16 +67,16 @@ export type GuardedRepo = { readonly [guarded]: true; readonly scope: "repo"; re
 export type GuardedFiling = { readonly [guarded]: true; readonly scope: "filing"; readonly owner: string; readonly repo: string; readonly ghName: string; readonly as: "app" };
 /** What an item or repo write accepts. A PR grant is left out, so a merge or CI grant must not type-check there. */
 export type Grant = GuardedItem | GuardedRepo;
-/** `mergedHead`: a live read found the PR merged on GitHub, at this head. */
+/** `mergedHead`: a live read found the PR merged on GitHub, at this head. `code` UNREAD: GitHub did not answer, which says nothing of the PR. */
 export type Refused = { refused: string; code?: string; mergedHead?: string };
 export type Ref = { repo: string; number: number };
 
 export type LiveRead = { state: "OPEN" | "MERGED" | "CLOSED"; head: string; draft: boolean; mergeable: string };
 /**
  * A live read of one PR, which stores its checks. `heads`: the state, head and draft flag of many PRs in one read that stores nothing
- * (mergeable UNKNOWN); a PR GitHub does not return is absent.
+ * (mergeable UNKNOWN); a PR GitHub does not have is absent, and `unread` is told of each that could not be read (without it the read throws).
  */
-export type Live = ((repo: string, number: number) => Promise<LiveRead | null>) & { heads?: (repo: string, numbers: readonly number[]) => Promise<Map<number, LiveRead>> };
+export type Live = ((repo: string, number: number) => Promise<LiveRead | null>) & { heads?: (repo: string, numbers: readonly number[], unread?: (number: number, error: unknown) => void) => Promise<Map<number, LiveRead>> };
 
 /** The live read of the merge step: fetches the PR's checks (and stores them), which carry head, state, draft and mergeable. */
 export function liveOf(db: Db, q: Querier): Live {
@@ -85,10 +85,13 @@ export function liveOf(db: Db, q: Querier): Live {
     return c ? { state: c.state as LiveRead["state"], head: c.head_oid, draft: c.is_draft, mergeable: c.mergeable ?? "UNKNOWN" } : null;
   };
   return Object.assign(one, {
-    heads: async (repo: string, numbers: readonly number[]) => new Map((await readHeads(q, repo, numbers)).map((h): [number, LiveRead] =>
+    heads: async (repo: string, numbers: readonly number[], unread?: (number: number, error: unknown) => void) => new Map((await readHeads(q, repo, numbers, unread)).map((h): [number, LiveRead] =>
       [h.number, { state: h.state as LiveRead["state"], head: h.head_oid, draft: h.is_draft, mergeable: "UNKNOWN" }])),
   });
 }
+
+/** The code of a refusal that is only a live read GitHub did not answer: nothing is known of the PR, so nobody acts on it but by reading again. */
+export const UNREAD = "unread";
 
 const short = (s: string | null): string => (s ?? "none").slice(0, 7);
 
@@ -149,10 +152,10 @@ export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFilin
 
 /**
  * A live read that the PR is open at `head`, or why not. With `limits`, a read GitHub's rate limit held back throws instead of
- * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit. With `onMove`, a PR open at another head
- * passes, unless it is a draft now, and `onMove` is told that head.
+ * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit. `merge`: the PR itself is to be merged, so a
+ * draft is refused at any head; with its `onMove`, a PR open at another head passes, and `onMove` is told that head.
  */
-async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false, onMove?: (now: string) => void): Promise<Refused | null> {
+async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false, merge?: { onMove?: ((now: string) => void) | undefined }): Promise<Refused | null> {
   const name = `${ref.repo}#${ref.number}`;
   let read: LiveRead | null;
   try {
@@ -160,11 +163,12 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
   } catch (e) {
     // A read GitHub's rate limit held back says nothing about the PR: for these callers it is not a refusal, the pass or write waits for the limit.
     if (limits && isRateLimited(e)) throw e;
-    return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
+    return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}`, code: UNREAD };
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
   if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})`, ...(read.state === "MERGED" ? { mergedHead: read.head } : {}) };
-  if (read.head !== head && onMove && !read.draft) { onMove(read.head); return null; }
+  if (merge && read.draft) return { refused: `${name}: a draft on GitHub` };
+  if (read.head !== head && merge?.onMove) { merge.onMove(read.head); return null; }
   return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
 }
 
@@ -193,8 +197,8 @@ export type LandMember = { number: number; head: string; car?: number };
 /** A refusal of a member (`number`), or of the repo whatever its members. */
 type MemberRefused = Refused & { number?: number };
 
-/** The code of a refused push of a PR that still has its place in the merge queue: it leaves it once the item heard of the change. */
-export const STILL_QUEUED = "still-queued";
+/** The code of a push of AutoCraft's own refused while the PR's approved head has a place it would lose, or is landing: tried again later. */
+export const PLACE_HELD = "place-held";
 
 /** The code of a refused merge of the automatic rule's that a switch pauses: it may land once the switch is on again. */
 export const SWITCH_OFF = "switch-off";
@@ -250,7 +254,7 @@ async function storedMerges(db: Db, repo: string, members: readonly LandMember[]
 /**
  * guardQueuedMerge of several PRs of one repo: who each is merged as, or the refusal of the first, in the order given, that does not
  * pass. What is stored is read first (storedMerges), then GitHub once for the PRs up to the first
- * one refused (Live `heads`; one by one where `live` has none). A PR GitHub shows closed or at another head is read again with its
+ * one refused (Live `heads`; one by one where `live` has none). A PR that could not be read is refused with UNREAD. A PR GitHub shows closed or at another head is read again with its
  * checks, which stores them, so the item core learns of it. A member a running car holds (`car`) passes at another head too: `moved`
  * has the head GitHub shows for each such PR.
  */
@@ -259,17 +263,18 @@ async function queuedMerges(db: Db, repo: string, members: readonly LandMember[]
   let read: Live = live;
   if (live.heads && passed.length) {
     try {
-      const heads = await live.heads(repo, passed.map((m) => m.number));
-      read = async (_repo, number) => heads.get(number) ?? null;
+      const unread = new Map<number, unknown>();
+      const heads = await live.heads(repo, passed.map((m) => m.number), (number, error) => { unread.set(number, error); });
+      read = async (_repo, number) => { if (unread.has(number)) throw unread.get(number); return heads.get(number) ?? null; };
     } catch (e) {
       read = async () => { throw e; };
     }
   }
   const moved = new Map<number, string>();
   for (const m of passed) {
-    const refused = await liveAt({ repo, number: m.number }, m.head, read, "head", true, m.car === undefined ? undefined : (now) => moved.set(m.number, now));
+    const refused = await liveAt({ repo, number: m.number }, m.head, read, "head", true, { onMove: m.car === undefined ? undefined : (now) => moved.set(m.number, now) });
     // The item core learns of a push the mirror does not show yet; it knows the push of a version that rides already.
-    if (read !== live && (refused || (moved.has(m.number) && !m.rides))) await live(repo, m.number).catch(() => null);
+    if (read !== live && refused?.code !== UNREAD && (refused || (moved.has(m.number) && !m.rides))) await live(repo, m.number).catch(() => null);
     if (refused) return { ...refused, number: m.number };
   }
   return refusal ?? { as, moved };
@@ -478,12 +483,11 @@ export const TASK_PUSH_ACTION: Partial<Record<TaskKind, string>> = { fix: "fixup
 
 /**
  * The item core's grant for a task's push to a PR's branch (src/task/gate.ts, design 3.2 step 6): the core is on (setting core_v2),
- * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, it is out of the
- * merge queue at `head`, and it is still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
+ * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, and it is still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
  * conditions (I4, I8) right before; this grant is what write.ts takes. AutoCraft's own push on automatic work also needs the global
- * switch and the repo's Fix switch on.
+ * switch and the repo's Fix switch on. `ownBranch`: the push goes to a branch of AutoCraft's own, not to the PR's.
  */
-export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live): Promise<Guarded<AskKind> | Refused> {
+export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live, o: { ownBranch?: true } = {}): Promise<Guarded<AskKind> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const row = await loadItemRow(db, ref);
@@ -496,8 +500,15 @@ export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: stri
   if (!want || !task.pushes) return { refused: `${name}: a ${task.kind} task does not push` };
   if (task.state !== "running") return { refused: `${name}: ${task.kind} task ${taskId} is ${task.state}` };
   if (task.headAtStart !== head) return { refused: `${name}: ${task.kind} task ${taskId} started at ${short(task.headAtStart)}, not ${short(head)}` };
-  // A car may land the approved version of a PR that keeps its place in the merge queue: the PR leaves it before anything is pushed.
-  if ((row.mergeQueued ?? row.mergePaused)?.head === head) return { refused: `${name}: still in the merge queue at ${short(head)}`, code: STILL_QUEUED };
+  // A push during the landing of the head could come after GitHub merged the PR. In the queue, only a car that keeps the approved version
+  // after a push lets one of AutoCraft's own through (src/item/next.ts); a change a person asked for has ended that place.
+  if (!o.ownBranch) {
+    if (row.mergeStarted?.head === head) return { refused: `${name}: ${short(head)} is landing`, code: PLACE_HELD };
+    if ((row.mergeQueued ?? row.mergePaused)?.head === head && !askedByPerson(task)) {
+      const car = (await loadBatchMembership(db, [ref])).get(`${ref.repo}#${ref.number}`);
+      if (car?.head !== head || !car.keeps) return { refused: `${name}: ${short(head)} waits in the merge queue, and no car keeps it after a push`, code: PLACE_HELD };
+    }
+  }
   // AutoCraft's own push on automatic work, which no person asked for, needs the global switch and the repo's Fix switch now: a
   // switch turned off while the task ran stops its push.
   if (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE)) {

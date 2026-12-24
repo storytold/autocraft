@@ -72,6 +72,9 @@ export type Waiting = {
   alone?: AloneWhy[];
 };
 
+/** A car member whose content the automatic rule's check has no answer for (PassCtx.unread), at its car head, since the first read that gave none. */
+export type Unread = { head: string; since: string | null };
+
 /** The approved version of a PR that rides in car `car` after a push to the PR (riding.ts), as its queue entry was. */
 export type Riding = Waiting & { car: number; ride: MergeRiding };
 
@@ -126,15 +129,18 @@ export type Car = {
   /** When its first failed job was seen, and that job's name. */
   firstFailedAt: string | null;
   failedJob: string | null;
-  /** Reruns of its failed jobs (at most one per tip), and when the last one was asked for. */
+  /**
+   * Reruns of its failed jobs (failure.ts MAX_RERUNS per tip), and when the last one, of either kind, was asked for: null beside a count
+   * when none could start.
+   */
   ciReruns: number;
   ciRerunAt: string | null;
+  /** Reruns of jobs GitHub or its machines ended (failure.ts infraOf): they say nothing about the car's code and use up no other rerun. */
+  infraReruns: number;
   /** When its first refused rerun was taken back: the refusal bound counts from it. Null: none refused, or a rerun started or counts as used since. */
   rerunRefusedAt: string | null;
   /** The merge.culprit call it waits for; null: none asked. */
   culpritCall: number | null;
-  /** The one rebuild of a car on which no check reported within the CI report bound. */
-  silentRebuilt: boolean;
   /** Its integration branch was deleted after it ended. */
   branchGone: boolean;
   /** The task it waits on (AutoCraft's tip build in a repo with no CI), or null. */
@@ -151,7 +157,7 @@ export type Car = {
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
   /**
-   * The PRs of a red car moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that car's
+   * The PRs of a red car moved to the top of the train while its failure is diagnosed: it carries that car's
    * triage, culprit call, reruns and wait note. `parentId` names that red car, or, for a moved car rebuilt while it waits for its
    * triage (outside.ts rebuildUnder), the moved car it rebuilt, whose parents lead back to the red car (outside.ts movedFrom). A
    * moved car is never moved again.
@@ -188,7 +194,6 @@ export type NewCar = {
   parentId?: number | null;
   /** `checking` while resolutions are missing or its PR is not open yet. */
   state?: "checking" | "open";
-  silentRebuilt?: boolean;
   taskId?: number | null;
   /** Car.carFixes. */
   carFixes?: number[];
@@ -256,7 +261,7 @@ export type Params = {
  * those below to land because they conflict with the default branch, and are rebuilt then (outside.ts conflictAt; no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-/** `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
+/** `red` (the failed car ahead) and `publish` (cars of the repo did not publish) are in stored waits of an earlier version only. */
 export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 /**
@@ -334,7 +339,8 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
  * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: other checks reported on the tip,
  * with whatever `state` they give, but its pull request CI did not run, in a repo not known to have none: the car lands only once it
- * did. `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
+ * did. `failed`: every failure of a red tip that counts, by the name of its job, check, status or run. `open`: the workflow runs still going that may still fail a job that counts, not one that only waits for a person's approval or
+ * runs optional jobs (absent: every run still going). `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
  * not asked, or the PR is not open at the tip).
  */
 /**
@@ -345,28 +351,34 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
 export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
 
 /**
- * The failed checks of a red tip on which a job failed in its setup (ci.ts setupFailures): `checks` failed there, before any of the
- * repo's code ran, or only follow such a failure; `other` are the rest.
+ * The failed checks of a red tip some of whose jobs GitHub or its machines ended (ci.ts infraFailures). `setup`: jobs none of whose code
+ * ran yet; `stopped`: jobs ended while their code may have run, which a change that hangs also brings about; `other`: the rest. A job
+ * that only reports such a job goes with it.
  */
-export type SetupFailures = { checks: string[]; other: string[] };
+export type InfraFailures = { setup: string[]; stopped: string[]; other: string[] };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; setup?: SetupFailures };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; infra?: InfraFailures; open?: number[]; failed?: string[] };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
- * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first refused try), `used` (no rerun can start:
- * nothing can be rerun, the refusal is final, or it went on past that bound; the car is handled as one whose rerun was used).
+ * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first refused try; a rate limit, a GitHub or
+ * network error or a missing token counts as no refusal), `used` (no rerun can start: nothing can be rerun, the refusal is final, or
+ * it went on past that bound; the car is handled as one whose rerun was used).
  */
 export type RerunStart = "started" | "again" | "used";
+
+/** `infra`: the rerun counts in Car.infraReruns. `rest`: runs the last rerun was asked for too and that did not start: no new rerun. */
+export type RerunKind = "infra" | "rest";
 
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
 
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
- * held back the reads before it, or a merge pause, an unread check of its head or findings being judged (`pause`) hold a member out of the queue.
+ * held back the reads before it, or a merge pause (`pause`) holds a member out of the queue, or nothing was refused about this car
+ * (`answer`): GitHub, the network or git gave no answer, or a switch or the write budget holds every start back.
  */
-export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
+export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause" | "answer"; cause?: unknown };
 
 export type StartAllOptions = {
   /** Ended cars whose runs still going are cancelled first (`cancel`). */
@@ -401,9 +413,14 @@ export interface CarCi {
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
-  rerunFailed(car: Car, runIds: readonly number[]): Promise<RerunStart>;
-  /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
-  cancel(car: Car): Promise<boolean>;
+  rerunFailed(car: Car, runIds: readonly number[], kind?: RerunKind): Promise<RerunStart>;
+  /**
+   * Closes and reopens the car's PR, for the `time`th time, so that GitHub creates the workflow runs it did not: `asked`, `again` (no
+   * answer, or a member is held: the next pass asks), or `refused` (that PR cannot be reopened). Absent (a stand-in): `refused`.
+   */
+  askRuns?(car: Car, time: number): Promise<"asked" | "again" | "refused">;
+  /** Cancels the car's runs still going (`force`: with GitHub's force-cancel, for runs a cancel did not end); whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
+  cancel(car: Car, force?: boolean): Promise<boolean>;
   /**
    * Ends the workflow runs still open at the tips of ended cars of one repo (reads.ts FirstReads `withRuns`): one its cancel did not end
    * is force-cancelled. Whether the next pass is to look again at once. Absent (a stand-in): no run is left open.
@@ -423,9 +440,10 @@ export interface CarCi {
   tipGreen(repo: string, sha: string, mainHead?: string): Promise<TipGreen>;
   /**
    * Whether the repo's rules require a branch up to date with the default branch before it merges (src/merge/required-checks.ts):
-   * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Absent: true.
+   * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Null: GitHub could not be read, now or
+   * before. Absent: true.
    */
-  upToDate?(repo: string): Promise<boolean>;
+  upToDate?(repo: string): Promise<boolean | null>;
 }
 
 // ---- failures -------------------------------------------------------------------
@@ -447,8 +465,13 @@ export type FailureFacts = {
   failing: FailingTest[] | "unread";
   /** The failures are all the repo's known flakes (src/merge/flakes.ts). */
   knownFlake: boolean;
-  /** Every new failure is a job that failed in its setup, or follows one, and the car's rerun is not used. Absent: not so. */
-  setup?: true;
+  /**
+   * GitHub or its machines ended every job that newly failed (InfraFailures: `stopped` when one of them may have run code); `outage`: jobs
+   * fail so outside the train too. Absent: not so, or a rerun did not help.
+   */
+  infra?: "setup" | "stopped" | "outage";
+  /** A failed job's log could not be read just now, so it is not known whether it names a PR. */
+  logUnread?: true;
   /**
    * Culprits the trace or the triage session named; else the triage session's or the culprit call's answer: `asking` while the call
    * runs, `flake` when either judged a flake, `none` when neither named a PR (the session's `unclear` included).
@@ -466,15 +489,15 @@ export type FailureFacts = {
 };
 
 /**
- * What to do with a red car. `wait`: until `why` ends; `rerun`: rerun its failed jobs once on the same commit; `eject`: drop the
+ * What to do with a red car. `wait`: until `why` ends; `rerun`: rerun its failed jobs on the same commit; `eject`: drop the
  * culprits, cancel the car, rebuild everything behind as one layered batch; `split`: K stacked parts, members in order; `outside`:
  * the failure points outside the car (redmain.ts takes it); `car-fix`: the car's last PR gets the triage session (`needs-car-fix`), which
  * fixes the car where the fix is clear, and the car is rebuilt with the fix. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
-  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "setup-rerun" | "tip-run" | "main-rerun" }
+  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "runs-going" | "infra" | "outage" | "tip-run" | "main-rerun" }
   | { kind: "car-fix" }
-  | { kind: "rerun"; why: "known-flake" | "model-flake" | "setup" | "single"; runIds: number[]; requeue?: number[] }
+  | { kind: "rerun"; why: "known-flake" | "untraced" | "model-flake" | "infra" | "rest"; runIds: number[] }
   | { kind: "eject"; culprits: Culprit[] }
   | { kind: "split"; parts: CarMember[][]; requeue?: number[] }
   | { kind: "outside"; failing: FailingTest[] };
@@ -531,15 +554,19 @@ export type PassCtx = {
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
   /**
-   * PRs held out of the queue only by a merge pause, unread pins, an unread sensitive-content check or other reviewers' findings being judged (ItemRow.mergePaused), each with the head it was queued at: a
+   * PRs held out of the queue only by a merge pause (ItemRow.mergePaused), each with the head it was queued at: a
    * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
    * unstarted; one whose CI had started keeps running. With them, the approved versions that ride (`riding`) whose merge a switch
-   * holds (src/merge/adapter.ts ridingEntries); the landing adds one held by a switch turned off during the pass.
+   * or the daily merge limit holds (src/merge/adapter.ts ridingEntries); the landing adds one held by a switch turned off during the pass.
    * Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
-  /** Of `paused`, the PRs whose outside findings are being judged, which a car waits for up to a bound (pass.ts judgedTooLong). */
-  judged?: ReadonlySet<number>;
+  /**
+   * Car members held out of the queue only because the content of their head was never read (ItemRow.mergePaused `unread`), by number:
+   * their car does not land, and everything else of the pass takes them as queued. `since`: the first read that gave no answer, null
+   * while none is stored. Absent: none.
+   */
+  unread?: ReadonlyMap<number, Unread>;
   /**
    * PRs whose approved version rides in a car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its car. They
    * are not in `queue`: their car, or the car it is rebuilt as, keeps them and lands them at that head, and no other car takes them

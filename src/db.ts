@@ -36,6 +36,7 @@ import { inboxKeysSqlite } from "./db/inbox-keys.ts";
 import { outsideBudgetOnlySqlite } from "./db/outside-budget-only.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
+import { widenQueueStates } from "./db/queue-states.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
 import { backfillItemSessionsSqlite } from "./db/item-session-flags.ts";
@@ -211,7 +212,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "fix_task", "INTEGER"],
   // The car CI fixes a car was built with (JSON [car_fixes.id]).
   ["merge_batches", "car_fixes", "TEXT"],
-  // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
+  // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/outside.ts movedFrom).
   ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
@@ -791,7 +792,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
   // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
   ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
-  // JSON MergePaused: the head a PR held out of the merge queue only by a merge pause, an unread check of its head or findings being judged was queued at
+  // JSON MergePaused: the head a PR held out of the merge queue only by a merge pause was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
   // JSON MergeRiding: the approved version of the PR that stays in its merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
@@ -811,6 +812,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
   // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
   ["merge_batches", "rerun_refused_at", "TEXT"],
+  // How often the car's failed jobs were rerun because GitHub or its machines ended them (src/merge/train/failure.ts infraOf), apart
+  // from ci_reruns.
+  ["merge_batches", "infra_reruns", "INTEGER NOT NULL DEFAULT 0"],
   // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
   // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
   ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],
@@ -1309,6 +1313,7 @@ function open(path: string): DatabaseSync {
   }
   db.exec(schema);
   widenTaskKinds(db);
+  widenQueueStates(db);
   addColumns(db);
   dropColumns(db);
   for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);

@@ -5,7 +5,7 @@
 // history ends, each open item gets the generator's moves that should end its state (the exit probe): a state none of them
 // ends is a state with no exit. Run as a script, it runs a shard of seeds and prints one JSON line per history.
 import { DatabaseSync } from "node:sqlite";
-import { AUTO_RULE, STATES, WAIT_KINDS, itemId, type ItemKey, type Wait, type WaitKind } from "../../src/item/contract.ts";
+import { goesBesideQuestion, STATES, WAIT_KINDS, itemId, type ItemKey, type Wait, type WaitKind } from "../../src/item/contract.ts";
 import { mainWaitViolation } from "../../src/item/sweep.ts";
 import { testDatabase } from "../test-db.ts";
 import { coreSimDeps } from "../core-sim.ts";
@@ -197,7 +197,7 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
       const quiet = busy + tasking.filter((p) => p === s.state.process).length <= 1;
       const rows = rdb.prepare(`SELECT ${ROW_COLS.join(", ")} FROM item_state`).all() as Row[];
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
-      const live = rdb.prepare("SELECT id, repo, number, kind, pushes, requested_by FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; kind: string; pushes: number; requested_by: string | null }[];
+      const live = rdb.prepare("SELECT id, repo, number, kind, pushes, requested_by, trigger FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; kind: string; pushes: number; requested_by: string | null; trigger: string }[];
       const claimed = new Set((rdb.prepare("SELECT task_id FROM task_runs WHERE ended_at IS NULL").all() as { task_id: number }[]).map((r) => r.task_id));
       // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
       const open = (rdb.prepare("SELECT repo, number, cause FROM questions WHERE state = 'open'").all() as { repo: string; number: number; cause: string }[])
@@ -210,8 +210,8 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
       // A claimed chat runs beside the merge of a PR in the merge queue, so it makes no queued item working (I2).
       const queued = new Set(rows.filter((r) => (r.merge_head ?? r.merge_paused) !== null).map((r) => itemId(r)));
       const liveBy = per(live), pushingBy = per(live, (x) => x.pushes === 1), claimedBy = per(live, (x) => claimed.has(x.id) && !(x.kind === "do" && x.pushes === 0 && queued.has(itemId(x)))), openBy = per(open);
-      // A pushing task a person asked for runs beside the item's open question: the item works or waits with it (I4).
-      const askedBy = per(live, (x) => x.pushes === 1 && x.requested_by !== null && x.requested_by !== AUTO_RULE);
+      // A pushing task a person asked for, or a merge car's triage, runs beside the item's open question: the item works or waits with it (I4).
+      const askedBy = per(live, (x) => x.pushes === 1 && goesBesideQuestion({ requestedBy: x.requested_by === null ? null : { login: x.requested_by, at: "", via: "github" }, trigger: JSON.parse(x.trigger) }));
       for (const it of s.state.items.values()) {
         const id = itemId(it.key);
         const r = byId.get(id);

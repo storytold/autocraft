@@ -11,9 +11,9 @@
 // Nothing waits on a reading. A pull request approved for merge gets one read per new head that AutoCraft's own update or
 // conflict-merge did not push (the planner's outside-read effect, src/effects/writers.ts); a fix task's listing and the merge train's landing (src/merge/train/land.ts) store readings too
 // (outside_reads). A finding of a reading at the head that no outside part settles is fresh (freshOutside): it starts a fix-up
-// before the merge even when AutoCraft's own review planned nothing (src/item/next.ts), and a fresh one at the landing takes the PR
-// out of its car. A PR that has its place in the merge queue or a car keeps it, and does not land, while such a fix-up judges them,
-// until it has a change to push (src/item/next.ts judgesOnly). Neither happens for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
+// before the merge even when AutoCraft's own review planned nothing (src/item/next.ts). A PR that has its place in the merge queue or a
+// car keeps it and lands meanwhile, whatever is found and worked on (src/item/riding.ts placeHolds): a finding nobody worked through by
+// then is named in the status comment. No fix-up starts for findings that are left (outsideLeft): while a switch pauses fix-ups, on a branch AutoCraft
 // cannot push to, once a fix-up for outside findings alone failed on them, or once OUTSIDE_SESSIONS_MAX such fix-ups ran since the
 // approval. The merge goes on and the status comment names the findings no fix-up worked through. A fix-up for outside findings
 // alone never holds the merge and never carries the PR, however it ends (src/item/reduce.ts), but for a finding it confirmed as blocking
@@ -22,7 +22,7 @@
 // changes no file for outside findings (TaskTrigger.outsideLast): each becomes a reason or a follow-up, and a blocking one asks a
 // person.
 import type { Db } from "../db/index.ts";
-import { JUDGING_HOLD_MS, type ItemKey, type OutsideWhy, type Part } from "../item/contract.ts";
+import { type ItemKey, type OutsideWhy, type Part } from "../item/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
@@ -78,7 +78,7 @@ type OutsideTask = Parameters<typeof outsideCounts>[0][number];
 
 /**
  * Why the fresh outside findings at `head` start no fix-up (OutsideWhy); undefined when one starts for them, or there are none. The
- * planner (src/item/facts.ts outsideOf) and the landing (src/merge/train/land.ts landBlocks) both go by it. `fixes-off`: a switch
+ * planner goes by it (src/item/facts.ts outsideOf). `fixes-off`: a switch
  * pauses fix-ups (outsideFixesPaused). `cannot-push`: pushDenied. `failed`: a fix-up for outside findings alone, queued since each
  * one's newest comment was posted, ended failed or with a question; a newer finding or comment starts another, unless one is stuck at
  * this head (TaskResult.stuck). `used-up`: OUTSIDE_SESSIONS_MAX
@@ -116,23 +116,6 @@ export function newerActivity(read: OutsideRead | null, own: (login: string) => 
   return sent ? undefined : newest;
 }
 
-/** Whether a task only judges other reviewers' findings until it has a change to push: a fix-up for them alone, or the check of what one settled. */
-export const judgesOutside = (t: Pick<Task, "kind" | "scope" | "trigger">): boolean =>
-  (t.kind === "fix" && t.trigger.outsideOnly === true) || (t.kind === "review" && t.scope === "fix-check");
-
-/**
- * When the judging of outside findings at `head` that goes on, or ended less than JUDGING_HOLD_MS ago, began: the first of its tasks
- * since the approval with no longer gap after it. A short time in the queue between two of them starts no new hold.
- */
-export function judgedSince(tasks: readonly Pick<Task, "id" | "kind" | "scope" | "trigger" | "headAtStart" | "createdAt" | "endedAt">[], approvedAt: string, head: string, now: string): string | undefined {
-  let since: string | undefined, end = -Infinity;
-  for (const t of tasks.filter((x) => judgesOutside(x) && x.headAtStart === head && x.createdAt >= approvedAt).sort((a, b) => a.id - b.id)) {
-    if (Date.parse(t.createdAt) > end + JUDGING_HOLD_MS) since = t.createdAt;
-    end = Math.max(end, Date.parse(t.endedAt ?? now));
-  }
-  return Date.parse(now) > end + JUDGING_HOLD_MS ? undefined : since;
-}
-
 /** Whether a fix-up changes no file for outside findings (TaskTrigger.outsideLast): their rounds are used up. */
 export const outsideCapped = (counts: { rounds: number }): boolean => counts.rounds >= OUTSIDE_ROUNDS_MAX;
 
@@ -151,11 +134,8 @@ export async function readOutside(db: Db, q: Querier, item: ItemKey, head: strin
   return { ok: true, open: open!.open };
 }
 
-/**
- * readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. `anyHead`: a PR at
- * another head is no failure, and the caller tells by the PR's own head (`headRefOid`).
- */
-export async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean, anyHead = false): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
+/** readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. */
+async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
   let pr: LivePr | null | undefined;
   try {
     const res = (await q.query(OUTSIDE_QUERY, { ...ghRepo(item.repo), number: item.number })) as { repository?: { pullRequest?: LivePr | null } | null } | null;
@@ -165,12 +145,12 @@ export async function fetchOutside(q: Querier, item: ItemKey, head: string, limi
     if (limits?.(e)) throw e;
     return { ok: false, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200) };
   }
-  if (!anyHead && pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
+  if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
   return { ok: true, pr };
 }
 
 /**
- * The open outside findings of each of `prs` (fetchOutside), of one repo, with one access check per author of them all. `held`: GitHub's
+ * The open outside findings of each of `prs` (each with OUTSIDE_FIELDS), of one repo, with one access check per author of them all. `held`: GitHub's
  * rate limit held back the check of one of that PR's authors, so its findings may lack theirs.
  */
 export async function outsideOpen(db: Db, repo: string, prs: readonly LivePr[], own: (login: string | null) => boolean, check: CheckWrites = freshWrites): Promise<{ open: OutsideRef[]; held?: string }[]> {

@@ -27,7 +27,7 @@ import { freshWorker, JOB_WORKER_FRESH_MS, parseDbSites, RUNNER_CRASH_LIMIT, top
 import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, PATHS_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
-import { itemId, type Wait } from "./item/contract.ts";
+import { itemId, mergeRowAt, runsAs, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
 import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
@@ -859,7 +859,23 @@ async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
 }
 
 /**
- * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts readCars): a setup problem of the
+ * A merge car whose CI GitHub starts neither when its PR is reopened nor on a new one (src/merge/train/silence.ts): the car waits in its
+ * place and only a person can say why the repository starts none. One entry per car; gone once its CI reports.
+ */
+async function trainSilentCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadCarsNoted }, { SILENT_PERSON_NOTE }] = await Promise.all([import("./data/merge/index.ts"), import("./merge/train/pass.ts")]);
+  const cars = await loadCarsNoted(db, SILENT_PERSON_NOTE);
+  if (!cars.length) return [ok("train-silent", "/merge-train", { group: "steps" })];
+  return cars.map((c) => ({
+    id: `train-silent:${c.repo}:${c.id}`, state: "warn", group: "steps", repo: c.repo, since: c.updatedAt, to: "/merge-train",
+    text: `GitHub starts no CI for merge car ${c.branch} in ${c.repo}, also after its pull request was reopened and replaced: check the repository's workflows (one that is disabled, a path filter the car does not match, no \`reopened\` trigger). The car waits, and the other cars go on`,
+    brief: "A merge car's CI does not start",
+  }) satisfies Check);
+}
+
+/**
+ * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts judgeCars): a setup problem of the
  * repository, not of a PR, so a person sees the repo and the check here. Ok once no car waits for one.
  */
 async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
@@ -878,6 +894,57 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
     brief: "A merge train waits for a required check",
   }) satisfies Check);
   return out.length ? out : [ok("train-checks", "/merge-train", { group: "steps" })];
+}
+
+/**
+ * A merge car GitHub refuses to land for a reason only a person clears (src/merge/train/land.ts LANDING_REFUSED_NOTE). One entry per car;
+ * gone once it lands.
+ */
+async function trainRefusedCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadCarsNoted }, { LANDING_REFUSED_NOTE }] = await Promise.all([import("./data/merge/index.ts"), import("./merge/train/land.ts")]);
+  const cars = await loadCarsNoted(db, LANDING_REFUSED_NOTE);
+  if (!cars.length) return [ok("train-refused", "/merge-train", { group: "steps" })];
+  return cars.map((c) => ({
+    id: `train-refused:${c.repo}:${c.id}`, state: "warn", group: "steps", repo: c.repo, since: c.updatedAt, to: "/merge-train",
+    text: `GitHub refuses to land merge car ${c.branch} in ${c.repo}: ${c.summary!.slice(LANDING_REFUSED_NOTE.length).replace(/^:\s*/, "")}. Change the repository's rules, or let the app that lands the cars bypass them; the car and its pull requests keep their places, and the landing is tried again every hour`,
+    brief: "GitHub refuses a merge train's landing",
+  }) satisfies Check);
+}
+
+/**
+ * A landing that waits for its approver's write access, which GitHub goes on not answering for and which was never read before
+ * (src/merge/train/land.ts landBlocks): nothing bounds that wait, so a person sees the PR here. One entry per PR; gone once a read works
+ * or another maintainer approves the merge.
+ */
+async function trainApproverCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadApproversUnread }, { APPROVER_READ_FAILURES }, { loadItemRows }, { loadPermissions, permKey }, { approverUnreadOf }, { lastAnswer }] = await Promise.all([
+    import("./data/mirror/index.ts"), import("./merge/writer-reviews.ts"), import("./data/item/index.ts"), import("./data/access/index.ts"), import("./item/facts.ts"), import("./permissions/model.ts"),
+  ]);
+  const none = [ok("train-approvers", "/merge-train", { group: "steps" })];
+  const gates = await loadApproversUnread(db, APPROVER_READ_FAILURES);
+  if (!gates.length) return none;
+  const items = await loadItemRows(db, gates.map((g) => ({ repo: g.repo, number: Number(g.number) })));
+  const waiting = gates.flatMap((gate) => {
+    const at = { repo: gate.repo, number: Number(gate.number) }, row = items.get(itemId(at));
+    // The version that lands: the queued one, or the one that rides in its car after a push, with the approval it was given.
+    const lands = row?.mergeQueued ? row : row?.mergeRiding ? mergeRowAt(row, row.mergeRiding.head, row.mergeRiding.car) : null;
+    const login = lands && runsAs(lands);
+    return lands && login ? [{ ...at, gate, lands, login }] : [];
+  });
+  if (!waiting.length) return none;
+  const known = await loadPermissions(db, waiting);
+  const out = waiting.flatMap(({ repo, number, gate, lands, login }): Check[] => {
+    const perm = known.get(permKey(login, repo));
+    const unread = lastAnswer(perm, "act") === "unknown" ? approverUnreadOf(gate, lands, perm) : null;
+    return unread ? [{
+      id: `train-approver:${repo}:${number}`, state: "warn", group: "steps", repo, since: unread.at, to: itemPath(repo, number),
+      text: `The landing of ${repo}#${number} waits: the write access of its approver ${login} was never read, and the last ${unread.failures} reads in a row failed. Check whether GitHub still knows that account; another maintainer's merge command on the pull request approves it in their own name`,
+      brief: "A landing waits for its approver's access",
+    }] : [];
+  });
+  return out.length ? out : none;
 }
 
 /**
@@ -1108,7 +1175,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, trainRefusedCheck, trainApproverCheck, trainSilentCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

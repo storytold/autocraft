@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import { loadCarLeaves, loadEjections } from "../data/merge/index.ts";
 import { ciReportBoundMs } from "../item/contract.ts";
-import { CONFLICT_NOTE, SILENT_NOTE, UNREPORTED_NOTE } from "./train/ci.ts";
+import { CONFLICT_NOTE, SILENT_NOTE, SILENT_PERSON_NOTE, UNREPORTED_NOTE } from "./train/ci.ts";
 import type { Car, CarCheck, Ejection } from "./train/types.ts";
 
 /**
@@ -39,7 +39,7 @@ export function waitOf(car: Pick<Car, "state" | "prAt" | "createdAt" | "summary"
   const counted = checks.filter((c) => c.role !== "optional");
   const pending = counted.filter((c) => !done(c)).sort((a, b) => Number(b.role === "required") - Number(a.role === "required") || a.name.localeCompare(b.name)).map((c) => c.name);
   if (!counted.length || (!pending.length && car.summary?.startsWith(SILENT_NOTE))) {
-    const until = car.summary?.startsWith(CONFLICT_NOTE) ? null : new Date(Date.parse(car.prAt ?? car.createdAt) + ciReportBoundMs(ciMs)).toISOString();
+    const until = car.summary?.startsWith(CONFLICT_NOTE) || car.summary?.startsWith(SILENT_PERSON_NOTE) || /reopened/.test(car.summary ?? "") ? null : new Date(Date.parse(car.prAt ?? car.createdAt) + ciReportBoundMs(ciMs)).toISOString();
     return { kind: "no-report", until };
   }
   if (pending.length) return { kind: "checks", pending };

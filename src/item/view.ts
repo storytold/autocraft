@@ -1,7 +1,7 @@
 // view(item): everything a surface shows (design 8.3). Status comment, Discord, MCP get_item and the dashboard render it. T1.9.
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Part, Question, View, ViewLabel } from "./contract.ts";
-import { itemId, planQuestion, proposalOf } from "./contract.ts";
+import { itemId, planQuestion, proposalOf, TERMINAL_STATES } from "./contract.ts";
 import type { Break, Task, TaskRun } from "../task/contract.ts";
 import { ciMedianMsOf, eventLinesMany, fullReviewedAtHeads, issuesOfPrs, loadItemRow, loadItemRows, openQuestionsOf } from "../data/item/index.ts";
 import { latestBreaksOf, liveTasksMany, planTasksMany, runsOfTasks } from "../data/task/index.ts";
@@ -20,7 +20,7 @@ import { t } from "../i18n/index.ts";
 import { queueOf, type MergeQueue } from "../merge/adapter.ts";
 import { loadItems, type ItemOf } from "../data/mirror/index.ts";
 import { editedBody } from "../github/edited-body.ts";
-import { delayed, headline, publicLine, stateSaid, yesText } from "./line.ts";
+import { delayed, headline, publicLine, stateSaid, yesText, ridesLine } from "./line.ts";
 
 /** The task a row shows: a running one first, the pushing one before read-only ones, else the oldest queued. */
 function shownTask(tasks: Task[]): Task | null {
@@ -116,6 +116,13 @@ async function heldWhy(db: Db, held: ReadonlyMap<string, { item: ItemKey; call: 
  * item (the item page, get_item) or a few (the monitor's list of the reader's own work, at most YOUR_ITEMS) ask, so lists and the status comment pay nothing.
  */
 export type ViewOptions = { ciMedianMs?: number | null; now?: string; history?: boolean; waits?: boolean };
+
+/** View.rides. A wait on the merge train tells the place itself (line.ts). */
+function ridesOf(row: ItemRow): Pick<View, "rides"> {
+  const head = row.mergeQueued?.head ?? row.mergeRiding?.head;
+  const told = row.state === "waiting" && row.wait?.kind === "ci" && (row.wait.ref.startsWith("queue:") || row.wait.ref.startsWith("batch:"));
+  return head && !told && !TERMINAL_STATES.includes(row.state) ? { rides: { head, car: !!row.mergeRiding } } : {};
+}
 
 function queueFor(row: ItemRow, queues: ReadonlyMap<string, MergeQueue>): View["queue"] {
   if (!row.mergeQueued) return null;
@@ -313,6 +320,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
   const yes = question?.recommendation ?? [];
+  const rides = ridesOf(row);
   const said = stateSaid(row, { question, task, runner: o.runner, held: o.held ?? null });
   const last = planRevisions(o.planTasks ?? []).at(-1) ?? null;
   const current = currentPlan(o.planTasks ?? []);
@@ -324,7 +332,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     kind: row.kind,
     state: row.state,
     label: labelOf(row),
-    line: said.line,
+    line: rides.rides ? `${said.line} ${ridesLine(rides.rides)}` : said.line,
     headline: headline(said),
     public: publicLine(said),
     delayed: row.state === "waiting" && row.wait ? delayed(row.wait, o.now, o.ciMedianMs) : false,
@@ -347,6 +355,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     } : null,
     parts: shownParts(row.parts, open, o.description ?? null),
     ...(row.outsideLeft && { outsideLeft: row.outsideLeft }),
+    ...rides,
     ...(row.mergeLanded && { landed: { head: row.mergeLanded.head, sha: row.mergeLanded.sha, at: row.mergeLanded.at } }),
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,

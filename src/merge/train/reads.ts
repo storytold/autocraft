@@ -18,7 +18,7 @@ import type { Task } from "../../task/contract.ts";
 import { loadCoreHealth } from "../../runner/core-health.ts";
 import { repoHasNoCi } from "../no-ci.ts";
 import { loadParams } from "./params.ts";
-import type { Car, Params, PassCtx, Train } from "./types.ts";
+import type { Car, Params, PassCtx, Train, Waiting } from "./types.ts";
 
 /** The summary start of a car that ended because its CI did not start (registry "Car publish retry"); the publish backoff counts them. */
 export const PUBLISH_FAILED_NOTE = "its CI did not start after";
@@ -69,7 +69,8 @@ export type QueueReads = {
   unstarted: ReadonlySet<string>;
   repinned: ReadonlySet<string>;
 };
-export type PassReads = FirstReads & Partial<QueueReads>;
+/** `paused`: the PRs a merge pause holds (PassCtx.paused), as queued. */
+export type PassReads = FirstReads & Partial<QueueReads> & { paused?: readonly Pick<Waiting, "item" | "head" | "approver">[] };
 
 /** The pass's reads that need only the repo. One wave. */
 export async function firstReads(db: Db, repo: string, now: Date): Promise<FirstReads> {
