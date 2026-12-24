@@ -97,6 +97,16 @@ export async function loadCars(db: Db, ids: readonly number[]): Promise<Map<numb
   return new Map(rows.map((r) => { const c = toCar(r); return [c.id, c] as const; }));
 }
 
+/** The most cars a lineage is looked for in, newest first. */
+const LINEAGE_CARS = 5000;
+
+/** The car below and the parent of each car of `repo` that ended or changed at or after `since`, by id. 1 statement. */
+export async function loadCarLinks(db: Db, repo: string, since: string): Promise<Map<number, { below: number | null; parent: number | null }>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["id", "below_id", "parent_id"]).where("repo", "=", repo).where("updated_at", ">=", since).orderBy("id", "desc").limit(LINEAGE_CARS));
+  return new Map(rows.map((r) => [Number(r.id), { below: numOrNull(r.below_id), parent: numOrNull(r.parent_id) }] as const));
+}
+
 /** The ended car of `repo` with tip `tip`: the landed one, else the newest replaced one (its PRs merged by hand), or null. 1 statement. */
 export async function loadEndedCarAt(db: Db, repo: string, tip: string): Promise<Car | null> {
   const rows = await queryDb(db).all(carViews(db).where("b.repo", "=", repo).where("b.state", "in", ["merged", "superseded"]).where("b.commit_sha", "=", tip)

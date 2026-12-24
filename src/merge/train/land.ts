@@ -29,7 +29,7 @@ import type { Db } from "../../db/index.ts";
 import { itemId, mergeRowAt, runsAs, type ItemRow } from "../../item/contract.ts";
 import { freshWrite, type PermissionFn, type WriteCheck } from "../../remote/permission.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
+import { APPROVER_READ_WINDOW_MS, LANDING_REFUSED_MIN } from "../../stages/registry.ts";
 import { APPROVER_READ_FAILURES, heldBy, heldReason } from "../changes-requested.ts";
 import { gateRow, writerReviews } from "../writer-reviews.ts";
 import { lastAnswer } from "../../permissions/model.ts";
@@ -38,7 +38,7 @@ import { emitTogether } from "../../item/events.ts";
 import { outsideOpen } from "../../task/outside.ts";
 import type { LivePr } from "../../task/review/discussion.ts";
 import { landingCheck, MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, reopenMergeCheck } from "../check.ts";
-import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
+import { freeMergeRoom, holdMergeRoom, mergeDayLeft } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
@@ -56,7 +56,7 @@ const LANDING_READS_MS = 5000;
 /**
  * A refusal only a person can clear: a required human or code-owner review, a ruleset or branch rule, merges only through GitHub's own
  * merge queue, a required check that never reports, or a push the ruleset does not let the app or the pipeline account bypass. The
- * landing's PRs ask a person (`canClear: false`).
+ * cars and their PRs keep their places, and a person is told once (LANDING_REFUSED_NOTE), unless it names a PR's own fault (atFault).
  */
 export const PERSON_REFUSAL = /\breviews? (is |are )?required|approving reviews?|code ?owners?|review from|rule violations?|rulesets?\b|repository rules?|base branch policy|protected branch|must be made through|merge queue|required status checks? .*(is|are) expected|signed commits?|linear history|refusing to allow .* to (create or update|update) workflow/i;
 
@@ -70,23 +70,45 @@ function ruleRefusal(text: string): string | null {
   return `GitHub's repository rules refused the push to the default branch${rules.length ? `: ${rules.join("; ")}` : ""}`;
 }
 
-/**
- * GitHub judges a push by checks, reviews and rules it may not have taken in yet (the merge check is posted seconds before), so a refusal
- * for a person is tried again first: a person is asked at the PERSON_REFUSALS'th in a row, each PERSON_REFUSED_WAIT_MS or more after the
- * one before. Refusals more than PERSON_REFUSED_GAP_MS apart are not in a row.
- */
-const PERSON_REFUSALS = 3;
-const PERSON_REFUSED_WAIT_MS = 60_000;
-const PERSON_REFUSED_GAP_MS = 60 * 60_000;
+/** The summary start of a car GitHub refuses to land for a reason a person clears; health names it (src/health-checks.ts trainRefusedCheck). */
+export const LANDING_REFUSED_NOTE = "GitHub refuses the landing, and a person has to change the repository's rules or the app's rights";
 
-/** Counts a landing of `tip` GitHub refused for a reason a person clears: whether it is time to ask one. */
-async function askPerson(ctx: PassCtx, tip: string): Promise<boolean> {
-  if (!ctx.marks) return true;
-  const had = ctx.marks.refused;
-  const times = (had?.tip === tip && ctx.now.getTime() - Date.parse(had.at) <= PERSON_REFUSED_GAP_MS ? had.times : 0) + 1;
-  if (times >= PERSON_REFUSALS) delete ctx.marks.refused; else ctx.marks.refused = { tip, times, at: ctx.now.toISOString() };
-  await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, ctx.now.toISOString());
-  return times >= PERSON_REFUSALS;
+/**
+ * GitHub judges a push by checks, reviews and rules it may not have taken in yet (the merge check is posted seconds before), so a person
+ * hears of a refusal for one from this many in a row.
+ */
+const REFUSALS_TOLD = 3;
+
+/** When a tip GitHub refused `times` times in a row, last at `at`, is landed again (ms). */
+const landsAgainAt = (r: { times: number; at: string }): number => Date.parse(r.at) + LANDING_REFUSED_MIN[Math.min(r.times, LANDING_REFUSED_MIN.length) - 1]! * 60_000;
+
+/** Counts a landing of `tip` GitHub refused for a reason a person clears, until one goes through: how many in a row, and when it is tried again. */
+async function noteRefused(ctx: PassCtx, tip: string): Promise<{ times: number; retryAt: string }> {
+  const refused = { tip, times: (ctx.marks?.refused?.times ?? 0) + 1, at: ctx.now.toISOString() };
+  if (ctx.marks) {
+    ctx.marks.refused = refused;
+    await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, refused.at);
+  }
+  return { times: refused.times, retryAt: new Date(landsAgainAt(refused)).toISOString() };
+}
+
+/**
+ * The PRs of `members` (in landing order) a refusal of their push onto `expected` names, by what is in them: each commit GitHub's own lines name, held by the first
+ * PR that brings it in, or a workflow file only one of them changes. None when it names a commit that is no PR's (the car's own merges
+ * break the rule too), or names nothing: the repository's rules then refuse any landing. `text`: what git printed.
+ */
+async function atFault(ctx: PassCtx, members: readonly LandMember[], text: string, expected: string): Promise<Set<number>> {
+  const out = new Set<number>();
+  const commits = new Set(text.split("\n").filter((l) => /^\s*remote:/.test(l)).flatMap((l) => l.match(/\b[0-9a-f]{40}\b/g) ?? []));
+  const file = /(?:create or )?update workflow [`'"]([^`'"\s]+)[`'"]/.exec(text)?.[1];
+  if (!commits.size && !file) return out;
+  for (const m of members) {
+    const r = await ctx.git.git(commits.size ? ["rev-list", m.head, `^${expected}`] : ["diff", "--name-only", `${expected}...${m.head}`, "--", file!]);
+    if (r.code !== 0) return new Set();
+    const has = r.stdout.split("\n").filter((l) => (commits.size ? commits.delete(l.trim()) : l.trim()));
+    if (has.length) out.add(m.number);
+  }
+  return commits.size || (file && out.size > 1) ? new Set() : out;
 }
 
 /** The summary of a car of one: no integration branch, the PR's head lands as it is. */
@@ -300,9 +322,11 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   // unstarted moved car whose triage still runs (outside.ts triageMoved), which rebuildUnder rebuilds on top with its triage kept.
   // A car the landing would carry does not count: it is green, or under a green car, so it waits for no verdict any more, and a green
   // car keeps its wait note (only a red car's triage ends it, failure.ts carFixed). `from` indexes `cars`, the bottom of the stack.
+  // The same goes for one at or below a green car above the landing.
   // Nor does one that conflicts with the default branch, or is above one that does: it is rebuilt whatever its triage says (outside.ts conflictAt).
   const conflict = conflictAt(ctx, train);
-  const held = stack.slice(0, conflict < 0 ? undefined : conflict).findIndex((c, i) => i > top && heldForTriage(c));
+  const proven = Math.max(top, stack.findLastIndex((c) => !!green?.has(c.id)));
+  const held = stack.slice(0, conflict < 0 ? undefined : conflict).findIndex((c, i) => i > proven && heldForTriage(c));
   const keptForTriage = async (from: number, text: string): Promise<boolean> => {
     if (held < 0 || (await triageMoved(ctx, stack[held]!))) return false;
     ctx.log(`  ${cars[from]!.branch}: ${text}; left in its car until the triage of ${stack[held]!.branch} ends`);
@@ -320,8 +344,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch moves from ${short(plan.expected)} to ${short(tip)}` });
     return train;
   }
-  if (ctx.marks?.refused?.tip === tip && ctx.now.getTime() - Date.parse(ctx.marks.refused.at) < PERSON_REFUSED_WAIT_MS) {
-    ctx.log(`  ${repo}: GitHub refused the landing of ${short(tip)}; the next try waits a minute`);
+  const last = ctx.marks?.refused;
+  if (last?.tip === tip && ctx.now.getTime() < landsAgainAt(last)) {
+    ctx.log(`  ${repo}: GitHub refused the landing of ${short(tip)}; it is tried again at ${new Date(landsAgainAt(last)).toISOString().slice(11, 16)} UTC`);
     return train;
   }
 
@@ -443,7 +468,15 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       landingStopped(ctx.db, g), loadMergeCheck(ctx.db, repo, checked), merge || byHand.length ? storedLanding(ctx.db, repo) : null, mergeCheckOn(ctx.db, repo), readJobRun(ctx.db),
     ]));
     if (stopped) { ctx.log(`  ${repo}: not landed: ${stopped.refused}`); return train; }
-    if (!room) { ctx.log(`  ${repo}: the daily merge limit has no room for ${members.length} PRs; waits`); return train; }
+    if (!room) {
+      ctx.log(`  ${repo}: the daily merge limit has no room for ${members.length} PRs; waits`);
+      if (!green || top < 1) return train;
+      const left = await mergeDayLeft(ctx.db, ctx.now);
+      const fits = (i: number): boolean => cars.slice(0, i + 1).flatMap((c) => c.members).filter((m) => !mergedByHand(ctx, m)).length <= left;
+      let at = top;
+      do at = lowerGreen(cars, at, green); while (at >= 0 && !fits(at));
+      return at < 0 ? train : await landLower(at + 1, expected)!();
+    }
     const landing = plan.kind === "car" ? cars : await openBurst(ctx.db, [{ repo, base: expected, tip, below: null, root: expected, members, state: "checking", summary: SINGLE_NOTE }], at, `train:${repo}:${at}`);
     const topCar = landing[landing.length - 1]!;
     /** The top car of a landing that did not go through: a car of one ends, as on every way out of its landing; another only says why it waits. */
@@ -525,21 +558,26 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       await endGroup(w, group);
       throw new MergeLaneLost(repo, ctx.lane!, `the landing of ${topCar.branch}`);
     }
-    const refused = async (why: string, canClear: boolean): Promise<Train> => {
+    /** `person`: only a person clears the refusal, with what git printed for a push. */
+    const refused = async (why: string, person?: { text: string }): Promise<Train> => {
+      const out = person ? await atFault(ctx, members, person.text, expected) : new Set<number>();
+      const again = person && !out.size ? await noteRefused(ctx, tip) : null;
+      const summary = again && again.times >= REFUSALS_TOLD ? `${LANDING_REFUSED_NOTE}: ${why}`.slice(0, 400) : `not landed: ${why}`;
       try {
-        await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [], unlanded(`not landed: ${why}`)));
+        // A note the car has already keeps its time: health shows since when.
+        await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [], topCar.summary === summary ? undefined : unlanded(summary)));
       } finally {
         // Also after a post that failed: GitHub may have taken the success before the failure.
         await reopen();
       }
-      for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear, main: expected, batch: topCar.id });
+      for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: !out.has(m.number), main: expected, batch: topCar.id, ...(again ? { retryAt: again.retryAt } : {}) });
       return train;
     };
     const posted = check ? await inGroup(group, check.post) : null;
     if (posted && !posted.ok) {
       const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      return await refused(why, !posted.denied || !(await askPerson(ctx, tip)));
+      return await refused(why, posted.denied ? { text: "" } : undefined);
     }
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
@@ -559,10 +597,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       const rules = ruleRefusal(`${r.stderr}\n${r.stdout}`);
       const why = (rules ?? (r.stderr || r.stdout).replace(/\s+/g, " ").trim()).slice(0, 300) || `exit code ${r.code}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      // A push the rules refuse, pass after pass (askPerson), waits for a person: each PR asks, leaves the queue and so its car, and is not landed again until a
-      // yes, a new head or a move of the default branch (src/item/facts.ts). Any other refusal (the default branch moved, GitHub or
-      // the network) is read again by the next pass, which sees the new head as an outside push if it moved.
-      return await refused(why, !(rules !== null || PERSON_REFUSAL.test(why)) || !(await askPerson(ctx, tip)));
+      // A PR at fault asks its person, leaves the queue and so its car, and is not landed again until a yes, a new head or a move of the
+      // default branch (src/item/facts.ts). Any other refusal (the default branch moved, GitHub or the network) is read again by the next
+      // pass, which sees the new head as an outside push if it moved.
+      return await refused(why, rules !== null || PERSON_REFUSAL.test(why) ? { text: `${r.stderr}\n${r.stdout}` } : undefined);
     }
     if (ctx.marks?.refused) {
       delete ctx.marks.refused;

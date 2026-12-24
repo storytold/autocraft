@@ -62,7 +62,7 @@ import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts
 import { baseLookup, haveTip, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
-import { buildCarrying, carries, type Held, heldWith, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
+import { buildOver, carries, type Held, heldWith, pausedAt, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, staysOn, whyLeft } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
@@ -302,7 +302,7 @@ function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolea
  * it from landing. `readings` and `green`: the cars' runs as the landing read them. Returns the train after.
  */
 export async function endHeldWait(ctx: PassCtx, train: Train, mainHead: string, readings: ReadonlyMap<number, CarCiReading>, green: ReadonlySet<number>, o: RebuildOptions): Promise<Train> {
-  // With every PR paused a rebuild would end the cars and start none.
+  // With every PR paused a rebuild would end the cars' runs and start none.
   if (!rebuildServes(ctx)) return train;
   const stack = stackOf(train);
   const at = conflictAt(ctx, train);
@@ -423,8 +423,7 @@ export async function movedOnTop(ctx: PassCtx, car: Car): Promise<{ members: Car
   const task = row.fixTask !== null ? await loadTask(ctx.db, row.fixTask) : null;
   const live = !!task && (task.state === "queued" || task.state === "running");
   const triaged = (m: CarMember): boolean => live && task!.item.number === m.number && task!.headAtStart === m.head;
-  const queuedAt = (m: CarMember): boolean => ctx.queue.some((w) => w.item.number === m.number && w.head === m.head);
-  return { members: row.members.filter((m) => queuedAt(m) || carries(ctx, row, m) || triaged(m)), car: carryOf(row) };
+  return { members: row.members.filter((m) => staysOn(ctx, row, m) || triaged(m)), car: carryOf(row) };
 }
 
 /**
@@ -496,14 +495,21 @@ export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[])
  * snapshot (PassCtx.paused). A pause that started since is found by the landing's guard, which then lands the cars below (land.ts).
  */
 export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>
-  new Set(ctx.paused?.size ? stackOf(train).filter((c) => c.members.some((m) => ctx.paused!.get(m.number) === m.head)).map((c) => c.id) : []);
+  new Set(ctx.paused?.size ? stackOf(train).filter((c) => c.members.some((m) => pausedAt(ctx, m))).map((c) => c.id) : []);
+
+/**
+ * Whether a merge pause holds PRs of the train and every PR a rebuild could start a car with (riding.ts rebuildServes): what would
+ * rebuild or end cars waits for the pause to lift.
+ */
+export const pauseHolds = (ctx: PassCtx, train: Train): boolean => pausedCars(ctx, train).size > 0 && !rebuildServes(ctx);
 
 /**
  * Ends the stack's cars from index `from` up (the rows superseded, their runs cancelled, and the integration PRs no rebuilt car
  * reuses left spare; those of `o.newPr` closed with `why.text`) and rebuilds their PRs that are still queued at the same head on `base`,
  * one layer per old car, with no PR that waits in no car, as one layered batch whose CI starts at once, the rebuilt cars on the old cars' open PRs and the spare ones
  * (prSlots, reusePrs). An approved version that rides in one of them after a push goes along as a queued PR does (riding.ts carries,
- * buildCarrying), also in the car of `o.onTop`. A PR in `o.drop`, or no longer queued at its car
+ * buildCarrying), also in the car of `o.onTop`. So does a PR held out of the queue only by a merge pause: its car starts once that lifts,
+ * and goes above the others when the cars are rebuilt on another default branch head. A PR in `o.drop`, or no longer queued at its car
  * head nor riding there, leaves (`left-car`); a queued PR that conflicts onto its new base with no resolution there asks for one
  * (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview page counts rebuilds by it). Returns
  * the train after.
@@ -583,15 +589,19 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     for (const c of old) {
       const members: CarMember[] = [];
       for (const m of c.members) {
+        // A paused member is no part of the queue: its car waits for it, as before the rebuild.
         const rides = !o.drop?.has(m.number) && carries(ctx, c, m);
         if (rides) { carried.set(m.number, ctx.riding!.get(m.number)!); held.set(m.number, heldWith(c, m)); }
         if (c.id === source?.id && onTop.has(m.number)) continue;
-        if (rides || (!o.drop?.has(m.number) && queued.get(m.number)?.head === m.head)) { members.push(m); continue; }
+        if (rides || (!o.drop?.has(m.number) && staysOn(ctx, c, m))) { members.push(m); continue; }
         await leave(m, c, o.drop?.has(m.number) ? reason : ridesIn(ctx, c, m) ? PUSHED_SINCE : "it left the merge queue");
       }
       if (members.length) layers.push({ parent: c, members });
       if (top && c.id === source!.id) layers.push(top);
     }
+    // On a new head every car's CI runs again whatever its place, so the cars a merge pause holds go on top: none waits for them.
+    const paused = (l: (typeof layers)[number]): number => (l.members.some((m) => pausedAt(ctx, m)) ? 1 : 0);
+    if (why.cause === "outside" && !top) layers.sort((a, b) => paused(a) - paused(b));
     const entries = [...ctx.queue, ...carried.values()];
     if (!layers.length) {
       await replaceCars(ctx.db, repo, superseded, [], at, "", o.accepted);
@@ -605,18 +615,19 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const who = o.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
     const resolution = resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions);
     const fix = carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes);
-    const authors = await queueAuthors(ctx.db, entries, ctx.reads?.access);
+    const authors = await queueAuthors(ctx.db, [...entries, ...ctx.reads?.paused ?? []], ctx.reads?.access);
     const asks = resolutionAsks(repo, ctx.git, () => resolvingNow(ctx), ctx.queue);
     const below = kept.length ? kept[kept.length - 1]! : null;
     const root = kept.length ? kept[0]!.root : base;
-    const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));
+    const env = o.build ? undefined : await repinEnvFor(ctx, root, who);
     const cars: NewCar[] = [];
     const heldTips = new Set<string>();
     let tip = base;
     for (const [i, l] of layers.entries()) {
       const base = tip;
-      const { built, left } = await buildCarrying(l.members.map((m) => ({ number: m.number, head: m.head })), held, { resolution, fix },
-        (prs, look) => build(ctx.git, { repo, base, haveBase: baseLookup(ctx), prs, who, authors, ...look, log: ctx.log, ...(repin ? { repin } : {}) }));
+      const up = layers.slice(i + 1).flatMap((x) => x.members);
+      const { built, left, up: rest } = await buildOver(l.members.map((m) => ({ number: m.number, head: m.head })), up.map((m) => ({ number: m.number, head: m.head })), held, { resolution, fix },
+        (prs, look, dry) => build(ctx.git, { repo, base, haveBase: baseLookup(ctx), prs, who, authors, ...look, log: ctx.log, ...(env ? { repin: repinHook(dry ? { ...env, dryRun: true } : env) } : {}) }));
       const { asks: ask, waits } = await asks.of(built);
       for (const e of ask) await ctx.emit(e);
       // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache), or one whose
@@ -639,14 +650,14 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       if (built.held) {
         heldTips.add(built.tip);
         // The layers above would be built on a tip the repin replaces: their PRs wait for the next car.
-        for (const up of layers.slice(i + 1)) for (const m of up.members) await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: outOf(m, up.parent), reason: whyLeft(carried, m.number, REPIN_BELOW) });
+        for (const m of rest) await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: outOf(m, l.parent), reason: whyLeft(carried, m.number, REPIN_BELOW) });
         break;
       }
     }
-    // A car with a member that is neither in the merge queue at its head nor rides there cannot start: the moved car whose running
-    // triage took its last PR out. It stays `checking`, with the summary it carries, and the
+    // A car with a member that is neither in the merge queue at its head nor rides there cannot start: one a merge pause holds, or the
+    // moved car whose running triage took its last PR out. It stays `checking`, with the summary it carries, and the
     // pass's start step (startPending) starts it once the PR is back.
-    const notQueued = (c: Car): boolean => c.members.some((m) => queued.get(m.number)?.head !== m.head && !ridesIn(ctx, c, m));
+    const notQueued = (c: Car): boolean => c.members.some((m) => pausedAt(ctx, m) || (queued.get(m.number)?.head !== m.head && !ridesIn(ctx, c, m)));
     const waits = (c: Car): boolean => heldTips.has(c.tip) || notQueued(c);
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
     for (const [id, same] of reusePrs(slots, cars.filter((c) => !renewed.has(c.parentId!)))) taken.set(id, same);

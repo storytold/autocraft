@@ -897,6 +897,22 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /**
+ * A merge car GitHub refuses to land for a reason only a person clears (src/merge/train/land.ts LANDING_REFUSED_NOTE). One entry per car;
+ * gone once it lands.
+ */
+async function trainRefusedCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadCarsNoted }, { LANDING_REFUSED_NOTE }] = await Promise.all([import("./data/merge/index.ts"), import("./merge/train/land.ts")]);
+  const cars = await loadCarsNoted(db, LANDING_REFUSED_NOTE);
+  if (!cars.length) return [ok("train-refused", "/merge-train", { group: "steps" })];
+  return cars.map((c) => ({
+    id: `train-refused:${c.repo}`, state: "warn", group: "steps", repo: c.repo, since: c.updatedAt, to: "/merge-train",
+    text: `GitHub refuses to land merge car ${c.branch} in ${c.repo}: ${c.summary!.slice(LANDING_REFUSED_NOTE.length).replace(/^:\s*/, "")}. Change the repository's rules, or let the app that lands the cars bypass them; the car and its pull requests keep their places, and the landing is tried again every hour`,
+    brief: "GitHub refuses a merge train's landing",
+  }) satisfies Check);
+}
+
+/**
  * The job workers (src/jobworker/main.ts, src/data/jobs/workers.ts): warns while job_host is `workers` and jobs are queued but no worker
  * has beat within JOB_WORKER_FRESH_MS; when a fresh worker's event-loop delay or memory has stayed over its limit for
  * THRESHOLDS.jobWorkerOverMs; and when a dispatched job has waited THRESHOLDS.jobWorkerVersionWaitMs while no fresh worker reads its
@@ -1124,7 +1140,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, trainSilentCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, trainRefusedCheck, trainSilentCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

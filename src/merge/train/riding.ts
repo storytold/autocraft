@@ -41,9 +41,16 @@ export const heldWith = (car: Pick<Car, "carFixes">, m: Pick<CarMember, "resolve
 export const staysRiding = (ctx: Pick<PassCtx, "riding" | "queue">, car: Car, m: CarMember): boolean =>
   ridesIn(ctx, car, m) && (car.state === "open" || (mayRide(car, m) && !ctx.queue.some((w) => w.item.number === m.number)));
 
-/** Whether a rebuild of car `car` takes member `m` along at the version that rides there: not while a merge pause holds it, as a queued PR's. */
-export const carries = (ctx: Pick<PassCtx, "riding" | "queue" | "paused" | "gone">, car: Car, m: CarMember): boolean =>
-  ridesIn(ctx, car, m) && mayRide(car, m) && ctx.paused?.get(m.number) !== m.head && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
+/** Whether car member `m` is held out of the queue only by a merge pause, at its car head (PassCtx.paused). */
+export const pausedAt = (ctx: Pick<PassCtx, "paused">, m: Pick<CarMember, "number" | "head">): boolean => ctx.paused?.get(m.number) === m.head;
+
+/** Whether a rebuild of car `car` takes member `m` along at the version that rides there. */
+export const carries = (ctx: Pick<PassCtx, "riding" | "queue" | "gone">, car: Car, m: CarMember): boolean =>
+  ridesIn(ctx, car, m) && mayRide(car, m) && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
+
+/** Whether a rebuild of car `car` keeps member `m`: queued at its car head, held out of the queue there only by a merge pause (its car then starts once the pause lifts), or riding there. */
+export const staysOn = (ctx: Pick<PassCtx, "riding" | "queue" | "paused" | "gone">, car: Car, m: CarMember): boolean =>
+  ctx.queue.some((w) => w.item.number === m.number && w.head === m.head) || pausedAt(ctx, m) || carries(ctx, car, m);
 
 /** What a car build gives (build.ts buildCar). */
 type Built = BuiltCar & { later: LaterPr[]; held?: string };
@@ -92,6 +99,22 @@ export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlyMap<
 }
 
 /**
+ * buildCarrying of one layer of a rebuild below the PRs `up` of the layers above. A layer held for its repin is the rebuild's last car,
+ * since the repin replaces its tip: the versions of `up` that ride, which wait for no other car, go into it, unless one of its own PRs would
+ * then stay out. `up`: the PRs above that are in no car then. With `dry`, `build` starts no repin.
+ */
+export async function buildOver(prs: readonly BuildPr[], up: readonly BuildPr[], rides: ReadonlyMap<number, Held>, look: Lookups, build: (prs: readonly BuildPr[], look: Lookups, dry?: boolean) => Promise<Built>): Promise<{ built: Built; left: LaterPr[]; up: BuildPr[] }> {
+  const tried = (ps: readonly BuildPr[]) => buildCarrying(ps, rides, look, (p, l) => build(p, l, true));
+  const riders = up.filter((p) => rides.has(p.number));
+  if (riders.length && (await tried(prs)).built.held) {
+    const all = await tried([...prs, ...riders]);
+    const merged = new Set(all.built.merged.map((m) => m.number));
+    if (all.built.held && prs.every((p) => merged.has(p.number))) return { ...await buildCarrying([...prs, ...riders], rides, look, build), up: up.filter((p) => !rides.has(p.number)) };
+  }
+  return { ...await buildCarrying(prs, rides, look, build), up: [...up] };
+}
+
+/**
  * replaceCars of the cars `old`, which `ended` ends, with the rides that go along: every version of a PR that rides in one of them, by
  * the items' rows as that write finds them, moves to the new car that holds it, also one whose push came during the pass. The pass's
  * rides (PassCtx.riding) are then those of the new cars: one that ended meanwhile is in none, so the car that holds it does not start.
@@ -115,8 +138,8 @@ export async function replaceWithRides(ctx: PassCtx, old: readonly Car[], ended:
 }
 
 /**
- * Whether a rebuild of the train does more than end its cars: a PR is queued, or an approved version no merge pause holds rides in a
- * car, which the rebuilt car takes along. While a merge pause holds every PR it starts nothing.
+ * Whether a rebuild of the train starts a car: a PR is queued, or an approved version no merge pause holds rides in a
+ * car, which the rebuilt car takes along. While a merge pause holds every PR it starts none, and the cars' runs would end for nothing.
  */
 export const rebuildServes = (ctx: Pick<PassCtx, "queue" | "riding" | "paused">): boolean =>
   ctx.queue.length > 0 || [...(ctx.riding?.values() ?? [])].some((r) => ctx.paused?.get(r.item.number) !== r.head);

@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
+import { computeChecks } from "../src/health-checks.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { loadCars, loadOutsideHistory, loadOutsideSeen, loadTrain, loadTrainMarks, openBurst, recordEjections, saveMainMark, saveOutsideSeen, saveTrainMarks, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
 import { savePermissions } from "../src/data/access/index.ts";
@@ -604,24 +605,51 @@ test("an answer GitHub does not give at a landing ends no car: what was read lan
   }
 });
 
-test("a push GitHub refuses for a person's reason is tried again for a few passes before a person is asked", async () => {
+/** Lands both of twoCars at each of `minutes`, with every push refused with `stderr` until `lifted`: what became of it. */
+async function refusedPushes(minutes: readonly number[], stderr: (l: Awaited<ReturnType<typeof twoCars>>) => string, lifted = Infinity) {
   const w = await world();
-  const { m0, cars, waiting, heads } = await twoCars(w);
-  const events: MergeEvent[] = [];
+  const l = await twoCars(w);
   const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
-  let pushes = 0;
-  const exec: Exec = async (cmd, args, o) => (cmd === "git" && args.includes("push") && ++pushes ? { code: 1, stdout: "", stderr: "remote: error: GH013: Repository rule violations found\nremote: - Required status check \"x\" is expected." } : w.exec(cmd, args, o));
+  const events: MergeEvent[] = [];
+  let at = 0;
+  const pushes: number[] = [], told: string[][] = [];
+  const exec: Exec = async (cmd, args, o) => (cmd === "git" && args.includes("push") && pushes.push(at) && at < lifted ? { code: 1, stdout: "", stderr: stderr(l) } : w.exec(cmd, args, o));
   const git = new BatchGit(exec, dirname(w.git.dir), REPO);
-  const asked: boolean[] = [];
-  for (const minute of [0, 0.5, 1, 2]) {
-    events.length = 0;
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = '1'").run();
+  for (at of minutes) {
     const train = await loadTrain(w.db, REPO);
-    const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, git);
-    await land({ ...ctx, marks, now: new Date(Date.parse(T0) + minute * 60_000) }, train, planLanding(train, new Set([cars[1]!.id]), m0));
-    asked.push(events.some((e) => e.kind === "refused" && !e.canClear));
-    assert.equal((await loadTrain(w.db, REPO)).cars.length, 2);
+    const now = new Date(Date.parse(T0) + at * 60_000);
+    await land({ ...ctxOf(w, l.waiting, l.heads, fakeCi().ci, events, git), marks, now }, train, planLanding(train, new Set([l.cars[1]!.id]), l.m0));
+    told.push((await computeChecks(w.db, now.getTime())).filter((c) => c.id.startsWith("train-refused:")).map((c) => c.text));
   }
-  assert.deepEqual([asked, pushes], [[false, false, false, true], 3]);
+  const cars = (await loadTrain(w.db, REPO)).cars.length, out = events.flatMap((e) => (e.kind === "refused" && !e.canClear ? [e.item.number] : []));
+  await w.db.close();
+  return { pushes, told, cars, out };
+}
+
+test("a landing the repository's rules refuse keeps its cars and their PRs, is tried again after longer and longer waits, and health names it until it lands", async () => {
+  const minutes = [0, 0.5, 1, 3, 6, 10, 21, 60, 81];
+  const { pushes, told, cars, out } = await refusedPushes(minutes, () => "remote: error: GH013: Repository rule violations found\nremote: - Required status check \"x\" is expected.", 81);
+  assert.deepEqual(out, [], "no PR leaves the queue or asks a person");
+  assert.deepEqual(pushes, [0, 1, 6, 21, 81]);
+  assert.deepEqual(told.map((t) => t.length), [0, 0, 0, 0, 1, 1, 1, 1, 0]);
+  assert.match(told[4]![0]!, /in app: .*Required status check "x" is expected/);
+  assert.equal(cars, 0, "it lands once the rules let it");
+});
+
+test("a refused landing takes out only the PR whose own commit GitHub names, and none when the car's own commits break the rule too", async () => {
+  const refusal = (sha: string) => `remote: error: GH013: Repository rule violations found\nremote: - Commits must have verified signatures.\nremote:   Found 1 violation:\nremote:   ${sha}`;
+  assert.deepEqual((await refusedPushes([0], (l) => refusal(l.heads.get(2)!))).out, [2]);
+  assert.deepEqual((await refusedPushes([0], (l) => refusal(l.c1))).out, []);
+});
+
+test("a landing the day's merge limit has no room for lets the highest green car below it that fits land", async () => {
+  const w = await world();
+  const { m0, c1, cars, waiting, heads } = await twoCars(w);
+  await w.db.prepare("UPDATE stage_limits SET per_day = 1, limit_set = 1 WHERE step = 'merge'").run();
+  const train = await loadTrain(w.db, REPO), green = new Set(cars.map((c) => c.id));
+  await land(ctxOf(w, waiting, heads, fakeCi().ci, []), train, planLanding(train, green, m0), green);
+  assert.deepEqual([await w.remoteMain(), await merged(w.db)], [c1, [1]]);
   await w.db.close();
 });
 
@@ -2272,7 +2300,7 @@ test("a car that conflicts with the default branch does not wait for a car below
       assert.deepEqual((await cars()).map((c) => c.id), [one.id, two.id], "with every PR paused a rebuild would start nothing");
     }
     await pass(paused ? [2, 3] : [1, 2, 3], paused ? [one.id] : [], [], paused);
-    assert.deepEqual((await cars()).map((c) => c.prs), paused ? [[3]] : [[1], [3]], why);
+    assert.deepEqual((await cars()).map((c) => c.prs), paused ? [[3], [1]] : [[1], [3]], `${why}: a paused PR holds none up`);
     assert.equal((await cars())[0]!.base, head);
     await w.db.close();
   }
@@ -2297,9 +2325,10 @@ test("a car that holds only an approved version pushed to since holds nothing up
       if (why === "switch") await w.db.prepare("UPDATE tracked_repos SET merge_on = 0 WHERE name = ?").run(REPO);
       events = why === "switch" ? await pass([2, 3], [one.id], [], undefined, riding) : await pass([], [], [], others, riding);
     }
-    // The rebuild leaves out a version a switch holds, as it leaves out a paused PR; any other goes along onto the new head.
-    assert.equal(events.some((e) => e.kind === "left-car" && e.item.number === 1), why === "switch", why);
-    assert.deepEqual((await cars()).map((c) => [c.base, c.prs]), [[head, [why === "switch" ? 3 : 1]]], why);
+    // The version goes along onto the new head; one a switch holds goes above the PRs that can land.
+    assert.ok(!events.some((e) => e.kind === "left-car" && e.item.number === 1), why);
+    assert.equal((await cars())[0]!.base, head, why);
+    assert.deepEqual((await cars()).map((c) => c.prs), ({ switch: [[3], [1]], unreported: [[1], [3]], repaired: [[1]] })[why], why);
     assert.equal(await w.remoteMain(), head);
     await w.db.close();
   }
@@ -2369,7 +2398,7 @@ test("a car whose CI does not start is not rebuilt while a switch holds its appr
   assert.deepEqual((await cars()).map((c) => c.id), [one.id, two.id]);
   await flip(w.db, "repo", true);
   await queuePass([two.id]);
-  assert.deepEqual((await cars()).map((c) => [c.id === one.id, c.prs]), [[false, [1]]], "the version goes along into the rebuilt car");
+  assert.deepEqual((await cars()).map((c) => [c.id === one.id, c.prs]), [[false, [1]], [false, [3]]], "the version goes along into the rebuilt car, and the paused PR into the one above");
   await w.db.close();
 });
 

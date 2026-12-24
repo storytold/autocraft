@@ -156,12 +156,13 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           // No other pass of the repo runs, so a landing still marked as started is one an earlier pass did not end.
           const inCars = new Set(first.train.cars.flatMap((c) => c.members.map((m) => `${m.number}@${m.head}`)));
           const landing = kept.landing.flatMap((r) => (inCars.has(`${r.item.number}@${r.mergeStarted!.head}`) ? [{ ...r, mergeQueued: { head: r.mergeStarted!.head, at: r.mergeStarted!.at } }] : []));
+          const paused = kept.held.map((r) => ({ item: r.item, head: r.mergePaused!.head, approver: runsAs(r) }));
           const [queue, more, { riding, held: switchedOff }] = await db.together(() => Promise.all([
-            rankedQueue(db, repo, [...rows, ...landing]), rows.length || landing.length || kept.riding.length ? queueReads(db, repo, [...[...rows, ...landing].map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), ...kept.riding.map((r) => ({ number: r.item.number, head: r.mergeRiding!.head, approver: runsAs(r) }))], first.train, now) : {}, ridingEntries(db, repo, kept.riding),
+            rankedQueue(db, repo, [...rows, ...landing]), rows.length || landing.length || paused.length || kept.riding.length ? queueReads(db, repo, [...paused.map((p) => ({ number: p.item.number, head: p.head, approver: p.approver })), ...[...rows, ...landing].map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), ...kept.riding.map((r) => ({ number: r.item.number, head: r.mergeRiding!.head, approver: runsAs(r) }))], first.train, now) : {}, ridingEntries(db, repo, kept.riding),
           ]));
-          const paused = new Map([...kept.paused, ...switchedOff]);
+          const pausedAt = new Map([...kept.paused, ...switchedOff]);
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
-          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(riding.length ? { riding } : {}), ...(landing.length ? { landing: new Set(landing.map((r) => r.item.number)) } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more, ...(paused.length ? { paused } : {}) }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(pausedAt.size ? { paused: pausedAt } : {}), ...(riding.length ? { riding } : {}), ...(landing.length ? { landing: new Set(landing.map((r) => r.item.number)) } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
           const pass = await trainPass(db, repo, queue.entries, o, deps.train);
           batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
           if (pass.left) left = true;

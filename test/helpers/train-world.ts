@@ -87,19 +87,19 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * `main`: the default branch's head (MAIN).
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; main?: string; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; /** With `red`: the tips it ended red on, else all. */ redTips?: ReadonlySet<string>; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; main?: string; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "redTips" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
   const prs = new Map<string, number>([[FIRST_BRANCH, 9000]]);
   const urlOf = (n: number): string => `https://github.com/o/app/pull/${n}\n`;
-  const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null, ...(o.red ? { status: "completed", conclusion: "failure" } : {}) };
+  const runAt = (sha: string) => ({ status: green ? "completed" : "in_progress", conclusion: green ? "success" : null, ...(o.red && (!o.redTips || o.redTips.has(sha)) ? { status: "completed", conclusion: "failure" } : {}) });
   const exec: TrainDeps["exec"] = async (cmd, args) => {
     if (cmd !== "gh") {
       const of = args.indexOf("--is-ancestor");
@@ -126,9 +126,9 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
     if (o.silent && /actions\/runs\?head_sha=|commits\/\w+\/check-runs/.test(path)) return ok({ workflow_runs: [], check_runs: [] });
     if (/actions\/runs\?head_sha=/.test(path)) {
       const sha = /head_sha=(\w+)/.exec(path)![1];
-      return ok({ workflow_runs: [{ id: 5, name: "CI", workflow_id: 1, event: "pull_request", ...run, head_sha: sha, created_at: T0, run_started_at: T0, updated_at: o.ended ?? T0 }] });
+      return ok({ workflow_runs: [{ id: 5, name: "CI", workflow_id: 1, event: "pull_request", ...runAt(sha), head_sha: sha, created_at: T0, run_started_at: T0, updated_at: o.ended ?? T0 }] });
     }
-    if (/commits\/\w+\/check-runs/.test(path)) return ok({ check_runs: [{ name: "test", ...run, started_at: T0, completed_at: green ? o.ended ?? T0 : null, details_url: "https://github.com/o/app/actions/runs/5/job/1" }] });
+    if (/commits\/\w+\/check-runs/.test(path)) return ok({ check_runs: [{ name: "test", ...runAt(/commits\/(\w+)/.exec(path)![1]!), started_at: T0, completed_at: green ? o.ended ?? T0 : null, details_url: "https://github.com/o/app/actions/runs/5/job/1" }] });
     if (/commits\/\w+\/status/.test(path)) return ok({ statuses: [] });
     if (/actions\/runs\/\d+\/jobs/.test(path)) return ok({ jobs: [] });
     if (path.includes("/rules/branches/")) return ok([]);
