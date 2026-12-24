@@ -44,13 +44,16 @@ export const staysRiding = (ctx: Pick<PassCtx, "riding" | "queue">, car: Car, m:
 /** Whether car member `m` is held out of the queue only by a merge pause, at its car head (PassCtx.paused). */
 export const pausedAt = (ctx: Pick<PassCtx, "paused">, m: Pick<CarMember, "number" | "head">): boolean => ctx.paused?.get(m.number) === m.head;
 
+/** Whether only the unread content of its head holds car member `m` out of the queue, at its car head (PassCtx.unread). */
+export const unreadAt = (ctx: Pick<PassCtx, "unread">, m: Pick<CarMember, "number" | "head">): boolean => ctx.unread?.get(m.number)?.head === m.head;
+
 /** Whether a rebuild of car `car` takes member `m` along at the version that rides there. */
 export const carries = (ctx: Pick<PassCtx, "riding" | "queue" | "gone">, car: Car, m: CarMember): boolean =>
   ridesIn(ctx, car, m) && mayRide(car, m) && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
 
-/** Whether a rebuild of car `car` keeps member `m`: queued at its car head, held out of the queue there only by a merge pause (its car then starts once the pause lifts), or riding there. */
-export const staysOn = (ctx: Pick<PassCtx, "riding" | "queue" | "paused" | "gone">, car: Car, m: CarMember): boolean =>
-  ctx.queue.some((w) => w.item.number === m.number && w.head === m.head) || pausedAt(ctx, m) || carries(ctx, car, m);
+/** Whether a rebuild of car `car` keeps member `m`: queued at its car head, held out of the queue there only by a merge pause (its car then starts once the pause lifts) or an unread content check, or riding there. */
+export const staysOn = (ctx: Pick<PassCtx, "riding" | "queue" | "paused" | "unread" | "gone">, car: Car, m: CarMember): boolean =>
+  ctx.queue.some((w) => w.item.number === m.number && w.head === m.head) || pausedAt(ctx, m) || unreadAt(ctx, m) || carries(ctx, car, m);
 
 /** What a car build gives (build.ts buildCar). */
 type Built = BuiltCar & { later: LaterPr[]; held?: string };
@@ -138,11 +141,11 @@ export async function replaceWithRides(ctx: PassCtx, old: readonly Car[], ended:
 }
 
 /**
- * Whether a rebuild of the train starts a car: a PR is queued, or an approved version no merge pause holds rides in a
- * car, which the rebuilt car takes along. While a merge pause holds every PR it starts none, and the cars' runs would end for nothing.
+ * Whether a rebuild of the train starts a car: a PR is queued, or in a car with only its content unread, or an approved version no merge
+ * pause holds rides in a car, which the rebuilt car takes along. While a merge pause holds every PR it starts none, and the cars' runs would end for nothing.
  */
-export const rebuildServes = (ctx: Pick<PassCtx, "queue" | "riding" | "paused">): boolean =>
-  ctx.queue.length > 0 || [...(ctx.riding?.values() ?? [])].some((r) => ctx.paused?.get(r.item.number) !== r.head);
+export const rebuildServes = (ctx: Pick<PassCtx, "queue" | "riding" | "paused" | "unread">): boolean =>
+  ctx.queue.length > 0 || !!ctx.unread?.size || [...(ctx.riding?.values() ?? [])].some((r) => ctx.paused?.get(r.item.number) !== r.head);
 
 /**
  * The members of `car` as its landing and its CI writes are granted for them: `car` names the car on each member it may land although
@@ -153,14 +156,14 @@ export const carMembers = (car: Car): (CarMember & LandMember)[] =>
 
 /**
  * The verdicts of `car`'s members for a CI write of the car (guardRepo `members`), from their item rows; null when one is neither in the
- * merge queue at its car head nor rides there, or a car whose CI has not started holds one that is queued at a newer head
+ * merge queue at its car head, or held out of it there by its unread content alone, which keeps only the landing back, nor rides there, or a car whose CI has not started holds one that is queued at a newer head
  * (staysRiding). A riding version the automatic merge rule approved is no person's work, so the write needs the switches.
  */
 export function carVerdicts(rows: ReadonlyMap<string, ItemRow>, car: Car): { ok: boolean }[] | null {
   const out: { ok: boolean }[] = [];
   for (const m of car.members) {
     const row = rows.get(itemId({ repo: car.repo, number: m.number }));
-    const at = mergeRowAt(row, m.head, car.id);
+    const at = row?.mergePaused?.unread === "alone" && row.mergePaused.head === m.head ? row : mergeRowAt(row, m.head, car.id);
     if (!at || (at !== row && car.state !== "open" && (!mayRide(car, m) || row?.mergeQueued))) return null;
     out.push({ ok: at === row || !automatic(at) });
   }

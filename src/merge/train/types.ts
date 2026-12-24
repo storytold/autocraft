@@ -72,6 +72,9 @@ export type Waiting = {
   alone?: AloneWhy[];
 };
 
+/** A car member whose content the automatic rule's check has no answer for (PassCtx.unread), at its car head, since the first read that gave none. */
+export type Unread = { head: string; since: string | null };
+
 /** The approved version of a PR that rides in car `car` after a push to the PR (riding.ts), as its queue entry was. */
 export type Riding = Waiting & { car: number; ride: MergeRiding };
 
@@ -558,6 +561,12 @@ export type PassCtx = {
    * Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
+  /**
+   * Car members held out of the queue only because the content of their head was never read (ItemRow.mergePaused `unread`), by number:
+   * their car does not land, and everything else of the pass takes them as queued. `since`: the first read that gave no answer, null
+   * while none is stored. Absent: none.
+   */
+  unread?: ReadonlyMap<number, Unread>;
   /**
    * PRs whose approved version rides in a car after a push (ItemRow.mergeRiding), by number: that version (`head`) and its car. They
    * are not in `queue`: their car, or the car it is rebuilt as, keeps them and lands them at that head, and no other car takes them

@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, askedByPerson, automatic, goesBesideQuestion, itemId, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
+import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, MergePaused, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -2953,7 +2953,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const holds = (head: string): boolean => facts.kind === "pr" && facts.github.head === head && it.merged === null && approved && !said?.work && placeHolds(facts, head);
     const calling = !!row2.mergeStarted && facts.kind === "pr" && facts.merge.inFlight !== null;
     const placed = !queued && was && !riding && !calling && (was !== wasQueued || stood) && holds(was.head) ? { head: was.head, at: was.at } : null;
-    const paused = placed && ((facts.kind === "pr" && (facts.paused.merge || contentUnread(facts))) || mergePauseOf(n)) ? placed : null;
+    const pause = (facts.kind === "pr" && !!facts.paused.merge) || mergePauseOf(n);
+    const unread = facts.kind === "pr" && contentUnread(facts);
+    const paused: MergePaused | null = placed && (pause || unread) ? { ...placed, ...(unread ? { unread: pause ? "beside" as const : "alone" as const } : {}) } : null;
     if (placed && !paused) queued = placed;
     // A place that comes back beside other work, after a merge pause or a merge call, wakes the pass as a merge does.
     const back: Effect[] = placed && !paused && !original.mergeQueued ? [{ item, as: null, key: `request-merge:${itemId(item)}:${placed.head}:${at}`, kind: "request-merge", head: placed.head }] : [];

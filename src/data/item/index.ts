@@ -168,22 +168,23 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
 }
 
 /**
- * The repo's rows held out of the merge queue only by a merge pause (merge_paused set, ItemRow.mergePaused), as each
- * PR number with the head it was queued at: the merge pass keeps them in their cars.
+ * The repo's rows held out of the merge queue only by a merge pause or an unread content check (merge_paused set, ItemRow.mergePaused),
+ * as each PR number with the head it was queued at: the merge pass keeps them in their cars. `unread` false: not those the check alone holds.
  */
-export async function mergePausedRows(db: Db, repo: string): Promise<Map<number, string>> {
+export async function mergePausedRows(db: Db, repo: string, o: { unread?: boolean } = {}): Promise<Map<number, string>> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_state").select(["number", "merge_paused"]).where("repo", "=", repo).where("merge_paused", "is not", null));
   const out = new Map<number, string>();
   for (const r of rows) {
     const p = parse<MergePaused | null>(r.merge_paused as string | null, null);
-    if (p && !p.judging) out.set(Number(r.number), p.head);
+    if (p && !p.judging && (o.unread !== false || p.unread !== "alone")) out.set(Number(r.number), p.head);
   }
   return out;
 }
 
 /**
- * What a merge pass keeps in the repo's cars beside its queue: `paused`, as mergePausedRows, with their rows (`held`), and `riding`, the rows whose approved version
+ * What a merge pass keeps in the repo's cars beside its queue: `paused`, the PRs a merge pause holds, as mergePausedRows; `held`, their rows
+ * and those of the PRs an unread content check alone holds; and `riding`, the rows whose approved version
  * rides in a car after a push (merge_riding set, ItemRow.mergeRiding), unordered. `queued`: the rows of the version before that are in
  * the queue by their `judging` mark, which mergeQueueRows does not find. `landing`: the approved rows out of the queue for the call of a
  * car's landing (ItemRow.mergeStarted). 1 statement.
@@ -194,7 +195,7 @@ export async function mergeKeptRows(db: Db, repo: string): Promise<{ paused: Map
     .where((eb) => eb.or([eb("merge_paused", "is not", null), eb("merge_riding", "is not", null), eb("merge_started_head", "is not", null)])))).map((r) => ({ row: itemRowOf(r as StateDbRow), head: (r as StateDbRow).merge_head }));
   const rows = read.map((r) => r.row), marked = read.filter((r) => r.head === null && r.row.mergeQueued).map((r) => r.row);
   return {
-    paused: new Map(rows.flatMap((r) => (r.mergePaused ? [[r.item.number, r.mergePaused.head] as const] : []))), held: rows.filter((r) => r.mergePaused), riding: rows.filter((r) => r.mergeRiding), queued: marked,
+    paused: new Map(rows.flatMap((r) => (r.mergePaused && r.mergePaused.unread !== "alone" ? [[r.item.number, r.mergePaused.head] as const] : []))), held: rows.filter((r) => r.mergePaused), riding: rows.filter((r) => r.mergeRiding), queued: marked,
     landing: rows.filter((r) => r.mergeStarted?.call.by === "batch" && !r.mergeQueued && !r.parked && r.goal === "merge" && r.approved),
   };
 }

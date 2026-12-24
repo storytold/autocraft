@@ -734,9 +734,10 @@ export type MergeQueued = { head: string; at: string };
 /**
  * A PR held out of its repo's merge queue by a merge pause, or an unread check of its content, that keeps its place there
  * (ItemRow.mergePaused). `judging`: only in rows a process of the version before wrote, for a PR whose outside findings a task judged:
- * it is in the queue (src/data/item/index.ts itemRowOf).
+ * it is in the queue (src/data/item/index.ts itemRowOf). `unread`: the content check of the head was never answered, and nothing else
+ * holds the PR out (`alone`), or a merge pause does too (`beside`). One held by the check alone holds back only its car's landing.
  */
-export type MergePaused = MergeQueued & { judging?: string };
+export type MergePaused = MergeQueued & { judging?: string; unread?: "alone" | "beside" };
 
 /**
  * The approved version of a PR that stays in a merge car after newer commits were pushed (ItemRow.mergeRiding): car `car` holds the

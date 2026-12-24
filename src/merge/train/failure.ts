@@ -58,7 +58,7 @@ import { queueAuthors } from "./authors.ts";
 import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { buildOver, carries, heldWith, pausedAt, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, staysOn, whyLeft } from "./riding.ts";
+import { buildOver, carries, heldWith, pausedAt, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, staysOn, unreadAt, whyLeft } from "./riding.ts";
 import { allFailing, CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { maxSuspects } from "../batch-blame.ts";
 import { baseLookup, CarUnreadError, forgetUnread, haveCars, readingCar, rebuildStart } from "./commits.ts";
@@ -456,8 +456,8 @@ export async function carryOutTriages(ctx: PassCtx, train: Train, readings: Read
   const holder = new Map<string, Car>(stack.flatMap((c) => c.members.map((m) => [`${m.number}@${m.head}`, c] as const)));
   // A car that reads green lands with every car below it.
   const greenAt = stack.reduce((at, c, i) => (readings.get(c.id)?.state === "green" ? i : at), -1);
-  // A version that rides on after a push (PassCtx.riding) is in its car as a queued one is.
-  const heads = new Map([...(ctx.riding?.values() ?? []), ...ctx.queue].map((w) => [w.item.number, w.head]));
+  // A version that rides on after a push (PassCtx.riding), or whose content is unread, is in its car as a queued one is.
+  const heads = new Map([...[...ctx.unread ?? []].map(([n, u]) => [n, u.head] as const), ...[...(ctx.riding?.values() ?? []), ...ctx.queue].map((w) => [w.item.number, w.head] as const)]);
   const due = (t: TriageCulprits, m: CarMember): boolean => !ctx.gone?.has(`${m.number}@${m.head}`)
     && !done.some((e) => e.number === m.number && e.head === m.head && e.at >= t.task.createdAt);
   // A named PR out of the merge queue (not paused there at its head) is read from the mirror: one merged, closed or pushed to since
@@ -849,7 +849,7 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
   if (ridesIn(ctx, car, last)) return await ended(`newer commits were pushed to #${last.number}, which AutoCraft's CI fix from task #${task.id} is for`);
   if (fixGivesWay(ctx, car, last)) return await ended(gaveWay(task, ridersOf(ctx, car)));
   // The rebuild keeps only PRs queued at their car head, which one held by a merge pause is not.
-  if (!ctx.queue.some((w) => w.item.number === last.number && w.head === last.head)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
+  if (!queuedAt(ctx, last)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
   const lost = car.moved ? await fixOntoMoved(ctx, car, task) : null;
   const missing = lost ? `could not be recorded onto the moved car (${lost})` : null;
   const reason = fixRebuildNote(task, missing);
@@ -902,7 +902,7 @@ async function askCarFix(ctx: PassCtx, train: Train, car: Car, facts: RedFacts):
   return await loadTrain(ctx.db, ctx.repo);
 }
 
-const queuedAt = (ctx: PassCtx, m: CarMember): boolean => ctx.queue.some((w) => w.item.number === m.number && w.head === m.head);
+const queuedAt = (ctx: PassCtx, m: CarMember): boolean => unreadAt(ctx, m) || ctx.queue.some((w) => w.item.number === m.number && w.head === m.head);
 
 /**
  * Before moved car `car` is rebuilt with the fix of its triage `task`: the fix is recorded again onto the commit before its last PR's

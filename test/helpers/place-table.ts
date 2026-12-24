@@ -29,10 +29,10 @@ export const row = async (c: Pr): Promise<ItemRow> => (await loadItemRow(c.w.db,
 /** What GitHub says of the content of each PR whose step set it; nothing sensitive for any other. */
 const content = new Map<number, Awaited<ReturnType<SensitiveRead>>>();
 
-/** A world of OTHER and `n` PRs after it, all queued in one car. */
-export async function placeWorld(n: number): Promise<{ w: World; prs: Pr[] }> {
+/** A world of OTHER and `n` PRs after it, all queued, in `cars` stacked cars. */
+export async function placeWorld(n: number, cars = 1): Promise<{ w: World; prs: Pr[] }> {
   forget();
-  const w = await carWorld(n + 1);
+  const w = await carWorld(n + 1, cars);
   installFactsDeps({ sensitive: async (_repo, number) => content.get(number) ?? [] });
   return { w, prs: Array.from({ length: n }, (_, i) => ({ w, item: { repo: "app", number: i + 2 }, head: headOf(i + 2) })) };
 }
@@ -107,7 +107,7 @@ export async function contentSays(c: Pr, says: Awaited<ReturnType<SensitiveRead>
   forgetFactsCaches();
   await recheckItem(c.w.db, c.item, at(min), "recheck");
 }
-export const unreadContent = (c: Pr) => contentSays(c, { diffError: "HTTP 502" });
+export const unreadContent = (c: Pr, min?: number) => contentSays(c, { diffError: "HTTP 502" }, min);
 /** The content check's answer the PR was queued on, by rules before this deploy's: the head is read again. */
 const earlierAnswer = (c: Pr) => saveSensitive(c.w.db, [{ item: c.item, answer: { head: c.head, base: "main", rules: "earlier", reasons: [], at: at(0) } }]);
 

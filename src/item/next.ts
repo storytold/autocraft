@@ -637,8 +637,8 @@ export function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] 
 
 /**
  * Whether the content check of the automatic rule's PR has no answer that lets its head merge or keeps it from it. A PR in the merge
- * queue at that head keeps its place, held out of the queue as by a merge pause (ItemRow.mergePaused): it stays in its car, which
- * does not land, and joins no other before the answer.
+ * queue at that head keeps its place, held out of the queue (ItemRow.mergePaused): it stays in its car, which does not land with it, and
+ * joins no other before the answer.
  */
 export function contentUnread(f: PrFacts): boolean {
   const says = sensitiveSays(f, f.merge.batch?.head === f.github.head);

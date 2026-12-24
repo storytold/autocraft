@@ -62,7 +62,7 @@ import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts
 import { baseLookup, haveTip, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
-import { buildOver, carries, type Held, heldWith, pausedAt, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, staysOn, whyLeft } from "./riding.ts";
+import { buildOver, carries, type Held, heldWith, pausedAt, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, staysOn, unreadAt, whyLeft } from "./riding.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
@@ -293,7 +293,8 @@ function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolea
   if (r ? r.unreported?.length && !r.untested : c.summary?.startsWith(UNREPORTED_NOTE)) return "a required check never reports on it";
   if (!green && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs)) return "it failed too long ago";
   const idle = c.state === "checking" || !!r?.ended;
-  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause holds a PR of it" : null;
+  if (!idle) return null;
+  return c.members.some((m) => pausedAt(ctx, m)) ? "a merge pause holds a PR of it" : c.members.some((m) => unreadAt(ctx, m)) ? "the content of a PR of it is not read yet" : null;
 }
 
 /**
@@ -483,11 +484,11 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
 
 /**
  * The members held out of the queue only by a merge pause, at their car heads, in the pass's snapshot (PassCtx.paused)
- * or as read now: a pause may start during the pass.
+ * or as read now: a pause may start during the pass. `unread`: those their unread content alone holds too, which keeps a car from landing.
  */
-export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
-  const now = await mergePausedRows(ctx.db, ctx.repo);
-  return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
+export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[], o: { unread?: boolean } = {}): Promise<CarMember[]> {
+  const now = await mergePausedRows(ctx.db, ctx.repo, { unread: !!o.unread });
+  return members.filter((m) => pausedAt(ctx, m) || (o.unread && unreadAt(ctx, m)) || now.get(m.number) === m.head);
 }
 
 /**
@@ -599,8 +600,8 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       if (members.length) layers.push({ parent: c, members });
       if (top && c.id === source!.id) layers.push(top);
     }
-    // On a new head every car's CI runs again whatever its place, so the cars a merge pause holds go on top: none waits for them.
-    const paused = (l: (typeof layers)[number]): number => (l.members.some((m) => pausedAt(ctx, m)) ? 1 : 0);
+    // On a new head every car's CI runs again whatever its place, so the cars a merge pause or an unread PR keeps from landing go on top: none waits for them.
+    const paused = (l: (typeof layers)[number]): number => (l.members.some((m) => pausedAt(ctx, m) || unreadAt(ctx, m)) ? 1 : 0);
     if (why.cause === "outside" && !top) layers.sort((a, b) => paused(a) - paused(b));
     const entries = [...ctx.queue, ...carried.values()];
     if (!layers.length) {
@@ -657,7 +658,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     // A car with a member that is neither in the merge queue at its head nor rides there cannot start: one a merge pause holds, or the
     // moved car whose running triage took its last PR out. It stays `checking`, with the summary it carries, and the
     // pass's start step (startPending) starts it once the PR is back.
-    const notQueued = (c: Car): boolean => c.members.some((m) => pausedAt(ctx, m) || (queued.get(m.number)?.head !== m.head && !ridesIn(ctx, c, m)));
+    const notQueued = (c: Car): boolean => c.members.some((m) => pausedAt(ctx, m) || (queued.get(m.number)?.head !== m.head && !unreadAt(ctx, m) && !ridesIn(ctx, c, m)));
     const waits = (c: Car): boolean => heldTips.has(c.tip) || notQueued(c);
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
     for (const [id, same] of reusePrs(slots, cars.filter((c) => !renewed.has(c.parentId!)))) taken.set(id, same);

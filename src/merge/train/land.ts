@@ -357,7 +357,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // moved car waiting for its triage they are rebuilt with the moved car in its place, its triage going on (rebuildUnder),
     // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car above the landing that waits for its
     // triage, or is paused for one, its car is left as it is until the triage ends (keptForTriage).
-    // One held out of the queue only by a merge pause, a switch among them, at its car head (pausedMembers) stays: its car waits for it,
+    // One held out of the queue only by a merge pause, a switch among them, or its unread content, at its car head (pausedMembers) stays: its car waits for it,
     // and any green car below it lands instead (when `green` is given).
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
@@ -389,8 +389,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     // this one as paused.
     const rider = cars[from]!.members.find((m) => m.number === g.number && ridesIn(ctx, cars[from]!, m));
     if (g.code === SWITCH_OFF && rider) ctx.paused = new Map([...(ctx.paused ?? []), [rider.number, rider.head]]);
-    if (g.code === SWITCH_OFF || (await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
-      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause; it lands once that PR is back in the merge queue`);
+    if (g.code === SWITCH_OFF || (await pausedMembers(ctx, cars[from]!.members, { unread: true })).some((m) => m.number === g.number)) {
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held out of the merge queue by a merge pause or an unread content check; it lands once that PR is back in the merge queue`);
       return await landLower(from)?.() ?? train;
     }
     if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return await landLower(from)?.() ?? train;

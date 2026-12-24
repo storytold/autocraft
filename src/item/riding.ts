@@ -52,7 +52,7 @@ export function placeHolds(f: PrFacts, head: string): boolean {
  *
  * It starts when the head moved, by anyone's push, from the head the PR was queued at (or was held at by a merge pause that still
  * holds; the landing's guard refuses the merge while it does; or that its car is landing), in a car that may keep it (MergeFacts.batch
- * `keeps`). It ends once the car landed or ended, and with what ends the place of an approved version (placeHolds). An approval given
+ * `keeps`). A version of the automatic rule's whose content was never read starts none: nothing reads a head the PR has moved past. It ends once the car landed or ended, and with what ends the place of an approved version (placeHolds). An approval given
  * in the row's own place while it stands is the ride's too: a person takes over the automatic rule's, or one whose access cannot be read.
  */
 export function ridingOf(original: ItemRow, f: Facts, approved: boolean, said: PersonAsk | null): MergeRiding | null {
@@ -75,7 +75,7 @@ function rideStart(original: ItemRow, f: PrFacts): MergeRiding | null {
   // While its car lands, the merge call holds the queue mark (MergeStarted `stands`).
   const call = original.mergeStarted;
   const landing = call?.stands === original.version && call.call.by === "batch" && call.call.batch === f.merge.batch?.id ? { head: call.head, at: call.at } : null;
-  const at = original.mergeQueued ?? (f.paused.merge ? original.mergePaused : null) ?? landing;
+  const at = original.mergeQueued ?? (f.paused.merge && !original.mergePaused?.unread ? original.mergePaused : null) ?? landing;
   if (!at || !original.approved || !f.merge.batch) return null;
   // The push may show first in a newer read of the PR's checks or in a run's own read, before the mirror has the new head.
   if (at.head === f.github.head && f.github.checksHead === undefined && !f.review.headLeft) return null;
