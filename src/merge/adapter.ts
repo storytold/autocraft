@@ -16,6 +16,7 @@ import { instructionsOf, instructs, type Instructions } from "./changes-requeste
 import { mergeDryRun } from "./dry-run.ts";
 import { githubReadOnly } from "../github/read-only.ts";
 import { defaultTrainDeps, trainPass, type PassOptions } from "./train/pass.ts";
+import { mergeDayLeft } from "./day-limit.ts";
 import { quietText } from "./train/quiet.ts";
 import { firstReads, queueReads } from "./train/reads.ts";
 import { queueRisk } from "./train/risk.ts";
@@ -159,7 +160,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           const paused = kept.held.map((r) => ({ item: r.item, head: r.mergePaused!.head, approver: runsAs(r) }));
           const checked = kept.held.filter((r) => r.mergePaused!.unread === "alone" && inCars.has(`${r.item.number}@${r.mergePaused!.head}`));
           const [queue, more, { riding, held: switchedOff }, contents] = await db.together(() => Promise.all([
-            rankedQueue(db, repo, [...rows, ...landing]), rows.length || landing.length || paused.length || kept.riding.length ? queueReads(db, repo, [...paused.map((p) => ({ number: p.item.number, head: p.head, approver: p.approver })), ...[...rows, ...landing].map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), ...kept.riding.map((r) => ({ number: r.item.number, head: r.mergeRiding!.head, approver: runsAs(r) }))], first.train, now) : {}, ridingEntries(db, repo, kept.riding),
+            rankedQueue(db, repo, [...rows, ...landing]), rows.length || landing.length || paused.length || kept.riding.length ? queueReads(db, repo, [...paused.map((p) => ({ number: p.item.number, head: p.head, approver: p.approver })), ...[...rows, ...landing].map((r) => ({ number: r.item.number, head: r.mergeQueued!.head, approver: runsAs(r) })), ...kept.riding.map((r) => ({ number: r.item.number, head: r.mergeRiding!.head, approver: runsAs(r) }))], first.train, now) : {}, ridingEntries(db, repo, kept.riding, now),
             checked.length ? loadSensitive(db, checked.map((r) => r.item)) : null,
           ]));
           const pausedAt = new Map([...kept.paused, ...switchedOff]);
@@ -250,27 +251,28 @@ async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Prom
 }
 
 /**
- * The approved versions of `rows` (`mergeKeptRows`) that ride in a car, each as its queue entry was. `held`: those a switch holds, by
- * number with their head: the automatic rule's, while the global switch or the repo's Merge switch is off (the landing's own rule,
- * src/github/guard.ts). Their items mark no pause, as next() decides on the newer commits. Each has its reasons to ride in a car of
+ * The approved versions of `rows` (`mergeKeptRows`) that ride in a car, each as its queue entry was. `held`: those a merge pause holds, by
+ * number with their head: all of them once the day's merge limit has no room at `now`, and the automatic rule's while the global switch
+ * or the repo's Merge switch is off (the landing's own rule, src/github/guard.ts). Their items mark no pause, as next() decides on the newer commits. Each has its reasons to ride in a car of
  * its own at that version, for a rebuild that takes it along. One wave, as the queue's ranking.
  */
-async function ridingEntries(db: Db, repo: string, rows: readonly ItemRow[]): Promise<{ riding: Riding[]; held: [number, string][] }> {
+async function ridingEntries(db: Db, repo: string, rows: readonly ItemRow[], now: Date): Promise<{ riding: Riding[]; held: [number, string][] }> {
   const rides = rows.flatMap((r) => {
     const ride = r.mergeRiding;
     const row = ride ? mergeRowAt(r, ride.head, ride.car) : null;
     return ride && row ? [{ row, ride }] : [];
   });
   if (!rides.length) return { riding: [], held: [] };
-  const [instructions, guard, risked] = await db.together(() => Promise.all([
+  const [instructions, guard, risked, room] = await db.together(() => Promise.all([
     latestInstructions(db, rides.map(({ row }) => row.item), instructs, { reviewed: true }),
     rides.some(({ row }) => automatic(row)) ? loadRepoGuards(db, [repo]).then((g) => g.get(repo)) : undefined,
     queueRisk(db, repo, rides.map(({ row }) => entryOf(row, null, undefined))),
+    mergeDayLeft(db, now),
   ]));
   const off = !(guard?.pipelineOn && guard.merge);
   return {
     riding: rides.map(({ row, ride }, i) => ({ ...entryOf(row, null, instructions.get(refOf(repo, row.item.number))), ...(risked[i]!.alone ? { alone: risked[i]!.alone } : {}), car: ride.car, ride })),
-    held: off ? rides.flatMap(({ row, ride }) => (automatic(row) ? [[row.item.number, ride.head]] : [])) : [],
+    held: rides.flatMap(({ row, ride }) => (room <= 0 || (off && automatic(row)) ? [[row.item.number, ride.head]] : [])),
   };
 }
 

@@ -125,6 +125,20 @@ test("a merge pause of every PR ends no car: one that failed or that a PR left w
   }
 });
 
+test("with the daily merge limit used up, an approved version that rides in a car has no car rebuilt for a PR that left", async () => {
+  for (const used of [true, false]) {
+    const w = await carWorld(3, 3);
+    const before = (await loadTrain(w.db, "app")).cars.map((c) => c.id);
+    if (used) await w.db.prepare("UPDATE stage_limits SET per_day = 0, limit_set = 1 WHERE step = 'merge'").run();
+    await rideOn(w.db, 1);
+    await leaveQueue(w.db, 2);
+    await pause(w, 3);
+    const events = await pass(w, { green: false, heads: new Map([[1, "f".repeat(40)]]) });
+    assert.deepEqual(kinds(events, "left-car"), used ? [] : [2], `used up: ${used}`);
+    if (used) assert.deepEqual((await loadTrain(w.db, "app")).cars.map((c) => c.id), before);
+  }
+});
+
 /** The automatic rule's approved version of PR 1 rides in car 1 after a push, which a switch turned off holds, and with it the PRs `others`. */
 async function switchOff(w: World, others: readonly number[]): Promise<void> {
   await rideOn(w.db, 1, AUTO_RULE);
