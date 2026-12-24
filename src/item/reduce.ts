@@ -2965,8 +2965,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const holds = (head: string): boolean => facts.kind === "pr" && facts.github.head === head && it.merged === null && approved && !said?.work && placeHolds(facts, head);
     const calling = !!row2.mergeStarted && facts.kind === "pr" && facts.merge.inFlight !== null;
     const placed = !queued && was && !riding && !calling && (was !== wasQueued || stood) && holds(was.head) ? { head: was.head, at: was.at } : null;
-    const pause = (facts.kind === "pr" && !!facts.paused.merge) || mergePauseOf(n);
-    const unread = facts.kind === "pr" && contentUnread(facts);
+    const pause = placed !== null && ((facts.kind === "pr" && !!facts.paused.merge) || mergePauseOf(n));
+    const unread = placed !== null && facts.kind === "pr" && contentUnread(facts);
     const paused: MergePaused | null = placed && (pause || unread) ? { ...placed, ...(unread ? { unread: pause ? "beside" as const : "alone" as const } : {}) } : null;
     if (placed && !paused) queued = placed;
     // A place that comes back beside other work, after a merge pause or a merge call, wakes the pass as a merge does.
