@@ -133,8 +133,6 @@ export type Car = {
   rerunRefusedAt: string | null;
   /** The merge.culprit call it waits for; null: none asked. */
   culpritCall: number | null;
-  /** The one rebuild of a car on which no check reported within the CI report bound. */
-  silentRebuilt: boolean;
   /** Its integration branch was deleted after it ended. */
   branchGone: boolean;
   /** The task it waits on (AutoCraft's tip build in a repo with no CI), or null. */
@@ -188,7 +186,6 @@ export type NewCar = {
   parentId?: number | null;
   /** `checking` while resolutions are missing or its PR is not open yet. */
   state?: "checking" | "open";
-  silentRebuilt?: boolean;
   taskId?: number | null;
   /** Car.carFixes. */
   carFixes?: number[];
@@ -403,6 +400,11 @@ export interface CarCi {
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
   rerunFailed(car: Car, runIds: readonly number[]): Promise<RerunStart>;
+  /**
+   * Closes and reopens the car's PR, for the `time`th time, so that GitHub creates the workflow runs it did not: `asked`, `again` (no
+   * answer, or a member is held: the next pass asks), or `refused` (that PR cannot be reopened). Absent (a stand-in): `refused`.
+   */
+  askRuns?(car: Car, time: number): Promise<"asked" | "again" | "refused">;
   /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
   cancel(car: Car): Promise<boolean>;
   /**

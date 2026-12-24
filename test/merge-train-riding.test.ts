@@ -37,7 +37,7 @@ async function push(w: World): Promise<void> {
 }
 
 /** One merge pass with GitHub showing PR 1 at `head`; its events go to the item core. */
-async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; lost?: ReadonlySet<string>; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
+async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; red?: boolean; lost?: ReadonlySet<string>; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
   const events: MergeEvent[] = [];
   const { calls } = await asJob(w.db, () => onePass(w.db, {
     green, heads: new Map([[1, head]]), ...o, ...(process.env.LOG ? { log: console.log } : {}),
@@ -215,14 +215,25 @@ test("an approved version whose commit is gone from GitHub leaves the car at its
   await w.db.close();
 });
 
-test("an approved version whose car had its one rebuild and whose CI never starts is ejected, and the new head goes on without it", async () => {
+test("an approved version whose car's CI never starts rides on, and the car's PR is closed and reopened for its CI", async () => {
   const w = await carWorld(1);
   await push(w);
   const began = new Date(PASS_AT.getTime() - 24 * 60 * 60_000).toISOString();
-  await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1, pr_at = ?, created_at = ?").run(began, began);
+  await w.db.prepare("UPDATE merge_batches SET pr_at = ?, created_at = ?").run(began, began);
   const { events, writes } = await pass(w, false, NEW, { silent: true });
+  assert.deepEqual(events.filter((e) => e.kind === "ejected" || e.kind === "left-car"), []);
+  assert.deepEqual(writes, ["pr close", "pr reopen"]);
+  assert.equal((await row(w)).mergeRiding?.head, headOf(1));
+  await w.db.close();
+});
+
+test("an approved version whose car of one fails again is ejected, and the new head goes on without it", async () => {
+  const w = await carWorld(1);
+  await push(w);
+  await w.db.prepare("UPDATE merge_batches SET ci_reruns = 1").run();
+  const { events, writes } = await pass(w, false, NEW, { red: true });
   assert.deepEqual(events.filter((e) => e.kind === "ejected").map((e) => [e.item.number, e.head]), [[1, headOf(1)]]);
-  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), "its CI never ran, so it does not land");
+  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), "it does not land");
   const after = await row(w);
   assert.deepEqual([after.mergeRiding ?? null, after.goal, after.approved?.login], [null, "merge", "maint"]);
   assert.deepEqual(await w.rows("SELECT scope, head_at_start FROM tasks WHERE number = 1 AND state = 'queued'"), [{ scope: "delta", head_at_start: NEW }], "the ejected version starts no work: the new head's review goes on");

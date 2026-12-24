@@ -19,7 +19,7 @@ import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } f
 const CAR_COLUMNS = [
   "b.id", "b.repo", "b.branch", "b.state", "b.base_sha", "b.commit_sha", "b.below_id", "b.root_sha", "b.burst_id", "b.split_of", "b.parent_id",
   "b.pr_number", "b.pr_url", "b.fork", "b.pr_at", "b.run_ids", "b.first_failed_at", "b.failed_job", "b.ci_reruns", "b.ci_rerun_at", "b.rerun_refused_at", "b.culprit_call",
-  "b.silent_rebuilt", "b.branch_gone", "b.task_id", "b.build_state", "b.merge_sha", "b.fix_at", "b.fix_task", "b.car_fixes", "b.moved", "b.summary", "b.alone", "b.created_at", "b.updated_at",
+  "b.branch_gone", "b.task_id", "b.build_state", "b.merge_sha", "b.fix_at", "b.fix_task", "b.car_fixes", "b.moved", "b.summary", "b.alone", "b.created_at", "b.updated_at",
 ] as const;
 
 function carViews(db: Db) {
@@ -33,7 +33,7 @@ type CarRaw = {
   id: number; repo: string; branch: string; state: string; base_sha: string; commit_sha: string; below_id: number | null; root_sha: string | null;
   burst_id: number | null; split_of: number | null; parent_id: number | null; pr_number: number | null; pr_url: string | null; fork: string | null;
   pr_at: string | null; run_ids: string | null; first_failed_at: string | null; failed_job: string | null; ci_reruns: number; ci_rerun_at: string | null;
-  rerun_refused_at: string | null; culprit_call: number | null; silent_rebuilt: number; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
+  rerun_refused_at: string | null; culprit_call: number | null; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
   fix_at: string | null; fix_task: number | null; car_fixes: string | null; moved: number; summary: string | null; alone: string | null; created_at: string; updated_at: string; members: string | null;
 };
 
@@ -57,7 +57,7 @@ function toCar(raw: unknown): Car {
     root: r.root_sha ?? r.base_sha, members, burstId: numOrNull(r.burst_id), splitOf: numOrNull(r.split_of), parentId: numOrNull(r.parent_id),
     pr: r.pr_number !== null && r.pr_url !== null ? { number: Number(r.pr_number), url: r.pr_url } : null, fork: r.fork, prAt: r.pr_at,
     runIds: runIdsOf(r.run_ids), firstFailedAt: r.first_failed_at, failedJob: r.failed_job, ciReruns: Number(r.ci_reruns), ciRerunAt: r.ci_rerun_at,
-    rerunRefusedAt: r.rerun_refused_at, culpritCall: numOrNull(r.culprit_call), silentRebuilt: !!Number(r.silent_rebuilt), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
+    rerunRefusedAt: r.rerun_refused_at, culpritCall: numOrNull(r.culprit_call), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
     buildState: r.build_state as Car["buildState"], mergeSha: r.merge_sha, fixAt: r.fix_at, fixTask: numOrNull(r.fix_task), carFixes: r.car_fixes ? (JSON.parse(r.car_fixes) as number[]) : [], moved: !!Number(r.moved), summary: r.summary, alone: r.alone ?? null, createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
@@ -114,7 +114,7 @@ export async function loadLandedCars(db: Db, repo: string, limit: number): Promi
 /** The columns of a new car's row that its NewCar alone decides, with their types; `branch` null: a new branch, the `fresh`th of the batch. */
 const NEW_CAR = {
   pos: "bigint", branch: "text", fresh: "bigint", below_id: "bigint", state: "text", base_sha: "text", commit_sha: "text", parent_id: "bigint", task_id: "bigint", build_state: "text",
-  build_tries: "bigint", root_sha: "text", split_of: "bigint", silent_rebuilt: "bigint", summary: "text", car_fixes: "text", moved: "bigint", alone: "text", fix_at: "text", fix_task: "bigint",
+  build_tries: "bigint", root_sha: "text", split_of: "bigint", summary: "text", car_fixes: "text", moved: "bigint", alone: "text", fix_at: "text", fix_task: "bigint",
   culprit_call: "bigint", ci_reruns: "bigint", ci_rerun_at: "text", first_failed_at: "text", failed_job: "text",
 } as const;
 
@@ -130,7 +130,7 @@ function burstRows(db: Db, repo: string, cars: readonly NewCar[], at: string, ru
   const v = kx.valuesTable(db, cars.map((c, pos) => ({
     // A car that takes over an ended car's integration PR keeps its branch (NewCar.branch).
     pos, branch: c.branch ?? null, fresh: c.branch ? 0 : ++fresh, below_id: pos === 0 ? c.below : null, state: c.state ?? "checking", base_sha: c.base, commit_sha: c.tip, parent_id: c.parentId ?? null,
-    task_id: c.taskId ?? null, build_state: c.buildState ?? null, build_tries: c.buildState === "pending" ? 1 : 0, root_sha: c.root, split_of: c.splitOf ?? null, silent_rebuilt: c.silentRebuilt ? 1 : 0,
+    task_id: c.taskId ?? null, build_state: c.buildState ?? null, build_tries: c.buildState === "pending" ? 1 : 0, root_sha: c.root, split_of: c.splitOf ?? null,
     summary: c.summary ?? null, car_fixes: c.carFixes?.length ? JSON.stringify(c.carFixes) : null, moved: c.moved ? 1 : 0, alone: c.alone ?? null, fix_at: c.fixAt ?? null, fix_task: c.fixTask ?? null,
     culprit_call: c.culpritCall ?? null, ci_reruns: c.ciReruns ?? 0, ci_rerun_at: c.ciRerunAt ?? null, first_failed_at: c.firstFailedAt ?? null, failed_job: c.failedJob ?? null,
   })), NEW_CAR, "v");
@@ -562,7 +562,8 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * check of the cars' merge onto that head (src/merge/train/outside.ts mergeUnchecked), with the tip of the lowest car that conflicts
  * and waits for the cars below it to land (`conflict`; absent when every car merges). `unread`, by car id: since when the car waits for
  * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `read`, by PR number: the head and time of
- * the live readings of a landing that waits for others (src/merge/train/live-reads.ts). `version`: the code version that noted them (a
+ * the live readings of a landing that waits for others (src/merge/train/live-reads.ts). `asked`, by car id: how often its PR was closed
+ * and reopened to start its CI, and when last (src/merge/train/silence.ts). `version`: the code version that noted them (a
  * release forgets them).
  */
 export type TrainMarks = {
@@ -572,6 +573,7 @@ export type TrainMarks = {
   merges?: { head: string; tip: string; conflict?: string };
   unread?: Record<string, { since: string; at: string }>;
   read?: Record<string, { head: string; at: string }>;
+  asked?: Record<string, { times: number; at: string }>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */

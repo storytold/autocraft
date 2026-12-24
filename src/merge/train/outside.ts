@@ -391,8 +391,6 @@ export type RebuildOptions = {
    * change. Their PRs are closed and the cars rebuilt from them get new ones.
    */
   newPr?: ReadonlySet<number>;
-  /** Those of `newPr` this rebuild is the one rebuild of at the CI report bound (ci.ts silentCar): the cars rebuilt from them carry `silentRebuilt`. */
-  silent?: ReadonlySet<number>;
   /** Rebuilds on the given base also while a car conflicts with the default branch: a triage's fix is found only there (resolve.ts carFixLookup). */
   keepBase?: true;
   /**
@@ -677,7 +675,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       const inQueue = same && entries.some((x) => x.item.number === built.merged[0]!.number && x.head === built.merged[0]!.head);
       const alone = aloneOf(entries, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
       cars.push({
-        repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent?.has(l.parent.id) && !l.carry ? { silentRebuilt: true } : {}), ...l.carry,
+        repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...l.carry,
         // A repin's hold does not replace the wait note of a car that waits for its triage (ci.ts heldForTriage reads it); its
         // start step (pass.ts startPending) reads the repin from its tip.
         ...(built.held && !l.carry?.summary?.startsWith(CAR_FIX_NOTE) ? { summary: built.held } : {}),
@@ -699,8 +697,6 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
     // Packed cars all name the first old car as their parent, so they take what is there: each is a new commit, whose push starts its CI.
     for (const [id, same] of reusePrs(slots, cars.filter((c) => o.pack || !renewed.has(c.parentId!)))) taken.set(id, same);
-    // On the same PR at the same tip nothing starts a car's CI again: a car that had its one rebuild still has had it.
-    for (const c of cars) if (!o.pack && taken.get(c.parentId!) && old.some((x) => x.id === c.parentId && x.silentRebuilt)) c.silentRebuilt = true;
     const opened = await replaceWithRides(ctx, old, superseded, cars, at, `train:${repo}:${at}`, o.accepted);
     committed = true;
     if (o.accepted) ctx.acceptedHead = o.accepted.mark.sha;

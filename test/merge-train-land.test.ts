@@ -2067,12 +2067,15 @@ async function conflictWorld() {
   const untested = new Set<number>();
   /** The cars no check reported on, with whether GitHub finds that their PR conflicts with the default branch. */
   const noRun = new Map<number, boolean>();
+  /** Whether GitHub reopens a car's PR, which starts no CI here. */
+  const reopens = { on: false };
   /** GitHub and the cars' CI: `green`, `red`: as `pass` says. */
   const depsOf = (green: number[], red: number[]): TrainDeps => ({
     exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => new Date(Date.parse(T0) + 60 * 60_000), root: dirname(w.git.dir), mainHead: () => w.remoteMain(),
     permission: async () => ({ kind: "ok", permission: "write" }),
     ci: {
       ...ci, upToDate: async () => false, failing: async () => [{ id: "t1", check: "gate" }],
+      askRuns: async () => (reopens.on ? "asked" : "refused"),
       read: async (c) => (noRun.has(c.id) ? { state: "none", runs: [], first: null, at: T0, ended: false, conflicts: noRun.get(c.id)! }
         : untested.has(c.id) ? { state: "failed", runs: [], first: { runId: 1, job: "gate", at: T0 }, at: T0, ended: false, unreported: ["build"], untested: true }
         : green.includes(c.id) ? { state: "green", runs: [], first: null, at: T0, ended: true }
@@ -2113,7 +2116,7 @@ async function conflictWorld() {
     await w.db.prepare("UPDATE item_state SET approved_by = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, merge_riding = ? WHERE repo = 'app' AND number = ?").run(approved.login, JSON.stringify(mark), number);
     return { ...waiting.find((x) => x.item.number === number)!, redMain: o.redMain ?? null, car, ride: mark };
   };
-  return { w, files, base, m0, head, heads, one, car, stack: () => car([2, 3], one.tip, one.id), pass, queuePass, cars, last, mainCi, unreported, untested, noRun, ride };
+  return { w, files, base, m0, head, heads, one, car, stack: () => car([2, 3], one.tip, one.id), pass, queuePass, cars, last, mainCi, unreported, untested, noRun, reopens, ride };
 }
 
 test("a car above the bottom that conflicts with the default branch waits while the cars below keep their CI and land, then is rebuilt", async () => {
@@ -2341,7 +2344,6 @@ test("a car whose CI has not run yet is not held up by its missing required chec
 test("a car whose CI could not start because it conflicts with the default branch is rebuilt, not failed, when a later head ends the conflict past its report bound", async () => {
   const { w, files, base, head, one, stack, pass, cars, noRun } = await conflictWorld();
   const two = await stack();
-  await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1 WHERE id = ?").run(two.id);
   noRun.set(two.id, false);
   const row = async () => (await loadTrain(w.db, REPO)).cars[1]!;
   await pass([1, 2, 3]);
@@ -2361,7 +2363,6 @@ test("a car whose CI could not start because it conflicts with the default branc
   assert.deepEqual(after.map((c) => c.prs), [[1], [2, 3]]);
   assert.equal(after[0]!.id, one.id, "the car below keeps its CI");
   assert.notEqual(after[1]!.id, two.id);
-  assert.equal((await row()).silentRebuilt, false, "this is not its one rebuild at the report bound");
   await w.db.close();
 });
 
@@ -2375,27 +2376,24 @@ test("a car whose CI did not start is not rebuilt while a merge pause holds ever
     const [car, ...rest] = (await loadTrain(w.db, REPO)).cars;
     assert.deepEqual([car!.members.map((m) => m.number), rest.length], [[1], 0]);
     assert.notEqual(car!.id, one.id);
-    assert.deepEqual([car!.base === head, car!.silentRebuilt], [conflicts, !conflicts]);
+    assert.equal(car!.base === head, conflicts);
     await w.db.close();
   }
 });
 
-test("a car whose CI did not start does not fail at its second report bound while a merge pause holds every PR, and does once the pause ends", async () => {
-  const { w, heads, one, pass, cars, noRun } = await conflictWorld();
-  await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1 WHERE id = ?").run(one.id);
+test("a car whose CI did not start never fails for it, neither while a merge pause holds every PR nor after, and is not rebuilt while GitHub reopens its PR", async () => {
+  const { w, heads, one, pass, cars, noRun, reopens } = await conflictWorld();
   noRun.set(one.id, false);
+  reopens.on = true;
   const row = async () => (await loadCars(w.db, [one.id])).get(one.id)!;
-  for (let i = 0; i < 2; i++) await pass([], [], [], heads);
-  assert.deepEqual([(await cars()).map((c) => c.id), (await row()).firstFailedAt], [[one.id], null], "it waits for the pause to end");
-  await pass([1]);
-  assert.equal((await row()).ciReruns, 1, "handled as a failed car of one");
+  for (const queued of [[], [], [1], [1]]) await pass(queued, [], [], queued.length ? undefined : heads);
+  assert.deepEqual([(await cars()).map((c) => c.id), (await row()).firstFailedAt, (await row()).ciReruns], [[one.id], null, 0]);
   await w.db.close();
 });
 
 test("a car paused for a red car's triage does not fail at its report bound, and runs its CI on a new PR once the triage ended", async () => {
   const { w, m0, heads, one, car, pass, cars, noRun } = await conflictWorld();
   const two = await car([3], one.tip, one.id);
-  await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1 WHERE id = ?").run(two.id);
   // No CI ran on it when it was paused.
   noRun.set(two.id, false);
   const at = "2026-12-01T10:30:00.000Z";
@@ -2413,7 +2411,7 @@ test("a car paused for a red car's triage does not fail at its report bound, and
   assert.ok(!events.some((e) => e.kind === "ejected" || e.kind === "left-car"));
   const [below, above] = (await loadTrain(w.db, REPO)).cars;
   assert.equal(below!.id, one.id);
-  assert.deepEqual([above!.members.map((m) => m.number), above!.parentId, above!.silentRebuilt], [[3], two.id, false], "it is back, with its one rebuild at the bound still to come");
+  assert.deepEqual([above!.members.map((m) => m.number), above!.parentId], [[3], two.id], "it is back");
   assert.notEqual(above!.pr?.number, paused.pr!.number, "on a new PR, since nothing starts CI on one that did not change");
   await w.db.close();
 });
@@ -2588,6 +2586,7 @@ async function realCi(w: W, workflow: string | null, required: readonly string[]
   await w.pushMain(head);
   const started = new Set<string>();
   const gh = {
+    asked: [] as number[], reopens: "asked" as "asked" | "refused",
     bot: "success" as string | null, asMain: false, actions: true, now: Date.parse(T0) + 60_000, started,
     runs: (tip: string): object[] => (started.has(tip) ? [{ status: "in_progress", conclusion: null }] : []),
     pr: (_number: number): { state?: string; mergeable: boolean | null } => ({ mergeable: true }),
@@ -2626,7 +2625,7 @@ async function realCi(w: W, workflow: string | null, required: readonly string[]
   const pass = async () => {
     const r = await trainPass(w.db, REPO, waiting, { log: () => {}, failure: { culprit: null, readLog: async () => null, ...(gh.asMain ? { newFailuresOf: async () => [] } : {}), rebuild: { build: build as never, who: { name: "t", email: "t@example.com" } } } }, {
       // No car can have its failed jobs rerun: nothing ran.
-      ...deps, ci: { ...fakeCi().ci, start, rerunFailed: async () => "used", upToDate: async () => false, read: real.read, readAll: real.readAll!, tipGreen: real.tipGreen },
+      ...deps, ci: { ...fakeCi().ci, start, rerunFailed: async () => "used", askRuns: async (car) => { gh.asked.push(car.id); return gh.reopens; }, upToDate: async () => false, read: real.read, readAll: real.readAll!, tipGreen: real.tipGreen },
     });
     const of = (kind: MergeEvent["kind"]) => r.events.flatMap((e) => (e.kind === kind && "item" in e ? [e.item.number] : [])).sort();
     return { merged: of("merged"), ejected: of("ejected"), cars: (await loadTrain(w.db, REPO)).cars, idle: !!r.idle };
@@ -2667,7 +2666,7 @@ test("in a repo with no pull request workflow a car lands on its other checks, a
   }
 });
 
-test("a car whose conflict GitHub works out again keeps its note, and once its PR merges it is rebuilt on a new PR, which is not its one silent rebuild", async () => {
+test("a car whose conflict GitHub works out again keeps its note, and once its PR merges it is rebuilt on a new PR", async () => {
   for (const [bot, required] of [["skipped", []], ["success", ["test"]]] as const) {
     const w = await world();
     const { gh, pass, cars } = await realCi(w, CI_FILE, [...required]);
@@ -2687,14 +2686,13 @@ test("a car whose conflict GitHub works out again keeps its note, and once its P
     const { cars: [a, b], merged } = await pass();
     assert.equal(a!.id, cars[0]!.id);
     assert.ok(b!.id !== cars[1]!.id && b!.pr!.number !== 902, "the car is rebuilt on a new PR");
-    assert.equal(b!.silentRebuilt, false);
     // The rebuilt tip can be the same commit, with the bot's old result on it.
     assert.deepEqual([merged, (await pass()).merged], [[], []], "and does not land before its CI ran");
     await w.db.close();
   }
 });
 
-test("when the conflict of several cars is gone, each gets a new PR and its CI, and none has used its one silent rebuild", async () => {
+test("when the conflict of several cars is gone, each gets a new PR and its CI", async () => {
   for (const required of [[], ["test"]]) {
     const w = await world();
     const { gh, pass, cars } = await realCi(w, CI_FILE, required, 4);
@@ -2705,12 +2703,12 @@ test("when the conflict of several cars is gone, each gets a new PR and its CI, 
     const after = (await pass()).cars;
     assert.deepEqual(after.map((c) => c.tip), cars.map((c) => c.tip), "nothing changed in the cars, so only a new PR starts their CI");
     assert.equal(after[0]!.id, cars[0]!.id);
-    assert.ok(after.every((c) => gh.started.has(c.tip) && !c.silentRebuilt), required.join());
+    assert.ok(after.every((c) => gh.started.has(c.tip)), required.join());
     await w.db.close();
   }
 });
 
-test("a car whose CI never starts is rebuilt once at the report bound and fails at the next, whatever other checks say", async () => {
+test("a car whose CI never starts is asked for again in place from the report bound on, whatever other checks say, and neither fails nor is rebuilt", async () => {
   // The bot passed, failed (as on the default branch, or not known), never ended, or a required check is missing.
   for (const [bot, required, asMain] of [["success", []], ["skipped", []], ["failure", []], ["failure", [], true], [null, []], ["success", ["test"]], ["failure", ["test"], true]] as const) {
     const w = await world();
@@ -2722,17 +2720,18 @@ test("a car whose CI never starts is rebuilt once at the report bound and fails 
     const waits = (await pass()).cars;
     assert.deepEqual(waits.map((c) => c.id), cars.map((c) => c.id), what);
     assert.ok(waits[0]!.summary?.startsWith(SILENT_NOTE), what);
-    gh.now += 5 * 3_600_000;
-    const again = (await pass()).cars;
-    assert.ok(again.every((c) => c.silentRebuilt && c.pr!.number >= 950), `${what}: rebuilt on new PRs`);
-    const out = new Set<number>();
-    for (let i = 0; i < 12 && out.size < 2; i++) {
+    for (let i = 1; i <= 6; i++) {
       gh.now += 5 * 3_600_000;
-      const r = await pass();
-      assert.deepEqual(r.merged, [], what);
-      for (const n of r.ejected) out.add(n);
+      for (let same = 0; same < 2; same++) {
+        const r = await pass();
+        assert.deepEqual([r.merged, r.ejected, r.cars.map((c) => c.id), r.cars.map((c) => c.firstFailedAt && c.failedJob?.startsWith(SILENT_NOTE))].flat().filter((x) => typeof x === "number"), cars.map((c) => c.id), what);
+        assert.equal(gh.asked.filter((c) => c === cars[0]!.id).length, i, `${what}: once per wait, not once per pass`);
+      }
     }
-    assert.ok(out.has(1), `${what}: the car fails`);
+    if (bot === "success" && !required.length) {
+      gh.runs = () => [{ status: "completed", conclusion: "success" }];
+      assert.deepEqual((await pass()).merged, [1, 2], "the CI GitHub starts at last lands the cars");
+    }
     await w.db.close();
   }
 });
@@ -2752,30 +2751,36 @@ test("a car whose conflict GitHub never works out again is rebuilt on a new PR o
   await w.db.close();
 });
 
-test("a car GitHub keeps finding in conflict, also on the default branch's head, is not rebuilt for ever: it fails", async () => {
+test("a car GitHub keeps finding in conflict, also on the default branch's head, is not rebuilt for ever: it stays, and its CI is asked for again", async () => {
   const w = await world();
   const { gh, pass, head } = await realCi(w, CI_FILE);
   gh.pr = () => ({ mergeable: false });
   assert.equal((await pass()).cars[0]!.base, head);
-  const out: number[] = [];
-  for (let i = 0; i < 6 && !out.length; i++) {
+  const ids = (await pass()).cars.map((c) => c.id);
+  for (let i = 0; i < 6; i++) {
     gh.now += 5 * 3_600_000;
-    out.push(...(await pass()).ejected);
+    const r = await pass();
+    assert.deepEqual([r.ejected, r.cars.map((c) => c.id)], [[], ids]);
   }
-  assert.deepEqual(out, [1]);
+  assert.ok(gh.asked.length > 0);
   await w.db.close();
 });
 
-test("a car whose integration PR was closed before its CI ran waits under the CI report bound and is then rebuilt once", async () => {
-  const w = await world();
-  const { gh, pass, cars } = await realCi(w, CI_FILE);
-  gh.pr = () => ({ state: "closed", mergeable: null });
-  assert.ok((await pass()).cars.every((c) => c.summary?.startsWith(SILENT_NOTE)), "the car says what it waits for");
-  gh.now = Date.parse(T0) + 5 * 3_600_000;
-  const r = await pass();
-  assert.deepEqual(r.merged, []);
-  assert.ok(r.cars[0]!.id !== cars[0]!.id && r.cars[0]!.silentRebuilt, "rebuilt at the bound");
-  await w.db.close();
+test("a car whose integration PR was closed before its CI ran has it reopened at the report bound, or a new one when GitHub refuses that", async () => {
+  for (const reopens of ["asked", "refused"] as const) {
+    const w = await world();
+    const { gh, pass, cars } = await realCi(w, CI_FILE);
+    gh.pr = () => ({ state: "closed", mergeable: null });
+    gh.reopens = reopens;
+    assert.ok((await pass()).cars.every((c) => c.summary?.startsWith(SILENT_NOTE)), "the car says what it waits for");
+    gh.now = Date.parse(T0) + 5 * 3_600_000;
+    const r = await pass();
+    assert.deepEqual(r.merged, []);
+    assert.equal(gh.asked[0], cars[0]!.id);
+    assert.equal(r.cars[0]!.id === cars[0]!.id, reopens === "asked");
+    if (reopens === "refused") assert.notEqual(r.cars[0]!.pr!.number, 901, "on a new PR");
+    await w.db.close();
+  }
 });
 
 test("a car fix applies only on the commits it was made on", async () => {

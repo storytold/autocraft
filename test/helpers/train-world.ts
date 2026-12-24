@@ -84,19 +84,19 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * `ended`: when the green CI ended (T0). `lost`: PR heads GitHub no longer has, which a rebuild cannot build.
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
   const prs = new Map<string, number>([[FIRST_BRANCH, 9000]]);
   const urlOf = (n: number): string => `https://github.com/o/app/pull/${n}\n`;
-  const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null };
+  const run = { status: green ? "completed" : "in_progress", conclusion: green ? "success" : null, ...(o.red ? { status: "completed", conclusion: "failure" } : {}) };
   const exec: TrainDeps["exec"] = async (cmd, args) => {
     if (cmd !== "gh") {
       const of = args.indexOf("--is-ancestor");
@@ -126,7 +126,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
     if (/actions\/runs\/\d+\/jobs/.test(path)) return ok({ jobs: [] });
     if (path.includes("/rules/branches/")) return ok([]);
     const pr = Number(/\/pulls\/(\d+)$/.exec(path)?.[1]);
-    if (pr) return ok({ state: "open", user: { login: "box" }, head: { ref: [...prs].find(([, n]) => n === pr)?.[0], repo: { full_name: "box/app" } } });
+    if (pr) return ok({ state: "open", user: { login: "box" }, head: { ref: [...prs].find(([, n]) => n === pr)?.[0], ...(pr === 9000 ? { sha: TIP } : {}), repo: { full_name: "box/app" } } });
     if (/\/check-runs/.test(args.join(" "))) { calls.writes.push("check-run"); return ok({ id: 77 }); }
     if (args.includes("--jq") && args.includes(".parent.full_name")) return ok(slugOf("app"));
     return missing;
@@ -169,7 +169,7 @@ export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<strin
   };
   await new JobScope(JOB, () => {}).run(async () => {
     setCallContext({ jobId: JOB, step: "merge", stage: 6, cancelled: async () => false });
-    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild }, apply: async (e) => { tell(e.kind); await o.apply?.(e); } });
+    await runQueue(db, "app", { id: JOB, resumes: 0 } as never, { train, held: true, log: o.log ?? (() => {}), failure: { rebuild, ...(o.red ? { culprit: null, readLog: async () => null, newFailuresOf: async () => [{ id: "parses_flag", check: "test" }] } : {}) }, apply: async (e) => { tell(e.kind); await o.apply?.(e); } });
   });
   return { told, calls };
 }

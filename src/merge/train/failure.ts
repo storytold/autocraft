@@ -62,6 +62,7 @@ import { culpritAsk, culpritsOf, modelCulpritCalls, traceable, traceCulprits, ty
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
 import { carFixLookup, madeWithOthers, resolutionAsks, resolutionLookup } from "./resolve.ts";
+import { askForRuns } from "./silence.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, FirstFailure, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
 
@@ -110,8 +111,6 @@ export type FailureOptions = {
   start?: StartLayers;
   /** The car builder and merge identity of the rebuild after an ejection (outside.ts rebuildFrom). */
   rebuild?: Omit<RebuildOptions, "drop">;
-  /** The cars the CI report bound is over for (pass.ts readCars). */
-  silent?: ReadonlySet<number>;
   /** Every car's reading by id; failureFacts reads the cars below and above from it. */
   readings?: ReadonlyMap<number, CarCiReading>;
   /** A car's new failures against its baseline (default: its tip's failing set against redmain.ts carBaseline). */
@@ -213,13 +212,8 @@ const noCulprit = (v: FailureVerdict): boolean =>
 
 // ---- the facts ----------------------------------------------------------------------
 
-/** Whether the car failed because its CI never reported (ci.ts silentCar): that is the failure, whatever other checks say. */
-const neverRan = (r: CarCiReading | undefined): r is CarCiReading & { first: FirstFailure } => !!r?.first?.job.startsWith(SILENT_NOTE);
-
 /** A car's new failures against its baseline (redmain.ts), the ones its red-main PR is to repair included as the landing counts them, or `unread` while either side's log is not read. */
 async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<FailingTest[] | "unread"> {
-  const r = o.readings?.get(car.id);
-  if (neverRan(r)) return [uncomparable(r.first.job)];
   if (o.newFailuresOf) return o.newFailuresOf(ctx, train, car);
   const [tip, base] = await Promise.all([ctx.ci.failing(car), carBaseline(ctx, train, car, o.readings)]);
   if (tip === "unread" || base.failing === "unread") return "unread";
@@ -505,7 +499,6 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   const readLog = o.readLog ?? readCarFailure;
   const logs = new Map<number, CiFailure>();
   const logOf = async (c: Car): Promise<CiFailure | null> => {
-    if (neverRan(readings.get(c.id))) return null;
     if (!logs.has(c.id)) { const f = await readLog(ctx, c); if (f) logs.set(c.id, f); }
     return logs.get(c.id) ?? null;
   };
@@ -1313,29 +1306,16 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     const fixing = await carFixed(ctx, train, car, o);
     if (fixing) return { train: fixing, red: fixing.cars.find((c) => c.id === car.id) ?? null };
   }
-  // A car whose CI never ran waits while every PR is paused (pass.ts readCars): only a triage it already had goes on.
-  if (neverRan(reading) && !rebuildServes(ctx) && !ctx.dryRun) return { train, red: null };
   let facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
   if (!(facts.failing !== "unread" && facts.failing.length) && reading.untested && !ctx.dryRun) {
     // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts readCars),
     // unless the car is paused: resumePaused brings it back.
     if (isPaused(car)) return { train, red: null };
-    const at = ctx.now.toISOString();
-    const v = silentCar(car, ctx.params.ciMs, ctx.now, true);
-    if (v.kind === "wait") {
-      if (car.summary !== v.note) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note }, onlyIf: ACTIVE_BATCH }]);
-      return { train, red: null };
-    }
-    // With every PR paused a rebuild would end the cars and start none, and a failure would be acted on with no PR to go on with.
-    if (!rebuildServes(ctx)) return { train, red: null };
-    if (v.kind === "rebuild") {
-      return { train: await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: v.note, cause: "silent" }, { ...o.rebuild, silent: new Set([...o.silent ?? [], car.id]) }), red: null };
-    }
-    if (!car.failedJob?.startsWith(SILENT_NOTE)) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: v.note, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
-    car = { ...car, failedJob: v.note };
-    reading = { ...reading, first: { runId: 0, job: v.note, at } };
-    readings = new Map(readings).set(car.id, reading);
-    facts = await failureFacts(ctx, train, car, reading, { ...o, readings });
+    const v = silentCar(car, ctx.params.ciMs, ctx.now, true, ctx.marks?.asked?.[car.id]);
+    if (car.summary !== v.note) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary: v.note }, onlyIf: ACTIVE_BATCH }]);
+    // With every PR paused a rebuild would end the cars and start none.
+    if (v.kind === "wait" || await askForRuns(ctx, train, car) || !rebuildServes(ctx)) return { train, red: null };
+    return { train: await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: v.note, cause: "silent" }, o.rebuild), red: null };
   }
   if (facts.failing !== "unread" && !facts.failing.length) {
     // Nothing new: the landing decides once everything ended, which a required check that never reports keeps from happening.

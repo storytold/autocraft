@@ -32,7 +32,7 @@ import { pipelineActor } from "../../github/pipeline-account.ts";
 import { readHeads } from "../../github/pr-checks.ts";
 import { infraOf } from "../../github/push-error.ts";
 import { isRateLimited, isUnsent, rateLimited, refusedWrite } from "../../github/unsent.ts";
-import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEnding, WritePacedError, type RunEnding, type Writer } from "../../github/write.ts";
+import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghReopenBatchPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEnding, WritePacedError, type RunEnding, type Writer } from "../../github/write.ts";
 import { AUTO_RULE, ciReportBoundMs, MERGE_CHECK_NAME, type By, type FailingTest, type ItemRow } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
@@ -41,7 +41,7 @@ import { repoDisabledText } from "../../core/scope.ts";
 import { loadCoreOn, loadRepoGuards, trainBreak, type AlongWrite } from "../../data/control/index.ts";
 import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { JobEndedError } from "../../runner/job-scope.ts";
-import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
+import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN, CAR_RUNS_ASK_MIN } from "../../stages/registry.ts";
 import { hasKnownBuild } from "../../task/build-check.ts";
 import type { JobStep } from "../../task/ci-logs.ts";
 import { checkedOut, failedInSetup } from "../../task/ci-triage.ts";
@@ -322,25 +322,26 @@ export const SILENT_NOTE = "no check reported on the car's PR";
 /** Summary prefix of a car whose CI GitHub does not start because its PR conflicts with the default branch (pass.ts readCars). */
 export const CONFLICT_NOTE = `${SILENT_NOTE}: GitHub starts no CI on a PR that conflicts with the default branch`;
 
-export type SilentVerdict = { kind: "wait"; until: string; note: string } | { kind: "rebuild"; note: string } | { kind: "fail"; note: string };
+export type SilentVerdict = { kind: "wait"; until: string; note: string } | { kind: "ask"; note: string };
 
 /**
  * A car whose CI did not report (no check did; `untested`: only checks that are not its CI): it waits until twice the repo's CI time, at least
- * 30 minutes, after its PR opened; then it is rebuilt once, which opens a new PR and starts its CI again; a rebuilt car still silent
- * at its own bound fails as a failure with no culprit. Pure.
+ * 30 minutes, after its PR opened; then GitHub is asked for its CI again in place (silence.ts askForRuns), and again after each
+ * CAR_RUNS_ASK_MIN in turn from the last time (`asked`). That GitHub stays silent never fails a car. Pure.
  */
-export function silentCar(car: Pick<Car, "prAt" | "createdAt" | "silentRebuilt">, ciMs: number, now: Date, untested = false): SilentVerdict {
+export function silentCar(car: Pick<Car, "prAt" | "createdAt">, ciMs: number, now: Date, untested = false, asked?: { times: number; at: string }): SilentVerdict {
   const silent = untested ? `${SILENT_NOTE} by its CI` : SILENT_NOTE;
   const bound = ciReportBoundMs(ciMs);
   const minutes = Math.round(bound / 60_000);
-  const due = Date.parse(car.prAt ?? car.createdAt) + bound;
-  if (now.getTime() < due) {
-    const until = new Date(due).toISOString();
-    return { kind: "wait", until, note: `${silent} yet; the ${minutes}-minute bound ends at ${until.slice(11, 16)} UTC` };
-  }
-  return car.silentRebuilt
-    ? { kind: "fail", note: `${silent} within ${minutes} minutes, also after a rebuild` }
-    : { kind: "rebuild", note: `${silent} within ${minutes} minutes; rebuilt once to start its CI again` };
+  const opened = Date.parse(car.prAt ?? car.createdAt);
+  // A PR opened after the last time is another one.
+  const last = asked && Date.parse(asked.at) >= opened ? asked : undefined;
+  const due = last ? Date.parse(last.at) + CAR_RUNS_ASK_MIN[Math.min(last.times, CAR_RUNS_ASK_MIN.length) - 1]! * 60_000 : opened + bound;
+  if (now.getTime() >= due) return { kind: "ask", note: `${silent} within ${minutes} minutes; its PR is closed and reopened to start its CI` };
+  const until = new Date(due).toISOString();
+  return { kind: "wait", until, note: last
+    ? `${silent} within ${minutes} minutes; its PR was closed and reopened ${last.times === 1 ? "once" : `${last.times} times`} to start its CI, the next time at ${until.slice(11, 16)} UTC`
+    : `${silent} yet; the ${minutes}-minute bound ends at ${until.slice(11, 16)} UTC` };
 }
 
 // ---- GitHub ------------------------------------------------------------------------
@@ -695,8 +696,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     if (!read.length) return out;
     const rules = await tipRules(repo);
     const all = read.map((r) => ({ ...r, judged: judgeTip(r.facts, rules, at()), untested: false }));
-    // Runners of an earlier version take a tip on which every check was skipped for a red one: nothing failed on the car.
-    const cleared = all.filter((r) => r.judged.untested && r.car.failedJob === NONE_SUCCEEDED);
+    // Runners of an earlier version take a tip on which every check was skipped, or on which none reported, for a red one: nothing failed on the car.
+    const cleared = all.filter((r) => (r.judged.untested && r.car.failedJob === NONE_SUCCEEDED) || r.car.failedJob?.startsWith(SILENT_NOTE));
     if (cleared.length) await updateCars(db, repo, cleared.map(({ car }) => ({ id: car.id, at: at(), set: { firstFailedAt: null, failedJob: null } })));
     // In a repo that runs no pull request workflow the other checks decide; where all were skipped, AutoCraft's build of the tip does.
     const build: typeof all = [];
@@ -1229,6 +1230,15 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (ownAgain && !expired) { await back(); return "again"; }
       if (again && !final && !maybe && !expired) { await back(); return "again"; }
       return started > 0 || maybe ? "started" : "used";
+    },
+
+    async askRuns(car, time) {
+      const g = car.pr ? await carGrant(car) : null;
+      if (!g) return "again";
+      const r = await ghReopenBatchPr(w, g, deps.exec, { repo: car.repo, number: car.pr!.number, head: car.tip, attempt: time }, { run: runId(car.repo), batch: car.branch });
+      const why = r.code === 0 ? "" : oneLine(r.stderr || r.stdout || `exit code ${r.code}`, 160);
+      log(`  ${car.branch}: ${why ? `its PR was not closed and reopened: ${why}` : "its PR was closed and reopened to start its CI"}`);
+      return !why ? "asked" : noAnswer(new Error(why)) ? "again" : "refused";
     },
 
     cancel,
