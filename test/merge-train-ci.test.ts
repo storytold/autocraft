@@ -22,6 +22,7 @@ import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
 import type { RerunStart, TrainDeps } from "../src/merge/train/types.ts";
+import { rememberRequired } from "../src/merge/required-checks.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { tmpdir, world } from "./world-db.ts";
@@ -351,6 +352,39 @@ test("the line a car waits on follows its checks: the first check that reports r
   const stored = (await loadCarChecks(db, [car!.id])).get(car!.id)!;
   await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
   assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
+});
+
+test("an incomplete answer about a car's runs never reads as a car whose CI did not start, and a failure on a later page counts", async () => {
+  const tip = sha("a"), ran = run(7, "completed", "success");
+  const lint = check("lint", "completed", "success", 7), many = Array.from({ length: 100 }, (_, i) => check(`shard ${i}`, "completed", "success", 7));
+  const ok = (v: unknown): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
+  const at = { ...ran, head_sha: tip };
+  // The rules another test's repo of the same name had are kept for a while.
+  rememberRequired("app", Date.parse(NOW), new Set(), false, false);
+  type Answers = { runs: object; checks?: object[]; run?: ExecResult };
+  const cases: Record<string, { answers: Answers; runIds: number[]; reads: string }> = {
+    "the list lacks a run the car had": { answers: { runs: { workflow_runs: [] }, run: ok(at) }, runIds: [7], reads: "green" },
+    "the list lacks a run a check names": { answers: { runs: { workflow_runs: [] }, run: ok(at) }, runIds: [], reads: "green" },
+    "the run the list lacks cannot be read": { answers: { runs: { workflow_runs: [] }, run: { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" } }, runIds: [7], reads: "unread" },
+    "GitHub counts runs it does not list": { answers: { runs: { total_count: 1, workflow_runs: [] }, checks: [check("bot", "completed", "success")] }, runIds: [], reads: "unread" },
+    "the 101st check failed": { answers: { runs: { workflow_runs: [ran] }, checks: [...many, check("last", "completed", "failure", 7)] }, runIds: [7], reads: "failed" },
+  };
+  for (const [what, { answers, runIds, reads }] of Object.entries(cases)) {
+    const { db, deps } = await setup({});
+    const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+    await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { runIds, prAt: "2026-12-01T08:00:00.000Z" } }]);
+    const exec: TrainDeps["exec"] = async (cmd, args) => {
+      const path = args[1] ?? "", page = Number(/&page=(\d+)/.exec(path)?.[1] ?? 1);
+      if (path.includes("/actions/runs?")) return ok(page > 1 ? { ...answers.runs, workflow_runs: [] } : JSON.parse(JSON.stringify(answers.runs).replaceAll('"id":7', `"head_sha":"${tip}","id":7`)));
+      if (path.includes("/check-runs")) { const all = answers.checks ?? [lint]; return ok({ total_count: all.length, check_runs: all.slice((page - 1) * 100, page * 100) }); }
+      if (path.includes("/status")) return ok({ statuses: [] });
+      if (path.endsWith("/actions/runs/7")) return answers.run!;
+      return await deps.exec(cmd, args);
+    };
+    const r = (await githubCarCi(db, { ...deps, exec }).readAll!([(await loadCars(db, [car!.id])).get(car!.id)!])).get(car!.id)!;
+    assert.equal(r instanceof Error ? "unread" : r.state, reads, what);
+    await db.close();
+  }
 });
 
 test("a rerun GitHub did not start gives the rerun back (also when other runs started) unless the refusal is final or has gone on too long", async () => {

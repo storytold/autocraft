@@ -129,7 +129,7 @@ export type TipStatus = { context: string; state: string; at: string | null; cre
 export type TipRun = { id: number; name: string; key: string; event: string; status: string; conclusion: string | null; createdAt: string; startedAt: string | null; completedAt: string | null };
 /** A job of a workflow run (its newest attempt). */
 export type TipJob = { name: string; status: string; conclusion: string | null; at: string | null; startedAt?: string | null; steps?: JobStep[] };
-export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]> };
+export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]>; /** GitHub counts more runs than it listed: that none of them is the tip's CI says nothing. */ partial?: true };
 /**
  * `optional`: whether a check is on the repo's optional list (optionalMatcher: exact names and `*` prefixes); `required`: checks the
  * default branch's rules require (null: the rules could not be read); `expected`: checks that must end in success on the tip whatever
@@ -345,6 +345,9 @@ type RunJson = { id: number; name?: string | null; workflow_id?: number | null; 
 type CheckJson = { name?: string; head_sha?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; details_url?: string | null; html_url?: string | null };
 type JobJson = { name?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; steps?: JobStep[] };
 
+/** Pages of 100 read of one list of a tip's runs, checks, statuses or jobs: GitHub gives no more than 1,000 runs of a search. */
+const LIST_PAGES_MAX = 20;
+
 /** The jobs of a run are read while it goes on (to find a failed job before it ends) and when it did not pass. */
 const readsJobs = (r: TipRun): boolean => !awaitsApproval(r) && (r.status !== "completed" || !PASSED.has(r.conclusion ?? ""));
 
@@ -426,27 +429,57 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return recalledRequired(repo)!;
   }
 
-  /** Everything GitHub reports on `sha`: its runs, check runs and statuses, and the jobs of the runs still going or not passed. */
-  async function factsAt(repo: string, sha: string): Promise<TipFacts> {
+  /** Every page of the list `path` answers with under `key`, and how many entries GitHub counts (null when it does not say). */
+  async function pagesOf<T>(path: string, key: string): Promise<{ list: T[]; total: number | null }> {
+    const list: T[] = [];
+    let total: number | null = null;
+    for (let page = 1; page <= LIST_PAGES_MAX; page++) {
+      const reply = await json<Record<string, unknown>>(["api", page === 1 ? path : `${path}&page=${page}`]);
+      const got = (reply[key] ?? []) as T[];
+      list.push(...got);
+      if (typeof reply.total_count === "number") total = reply.total_count;
+      if (!got.length || (total === null ? got.length < 100 : list.length >= total)) break;
+    }
+    return { list, total };
+  }
+
+  /** The workflow run `id`, or null when GitHub does not have it any more. */
+  async function runAt(slug: string, id: number): Promise<RunJson | null> {
+    const r = await deps.exec("gh", ["api", `repos/${slug}/actions/runs/${id}`]);
+    if (r.code === 0) return JSON.parse(r.stdout) as RunJson;
+    if (/HTTP 404/.test(`${r.stderr} ${r.stdout}`)) return null;
+    throw new Error(`gh run ${id}: ${oneLine(r.stderr || r.stdout || `exit code ${r.code}`)}`);
+  }
+
+  /**
+   * Everything GitHub reports on `sha`: its runs, check runs and statuses, and the jobs of the runs still going or not passed. Its list of
+   * runs lags behind what it told before: a run in `known`, or one a check of the tip names, that the list lacks is read by its id.
+   */
+  async function factsAt(repo: string, sha: string, known: readonly number[] = []): Promise<TipFacts> {
     const slug = slugOf(repo);
-    const runsReply = await json<{ workflow_runs?: RunJson[] }>(["api", `repos/${slug}/actions/runs?head_sha=${sha}&per_page=100`]);
-    const checksReply = await json<{ check_runs?: CheckJson[] }>(["api", `repos/${slug}/commits/${sha}/check-runs?per_page=100&filter=latest`]);
-    const statusReply = await json<{ statuses?: { context?: string; state?: string; created_at?: string | null; updated_at?: string | null; target_url?: string | null }[] }>(["api", `repos/${slug}/commits/${sha}/status`]);
-    const runs: TipRun[] = (runsReply.workflow_runs ?? []).filter((r) => r.head_sha === sha).map((r) => ({
-      id: r.id, name: r.name ?? "", key: `${r.workflow_id ?? r.name ?? r.id}/${r.event ?? ""}`, event: r.event ?? "", status: r.status ?? "", conclusion: r.conclusion ?? null,
-      createdAt: r.created_at ?? "", startedAt: r.run_started_at ?? null, completedAt: r.status === "completed" ? r.updated_at ?? null : null,
-    }));
-    const checks: TipCheck[] = (checksReply.check_runs ?? []).filter((c) => !c.head_sha || c.head_sha === sha).map((c) => {
+    const listed = await pagesOf<RunJson>(`repos/${slug}/actions/runs?head_sha=${sha}&per_page=100`, "workflow_runs");
+    const checksRead = await pagesOf<CheckJson>(`repos/${slug}/commits/${sha}/check-runs?per_page=100&filter=latest`, "check_runs");
+    const statusRead = await pagesOf<{ context?: string; state?: string; created_at?: string | null; updated_at?: string | null; target_url?: string | null }>(`repos/${slug}/commits/${sha}/status?per_page=100`, "statuses");
+    const checks: TipCheck[] = checksRead.list.filter((c) => !c.head_sha || c.head_sha === sha).map((c) => {
       const id = Number(/\/actions\/runs\/(\d+)/.exec(c.details_url ?? "")?.[1]);
       return { name: c.name ?? "?", status: c.status ?? "", conclusion: c.conclusion ?? null, at: c.completed_at ?? null, runId: id || null, startedAt: c.started_at ?? null, url: c.details_url ?? c.html_url ?? null };
     });
-    const statuses: TipStatus[] = (statusReply.statuses ?? []).map((s) => ({ context: s.context ?? "?", state: s.state ?? "", at: s.updated_at ?? null, createdAt: s.created_at ?? null, url: s.target_url ?? null }));
+    const byId = new Map(listed.list.map((r) => [r.id, r]));
+    for (const id of new Set([...known, ...checks.flatMap((c) => (c.runId === null ? [] : [c.runId]))])) {
+      const run = byId.has(id) ? null : await runAt(slug, id);
+      if (run) byId.set(run.id, run);
+    }
+    const runs: TipRun[] = [...byId.values()].filter((r) => r.head_sha === sha).map((r) => ({
+      id: r.id, name: r.name ?? "", key: `${r.workflow_id ?? r.name ?? r.id}/${r.event ?? ""}`, event: r.event ?? "", status: r.status ?? "", conclusion: r.conclusion ?? null,
+      createdAt: r.created_at ?? "", startedAt: r.run_started_at ?? null, completedAt: r.status === "completed" ? r.updated_at ?? null : null,
+    }));
+    const statuses: TipStatus[] = statusRead.list.map((s) => ({ context: s.context ?? "?", state: s.state ?? "", at: s.updated_at ?? null, createdAt: s.created_at ?? null, url: s.target_url ?? null }));
     const jobs = new Map<number, TipJob[]>();
     for (const r of latestRuns(runs).filter(readsJobs)) {
-      const reply = await json<{ jobs?: JobJson[] }>(["api", `repos/${slug}/actions/runs/${r.id}/jobs?per_page=100&filter=latest`]);
-      jobs.set(r.id, (reply.jobs ?? []).map((j) => ({ name: j.name ?? "?", status: j.status ?? "", conclusion: j.conclusion ?? null, at: j.completed_at ?? null, startedAt: j.started_at ?? null, ...(j.steps ? { steps: j.steps } : {}) })));
+      const { list } = await pagesOf<JobJson>(`repos/${slug}/actions/runs/${r.id}/jobs?per_page=100&filter=latest`, "jobs");
+      jobs.set(r.id, list.map((j) => ({ name: j.name ?? "?", status: j.status ?? "", conclusion: j.conclusion ?? null, at: j.completed_at ?? null, startedAt: j.started_at ?? null, ...(j.steps ? { steps: j.steps } : {}) })));
     }
-    return { sha, checks, statuses, runs, jobs };
+    return { sha, checks, statuses, runs, jobs, ...((listed.total ?? 0) > listed.list.length ? { partial: true as const } : {}) };
   }
 
   /** What a tip of the repo is judged by; one reading serves every car of a pass. */
@@ -643,7 +676,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const read: { car: Car; facts: TipFacts }[] = [];
     for (const car of cars) {
       try {
-        read.push({ car, facts: await factsAt(repo, car.tip) });
+        const facts = await factsAt(repo, car.tip, car.runIds);
+        // A car whose runs GitHub counts but does not list is not one whose CI did not start.
+        if (facts.partial && !ranFor(facts.runs, "pull_request")) throw new Error("GitHub's list of its runs is not complete");
+        read.push({ car, facts });
       } catch (e) {
         out.set(car.id, e instanceof Error ? e : new Error(String(e)));
       }
@@ -1202,6 +1238,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const rules = await tipRules(repo);
       const judged = judgeTip(facts, rules, at());
       if (judged.state === "green") return { green: true };
+      if (facts.partial && !ranFor(facts.runs, "pull_request")) return { green: false, why: "GitHub's list of its runs is not complete", pending: true };
       const noCi = judged.untested ? await noPrCi(repo, facts, rules, mainHead, (git) => git.hasCommit(sha)) : judged.state === "none" && await repoHasNoCi(db, repo);
       if (noCi && judged.untested === "passed") return { green: true };
       if (noCi) {
