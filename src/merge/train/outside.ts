@@ -273,7 +273,7 @@ function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolea
   if (r ? r.unreported?.length && !r.untested : c.summary?.startsWith(UNREPORTED_NOTE)) return "a required check never reports on it";
   if (!green && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs)) return "it failed longer ago than a red car holds the cars above it";
   const idle = c.state === "checking" || !!r?.ended;
-  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause, an unread check or findings being judged hold a PR of it" : null;
+  return idle && c.members.some((m) => ctx.paused?.get(m.number) === m.head) ? "a merge pause holds a PR of it" : null;
 }
 
 /**
@@ -478,7 +478,7 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
 }
 
 /**
- * The members held out of the queue only by a merge pause, an unread check of their head or findings being judged, at their car heads, in the pass's snapshot (PassCtx.paused)
+ * The members held out of the queue only by a merge pause, at their car heads, in the pass's snapshot (PassCtx.paused)
  * or as read now: a pause may start during the pass.
  */
 export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
@@ -487,7 +487,7 @@ export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[])
 }
 
 /**
- * The cars of `train` holding a member held out of the queue only by a merge pause, an unread check of its head or findings being judged, at its car head, in the pass's
+ * The cars of `train` holding a member held out of the queue only by a merge pause, at its car head, in the pass's
  * snapshot (PassCtx.paused). A pause that started since is found by the landing's guard, which then lands the cars below (land.ts).
  */
 export const pausedCars = (ctx: PassCtx, train: Train): Set<number> =>

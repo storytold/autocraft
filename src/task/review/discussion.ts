@@ -194,48 +194,6 @@ export function openFindings(pr: LivePr, own: (login: string | null) => boolean,
   return found;
 }
 
-/** The approved version of a pull request that lands although newer commits were pushed, as versionOf judges the discussion on it. */
-export type Version = {
-  head: string;
-  /** When it was queued to merge: whatever was posted by then was posted before any newer commit. */
-  at: string;
-  /** The heads known to have been pushed after it. */
-  newer: readonly string[];
-  /** Whether a commit is `head` or one it holds. */
-  within: (commit: string) => Promise<boolean>;
-  /** Whether a reading of the open findings at `head` holds the time `posted` and did not have finding `id` open. */
-  closed: (id: string, posted: string) => boolean;
-};
-
-/**
- * The pull request's reviews and threads as they stand on version `v`. Only what is known to be about the newer commits is left out:
- * posted after `v` was queued, on a head pushed since. A thread the push outdated or that was resolved since, or a review dismissed
- * since, is open here: only one a reading at `v` already showed closed stays so. An approval counts for `v` only when it was given on
- * a commit of it, or before the newer commits.
- */
-export async function versionOf(pr: LivePr, v: Version): Promise<LivePr> {
-  const known = new Map<string, boolean>([[v.head, true]]);
-  const holds = async (commit: string): Promise<boolean> => {
-    if (!known.has(commit)) known.set(commit, await v.within(commit));
-    return known.get(commit)!;
-  };
-  const before = (n: Node): boolean => !!n.createdAt && Date.parse(n.createdAt) <= Date.parse(v.at);
-  const closed = (id: string | undefined, posted: string | null | undefined): boolean => !!id && !!posted && v.closed(id, posted);
-  const reviews: Node[] = [], threads: ThreadNode[] = [];
-  for (const r of pr.reviews?.nodes ?? []) {
-    const commit = r.commit?.oid;
-    const own = before(r) || (commit !== undefined && await holds(commit));
-    if (!own && (r.state === "APPROVED" || (commit !== undefined && v.newer.includes(commit)))) continue;
-    reviews.push(r.state === "DISMISSED" && !closed(r.id, r.submittedAt ?? r.createdAt) ? { ...r, state: "COMMENTED" } : r);
-  }
-  for (const x of pr.reviewThreads?.nodes ?? []) {
-    const first = x.head?.nodes?.[0], commit = first?.originalCommit?.oid;
-    if (first && !before(first) && commit !== undefined && v.newer.includes(commit) && !(await holds(commit))) continue;
-    threads.push(closed(x.id, first?.publishedAt ?? first?.createdAt) ? x : { ...x, isOutdated: false, isResolved: false, resolvedBy: null });
-  }
-  return { ...pr, reviews: { nodes: reviews }, reviewThreads: { nodes: threads } };
-}
-
 /** The people and apps whose access openFindings asks for: the authors of every open review and thread and of the threads' replies, and who resolved a thread. */
 export const outsideAuthors = (pr: LivePr, own: (login: string | null) => boolean): Author[] => [
   ...openReviews(pr, own).map((r) => r.node.author ?? null),

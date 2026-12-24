@@ -107,10 +107,6 @@ export const rebuildServes = (ctx: Pick<PassCtx, "queue" | "riding" | "paused">)
 export const carMembers = (car: Car): (CarMember & LandMember)[] =>
   car.members.map((m) => (car.state === "open" && mayRide(car, m) ? { ...m, car: car.id } : m));
 
-/** The ride member `m` lands by, from its item row as read now; null when the PR is queued at that head, or may not land there. */
-export const rideOf = (row: ItemRow | undefined, m: LandMember): MergeRiding | null =>
-  (row && row.mergeQueued?.head !== m.head && mergeRowAt(row, m.head, m.car) ? row.mergeRiding ?? null : null);
-
 /**
  * The verdicts of `car`'s members for a CI write of the car (guardRepo `members`), from their item rows; null when one is neither in the
  * merge queue at its car head nor rides there, or a car whose CI has not started holds one that is queued at a newer head

@@ -3849,7 +3849,7 @@ CREATE TABLE IF NOT EXISTS item_state (
   author_ask_by TEXT, author_ask_at TEXT, author_ask_via TEXT, -- a pending `ask author`: wait author until their push or comment after it
   author_ask_text TEXT,
   requests TEXT NOT NULL DEFAULT '[]', -- JSON TaskSpec[]: a person's pushing tasks behind the live pushing task (I10), oldest first
-  merge_head TEXT,                    -- in the merge queue: next() last returned merge at this head (the queue is these rows)
+  merge_head TEXT,                    -- in the merge queue at this head: next() returned merge there, and nothing took the approved version out since (the queue is these rows)
   merge_mode TEXT CHECK (merge_mode IN ('direct', 'batch')),
   merge_queued_at TEXT,
   merge_started_head TEXT,            -- a merge call started (MergeEvent merge-started, no result yet): working while the call is live
@@ -3877,7 +3877,7 @@ CREATE TABLE IF NOT EXISTS item_state (
   CHECK (state <> 'idle' OR goal IS NULL),
   CHECK ((author_ask_by IS NULL) = (author_ask_at IS NULL)),
   CHECK ((merge_head IS NULL) = (merge_mode IS NULL) AND (merge_head IS NULL) = (merge_queued_at IS NULL)),
-  CHECK (merge_head IS NULL OR state IN ('waiting', 'working')),
+  CHECK (merge_head IS NULL OR state IN ('waiting', 'working', 'asking')),
   CHECK ((merge_started_head IS NULL) = (merge_started_at IS NULL) AND (merge_started_head IS NULL) = (merge_started_call IS NULL))
 ) WITHOUT ROWID;
 -- The re-check index: an event that carries a (kind, ref) key re-runs exactly the items waiting on it.

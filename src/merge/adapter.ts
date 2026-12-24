@@ -132,17 +132,18 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       let wakeAt: string | undefined;
       let idle = false;
       try {
-        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
-        // merge pause, an unread check of their head or the judging of findings holds out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the
-        // approved version of a PR pushed to while in a car (ItemRow.mergeRiding). Item steps take no queue lease, so all are read
-        // in one snapshot: a PR that changes from one to another meanwhile is in one of them.
+        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a merge
+        // pause holds out of the queue stay in their cars until it lifts (ItemRow.mergePaused), and so does the approved version of a
+        // PR pushed to while in a car (ItemRow.mergeRiding). Item steps take no queue lease, so all are read in one snapshot: a PR that
+        // changes from one to another meanwhile is in one of them.
         // One wave reads one snapshot (Db.together). The train's own first reads go with it.
         const now = deps.train?.now() ?? new Date();
         const read = () => db.together(() => Promise.all([mergeQueueRows(db, repo), mergeKeptRows(db, repo), mergeDryRun(db, repo), trainBreak(db, repo), snapshotTrackedRepos(db), firstReads(db, repo, now), deps.takeOver ? mergeEventsKept(db, repo) : []]));
         let all = await read();
         // What a killed pass told and did not write comes before anything this one decides: the queue is read again after it.
         if (all[6].length && (await deps.takeOver!(all[6]))) all = await read();
-        const [queued, kept, dryRun, off, tracked, first] = all;
+        const [marked, kept, dryRun, off, tracked, first] = all;
+        const queued = [...marked, ...kept.queued];
         seen = new Set(queued.map(markOf));
         const why = tracked.get(repo)?.enabled === false ? repoDisabledText(repo) : off ? trainOffText(repo, off) : null;
         if (why !== null) {
@@ -157,7 +158,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           ]));
           const paused = new Map([...kept.paused, ...switchedOff]);
           // The read-only mode (src/github/read-only.ts) writes nothing to GitHub: the pass is a dry run, which pushes, opens and merges nothing.
-          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused, judged: kept.judged } : {}), ...(riding.length ? { riding } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+          const o: PassOptions = { emit: apply, ...(deps.applied ? { applied: deps.applied } : {}), ...(deps.kept ? { kept: deps.kept } : {}), log, reads: { ...first, ...more }, dryRun: dryRun || githubReadOnly(), ...(held ? { lane: { job: job.id, epoch: job.epoch ?? null } } : {}), ...(paused.size ? { paused } : {}), ...(riding.length ? { riding } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
           const pass = await trainPass(db, repo, queue.entries, o, deps.train);
           batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
           if (pass.left) left = true;

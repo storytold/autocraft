@@ -1666,8 +1666,6 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     let g = st.result;
     if (!g) {
       await c.stopIfEnded();
-      // The gate takes minutes: the PR leaves its merge car now that a finding is to be fixed, so the others land.
-      if (task.trigger.outsideOnly) await emit(db, { item: task.item, at: c.now(), kind: "outside-fix", taskId: task.id });
       g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
       await settled(st, g);
     }

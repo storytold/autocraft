@@ -1,65 +1,83 @@
-// The approved version of a PR that stays in its merge car after someone pushed newer commits (ItemRow.mergeRiding). The car is built
-// with exactly that version and tests it, so the push takes nothing from what was approved: the car goes on and lands it, and the PR stays open
+// The place of an approved version in the merge train. Once a PR is queued at the head it was approved at, that head keeps its place in
+// the queue and in its car until it lands, whatever else happens on the PR: placeHolds has the complete list of what ends it. Tasks,
+// reviews, findings and questions go on beside it. While the PR is at that head, its queue mark says so (ItemRow.mergeQueued). After a
+// push the car keeps the approved version it was built with and tested (ItemRow.mergeRiding): it lands that one, and the PR stays open
 // with the newer commits, which are reviewed at once and land through a car of their own.
 import { settledFindings } from "../task/outside.ts";
-import type { Task, TaskSpec } from "../task/contract.ts";
-import { AUTO_RULE, askedByPerson, sameApproval, type By, type Facts, type ItemRow, type MergeLanded, type MergeRiding, type Next, type Part } from "./contract.ts";
-import { sensitiveSays } from "./next.ts";
+import type { Task } from "../task/contract.ts";
+import { AUTO_RULE, askedByPerson, sameApproval, type Facts, type ItemRow, type MergeLanded, type MergeRiding, type Next, type Part } from "./contract.ts";
+import { newOwnFailure, resolutionHolds, sensitiveSays, uncleanAtDefault } from "./next.ts";
 
 type PrFacts = Extract<Facts, { kind: "pr" }>;
 
-/** The newer heads a ride keeps; a finding on one past them counts as the riding version's, which only holds its landing back. */
+/** The newer heads a ride keeps. */
 const NEWER_MAX = 50;
 
 /**
- * The version of the PR that rides in its car after this step's events, or null. `original`: the row before the step; `f`: the facts
- * next() reads, with the step's events in their row; `pushed`: whether the step holds someone else's push; `approval`: the approval
- * the row had, as the step's events left it, or null when they withdrew it or gave another in its place; `said`: what a person's
- * message in the step asked for. Pure.
- *
- * It starts when the head moved by someone else's push from the head the PR was queued at (or was held at by a merge pause that still
- * holds; the landing's guard refuses the merge while it does; or that its car is landing), in a car that may keep it (MergeFacts.batch `keeps`). It ends once the
- * car landed or ended, and with whatever takes a PR out of its car at an unmoved head: a hold, release or close, the approval gone or
- * its giver's write access lost, an approval other than the one it rides on, a draft, another base branch, a writer's
- * changes-requested review, an item it waits for, content at the riding head that the automatic rule leaves to a person. What the reviews of the newer commits say does not end it: they judge another
- * version, and no verdict on them, malicious ones too, changes what was approved. A person who takes over the automatic rule's
- * approval takes over the ride's with it. A question a runner answers and the PR's own CI at a newer head do not end it either.
- * ridesOn has what is left: work or a full review a person asks for on the riding version, and a new failure of its own CI.
+ * Whether the approved version of the PR at `head` keeps its place in the merge train, whatever next() decides about the PR. What ends
+ * it, completely:
+ * - the PR is closed, a draft, or into another base branch;
+ * - a person's hold, stop, park, release or close, or the approval withdrawn;
+ * - its approver known to have no write access any more (a failed read says nothing);
+ * - a writer's changes-requested review;
+ * - an item a person said it waits for that has not merged;
+ * - on the automatic rule's approval, content at that head that the rule leaves to a person;
+ * - the train itself: it ejected that head, found that it does not merge, or a rule on GitHub that only a person can clear refused its
+ *   landing.
+ * A change of the PR a person asks for at that head ends it too, which the step that takes the command in knows (PersonAsk).
+ * In no car yet, so does what would only fail the next car: a conflict with the default branch, and a new failure of the PR's own CI.
  */
-export function ridingOf(original: ItemRow, f: Facts, pushed: boolean, approval: By | null, said: PersonAsk | null): MergeRiding | null {
+export function placeHolds(f: PrFacts, head: string): boolean {
+  const { row, github: gh, merge } = f;
+  if (gh.state !== "open" || gh.draft || gh.base !== gh.defaultBranch) return false;
+  if (row.parked || row.goal !== "merge" || !row.approved || !merge.approverCanWrite || merge.changesRequested) return false;
+  if ((f.links?.waitsOn ?? []).some((l) => l.hold && l.state !== "merged")) return false;
+  const rule = row.approved.login === AUTO_RULE;
+  if (rule && f.sensitiveBarred?.includes(head)) return false;
+  if (gh.head !== head) return true;
+  const content = rule ? sensitiveSays(f, true) : null;
+  if (Array.isArray(content) && content.length) return false;
+  const { ejected, refused, unbuildable } = merge;
+  if (ejected || (refused && (!refused.canClear || refused.repin))) return false;
+  if (refused?.conflict && !resolutionHolds(f) && !(unbuildable?.asked && unbuildable.base === refused.conflict.main)) return false;
+  if (merge.batch) return true;
+  return !((merge.mergeable === "conflicting" || uncleanAtDefault(f)) && !resolutionHolds(f)) && !newOwnFailure(f);
+}
+
+/**
+ * The version of the PR that rides in its car after this step's events, or null. `original`: the row before the step; `f`: the facts
+ * next() reads, with the step's events in their row; `approved`: whether no event of the step withdrew the approval the row had; `said`:
+ * what a person's message in the step asked for. Pure.
+ *
+ * It starts when the head moved, by anyone's push, from the head the PR was queued at (or was held at by a merge pause that still
+ * holds; the landing's guard refuses the merge while it does; or that its car is landing), in a car that may keep it (MergeFacts.batch
+ * `keeps`). It ends once the car landed or ended, and with what ends the place of an approved version (placeHolds). An approval given
+ * in the row's own place while it stands is the ride's too: a person takes over the automatic rule's, or one whose access cannot be read.
+ */
+export function ridingOf(original: ItemRow, f: Facts, approved: boolean, said: PersonAsk | null): MergeRiding | null {
   if (f.kind !== "pr") return null;
   const { row, github: gh, merge } = f;
   const car = merge.batch;
   if (!car?.keeps) return null;
-  const rode = row.mergeRiding ?? rideStart(original, f, pushed);
-  // An approval changed outside this step (a writer that does not know the mark) or in it withdraws the one the version rides on.
-  if (!rode || !approval || !sameApproval(rode.approved, original.approved)) return null;
-  const ride = sameApproval(rode.approved, approval) ? rode : { ...rode, approved: approval };
-  if (ride.car !== car.id || ride.head !== car.head) return null;
-  if (gh.state !== "open" || gh.draft || gh.base !== gh.defaultBranch) return null;
-  if (row.parked || row.goal !== "merge" || !row.approved) return null;
-  if (merge.changesRequested || merge.reviewsUnread || !merge.approverCanWrite || merge.approverUnread) return null;
-  if ((f.links?.waitsOn ?? []).some((l) => l.hold && l.state !== "merged")) return null;
-  if (ride.approved?.login === AUTO_RULE && f.sensitiveBarred?.includes(ride.head)) return null;
+  const rode = row.mergeRiding ?? rideStart(original, f);
+  // An approval changed outside this step (a writer that does not know the mark) withdraws the one the version rides on.
+  if (!rode || !approved || !row.approved || !sameApproval(rode.approved, original.approved)) return null;
+  const ride = sameApproval(rode.approved, row.approved) ? rode : { ...rode, approved: row.approved };
+  if (ride.car !== car.id || ride.head !== car.head || !placeHolds(f, ride.head)) return null;
   const newer = [gh.head, gh.checksHead, f.review.headLeft].filter((h): h is string => !!h && h !== ride.head && !ride.newer.includes(h));
   const asked = said?.parts.filter((n) => !ride.asked.includes(n)) ?? [];
   if (!newer.length && !asked.length && ride.fullReview === row.fullReview) return ride;
   return { ...ride, newer: [...ride.newer, ...newer].slice(-NEWER_MAX), asked: [...ride.asked, ...asked], fullReview: row.fullReview };
 }
 
-function rideStart(original: ItemRow, f: PrFacts, pushed: boolean): MergeRiding | null {
-  // A PR held only by an unread check of its head (its pins, or the automatic rule's content check) or by the judging of
-  // other reviewers' findings never starts: whether they hold its merge is not known.
-  // While its car lands, the merge call holds the queue mark. What was asked or found during the call may take the PR out of its car,
-  // and the push changes nothing of that (MergeStarted `stands`).
+function rideStart(original: ItemRow, f: PrFacts): MergeRiding | null {
+  // While its car lands, the merge call holds the queue mark (MergeStarted `stands`).
   const call = original.state === "working" ? original.mergeStarted : null;
   const landing = call?.stands === original.version && call.call.by === "batch" && call.call.batch === f.merge.batch?.id ? { head: call.head, at: call.at } : null;
-  const at = original.mergeQueued ?? (f.paused.merge && !original.mergePaused?.judging ? original.mergePaused : null) ?? landing;
+  const at = original.mergeQueued ?? (f.paused.merge ? original.mergePaused : null) ?? landing;
   if (!at || !original.approved || !f.merge.batch) return null;
-  // The push may show first in a newer read of the PR's checks or in a run's own read, before the mirror has the new head. Else it is
-  // someone else's by its event or because no review accepted it: AutoCraft's own pushes reach the head from an accepted one.
-  const moved = at.head === f.github.head ? f.github.checksHead !== undefined || !!f.review.headLeft : pushed || !f.review.headAccepted;
-  if (!moved) return null;
+  // The push may show first in a newer read of the PR's checks or in a run's own read, before the mirror has the new head.
+  if (at.head === f.github.head && f.github.checksHead === undefined && !f.review.headLeft) return null;
   const read = f.review.outsideReading;
   return {
     car: f.merge.batch.id, head: at.head, at: at.at, approved: original.approved, since: f.now,
@@ -90,50 +108,38 @@ export function ofLanded(l: MergeLanded, t: Pick<Task, "pushedHead" | "headAtSta
 }
 
 /**
- * What a person's command or answer asked for: `head`, the head they were shown, null when their surface named none; `review`: a full
- * review before the merge; `work`: a change of the PR (a push, a fix of a part, an update, or something of the author); `parts`: the
- * parts it planned for fixing, also those a review had planned already.
+ * What a person's command or answer asked for: `head`, the head they were shown, null when their surface named none; `work`: a change
+ * of the PR (a push, a fix of a part, an update, or something of the author), which a review, a question or a repeated merge is not;
+ * `parts`: the parts it asked to fix.
  */
-export type PersonAsk = { head: string | null; review: boolean; work: boolean; parts: number[] };
+export type PersonAsk = { head: string | null; work: boolean; parts: number[] };
 
-/** What the command or answer that made `row` of `before` and gave it `tasks` asked for. Pure. */
-export function askedOf(before: ItemRow, o: { row: ItemRow; tasks: readonly TaskSpec[]; said?: { asksReview?: boolean | undefined; fixes?: number[] | undefined } }, head: string | null): PersonAsk {
-  const { row } = o;
-  const had = new Set(before.requests.map((r) => JSON.stringify(r)));
-  const planned = new Set(before.parts.filter((p) => p.state === "planned").map((p) => p.n));
-  const parts = row.parts.filter((p) => p.state === "planned" && (!planned.has(p.n) || o.said?.fixes?.includes(p.n))).map((p) => p.n);
-  const work = parts.length > 0 || o.tasks.some((t) => t.pushes) || row.requests.some((r) => r.pushes && !had.has(JSON.stringify(r)))
-    || (!!row.updateFirst && row.updateFirst.key !== before.updateFirst?.key) || (!!row.authorAsk && row.authorAsk.at !== before.authorAsk?.at);
-  return { head, review: o.said?.asksReview === true, work, parts };
+/** What the command or answer that made `row` of `before` asked for. Pure. */
+export function askedOf(before: ItemRow, o: { row: ItemRow; said?: { asksChange?: boolean | undefined; fixes?: number[] | undefined } }, head: string | null): PersonAsk {
+  const work = o.said?.asksChange === true;
+  // Instructions handed over from the issue are planned as the person's parts with no command of their own.
+  const had = new Set(before.parts.map((p) => p.n));
+  const handed = o.row.parts.filter((p) => p.source === "person" && p.state === "planned" && !had.has(p.n)).map((p) => p.n);
+  return { head, work: work || handed.length > 0, parts: [...(work ? o.said?.fixes ?? [] : []), ...handed] };
 }
 
 /**
  * Whether `ride` goes on once next() gave `n`: until the PR is queued at the riding head again, whose queue mark then takes over, or a
- * person asks for work or for a full review before the merge (`said`) on that version: at the head they were shown, else the PR's own.
- * What they ask for on a newer head the item knows is on the newer commits. With the PR's own head back at the riding one, what is
- * still open of it ends the ride too (openAsks), and so do a new failure of its own CI there (`ciFailed`, next.ts newOwnFailure) and
- * content there that the automatic rule leaves to a person (sensitiveSays), as for any PR in a car. A content check of that head that is
- * not read ends nothing and holds nothing: the head was queued on an answer with no reasons, and the newer commits' answer has only
- * taken its place in the store. The author putting the branch
- * back to the riding head ends nothing by itself, nor does a review AutoCraft starts there.
+ * person asks for a change (`said`) of that version: at the head they were shown, else the PR's own. What they ask for on a newer head
+ * the item knows is on the newer commits. With the PR's own head back at the riding one, a change they asked for that is still open ends
+ * the ride too (openAsks).
  */
-export function ridesOn(ride: MergeRiding, f: Facts, n: Next, o: { said: PersonAsk | null; ciFailed: boolean }): boolean {
+export function ridesOn(ride: MergeRiding, f: Facts, n: Next, said: PersonAsk | null): boolean {
   if (n.type === "merge" || f.kind !== "pr") return false;
-  const { said } = o;
   const at = said?.head ?? f.github.head;
-  if (said && (said.review || said.work) && (at === ride.head || !ride.newer.includes(at))) return false;
-  if (f.github.head !== ride.head) return true;
-  const content = sensitiveSays(f, true);
-  return !(o.ciFailed || (Array.isArray(content) && content.length > 0) || openAsks(ride, f));
+  if (said?.work && (at === ride.head || !ride.newer.includes(at))) return false;
+  return f.github.head !== ride.head || !openAsks(ride, f);
 }
 
-/**
- * Whether a full review or work a person asked for, at whatever head, is still open on the item: the merge of the head it is at waits
- * for it. A full review stays open until every blocking part planned for fixing is fixed, whichever head it was found at.
- */
+/** Whether a change of the PR a person asked for, at whatever head, is still open on the item. */
 function openAsks(ride: MergeRiding, f: PrFacts): boolean {
   const { row, live } = f;
-  return (row.fullReview && !f.review.fullCovered && !f.redMain) || !!row.droppedWork?.length || !!row.updateFirst || !!row.authorAsk
+  return !!row.droppedWork?.length || !!row.updateFirst || !!row.authorAsk
     || row.requests.some((r) => r.pushes && askedByPerson(r)) || (!!live.pushing && askedByPerson(live.pushing.task))
-    || row.parts.some((p) => p.state === "planned" && ((row.fullReview && p.blocking) || p.source === "person" || ride.asked.includes(p.n)));
+    || row.parts.some((p) => p.state === "planned" && (p.source === "person" || ride.asked.includes(p.n)));
 }

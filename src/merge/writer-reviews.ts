@@ -27,7 +27,12 @@ export function gateRow(repo: string, number: number, reviews: readonly WriterRe
   return { repo, number, blocked: by.length ? 1 : 0, by_login: by.join(","), reviews: JSON.stringify(reviews), read_at: new Date(at).toISOString() };
 }
 
-/** Failed live reads of one PR's reviews in a row after which its landing stops waiting for them: it leaves the car. */
+/** The writer reviews a gate row keeps, as last read. */
+export function storedReviews(gate: { reviews: string | null } | undefined): WriterReview[] {
+  try { return JSON.parse(gate?.reviews ?? "[]") as WriterReview[]; } catch { return []; }
+}
+
+/** Failed live reads of one PR's reviews in a row after which its landing stops waiting for them: it lands on what was last read of them. */
 export const REVIEW_READ_FAILURES = 3;
 /** Failed reads in a row of the write access of a PR's approver after which its landing stops waiting for them, counted once per outage window. */
 export const APPROVER_READ_FAILURES = 3;

@@ -3482,7 +3482,7 @@ CREATE TABLE IF NOT EXISTS item_state (
   CHECK (state <> 'idle' OR goal IS NULL),
   CHECK ((author_ask_by IS NULL) = (author_ask_at IS NULL)),
   CHECK ((merge_head IS NULL) = (merge_mode IS NULL) AND (merge_head IS NULL) = (merge_queued_at IS NULL)),
-  CHECK (merge_head IS NULL OR state IN ('waiting', 'working')),
+  CHECK (merge_head IS NULL OR state IN ('waiting', 'working', 'asking')),
   CHECK ((merge_started_head IS NULL) = (merge_started_at IS NULL) AND (merge_started_head IS NULL) = (merge_started_call IS NULL))
 );
 CREATE INDEX IF NOT EXISTS item_state_wait ON item_state (wait_kind, wait_ref) WHERE state = 'waiting';

@@ -429,20 +429,6 @@ export const CHECKS_PER_QUERY = 40;
 export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
 
 /**
- * How long a PR whose sensitive-content check gives no answer keeps its merge car or its place in the queue, from the first read that
- * gave none: its car lands nothing meanwhile, nor do the cars above it.
- */
-export const SENSITIVE_HOLD_MS = 30 * 60_000;
-
-/**
- * How long the judging of other reviewers' findings may hold something up. Of a merge car: its landing, for all its PRs together, from
- * when its CI ended green, or that of a car above it which would land it too (a car whose CI cannot start, or be rerun, without the PRs
- * judged: from when it was built, or its CI failed); a car whose CI runs is not held up. The train then drops the PRs still judged
- * (src/merge/train/pass.ts judgedTooLong). Of a PR in no car: its place in the queue, from the first task that judges it.
- */
-export const JUDGING_HOLD_MS = 30 * 60_000;
-
-/**
  * How long a PR's sensitive-content check gives no answer before a person is asked, when it is not the diff that cannot be read: a
  * GitHub outage passes without a question on each PR.
  */
@@ -744,27 +730,26 @@ export type AuthorAsk = { by: By; at: string; text?: string };
  */
 export type Ignored = { item: ItemKey; head: string | null; pin?: never } | { pin: PinRef; head: string; item?: never };
 
-/** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
+/** The item is in its repo's merge queue at `head`: next() returned `merge` there, and nothing ended its place since (src/item/riding.ts placeHolds). */
 export type MergeQueued = { head: string; at: string };
 
 /**
- * A PR held out of its repo's merge queue that keeps its place there (ItemRow.mergePaused). `judging`: since when only the tasks that
- * judge other reviewers' findings on it hold it out (src/item/next.ts judgesOnly); in no car for JUDGING_HOLD_MS at most.
+ * A PR held out of its repo's merge queue by a merge pause that keeps its place there (ItemRow.mergePaused). `judging`: only in rows a
+ * process of the version before wrote, for a PR whose outside findings a task judged: it is in the queue (src/data/item/index.ts itemRowOf).
  */
 export type MergePaused = MergeQueued & { judging?: string };
 
 /**
- * The approved version of a PR that stays in a merge car after someone pushed newer commits (ItemRow.mergeRiding): car `car` holds the
+ * The approved version of a PR that stays in a merge car after newer commits were pushed (ItemRow.mergeRiding): car `car` holds the
  * PR at `head`, which was queued at `at` under the approval `approved`. The car lands that version, and the newer commits stay in the
  * open PR, which goes through its reviews at its new head meanwhile. When the car is rebuilt, the write that ends it gives `car` the
  * new one's id in the stored text, which begins with `car` and `head` (src/data/merge/train.ts rideMoves).
  *
- * The landing judges other reviewers' findings on that version by how things stood when it began to ride (`since`), as work on the
- * newer commits says nothing of it: `settled`, the findings the item's parts had settled by then (id, and the newest comment that
- * outcome covered); `outside`, the newest reading of the open findings at `head` (when, and their ids), null when there was none;
- * `newer`, the heads the PR was seen at since, whose findings are not that version's. `listed`: the item's listed parts as they stood
- * then, the follow-ups of that version. `asked`: the parts a person's command or answer since planned for fixing on the newer commits.
- * `fullReview`: ItemRow.fullReview as the last step that judged the ride left it.
+ * `since`: when it began to ride. `settled`, `outside`: what other reviewers' findings on that version had come to by then, which only a
+ * process of the version before reads at the landing (the findings' ids and the newest comment each outcome covered; the newest reading at
+ * `head`), and it compares `fullReview` with the row's.
+ * `newer`: the heads the PR was seen at since. `listed`: the item's listed parts as they stood
+ * then, the follow-ups of that version. `asked`: the parts a person's command or answer since asked to fix on the newer commits.
  */
 export type MergeRiding = {
   car: number; head: string; at: string; approved: By; since: string;
@@ -877,18 +862,20 @@ export type ItemRow = {
   authorAsk: AuthorAsk | null;
   /** A person's pushing tasks waiting behind the live pushing task (I10), oldest first; next() check 5 starts the first. */
   requests: TaskSpec[];
-  /** Set exactly while next() returns `merge`: the merge queue is these rows (`queueOf`, src/merge/adapter.ts). */
+  /**
+   * Set when next() returns `merge`, and kept at that head whatever next() gives after it, until something ends the place of the
+   * approved version (src/item/riding.ts placeHolds): the merge queue is these rows (`queueOf`, src/merge/adapter.ts).
+   */
   mergeQueued: MergeQueued | null;
   /**
-   * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge
-   * limit), for its pins or its sensitive-content check not read yet, or while a task judges other reviewers' findings on it
-   * (`judging`), at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * Set while a merge pause (a switch, the merge breaker, the daily merge limit) holds a PR that has its place in the merge queue out of
+   * it, at the head it was queued at (`head`, with `at` when it was queued there): the merge
    * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
    * Any other result clears it. Absent or null: none.
    */
   mergePaused?: MergePaused | null;
   /**
-   * Set while a merge car keeps the PR at the head it was approved at, after someone else's push moved the PR's head
+   * Set while a merge car keeps the PR at the head it was approved at, after a push moved the PR's head
    * (src/item/riding.ts ridingOf): the train and its guards take that version as queued (mergeRowAt), and next() queues no newer head
    * until the car landed or ended. Absent or null: none.
    */
@@ -1340,9 +1327,9 @@ export type ReviewFacts = {
    * at the same head. `capped`: a fix-up changes no file for
    * outside findings (TaskTrigger.outsideLast, outsideCapped). `updated`: AutoCraft's own update or conflict-merge task pushed the
    * head, so no read is sent there: such a merge rarely changes the findings, and a move of the default branch updates every queued
-   * PR at once. The fix-up's listing and the landing still read. `judgedSince`: src/task/outside.ts judgedSince.
+   * PR at once. The fix-up's listing and the landing still read.
    */
-  outside?: { read: boolean; fresh: OutsideRef[]; left?: OutsideWhy; newer?: string; capped: boolean; updated?: true; judgedSince?: string };
+  outside?: { read: boolean; fresh: OutsideRef[]; left?: OutsideWhy; newer?: string; capped: boolean; updated?: true };
 };
 
 /**
@@ -1482,15 +1469,14 @@ export const sameApproval = (a: By | null, b: By | null): boolean => !!a && !!b 
  * The row as the merge of the PR at `head` sees it, or null when that version may not land: the row itself while it is queued at
  * `head`, or, for car `car`, the row with the approval that version was given while it rides there (ItemRow.mergeRiding). A row that is
  * held, ended, or no longer approved for merge rides in nothing, nor does one with another approval than the ride's (released and
- * approved again) or a full review asked for that the ride was not judged with, whatever mark it still has: a writer that does not know
- * the mark leaves it.
+ * approved again), whatever mark it still has: a writer that does not know the mark leaves it.
  */
 export function mergeRowAt(row: ItemRow | null | undefined, head: string, car?: number): ItemRow | null {
   if (!row) return null;
   if (row.mergeQueued?.head === head) return row;
   if (row.parked || row.goal !== "merge" || !row.approved || TERMINAL_STATES.includes(row.state)) return null;
   const r = row.mergeRiding;
-  return r && r.head === head && r.car === car && sameApproval(row.approved, r.approved) && row.fullReview === r.fullReview ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
+  return r && r.head === head && r.car === car && sameApproval(row.approved, r.approved) ? { ...row, approved: r.approved, mergeQueued: { head, at: r.at } } : null;
 }
 
 /**
@@ -1678,8 +1664,6 @@ export type PrFacts = FactsBase & {
    * holding the PR until it is read again; none counts only for a PR that rides in a merge car at the head.
    */
   sensitiveEarlier?: string[];
-  /** While `sensitive` has no answer: when the first read since the last answer gave none (SENSITIVE_HOLD_MS counts from it); absent before one. */
-  sensitiveSince?: string;
   /** The heads of the PR at which the check found reasons, also when the PR has another head now (sensitive_answers `barred`). */
   sensitiveBarred?: readonly string[];
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
@@ -1825,8 +1809,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    */
   | { kind: "outside-listed"; taskId: number; n: number }
   /**
-   * Fix task `taskId`, for outside findings alone, has a change to push: a finding is to be fixed, so the PR leaves the merge queue and
-   * its car (ItemRow.mergePaused `judging` ends) before the gate runs on the change.
+   * Fix task `taskId`, for outside findings alone, has a change to push. Sent only by a process of the version before; it changes nothing.
    */
   | { kind: "outside-fix"; taskId: number }
   | { kind: "draft-changed"; draft: boolean }

@@ -1182,13 +1182,13 @@ async function triageWaits(ctx: PassCtx, car: Car): Promise<boolean> {
  * (`car-fix-ended`); the PR comes back to the queue, and the car starts.
  */
 export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarMember[]): Promise<boolean> {
-  if (!car.moved || car.fixTask === null || car.fixAt === null || gone.length !== 1) return false;
+  if (!car.moved || car.fixTask === null || car.fixAt === null || gone.length > 1) return false;
   const task = await loadTask(ctx.db, car.fixTask);
-  const m = gone[0]!;
+  const m = gone[0] ?? car.members[car.members.length - 1]!;
   if (!task || task.item.number !== m.number || task.headAtStart !== m.head) return false;
   const until = fixUntil(ctx, car.fixAt);
   // An ended session's PR comes back to the queue once the core read its end (as carFixed waits for it), within the wait.
-  if (!isLive(task)) return ctx.now.toISOString() < until;
+  if (!isLive(task)) return gone.length > 0 && ctx.now.toISOString() < until;
   if (ctx.now.toISOString() >= until && !ctx.dryRun) {
     await ctx.emit({ kind: "car-fix-ended", item: { repo: ctx.repo, number: m.number }, head: m.head, car: task.trigger.carFix?.car ?? car.id, reason: `the car's wait for it ended at ${until.slice(11, 16)} UTC` });
   }

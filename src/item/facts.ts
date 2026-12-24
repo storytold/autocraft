@@ -19,7 +19,7 @@ import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, saveSensitive, workspaceSlotWaiters, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadOutsideReads, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type OutsideRead, type TriesRows } from "../data/task/index.ts";
-import { freshOutside, newerActivity, outsideCapped, outsideCounts, judgedSince, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
+import { freshOutside, newerActivity, outsideCapped, outsideCounts, outsideFixesPaused, outsideLeft, pushDenied } from "../task/outside.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos, type Gate, type GateRead } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -310,13 +310,13 @@ export function readSensitiveAgain(facts: Facts, now: string): void {
   if (facts.kind === "pr" && facts.sensitive !== undefined) Object.assign(facts, sensitiveOf(facts.row.item, facts.github.head, facts.github.base, facts.row.triesSince, undefined, now));
 }
 
-/** The sensitive-content check of a rule-approved head (PrFacts.sensitive, sensitiveEarlier, sensitiveSince). */
-function sensitiveOf(item: ItemKey, head: string, base: string, triesSince: string | null, stored: SensitiveStored | undefined, now: string): Pick<PrFacts, "sensitive" | "sensitiveEarlier" | "sensitiveSince"> {
+/** The sensitive-content check of a rule-approved head (PrFacts.sensitive, sensitiveEarlier). */
+function sensitiveOf(item: ItemKey, head: string, base: string, triesSince: string | null, stored: SensitiveStored | undefined, now: string): Pick<PrFacts, "sensitive" | "sensitiveEarlier"> {
   const { reasons, earlier, unread } = sensitiveAt(item, head, base, stored, triesSince, now);
   if (reasons) return { sensitive: reasons };
   return {
     sensitive: unread && unread.diffs + unread.others ? { error: unread.error, failures: unread.beside ? unread.others : unread.diffs, retryAt: unread.retryAt, ...(unread.beside ? { beside: true } : {}), ...(unread.asks ? { asks: true } : {}) } : "unread",
-    ...(earlier ? { sensitiveEarlier: earlier } : {}), ...(unread ? { sensitiveSince: unread.since } : {}),
+    ...(earlier ? { sensitiveEarlier: earlier } : {}),
   };
 }
 
@@ -806,8 +806,7 @@ export function outsideOf(read: OutsideRead | null, row: Pick<ItemRow, "parts">,
   const newer = newerActivity(read, o.own, head, effects, o.now);
   const sent = effects.some((e) => e.effect.kind === "outside-read" && e.effect.head === head && e.effect.key?.startsWith(OUTSIDE_READ_PREFIX) === true);
   const updated = tasks.some((t) => (t.kind === "update" || t.kind === "conflict") && t.pushedHead === head);
-  const judged = judgedSince(tasks, approved.at, head, o.now);
-  return { ...(judged !== undefined && { judgedSince: judged }), read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
+  return { read: r !== null || read?.failedHead === head || sent, fresh, ...(left && { left }), ...(newer !== undefined && { newer }), capped: outsideCapped(counts), ...(updated && { updated: true as const }) };
 }
 
 /** ReviewFacts.outsideReading. */
@@ -2046,7 +2045,7 @@ function roundAsksOf(o: {
     cards: o.upKeys, itemRows: o.dependentKeys, files: o.manifestDependentKeys, prs: o.manifestDependentKeys,
     mainCi: [...mainCi], applied: onRed.filter((k) => !redIntentOf(rowOf(k))).map((k) => ({ item: k, key: redMainIntentKey(k) })),
     batches: [...cars], eventLines: { items: alone, limit: EJECTED_LINES },
-    instructions: { items: prKeys.filter((k) => reviewsOfGate(one.gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED")), counts: instructs },
+    instructions: { items: prKeys.filter((k) => storedReviews(one.gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED")), counts: instructs },
     checks: batchPrs,
     stepTasks: { step: BUILD_CHECK_STEP, items: prKeys.filter((k) => o.noCi.has(k.repo) && rowOf(k).goal === "merge"), perItem: 20 },
     prHeadFailures, ciRuns, questions, history, ciTimes: [...ciTimes], required: [...required], jobs,
@@ -2243,7 +2242,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const ejectedLines = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, a]) => [key, round?.asked.has(`eventLines:${key}`) ? round.eventLines.get(key) ?? [] : await eventLines(db, a.item, { limit: EJECTED_LINES })] as const))));
   // A writer's changes-requested review (src/merge/changes-requested.ts): where one requests changes, each person's instructions
   // on the item are read too.
-  const crKeys = prKeys.filter((k) => reviewsOfGate(gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED"));
+  const crKeys = prKeys.filter((k) => storedReviews(gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED"));
   const instructions = !crKeys.length ? new Map<string, never>() : round && crKeys.every((k) => round.asked.has(`instructions:${keyOf(k)}`)) ? pick(round.instructions, crKeys) : await latestInstructions(db, crKeys, instructs);
   const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
   const batchChecks = !batchPrs.length ? new Map<string, never>() : round && batchPrs.every((k) => round.asked.has(`checks:${keyOf(k)}`)) ? pick(round.checks, batchPrs) : await loadChecks(db, batchPrs);
@@ -2418,11 +2417,6 @@ const foundLinks = (links: { from: ReadonlyMap<string, ItemLink[]> }, k: ItemKey
   (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command" && !linkIgnored(row.ignored, l));
 /** The items a person's `after` holds the item behind, less those they ignored. */
 const afterOf = (row: ItemRow): ItemKey[] => (row.after ?? []).filter((on) => !row.ignored.some((x) => x.item && keyOf(x.item) === keyOf(on)));
-/** The PR's writer reviews in the newest stored reading (src/merge/changes-requested.ts). */
-const reviewsOfGate = (gate: { reviews: string | null } | undefined): WriterReview[] => {
-  try { return JSON.parse(gate?.reviews ?? "[]") as WriterReview[]; } catch { return []; }
-};
-
 /**
  * A writer's changes-requested review (src/merge/changes-requested.ts) from the newest stored reading of the PR's writer reviews
  * and each person's instructions on the item: who holds it, the standing reviews, whether the item is in the workflow (a person
@@ -2431,7 +2425,7 @@ const reviewsOfGate = (gate: { reviews: string | null } | undefined): WriterRevi
  */
 function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<typeof heldBy>; reviews: ReturnType<typeof standingReviews>; inWorkflow: boolean; hours: number } | null {
   const instructed = instructionsOf(g.instructions.get(keyOf(k)), row);
-  const all = reviewsOfGate(g.gates.get(keyOf(k)));
+  const all = storedReviews(g.gates.get(keyOf(k)));
   const by = heldBy(all, instructed);
   if (!by.length) return null;
   return { by, reviews: standingReviews(all, instructed), inWorkflow: startedByPerson(row) || (automatic(row) && repoGates(g.tracked.get(k.repo)).fix), hours: g.cfg.repo(k.repo).reviewTakeoverHours };
