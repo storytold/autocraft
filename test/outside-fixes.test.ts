@@ -5,6 +5,7 @@ import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
 import type { RunEnd, TaskTrigger } from "../src/task/contract.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
+import { openBurst } from "../src/data/merge/index.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
@@ -44,6 +45,9 @@ async function setup(o: { canModify?: boolean; parts?: object[] } = {}): Promise
   await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10)], at(1));
   return w;
 }
+
+/** The PR is in a merge car whose CI runs, where a push of AutoCraft's own keeps the approved version. */
+const inCar = (w: World) => openBurst(w.db, [{ repo: "app", base: "b".repeat(40), tip: "c".repeat(40), below: null, root: "b".repeat(40), state: "open", members: [{ number: 1, head: HEAD, resolved: false }] }], at(0), "test");
 
 const recheck = (w: World, min: number) => recheckItem(w.db, item, at(min), "sweep");
 const fixes = async (w: World) => (await tasksOf(w.db, item)).filter((t) => t.kind === "fix");
@@ -218,6 +222,7 @@ test("a blocker a fix-up for outside findings fixed in a change the gate refused
 
 test("a finding of a draft review submitted after a fix-up was queued is newer than it, whenever the draft was started", async () => {
   const w = await setup();
+  await inCar(w);
   await fixEnds(w, OUTSIDE, FAILED, 5, true);
   await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), { ...finding("T2", -5), posted: at(20) }], at(21));
   await recheck(w, 22);
@@ -234,6 +239,7 @@ test("an older reading that ends later does not replace a newer one", async () =
 
 test("a finding newer than a failed fix-up for outside findings starts another, and asks nobody about the failed tries at the head", async () => {
   const w = await setup();
+  await inCar(w);
   await fixEnds(w, OUTSIDE, FAILED, 5, true);
   await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), finding("T2", 20)], at(21));
   await recheck(w, 22);
@@ -297,6 +303,7 @@ async function reviewed(w: World, id: string, author: string, min: number, step 
 
 test("review activity newer than the stored reading is read again at the same head, once for several events, and AutoCraft's own is not", async () => {
   const w = await setup();
+  await inCar(w);
   await saveOutsideRead(w.db, item, HEAD, [], at(1));
   await recheck(w, 2);
   assert.equal((await reads(w)).length, 0, "the reading at the head stands");

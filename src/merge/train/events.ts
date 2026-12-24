@@ -37,9 +37,9 @@ export type MergeEvent =
    * Left car `car` without being merged: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue.
    * `landed`: the car landed with the PR at `head`, on the default branch since its commit `sha`, and the PR has newer commits, which
    * did not land: it stays open. `base`: the default branch's commit the landing's cars were built on; `ride`: how that version rode
-   * (ItemRow.mergeRiding), as the pass read it.
+   * (ItemRow.mergeRiding), as the pass read it. `worked`: the car held a conflict resolution or a CI fix of AutoCraft's for the landing.
    */
-  | { kind: "left-car"; item: ItemKey; car: number; reason: string; landed?: { head: string; sha: string; base: string; ride?: MergeRiding } }
+  | { kind: "left-car"; item: ItemKey; car: number; reason: string; landed?: { head: string; sha: string; base: string; ride?: MergeRiding; worked?: true } }
   /** Named as a culprit of car `car`'s failure and taken out: the PR goes to its CI fix with its approval kept. */
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
   /**

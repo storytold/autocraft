@@ -370,7 +370,7 @@ export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string
   if (!approved) return null;
   const [hush, tasks] = given ? [given.quiet, given.tasks] : await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
   if (hush) return null;
-  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
+  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled" && (landed ? true : t.trigger.landed === undefined))) return null;
   if (landed && tasks.some((t) => t.kind === "review" && t.scope === "pre-merge" && t.state === "done" && t.outcome === "replied" && (t.result?.steeredTo ?? t.headAtStart) === landed.head)) return null;
   if (o.asked) return {};
   if (o.reviewed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;

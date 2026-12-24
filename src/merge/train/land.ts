@@ -760,7 +760,7 @@ async function record(ctx: PassCtx, train: Train, landing: readonly Car[], sha: 
       else {
         ctx.log(`  ${repo}#${m.number}: the approved version ${short(m.head)} is on the default branch; the newer commits${now ? ` up to ${short(now)}` : ""} are not, and the PR stays open`);
         const ride = ctx.riding?.get(m.number);
-        await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: `the newer commits${now ? ` up to ${short(now)}` : ""} are not merged and stay open in the pull request`, landed: { head: m.head, sha, base: landing[0]!.base, ...(ride?.car === c.id && ride.head === m.head ? { ride: ride.ride } : {}) } });
+        await ctx.emit({ kind: "left-car", item: { repo, number: m.number }, car: c.id, reason: `the newer commits${now ? ` up to ${short(now)}` : ""} are not merged and stay open in the pull request`, landed: { head: m.head, sha, base: landing[0]!.base, ...(ride?.car === c.id && ride.head === m.head ? { ride: ride.ride } : {}), ...(mayStay(c, m) ? {} : { worked: true as const }) } });
       }
     }
   }

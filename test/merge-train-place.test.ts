@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
-import { loadItemRow } from "../src/data/item/index.ts";
+import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
+import { guardTaskPush, PLACE_HELD, type Live } from "../src/github/guard.ts";
 import { loadTrain, savePrHeadFailures } from "../src/data/merge/index.ts";
 import { saveGates } from "../src/data/mirror/index.ts";
 import { insertRun, insertTask, saveOutsideRead } from "../src/data/task/index.ts";
@@ -26,8 +27,8 @@ const at = (min: number): string => new Date(PASS_AT.getTime() + min * 60_000).t
 const row = async (w: World) => (await loadItemRow(w.db, PR))!;
 
 type Kind = ItemEvent["kind"];
-/** `stays`: the version keeps its place, and lands. `heads`: PR 1's head on GitHub since. */
-type Case = { what: string; stays: boolean; act: (w: World) => Promise<unknown>; head?: string };
+/** `stays`: the version keeps its place, and lands. `alone`: whether it does in the queue in no car, when that differs. `head`: PR 1's head on GitHub since. */
+type Case = { what: string; stays: boolean; alone?: false; act: (w: World) => Promise<unknown>; head?: string };
 
 const send = (w: World, event: object, min = 1) => reduceItem(w.db, { item: PR, at: at(min), ...event } as ItemEvent);
 const says = (...commands: object[]) => (w: World) => send(w, { kind: "command", key: "comment:1", by: { login: "maint", at: at(1), via: "github" }, commands, text: "x" });
@@ -63,14 +64,26 @@ async function ownCi(w: World, overall: string, checks: object[]): Promise<void>
 }
 const byRule = (w: World) => sql(w, "UPDATE item_state SET approved_by = ?, started_by = ? WHERE number = 1", AUTO_RULE, AUTO_RULE);
 
+/** The answer to the question whether to merge with a regression a review found. */
+const answers = (...commands: object[]) => async (w: World): Promise<void> => {
+  await regression(w);
+  const question = (await openQuestion(w.db, PR))!;
+  await send(w, { kind: "answer", by: { login: "maint", at: at(2), via: "github" }, questionId: question.id, text: "x", commands }, 2);
+};
+async function regression(w: World): Promise<void> {
+  await parts(w, part("listed", { stop: "regression", class: "regression" }));
+  await recheckItem(w.db, PR, at(1), "recheck");
+  assert.equal((await row(w)).state, "asking");
+}
+
 const TABLE: Record<Kind, Case[]> = {
   opened: [event("the PR is seen again", { kind: "opened", itemKind: "pr" })],
   "head-moved": [
-    { what: "the author pushes", stays: true, head: NEW, act: (w) => moved(w, false) },
-    { what: "AutoCraft's own fix is pushed", stays: true, head: NEW, act: (w) => moved(w, true) },
+    { what: "the author pushes", stays: true, alone: false, head: NEW, act: (w) => moved(w, false) },
+    { what: "AutoCraft's own fix is pushed", stays: true, alone: false, head: NEW, act: (w) => moved(w, true) },
   ],
   "checks-changed": [
-    { what: "the PR's own CI turns red", stays: true, act: (w) => ownCi(w, "failure", [{ name: "test", state: "failure" }]) },
+    { what: "the PR's own CI turns red", stays: true, alone: false, act: (w) => ownCi(w, "failure", [{ name: "test", state: "failure" }]) },
     { what: "the PR's own CI runs again", stays: true, act: (w) => ownCi(w, "pending", [{ name: "test", state: "pending" }]) },
     { what: "the PR's checks are not read", stays: true, act: async (w) => { await sql(w, "DELETE FROM pr_checks WHERE number = 1"); await send(w, { kind: "checks-changed", head: HEAD }); } },
   ],
@@ -80,7 +93,7 @@ const TABLE: Record<Kind, Case[]> = {
   "outside-fix": [event("a fix-up of the version before has a change", { kind: "outside-fix", taskId: 1 })],
   "draft-changed": [{ what: "it becomes a draft", stays: false, act: async (w) => { for (const t of ["items", "pr_checks"]) await sql(w, `UPDATE ${t} SET is_draft = 1 WHERE repo = 'app' AND number = 1`); await send(w, { kind: "draft-changed", draft: true }); } }],
   "base-changed": [{ what: "its base changes", stays: false, act: async (w) => { await sql(w, "UPDATE items SET base_ref = 'dev' WHERE number = 1"); await send(w, { kind: "base-changed", base: "dev" }); } }],
-  "mergeable-changed": [{ what: "GitHub says it conflicts", stays: true, act: async (w) => { await sql(w, "UPDATE pr_checks SET mergeable = 'CONFLICTING' WHERE number = 1"); await send(w, { kind: "mergeable-changed", mergeable: "conflicting" }); } }],
+  "mergeable-changed": [{ what: "GitHub says it conflicts", stays: true, alone: false, act: async (w) => { await sql(w, "UPDATE pr_checks SET mergeable = 'CONFLICTING' WHERE number = 1"); await send(w, { kind: "mergeable-changed", mergeable: "conflicting" }); } }],
   comment: [event("someone comments", { kind: "comment", author: "maint", commentId: "c1" })],
   "review-submitted": [
     { what: "a writer requests changes", stays: false, act: async (w) => {
@@ -112,7 +125,11 @@ const TABLE: Record<Kind, Case[]> = {
     { what: "close", stays: false, act: says({ word: "close" }) },
     { what: "after an open item", stays: false, act: says({ word: "after", on: [{ repo: "app", number: 2 }] }) },
   ],
-  answer: [event("an answer to a question that is not open", { kind: "answer", by: { login: "maint", at: at(1), via: "github" }, questionId: 999, text: "yes", commands: [{ word: "yes" }] })],
+  answer: [
+    event("an answer to a question that is not open", { kind: "answer", by: { login: "maint", at: at(1), via: "github" }, questionId: 999, text: "yes", commands: [{ word: "yes" }] }),
+    { what: "an answer that merges as it is", stays: true, act: answers(merge) },
+    { what: "an answer that asks for the fix", stays: false, act: answers({ word: "fix", parts: [1] }) },
+  ],
   message: [event("a message to read", { kind: "message", by: { login: "maint", at: at(1), via: "github" }, text: "hm" })],
   reply: [event("AutoCraft replies", { kind: "reply", to: "comment:1", text: "ok" })],
   note: [event("a note to someone", { kind: "note", by: { login: "maint", at: at(1), via: "github" }, text: "see this", to: ["boss"] })],
@@ -131,7 +148,8 @@ const TABLE: Record<Kind, Case[]> = {
   ],
   "run-ended": [
     { what: "a review ends with a blocker planned", stays: true, act: async (w) => { await parts(w, part("planned")); await recheckItem(w.db, PR, at(1), "recheck"); } },
-    { what: "a review leaves a regression to a person", stays: true, act: async (w) => { await parts(w, part("listed", { stop: "regression", class: "regression" })); await recheckItem(w.db, PR, at(1), "recheck"); assert.equal((await row(w)).state, "asking"); } },
+    { what: "a review leaves a regression to a person", stays: true, act: regression },
+    { what: "a review finds a part that stops the automatic rule", stays: false, act: async (w) => { await byRule(w); await regression(w); } },
   ],
   "run-lost": [{ what: "a run is lost", stays: true, act: async (w) => { const r = await running(w, "review", "full"); await send(w, { kind: "run-lost", ...r, layer: "runner", error: "gone" }); } }],
   "task-stranded": [{ what: "a task is stranded", stays: true, act: async (w) => { const r = await running(w, "review", "full"); await send(w, { kind: "task-stranded", ...r }); } }],
@@ -200,6 +218,87 @@ for (const [kind, cases] of Object.entries(TABLE)) for (const c of cases) {
     }
   });
 }
+
+/** The place of PR 1 in the queue, and AutoCraft's own pushing tasks on it that wait for a runner. */
+const placeOf = async (w: World) => ({
+  queued: (await row(w)).mergeQueued?.head === HEAD,
+  pushes: (await w.rows("SELECT id FROM tasks WHERE number = 1 AND state = 'queued' AND pushes = 1 AND requested_by IS NULL")).length,
+});
+
+test("in the queue in no car the same decisions hold, and AutoCraft starts no push of its own", async () => {
+  for (const [kind, cases] of Object.entries(TABLE)) for (const c of cases) {
+    const w = await carWorld(2);
+    await sql(w, "UPDATE merge_batches SET state = 'superseded' WHERE repo = 'app'");
+    await c.act(w);
+    const stays = c.stays && c.alone !== false, place = await placeOf(w);
+    assert.equal(place.queued, stays, `${kind}: ${c.what}`);
+    if (stays) assert.equal(place.pushes, 0, `${kind}: ${c.what}`);
+    await w.db.close();
+    installFactsDeps({});
+    forgetFactsCaches();
+    forgetTold();
+  }
+});
+
+test("AutoCraft's own push waits while the approved head is in no car, in one that keeps no version after a push, or landing; a person's does not", async () => {
+  const open: Live = async () => ({ state: "OPEN", head: HEAD, draft: false, mergeable: "MERGEABLE" });
+  const cases: [string, string, boolean][] = [
+    ["no car", "UPDATE merge_batches SET state = 'superseded'", true],
+    ["a car of one that has not started", `UPDATE merge_batches SET state = 'checking', commit_sha = '${HEAD}'`, true],
+    ["a car whose CI runs", "UPDATE merge_batches SET state = 'open'", false],
+    ["the landing", `UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, state = 'working', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL, merge_started_head = '${HEAD}', merge_started_at = '${T0}', merge_started_call = '{"by":"batch","batch":1}' WHERE number = 1`, true],
+  ];
+  for (const [what, set, waits] of cases) {
+    const w = await carWorld(2);
+    await sql(w, set);
+    const { taskId } = await running(w, "fix", null, { parts: [1] }).catch(() => ({ taskId: 0 }));
+    const g = await guardTaskPush(w.db, PR, taskId, HEAD, open);
+    assert.equal("refused" in g && g.code === PLACE_HELD, waits, what);
+    if (what !== "the landing") {
+      await sql(w, "UPDATE tasks SET requested_by = ? WHERE id = ?", JSON.stringify({ login: "maint", at: T0, via: "github" }), taskId);
+      assert.ok(!("refused" in await guardTaskPush(w.db, PR, taskId, HEAD, open)), what);
+      assert.ok(!("refused" in await guardTaskPush(w.db, PR, taskId, HEAD, open, { ownBranch: true })), what);
+    }
+    await w.db.close();
+  }
+});
+
+test("a push to a PR whose car holds a resolution of its conflict leaves the approved version landing, and that work is reviewed after it", async () => {
+  for (const own of [true, false]) {
+    const w = await carWorld(2);
+    await sql(w, "UPDATE merge_batch_prs SET resolved = 1 WHERE number = 1");
+    await moved(w, own);
+    assert.equal((await row(w)).mergeRiding?.head, HEAD);
+    const { writes } = await pass(w, true, NEW);
+    assert.ok(writes.some((x) => x.startsWith(`push ${TIP}:`)));
+    assert.equal((await row(w)).mergeLanded?.head, HEAD);
+    assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND scope = 'post-merge'")).length, 1);
+    await w.db.close();
+  }
+});
+
+test("a push during a landing that is refused, while a question is open, leaves the approved version its place", async () => {
+  const w = await carWorld(2);
+  await regression(w);
+  const tell = (min: number, e: object) => send(w, { kind: "merge-event", event: { item: PR, head: HEAD, ...e } }, min);
+  await tell(2, { kind: "merge-started", call: { by: "batch", batch: 1 } });
+  await moved(w, false);
+  await tell(4, { kind: "refused", reason: "HTTP 502", canClear: true, batch: 1 });
+  assert.equal((await row(w)).mergeRiding?.head, HEAD);
+  assert.ok((await pass(w, true, NEW)).writes.some((x) => x.startsWith(`push ${TIP}:`)));
+  await w.db.close();
+});
+
+test("a place that comes back after a merge pause wakes the pass, also while other work decides", async () => {
+  const w = await carWorld(2);
+  await regression(w);
+  await sql(w, "UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, merge_paused = ? WHERE number = 1", JSON.stringify({ head: HEAD, at: T0 }));
+  await sql(w, "DELETE FROM effects");
+  await recheckItem(w.db, PR, at(3), "recheck");
+  assert.equal((await placeOf(w)).queued, true);
+  assert.equal((await w.rows("SELECT id FROM effects WHERE kind = 'request-merge'")).length, 1);
+  await w.db.close();
+});
 
 test("every kind of item event has a decision", () => {
   const source = readFileSync(new URL("../src/item/contract.ts", import.meta.url), "utf8");

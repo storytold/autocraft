@@ -207,10 +207,11 @@ test("a large car's start reads its members' heads in one or two light queries, 
   assert.ok(reads.length > 0 && reads.length <= 2, "one or two queries");
   assert.ok(reads.every((q) => !/statusCheckRollup|checkSuites|mergeable/.test(q)), "no checks or merge state are asked for");
 
-  // Pushed to since, in a car with work of AutoCraft's for its landing.
+  // Pushed to since, also in a car with work of AutoCraft's for its landing: the car holds the approved version, and goes on to its start.
   last = { headRefOid: sha("6") };
   for (const held of [{ ...car!, members: car!.members.map((m) => ({ ...m, resolved: m.number === 175 })) }, { ...car!, carFixes: [1] }]) {
-    assert.deepEqual(await githubCarCi(db, { ...deps, exec: git, querier, root }).start(held), { ok: false, error: MEMBER_LEFT });
+    const started = await githubCarCi(db, { ...deps, exec: git, querier, root }).start(held);
+    assert.ok(!started.ok && started.error !== MEMBER_LEFT, JSON.stringify(started));
   }
 });
 

@@ -10,10 +10,10 @@ import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
-import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
+import { ejectionReleased, loadBatchMembership, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, automatic, itemId, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
+import { askedByPerson, AUTO_RULE, automatic, itemId, mergeRowAt, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoDisabledText, switchOffText, type AutoSwitch } from "../core/scope.ts";
@@ -192,6 +192,9 @@ export type LandMember = { number: number; head: string; car?: number };
 
 /** A refusal of a member (`number`), or of the repo whatever its members. */
 type MemberRefused = Refused & { number?: number };
+
+/** The code of a push of AutoCraft's own refused while the PR's approved head has a place it would lose, or is landing: tried again later. */
+export const PLACE_HELD = "place-held";
 
 /** The code of a refused merge of the automatic rule's that a switch pauses: it may land once the switch is on again. */
 export const SWITCH_OFF = "switch-off";
@@ -477,9 +480,9 @@ export const TASK_PUSH_ACTION: Partial<Record<TaskKind, string>> = { fix: "fixup
  * The item core's grant for a task's push to a PR's branch (src/task/gate.ts, design 3.2 step 6): the core is on (setting core_v2),
  * the task is the PR's running pushing task and started at `head`, the PR is held by the item core, not parked or ended, and it is still open at `head` on GitHub. Made as the app: AutoCraft authors the change. The gate's lease has checked the item's own
  * conditions (I4, I8) right before; this grant is what write.ts takes. AutoCraft's own push on automatic work also needs the global
- * switch and the repo's Fix switch on.
+ * switch and the repo's Fix switch on. `ownBranch`: the push goes to a branch of AutoCraft's own, not to the PR's.
  */
-export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live): Promise<Guarded<AskKind> | Refused> {
+export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: string, live: Live, o: { ownBranch?: true } = {}): Promise<Guarded<AskKind> | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const row = await loadItemRow(db, ref);
@@ -492,6 +495,15 @@ export async function guardTaskPush(db: Db, ref: Ref, taskId: number, head: stri
   if (!want || !task.pushes) return { refused: `${name}: a ${task.kind} task does not push` };
   if (task.state !== "running") return { refused: `${name}: ${task.kind} task ${taskId} is ${task.state}` };
   if (task.headAtStart !== head) return { refused: `${name}: ${task.kind} task ${taskId} started at ${short(task.headAtStart)}, not ${short(head)}` };
+  // A push during the landing of the head could come after GitHub merged the PR. In the queue, only a car that keeps the approved version
+  // after a push lets one of AutoCraft's own through (src/item/next.ts); a change a person asked for has ended that place.
+  if (!o.ownBranch) {
+    if (row.mergeStarted?.head === head) return { refused: `${name}: ${short(head)} is landing`, code: PLACE_HELD };
+    if ((row.mergeQueued ?? row.mergePaused)?.head === head && !askedByPerson(task)) {
+      const car = (await loadBatchMembership(db, [ref])).get(`${ref.repo}#${ref.number}`);
+      if (car?.head !== head || !car.keeps) return { refused: `${name}: ${short(head)} waits in the merge queue, and no car keeps it after a push`, code: PLACE_HELD };
+    }
+  }
   // AutoCraft's own push on automatic work, which no person asked for, needs the global switch and the repo's Fix switch now: a
   // switch turned off while the task ran stops its push.
   if (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE)) {

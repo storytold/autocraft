@@ -2830,6 +2830,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       row1 = { ...row1, mergeRiding: rides };
       facts = { ...facts, row: { ...facts.row, mergeRiding: rides } } as Facts;
     }
+    // A change a person asked for, or an approval withdrawn, ends the place at this head, so next() reads the PR as not queued.
+    if ((said?.work || !approved) && facts.kind === "pr" && (facts.row.mergeQueued || facts.row.mergePaused)) facts = { ...facts, row: { ...facts.row, mergeQueued: null, mergePaused: null } };
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
     if (task && !task.trigger.carFix && !task.trigger.outsideOnly && !(n.type === "start-task" && n.task.trigger.outsideOnly) && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
@@ -2948,6 +2950,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const placed = !queued && was && !riding && !calling && (was !== wasQueued || stood) && holds(was.head) ? { head: was.head, at: was.at } : null;
     const paused = placed && ((facts.kind === "pr" && facts.paused.merge) || mergePauseOf(n)) ? placed : null;
     if (placed && !paused) queued = placed;
+    // A place that comes back beside other work, after a merge pause or a merge call, wakes the pass as a merge does.
+    const back: Effect[] = placed && !paused && !original.mergeQueued ? [{ item, as: null, key: `request-merge:${itemId(item)}:${placed.head}:${at}`, kind: "request-merge", head: placed.head }] : [];
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
     // neither does a merge pause or a version that rides on, which keep the PR in its car.
@@ -3011,6 +3015,14 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
     // Closed with an approved version landed (ItemRow.mergeLanded): the merge of that version has its follow-ups and its post-merge review
     // now, as nothing more of the PR merges. The landing's own event may come after the close.
+    // A landed version that held work of AutoCraft's for its landing (a conflict resolution, a car fix) is reviewed at once: the reviews
+    // before it did not read that work, and a later merge of the PR lands other commits.
+    const worked = evs.findLast((e) => e.kind === "merge-event" && e.event.kind === "left-car" && !!e.event.landed?.worked);
+    if (worked && row2.mergeLanded && row2.mergeLanded !== original.mergeLanded && state !== "merged") {
+      const l = row2.mergeLanded;
+      await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: { landed: l.head, landedBase: l.base }, requestedBy: null, headAtStart: l.sha }, at);
+      started = true;
+    }
     const landed = state === "closed" && facts.kind === "pr" && (entering("closed") || !original.mergeLanded) ? row2.mergeLanded : null;
     if (landed) {
       effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored, landed })));
@@ -3031,8 +3043,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // An approved PR's outside findings are read once at each new head, beside whatever next() decided (outsideReadEffect).
     const outsideRead = outsideReadEffect(facts);
     if (outsideRead) effects.push(outsideRead);
-    // I4: no merge is requested while a question is open, also while a person's work runs beside it.
-    const send = state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects;
+    // I4: next() requests no merge while a question is open, also while a person's work runs beside it.
+    const send = [...(state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects), ...back];
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.
     const unnamed = send.find((e) => e.key !== null && !e.key.includes(itemId(e.item)));
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);

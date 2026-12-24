@@ -34,12 +34,16 @@ export function widenCheck(db: DatabaseSync, table: string, before: string, afte
 
 /**
  * Swaps the CHECK constraints of `table` whose definition matches `old` (a condition on pg_get_constraintdef(oid), `def`) for `check`,
- * named `name`. NOT VALID skips the scan under the table lock; the validation that follows takes a lighter lock.
+ * named `name`, NOT VALID, so the table lock lasts through no scan. validateCheckPg validates it, in a transaction of its own.
  */
 export async function widenCheckPg(client: PgClient, table: string, old: string, name: string, check: string): Promise<void> {
   const found = (await client.query(`SELECT name FROM (SELECT conname::text AS name, pg_get_constraintdef(oid) AS def FROM pg_constraint
     WHERE conrelid = '${table}'::regclass AND contype = 'c') c WHERE ${old}`)).rows as { name: string }[];
-  if (!found.length) return;
-  await client.query(`ALTER TABLE ${table} ${found.map((r) => `DROP CONSTRAINT "${r.name.replace(/"/g, '""')}"`).join(", ")}, ADD CONSTRAINT ${name} ${check} NOT VALID`);
-  await client.query(`ALTER TABLE ${table} VALIDATE CONSTRAINT ${name}`);
+  if (found.length) await client.query(`ALTER TABLE ${table} ${found.map((r) => `DROP CONSTRAINT "${r.name.replace(/"/g, '""')}"`).join(", ")}, ADD CONSTRAINT ${name} ${check} NOT VALID`);
+}
+
+/** Validates constraint `name` of `table` when a widening left it NOT VALID: the scan blocks no reads and no writes. */
+export async function validateCheckPg(client: PgClient, table: string, name: string): Promise<void> {
+  const open = (await client.query(`SELECT 1 FROM pg_constraint WHERE conrelid = '${table}'::regclass AND conname = '${name}' AND NOT convalidated`)).rows;
+  if (open.length) await client.query(`ALTER TABLE ${table} VALIDATE CONSTRAINT ${name}`);
 }

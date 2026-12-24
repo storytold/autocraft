@@ -18,6 +18,7 @@ import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { APPROVER_READ_RETRY_MS, REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
+import { placeHolds } from "./riding.ts";
 import { TRAIN_NAME } from "../core/scope.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
@@ -356,10 +357,11 @@ export function nextPr(f: PrFacts): Next {
   if (gh.state === "closed") return { type: "done", state: "closed", why: "GitHub says closed" };
   // The approved version keeps its place in the queue and in its car at this head (src/item/riding.ts placeHolds): what only the next
   // merge asks (its reads, the merge of the default branch, the PR's own CI) was settled when it was queued, and its car decides.
-  const placed = queuedHead(f.row) === gh.head;
+  const placed = queuedHead(f.row) === gh.head && placeHolds(f, gh.head);
   const inCar = placed && f.merge.batch?.head === gh.head;
-  // A push that only a rebuild without the PR could follow (MergeFacts.batch `keeps`) waits until the car landed or ended.
-  const fixesLater = inCar && !f.merge.batch?.keeps;
+  // Only a car keeps the approved version after a push (MergeFacts.batch `keeps`): before it is in one, AutoCraft starts no push of its
+  // own. A change a person asks for has ended the place.
+  const fixesLater = placed && !(inCar && f.merge.batch?.keeps);
   // A PR AutoCraft carries (ItemRow.carry) waits while the carrying PR is opened and this one closed; its work goes on there. The
   // wait ends when the carry does: this PR closed, a new head, a hold, backlog or release, or the writer's `carry-ended` (the carry
   // refused or failed), each of which re-runs this step. Without a person's start or approval it carries nothing.
@@ -473,7 +475,7 @@ export function nextPr(f: PrFacts): Next {
   // A PR that needs another item first (a pin on a PR of a tracked repo, or its text) is reviewed and fixed like any other, then
   // waits here before the merge steps, and is repinned once that PR merged.
   const linked = linkNext(f);
-  if (linked) return linked;
+  if (linked && !(fixesLater && linked.type === "start-task")) return linked;
   // 13. The PR's landing (PrFacts.landing) decides where the merge of the default branch goes. On the branch: `update`, and
   // `conflict` once git cannot merge cleanly. On AutoCraft's side (the branch cannot take that merge from AutoCraft): the conflict
   // is resolved there and a car merges the head with the resolved tree (`ownSideConflict`); only when that fails is the author
@@ -564,7 +566,7 @@ export function nextPr(f: PrFacts): Next {
   }
   // 18b. A red-main PR merges only a change. One with none is closed once the default branch is green (above); while it is red,
   // its CI fix starts from the default branch's failures.
-  if (f.redMain) {
+  if (f.redMain && !fixesLater) {
     const change = f.redMainChange;
     if (!change || change.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
     if (change.change === "none") return noChangeFix(f, change);
@@ -1849,7 +1851,7 @@ function planAsk(f: IssueFacts, plan: NonNullable<IssueFacts["plan"]>): Ask {
 }
 
 /** The parts that stop the automatic rule's merge: found with a stop (Part.stop), and neither fixed nor dropped. */
-const stopParts = (parts: readonly Part[]): Part[] => parts.filter((p) => p.stop !== undefined && (p.state === "listed" || p.state === "planned") && p.verify === undefined);
+export const stopParts = (parts: readonly Part[]): Part[] => parts.filter((p) => p.stop !== undefined && (p.state === "listed" || p.state === "planned") && p.verify === undefined);
 
 function stopWord(s: NonNullable<Part["stop"]>): string {
   switch (s) {

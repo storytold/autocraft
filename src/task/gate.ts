@@ -24,7 +24,7 @@ import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
-import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
+import { guardRepo, guardTaskPush, liveOf, PLACE_HELD, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
 import { isReadOnlyRefusal } from "../github/read-only.ts";
 import { forkOf } from "../github/fork.ts";
@@ -171,11 +171,12 @@ async function pushRepairing(git: Git, repo: string, commit: string, push: () =>
 }
 
 /** The lease of the task's push read again after a repair: the task still runs, the item is neither held, parked nor closed, and the head is the one it started from (the reason it is not, else null). */
-async function stillLeased(db: Db, input: GateInput, d: PushDeps): Promise<string | null> {
+async function stillLeased(db: Db, input: GateInput, d: PushDeps, o: { ownBranch?: true } = {}): Promise<string | null> {
   const { repo, number } = input.task.item;
   const late = await lease(db, input);
   if (late.length) return late.map((p) => p.detail).join("; ");
-  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live, o);
+  if ("refused" in g && g.code === PLACE_HELD) throw new InfraError("database", oneLine(g.refused));
   return "refused" in g ? g.refused : null;
 }
 
@@ -200,7 +201,7 @@ export type ResolutionPush = { ok: true; head: string; remote: string; branch: s
  */
 export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db), branch = resolutionBranch(input.task.item.number)): Promise<ResolutionPush> {
   const { repo, number } = input.task.item;
-  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live, { ownBranch: true });
   if ("refused" in g) return { ok: false, detail: g.refused };
   const row = await loadItemRow(db, { repo, number });
   const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
@@ -227,7 +228,7 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   await git.init();
   const r = await pushRepairing(git, repo, input.commit,
     () => pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base }),
-    () => stillLeased(db, input, d), d.repairFetch);
+    () => stillLeased(db, input, d, { ownBranch: true }), d.repairFetch);
   if ("refused" in r) return { ok: false, detail: oneLine(`the push of ${branch} was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   return r.code === 0 ? { ok: true, head: input.commit, remote, branch } : refused(r.stderr);
 }
@@ -245,6 +246,7 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const action = TASK_PUSH_ACTION[input.task.kind];
   if (!action) return { ok: false, detail: `a ${input.task.kind} task pushes no pull request branch` };
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  if ("refused" in g && g.code === PLACE_HELD) throw new InfraError("database", oneLine(g.refused));
   if ("refused" in g) return { ok: false, detail: g.refused };
   const row = (await loadItems(db, [{ repo, number }], "pr")).get(refKey(repo, number));
   if (!row || row.kind !== "pr" || !row.head_repo || !row.head_ref) return { ok: false, detail: `${repo}#${number} has no head branch AutoCraft knows` };
