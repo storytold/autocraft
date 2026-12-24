@@ -906,7 +906,7 @@ async function trainRefusedCheck({ db, f }: CheckCtx): Promise<Check[]> {
   const cars = await loadCarsNoted(db, LANDING_REFUSED_NOTE);
   if (!cars.length) return [ok("train-refused", "/merge-train", { group: "steps" })];
   return cars.map((c) => ({
-    id: `train-refused:${c.repo}`, state: "warn", group: "steps", repo: c.repo, since: c.updatedAt, to: "/merge-train",
+    id: `train-refused:${c.repo}:${c.id}`, state: "warn", group: "steps", repo: c.repo, since: c.updatedAt, to: "/merge-train",
     text: `GitHub refuses to land merge car ${c.branch} in ${c.repo}: ${c.summary!.slice(LANDING_REFUSED_NOTE.length).replace(/^:\s*/, "")}. Change the repository's rules, or let the app that lands the cars bypass them; the car and its pull requests keep their places, and the landing is tried again every hour`,
     brief: "GitHub refuses a merge train's landing",
   }) satisfies Check);
