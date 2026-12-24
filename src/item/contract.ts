@@ -629,7 +629,11 @@ export type Cause =
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources`, `stale-lock` and `base-unbuildable`, the default branch's head when it was asked;
    * on `patch-unbuildable` of a merge (not a merge train car's, or a CI fix's of a commit its CI named) or an issue's implementation, the default branch's
-   * head the pod built on.
+   * head the pod built on. `mirror`: on a PR's `patch-unbuildable` with `defaultHead`, the default branch head the mirror showed when the
+   * run ended, when that was another head. Its presence makes the question hold while the mirror shows an ancestor of `defaultHead`
+   * (facts `github.mirrorBehind`, read by git; next.ts causeHolds): the pod read the default branch live, so the mirror may lag it. The
+   * value itself does not hold anything, since a head past `defaultHead` is not behind it. Absent on questions stored before it, which
+   * hold on `defaultHead` alone.
    * `base`: on `base-unbuildable`, the merge train car base that takes no resolution; on `patch-unbuildable`, the one the pod refused the change on. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
    * accepts the refused head, which carrying needs; the question recommends it. `onHead`: on a `fork-workflows` refusal of a
@@ -637,7 +641,7 @@ export type Cause =
    * `retried`: on `infra-repeats`, asked after the streak's extra try (CannotBlock.retried), so a recovery of `layer` does not end
    * it (next.ts infraRepeatsCleared).
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; base?: string; layer?: InfraLayer; carry?: true; onHead?: true; retried?: true };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; mirror?: string; base?: string; layer?: InfraLayer; carry?: true; onHead?: true; retried?: true };
 
 export type QuestionOption = { label: string; commands: Command[] };
 
@@ -1553,7 +1557,9 @@ export type PrFacts = FactsBase & {
   /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
   /** `ownHead`: the head repository is the pipeline account's fork (a PR AutoCraft opened on the legacy identity). */
   /** `ownPr`: the PR's GitHub author is one of AutoCraft's logins (its implementations, carries and red-main PRs alike). */
-  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean };
+  /** `mirrorBehind`: the open question's `defaultHead` (a patch-unbuildable question that recorded `mirror`), when the mirror's default head
+   * is an ancestor of it by git (facts.ts, the `mirror-behind` need); absent otherwise. */
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean; ownHead?: boolean; ownPr?: boolean; mirrorBehind?: string };
   /** AutoCraft writes as the GitHub App (src/github/identity.ts), which GitHub lets push no workflow change to a fork. */
   app?: boolean;
   /**
