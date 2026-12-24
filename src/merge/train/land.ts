@@ -13,7 +13,7 @@
 // car lands without a write, event or record for it.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import {
-  carsLanded, landingBegun, landingByHand, landingFailed, landingTime, loadMergeCheck, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarsLanded, saveLandingReads, storedLanding, updateCars,
+  carsLanded, landingBegun, landingByHand, landingFailed, landingTime, loadMergeCheck, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarsLanded, saveLandingReads, saveTrainMarks, storedLanding, updateCars,
   type CarUpdate, type Landed, type LandingReads, type MergeCheckRow,
 } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -71,6 +71,27 @@ function ruleRefusal(text: string): string | null {
   if (!/\bGH013\b|repository rule violations/i.test(text)) return null;
   const rules = text.split("\n").map((l) => l.replace(/^\s*remote:\s*/, "").trim()).filter((l) => l.startsWith("- ")).map((l) => l.slice(2).trim().replace(/\.$/, ""));
   return `GitHub's repository rules refused the push to the default branch${rules.length ? `: ${rules.join("; ")}` : ""}`;
+}
+
+/**
+ * GitHub judges a push by checks, reviews and rules it may not have taken in yet (the merge check is posted seconds before), so a refusal
+ * for a person is tried again first: a person is asked from the PERSON_REFUSALS'th landing in a row on, once they went on for
+ * PERSON_REFUSED_MS. Refusals more than PERSON_REFUSED_GAP_MS apart are not in a row.
+ */
+const PERSON_REFUSALS = 3;
+const PERSON_REFUSED_MS = 3 * 60_000;
+const PERSON_REFUSED_GAP_MS = 60 * 60_000;
+
+/** Counts a landing GitHub refused for a reason a person clears: whether it is time to ask one. */
+async function askPerson(ctx: PassCtx): Promise<boolean> {
+  if (!ctx.marks) return true;
+  const had = ctx.marks.refused, at = ctx.now.toISOString();
+  const row = had && ctx.now.getTime() - Date.parse(had.at) <= PERSON_REFUSED_GAP_MS ? had : { times: 0, since: at };
+  const now = { times: row.times + 1, since: row.since, at };
+  const ask = now.times >= PERSON_REFUSALS && ctx.now.getTime() - Date.parse(now.since) >= PERSON_REFUSED_MS;
+  if (ask) delete ctx.marks.refused; else ctx.marks.refused = now;
+  await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, at);
+  return ask;
 }
 
 /** The summary of a car of one: no integration branch, the PR's head lands as it is. */
@@ -530,7 +551,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     if (posted && !posted.ok) {
       const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      return await refused(why, !posted.denied);
+      return await refused(why, !posted.denied || !(await askPerson(ctx)));
     }
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
@@ -547,10 +568,14 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       const rules = ruleRefusal(`${r.stderr}\n${r.stdout}`);
       const why = (rules ?? (r.stderr || r.stdout).replace(/\s+/g, " ").trim()).slice(0, 300) || `exit code ${r.code}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      // A push the rules refuse waits for a person: each PR asks, leaves the queue and so its car, and is not landed again until a
+      // A push the rules refuse, pass after pass (askPerson), waits for a person: each PR asks, leaves the queue and so its car, and is not landed again until a
       // yes, a new head or a move of the default branch (src/item/facts.ts). Any other refusal (the default branch moved, GitHub or
       // the network) is read again by the next pass, which sees the new head as an outside push if it moved.
-      return await refused(why, !(rules !== null || PERSON_REFUSAL.test(why)));
+      return await refused(why, !(rules !== null || PERSON_REFUSAL.test(why)) || !(await askPerson(ctx)));
+    }
+    if (ctx.marks?.refused) {
+      delete ctx.marks.refused;
+      await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, at);
     }
     ctx.log(mergeSha
       ? `merge ${repo}: ${short(tip)} merged onto the default branch at ${short(expected)} as ${short(mergeSha)} (${landing.map((c) => c.branch).join(", ")})`

@@ -604,6 +604,26 @@ test("an answer GitHub does not give at a landing ends no car: what was read lan
   }
 });
 
+test("a push GitHub refuses for a person's reason is tried again for a few passes before a person is asked", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const events: MergeEvent[] = [];
+  const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
+  const exec: Exec = async (cmd, args, o) => (cmd === "git" && args.includes("push") ? { code: 1, stdout: "", stderr: "remote: error: GH013: Repository rule violations found\nremote: - Required status check \"x\" is expected." } : w.exec(cmd, args, o));
+  const git = new BatchGit(exec, dirname(w.git.dir), REPO);
+  const asked: boolean[] = [];
+  for (const minute of [0, 1, 2, 5]) {
+    events.length = 0;
+    const train = await loadTrain(w.db, REPO);
+    const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, git);
+    await land({ ...ctx, marks, now: new Date(Date.parse(T0) + minute * 60_000) }, train, planLanding(train, new Set([cars[1]!.id]), m0));
+    asked.push(events.some((e) => e.kind === "refused" && !e.canClear));
+    assert.equal((await loadTrain(w.db, REPO)).cars.length, 2);
+  }
+  assert.deepEqual(asked, [false, false, false, true]);
+  await w.db.close();
+});
+
 test("reviews GitHub never gives are judged by the mirror's last ones: the PR lands, or leaves for the review that holds it", async () => {
   for (const held of [false, true]) {
     const l = await landingWith((q) => (reviewRead(q) && q.includes("pr1:") ? down() : undefined));
