@@ -280,6 +280,24 @@ test("a push to a PR whose car holds a resolution of its conflict leaves the app
   }
 });
 
+test("a PR GitHub shows as a draft at the landing leaves its car and the queue, at the approved head and after a push", async () => {
+  for (const head of [HEAD, NEW]) {
+    const w = await carWorld(2);
+    if (head === NEW) await moved(w, false);
+    const events: MergeEvent[] = [];
+    const { calls } = await asJob(w.db, () => onePass(w.db, {
+      green: true, heads: new Map([[1, head]]), drafts: new Set([1]),
+      apply: async (e) => { events.push(e); await reduceItem(w.db, { item: e.item, at: at(5), kind: "merge-event", event: e }); },
+    }));
+    assert.ok(!calls.writes.some((x) => x.startsWith(`push ${TIP}:`)), head);
+    assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1], head);
+    await recheckItem(w.db, PR, at(6), "recheck");
+    const { mergeQueued, mergeRiding } = await row(w);
+    assert.deepEqual([mergeQueued ?? null, mergeRiding ?? null], [null, null], head);
+    await w.db.close();
+  }
+});
+
 /** A pass over a car whose CI is red, after its rerun, with a failure no log names a PR for. */
 async function redPass(w: World): Promise<{ events: MergeEvent[]; cars: Car[] }> {
   const events: MergeEvent[] = [];

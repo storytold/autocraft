@@ -86,13 +86,13 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * `ended`: when the green CI ended (T0). `lost`: PR heads GitHub no longer has, which a rebuild cannot build.
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; /** The PRs GitHub shows as drafts, which the tables do not know. */ drafts?: ReadonlySet<number>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "during" | "pushFails" | "createFails" | "heads" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "during" | "pushFails" | "createFails" | "heads" | "drafts" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -142,7 +142,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
       if (members) { await o.during?.(); return members; }
       if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, headRefOid: vars?.number === undefined ? undefined : o.heads?.get(vars.number) ?? headOf(vars.number), comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: o.threads?.get(vars?.number ?? 0) ?? [] } } } };
       const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));
-      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: o.heads?.get(n) ?? headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: o.heads?.get(n) ?? headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
+      return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: !!o.drafts?.has(n), headRefOid: o.heads?.get(n) ?? headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: o.heads?.get(n) ?? headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
     },
   } as unknown as Querier;
   return { exec, querier };
