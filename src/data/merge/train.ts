@@ -561,7 +561,8 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * head of the last car-of-one try. `at`: when each was noted. `merges`: the default branch head and the stack's top tip of the last
  * check of the cars' merge onto that head (src/merge/train/outside.ts mergeUnchecked), with the tip of the lowest car that conflicts
  * and waits for the cars below it to land (`conflict`; absent when every car merges). `unread`, by car id: since when the car waits for
- * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `version`: the code version that noted them (a
+ * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `read`, by PR number: the head and time of
+ * the live readings of a landing that waits for others (src/merge/train/live-reads.ts). `version`: the code version that noted them (a
  * release forgets them).
  */
 export type TrainMarks = {
@@ -570,6 +571,7 @@ export type TrainMarks = {
   single: Record<string, { head: string; main: string; at: string }>;
   merges?: { head: string; tip: string; conflict?: string };
   unread?: Record<string, { since: string; at: string }>;
+  read?: Record<string, { head: string; at: string }>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */
@@ -578,7 +580,7 @@ export async function loadTrainMarks(db: Db, repo: string): Promise<TrainMarks> 
   const r = await q.get(q.k.selectFrom("merge_repo_state").select(["train_marks"]).where("repo", "=", repo));
   try {
     const v = JSON.parse(r?.train_marks ?? "{}") as Partial<TrainMarks>;
-    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {}, ...(v.merges ? { merges: v.merges } : {}), ...(v.unread ? { unread: v.unread } : {}) };
+    return { ...v, version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {} };
   } catch {
     return { version: null, unreadable: {}, single: {} };
   }

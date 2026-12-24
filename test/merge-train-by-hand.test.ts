@@ -16,6 +16,7 @@ import { AUTO_RULE } from "../src/item/contract.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { memberReads } from "./helpers/member-reads.ts";
 
 const REPO = "app";
 const T0 = "2026-12-01T10:00:00.000Z";
@@ -94,8 +95,8 @@ async function world(o: { layers: number[][]; hand: "merge" | "squash"; later?: 
   const waiting: Waiting[] = queued.map((number) => ({ item: { repo: REPO, number }, head: heads.get(number)!, approver: null, queuedAt: T0, rank: {} as Waiting["rank"], redMain: null, resolution: null }));
   const querier = {
     query: async (q: string) => {
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      const members = memberReads(q);
+      if (members) return members;
       const numbers = [...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => Number(m[1]));
       return { repository: Object.fromEntries(numbers.map((x) => [`pr${x}`, heads.has(x) ? { number: x, state: state(x), isDraft: false, headRefOid: heads.get(x), mergeable: "MERGEABLE", maintainerCanModify: false } : null])) };
     },

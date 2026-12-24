@@ -15,6 +15,7 @@ import { AUTO_RULE } from "../src/item/contract.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { memberReads } from "./helpers/member-reads.ts";
 
 const REPO = "app";
 const T0 = "2026-12-01T10:00:00.000Z";
@@ -72,8 +73,8 @@ test("a landing's merge commit is dated when it lands, and a retry after a refus
   const querier = {
     query: async (q: string) => {
       const number = Number(/pullRequest\(number: (\d+)\)/.exec(q)?.[1] ?? 0);
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      const members = memberReads(q);
+      if (members) return members;
       return { repository: { [`pr${number}`]: { number, state: "OPEN", isDraft: false, headRefOid: pr1, mergeable: "MERGEABLE", maintainerCanModify: false } } };
     },
     spent: 0, remaining: 5000,

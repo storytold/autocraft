@@ -14,6 +14,7 @@ import { quietText } from "../../src/merge/train/quiet.ts";
 import type { CarCi, TrainDeps } from "../../src/merge/train/types.ts";
 import type { Querier } from "../../src/mirror.ts";
 import { T0, tmpdir, world, type World } from "../world-db.ts";
+import { memberReads } from "./member-reads.ts";
 
 /** The default branch head of these worlds. */
 const MAIN = "e".repeat(40);
@@ -177,8 +178,8 @@ export function landMerge(): MergeAdapter & { told: Map<string, number> } {
   const ci: CarCi = { ...base.ci!, read: async () => ({ state: "green", runs: [], first: null, at, ended: true }) };
   const querier = {
     query: async (q: string, vars?: { number?: number }) => {
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { totalCount: 0, nodes: [] } } } };
-      if (q.includes("reviewThreads")) return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: [] } } } };
+      const members = memberReads(q);
+      if (members) return members;
       const numbers = [...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => Number(m[1]));
       return { repository: Object.fromEntries((numbers.length ? numbers : [vars!.number!]).map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: `${n}`.padEnd(40, "a"), mergeable: "MERGEABLE", maintainerCanModify: false }])) };
     },

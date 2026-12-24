@@ -17,6 +17,7 @@ import { JobScope } from "../../src/runner/job-scope.ts";
 import { slugOf } from "../../src/owners.ts";
 import { queuedSetup } from "./queue-world.ts";
 import { T0, tmpdir, type World } from "../world-db.ts";
+import { memberReads } from "./member-reads.ts";
 
 export const MAIN = "e".repeat(40);
 /** The tip and the branch of the car the world starts with. */
@@ -133,9 +134,9 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
   const querier: Querier = {
     spent: 0, remaining: 5000,
     async query(q: string, vars?: { number?: number }) {
+      const members = memberReads(q, (n) => ({ headRefOid: o.heads?.get(n) ?? headOf(n), reviewThreads: { nodes: o.threads?.get(n) ?? [] } }));
+      if (members) { await o.during?.(); return members; }
       if (q.includes("reviewThreads")) return { repository: { pullRequest: { author: null, headRefOid: vars?.number === undefined ? undefined : o.heads?.get(vars.number) ?? headOf(vars.number), comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: o.threads?.get(vars?.number ?? 0) ?? [] } } } };
-      if (q.includes("latestOpinionatedReviews")) await o.during?.();
-      if (q.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       const nums = [...q.matchAll(/pr(\d+): pullRequest\(number: \d+\)/g)].map((m) => Number(m[1]));
       return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: o.heads?.get(n) ?? headOf(n), mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false, commits: { nodes: [{ commit: { oid: o.heads?.get(n) ?? headOf(n), checkSuites: { nodes: [] }, statusCheckRollup: null } }] } }])) };
     },

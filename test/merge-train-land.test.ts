@@ -37,6 +37,7 @@ import { loadFacts } from "../src/item/facts.ts";
 import { request } from "../src/commands/request.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { memberReads } from "./helpers/member-reads.ts";
 import { putRepos } from "./helpers/repos.ts";
 
 const REPO = "app";
@@ -108,18 +109,13 @@ const querier = (heads: Map<number, string | ((read: number) => string)>, review
     query: async (q: string, vars?: { number?: number }) => {
       // A client that does not wait fails below its reserve (src/mirror.ts).
       if (limited) throw new Transient("rate limit reserve: 10 points left, reserve 1000");
-      if (q.includes("latestOpinionatedReviews")) {
-        const given = reviews.get(vars?.number ?? 0) ?? [];
-        if (given === "fail") throw new Error("GitHub did not answer");
+      const members = memberReads(q, (number) => {
+        const given = reviews.get(number) ?? [], threads = outside.get(number) ?? [];
+        if (given === "fail" || threads === "fail") throw new Error("GitHub did not answer");
         const nodes = given.map((r) => ({ id: `R-${r.login}`, author: { login: r.login }, authorAssociation: "MEMBER", createdAt: r.started ?? r.at, submittedAt: r.at, state: r.state }));
-        return { repository: { pullRequest: { reviewDecision: "CHANGES_REQUESTED", latestOpinionatedReviews: { totalCount: nodes.length, nodes } } } };
-      }
-      // Other reviewers' open findings, read beside the reviews: the review threads the test gives (none unless given).
-      if (q.includes("reviewThreads")) {
-        const threads = outside.get(vars?.number ?? 0) ?? [];
-        if (threads === "fail") throw new Error("GitHub did not answer");
-        return { repository: { pullRequest: { reviews: { nodes: [] }, reviewThreads: { nodes: threads } } } };
-      }
+        return { reviewDecision: "CHANGES_REQUESTED", latestOpinionatedReviews: { totalCount: nodes.length, nodes }, reviewThreads: { nodes: threads } };
+      });
+      if (members) return members;
       const answer = (number: number) => {
         const n = (reads.get(number) ?? 0) + 1;
         reads.set(number, n);

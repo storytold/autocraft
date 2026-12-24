@@ -4,6 +4,7 @@ import { emitChecks } from "../mirror-events.ts";
 import { ghRepo } from "../owners.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { Transient, type Querier } from "../mirror.ts";
+import { readPrs } from "./read-prs.ts";
 import { isRateLimited } from "./unsent.ts";
 import { overallsFrom, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
@@ -104,27 +105,21 @@ export function checksQuery(numbers: number[]): string {
 /** PR heads per heads query: four scalar fields each, so a car of any size takes one or two queries. */
 const HEADS_PER_QUERY = 100;
 
-export function headsQuery(numbers: number[]): string {
-  return `query($owner: String!, $name: String!) {
-  rateLimit { cost remaining resetAt }
-  repository(owner: $owner, name: $name) {${numbers.map((n) => `
-    pr${n}: pullRequest(number: ${n}) { number state isDraft headRefOid }`).join("")}
-  }
-}`;
-}
+/** The selection of readHeads. */
+export const HEAD_FIELDS = "number state isDraft headRefOid";
 
 export type PrHead = { number: number; state: string; is_draft: boolean; head_oid: string };
 
-/** The state, draft flag and head of PRs `numbers` of `repo`, without their checks; PRs GitHub returns as null are left out. Nothing is stored. */
-export async function readHeads(client: Querier, repo: string, numbers: readonly number[]): Promise<PrHead[]> {
-  const out: PrHead[] = [];
-  for (let i = 0; i < numbers.length; i += HEADS_PER_QUERY) {
-    const data = await client.query(headsQuery(numbers.slice(i, i + HEADS_PER_QUERY)), { ...ghRepo(repo) });
-    for (const node of Object.values((data as { repository: Record<string, { number?: number; state: string; isDraft?: boolean; headRefOid: string } | null> }).repository ?? {})) {
-      if (node && typeof node.number === "number") out.push({ number: node.number, state: node.state, is_draft: !!node.isDraft, head_oid: node.headRefOid });
-    }
-  }
-  return out;
+/**
+ * The state, draft flag and head of PRs `numbers` of `repo`, without their checks; a PR GitHub answered twice that it does not have is
+ * left out. Nothing is stored. `unread` is told of each PR that could not be read, with the error; without it the read throws. A read
+ * GitHub's rate limit held back always throws.
+ */
+export async function readHeads(client: Querier, repo: string, numbers: readonly number[], unread?: (number: number, error: unknown) => void): Promise<PrHead[]> {
+  const r = await readPrs<{ number: number; state: string; isDraft?: boolean; headRefOid: string }>(client, repo, numbers, HEAD_FIELDS, HEADS_PER_QUERY);
+  if (r.limit) throw r.limit.error;
+  for (const [n, e] of r.failed) { if (!unread) throw e; unread(n, e); }
+  return [...r.got.values()].map(({ pr }) => ({ number: pr.number, state: pr.state, is_draft: !!pr.isDraft, head_oid: pr.headRefOid }));
 }
 
 export type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
