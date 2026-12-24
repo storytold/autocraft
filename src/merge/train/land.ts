@@ -45,6 +45,7 @@ import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
+import { haveTip } from "./commits.ts";
 import { keepReadings, keptReadings, lastKnown, readMembers } from "./live-reads.ts";
 import { carMembers, rideOf, ridesIn } from "./riding.ts";
 import { acceptOutside, conflictAt, headNow, pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
@@ -332,7 +333,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
         return train;
       }
       const topCar = cars[top]!;
-      const here = await ctx.git.haveCar({ id: topCar.id, commit_sha: tip, branch: topCar.branch, fork: topCar.fork });
+      const here = await haveTip(ctx, topCar);
       if (!here || (await landingKind(ctx, cars[0]!.base, tip, plan.expected, [...byHand, merged])).kind !== "conflict") {
         ctx.log(`${what}; the car lands without it`);
         ctx.byHand = new Map([...(ctx.byHand ?? []), [merged.number, merged.head]]);
@@ -362,7 +363,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   let merge: { tree: string } | null = null;
   let expected = plan.expected;
   if (!strictOf(ctx)) {
-    if (plan.kind === "car" && !(await ctx.git.haveCar({ id: plan.car, commit_sha: tip, branch: cars[top]!.branch, fork: cars[top]!.fork }))) {
+    if (plan.kind === "car" && !(await haveTip(ctx, cars[top]!))) {
       ctx.log(`  ${cars[top]!.branch}: its tip ${short(tip)} is not in the cache and could not be fetched; waits`);
       return train;
     }
@@ -407,7 +408,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   };
   try {
     const at = ctx.now.toISOString();
-    if (plan.kind === "car" && !(await ctx.git.haveCar({ id: plan.car, commit_sha: tip, branch: cars[top]!.branch, fork: cars[top]!.fork }))) {
+    if (plan.kind === "car" && !(await haveTip(ctx, cars[top]!))) {
       ctx.log(`  ${cars[top]!.branch}: its tip ${short(tip)} is not in the cache and could not be fetched; waits`);
       return train;
     }
@@ -591,7 +592,7 @@ async function landBelowConflict(ctx: PassCtx, train: Train, cars: readonly Car[
   for (let i = top - 1; green && i >= 0; i--) {
     const c = cars[i]!;
     if (c.state !== "open" || !green.has(c.id) || c.tip === c.base) continue;
-    if (!(await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }))) continue;
+    if (!(await haveTip(ctx, c))) continue;
     const k = await landingKind(ctx, cars[0]!.base, c.tip, expected, cars.slice(0, i + 1).flatMap((x) => x.members.filter((m) => mergedByHand(ctx, m))));
     if (k.kind !== "ff" && k.kind !== "merge") continue;
     ctx.log(`  ${why}; ${c.branch} below it lands first`);

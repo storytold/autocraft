@@ -189,7 +189,7 @@ test("a car whose tip is not in the git cache does not start: nothing reaches Gi
   assert.equal(pushes.length, 0, "no push was recorded");
 });
 
-test("a car whose members GitHub cannot read does not start: the start fails, so it counts a try, and a rate limit still waits", async () => {
+test("a car whose members GitHub cannot read does not start, and neither that nor a rate limit counts a try", async () => {
   const { db, deps } = await setup({});
   const gh: string[] = [];
   const git: TrainDeps["exec"] = async (cmd, args, o) => {
@@ -205,6 +205,7 @@ test("a car whose members GitHub cannot read does not start: the start fails, so
   const r = await githubCarCi(db, { ...deps, exec: git, querier: failing("gh: HTTP 504"), root }).start(car!);
   assert.equal(r.ok, false);
   assert.match(r.ok ? "" : r.error, /HTTP 504/, "the start says why");
+  assert.equal(!r.ok && r.waits, "answer");
   assert.deepEqual(gh, [], "nothing was pushed or opened");
   await assert.rejects(githubCarCi(db, { ...deps, exec: git, querier: failing("rate limited"), root }).start(car!), /rate limited/, "a rate limit counts no try");
 });

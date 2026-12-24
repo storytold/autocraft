@@ -580,8 +580,9 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * with it before it starts (failure.ts rebuildWithTriageFix). A car whose tip is not in the git cache is built again at once on its
  * base (the same members on the same base give the same tip) and started, without counting a start try, once the base is in the
  * cache; the cars above it keep their PRs and runs. Only when a member left the queue (no start of the car would pass), that build
- * gives another commit or fails, or the start still misses the tip, are it and the cars above rebuilt. A base that cannot be had
- * counts as a try. A car with a repin waiting whose tip is not in the cache is built again that way before the repin is looked at,
+ * gives another commit or fails, or the start still misses the tip, are it and the cars above rebuilt. A base GitHub does not have
+ * counts as a try, and so does every refusal of the car itself; a start that GitHub, the network or git gave no answer for, or that a
+ * switch or the write budget held back (CarStart `waits`), counts none and is made again by the next pass. A car with a repin waiting whose tip is not in the cache is built again that way before the repin is looked at,
  * and rebuilt with the cars above it when the build does not give the tip: it never starts on the tip from before its repin.
  * Otherwise the start is tried again after
  * each CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
@@ -641,7 +642,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     // it, so a tip this clone lacks is built again first: it is no failure of the repin. While its base cannot be had (`noBase`),
     // the repin is not looked at and the start counts a try.
     const repin = repins.has(car.tip);
-    let noBase: string | null = null;
+    let noBase: MissingBase | null = null;
     if (repin && !await ctx.git.hasCommit(car.tip)) {
       noBase = await baseMissing(ctx, stackOf(train), idx);
       if (!noBase) {
@@ -682,15 +683,18 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
 
 /**
  * A car startPending starts: its place in the stack, the start tries it counted, and whether a member left the queue. `noBase`: it
- * waits for its repin, and its lost tip cannot be built again because of this: it counts a try and is not started.
+ * waits for its repin, and its lost tip cannot be built again because of this: it is not started, and counts a try only when the
+ * base is `gone`.
  */
-type DueCar = { idx: number; car: Car; tries: number; left: boolean; noBase: string | null };
+type DueCar = { idx: number; car: Car; tries: number; left: boolean; noBase: MissingBase | null };
 
 /** Starts `due` together and carries out what came of each (startPending). `over`: the cars were rebuilt, so no other car starts in this pass. */
 async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], rebuild: RebuildOptions): Promise<{ train: Train; over: boolean }> {
   const at = ctx.now.toISOString();
   const triesOf = new Map(due.map((d) => [d.car.id, d.tries]));
   const tryNote = (tries: number, why: string): string => `CI not started (start try ${tries + 1}): ${why}`.slice(0, 400);
+  // What says nothing about the car adds no try; the note keeps those it has.
+  const waitNote = (tries: number, why: string): string => (tries ? tryNote(tries - 1, why) : `CI not started yet: ${why}`.slice(0, 400));
   const start = async (cars: readonly Car[]): Promise<Map<number, CarStart>> => {
     if (!cars.length) return new Map();
     const r = await startCars(ctx, cars, {
@@ -704,8 +708,9 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
   };
   const results = await start(due.filter((d) => !d.noBase).map((d) => d.car));
   for (const { idx, car, tries, left, noBase } of due) {
-    let r: CarStart = noBase ? { ok: false, error: `${TIP_MISSING}, and ${noBase}` } : results.get(car.id)!;
-    if (noBase && tries + 1 < CAR_PUBLISH_TRIES) await note(ctx, car, tryNote(tries, `${TIP_MISSING}, and ${noBase}`));
+    let r: CarStart = noBase ? { ok: false, error: `${TIP_MISSING}, and ${noBase.why}`, ...(noBase.gone ? {} : { waits: "answer" }) } : results.get(car.id)!;
+    if (noBase?.gone && tries + 1 < CAR_PUBLISH_TRIES) await note(ctx, car, tryNote(tries, `${TIP_MISSING}, and ${noBase.why}`));
+    if (!r.ok && r.waits === "answer") await note(ctx, car, waitNote(tries, fixedWhy(r.error)));
     // A pause that started during the pass refuses the start: it counts no start try either.
     if (r.ok || r.waits) continue;
     let why = fixedWhy(r.error);
@@ -726,7 +731,8 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
         if (r.error === TIP_MISSING) return { train: await rebuildUnder(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild), over: true };
         why = fixedWhy(r.error);
       } else {
-        why = `${TIP_MISSING}, and ${missing}`;
+        why = `${TIP_MISSING}, and ${missing.why}`;
+        if (!missing.gone) { await note(ctx, car, waitNote(tries, why)); continue; }
         if (tries + 1 < CAR_PUBLISH_TRIES) await note(ctx, car, tryNote(tries, why));
       }
     }
@@ -745,15 +751,17 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
 
 /**
  * Brings the base of the stack's car `idx` into the git cache for its rebuild: the default branch for the bottom car, the tip of the
- * car below (fetched from the branch it was pushed to) for a car above. Why the base is not there, or null when it is.
+ * car below (fetched from the branch it was pushed to) for a car above. Why the base is not there, or null when it is. `gone`: GitHub
+ * does not have it; else the fetch failed, which says nothing of it.
  */
-async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Promise<string | null> {
+type MissingBase = { why: string; gone: boolean };
+async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Promise<MissingBase | null> {
   const car = stack[idx]!;
   try {
     if (await haveBase(ctx, car.base, idx > 0 ? stack[idx - 1]! : null)) return null;
-    return `its base ${short(car.base)} could not be fetched`;
+    return { why: `its base ${short(car.base)} could not be fetched`, gone: true };
   } catch (e) {
-    return `its base ${short(car.base)} could not be fetched: ${errorOf(e)}`;
+    return { why: `its base ${short(car.base)} could not be fetched: ${errorOf(e)}`, gone: false };
   }
 }
 

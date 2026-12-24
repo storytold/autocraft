@@ -19,6 +19,7 @@ import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { carRunsEnded, carStartsBegun, carStartsEnded, leftTipsRead, loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadBatches, loadRunApprovals, markCarRunsEnded, markRereads, MERGE_LANE_LEASE_MS, MergeLaneLost, recordCars, RUNS_DENIED, savePrHeadFailures, saveRunResults, tipBuildPassed, updateCars, type BatchView, type CarPatch, type CarRecord, type CarWithRuns, type CheckFailures, type RunCancel, type RunResult } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
+import { haveCommit } from "../../build/clone-commit.ts";
 import { cloneTask, createTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
 import { buildTestPlanOf, repoToolchain, type ToolchainChoice } from "../../build/toolchain-choice.ts";
@@ -29,8 +30,9 @@ import { ownLogins } from "../../github/identity.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { readHeads } from "../../github/pr-checks.ts";
-import { isRateLimited, rateLimited, refusedWrite } from "../../github/unsent.ts";
-import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEnding, type RunEnding, type Writer } from "../../github/write.ts";
+import { infraOf } from "../../github/push-error.ts";
+import { isRateLimited, isUnsent, rateLimited, refusedWrite } from "../../github/unsent.ts";
+import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEnding, WritePacedError, type RunEnding, type Writer } from "../../github/write.ts";
 import { AUTO_RULE, ciReportBoundMs, MERGE_CHECK_NAME, type By, type FailingTest, type ItemRow } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
@@ -101,6 +103,8 @@ export const TIP_BUILD_JOB = "AutoCraft tip build";
 
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 const oneLine = (s: string, n = 300): string => s.replace(/\s+/g, " ").trim().slice(0, n);
+/** Whether a write of a car's start failed with no word about the car: GitHub or the network gave no answer, a rate limit, or a write that could not go out. */
+const noAnswer = (e: unknown): boolean => e instanceof WritePacedError || isUnsent(e) || rateLimited(String((e as Error)?.message ?? e)) || infraOf(e) === "service";
 const textOf = (e: unknown): string => oneLine(String((e as Error).message ?? e));
 
 /** A GitHub login as it may be named in a PR text; anything else (not a login) is not named. */
@@ -482,6 +486,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return { sha, checks, statuses, runs, jobs, ...((listed.total ?? 0) > listed.list.length ? { partial: true as const } : {}) };
   }
 
+  /** Whether the clone has the car's tip, from its branch or, once that went or moved on, by its id (commits.ts haveTip). */
+  const haveTipOf = async (git: BatchGit, car: Car): Promise<boolean> =>
+    await git.haveCar({ id: car.id, commit_sha: car.tip, branch: car.branch, fork: car.fork }) || await haveCommit(db, git, car.repo, car.tip);
+
   /** What a tip of the repo is judged by; one reading serves every car of a pass. */
   async function tipRules(repo: string): Promise<TipRules> {
     const [optional, rules, ours] = await Promise.all([optionalChecks(db, repo), rulesOf(repo), ciRepos(db)]);
@@ -572,7 +580,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const tries = row.build_tries ?? 0;
     const git = new BatchGit(deps.exec, deps.root, car.repo);
     if (!task) {
-      if (!await git.haveCar({ id: car.id, commit_sha: car.tip, branch: car.branch, fork: car.fork })) return reading("pending");
+      if (!await haveTipOf(git, car)) return reading("pending");
     }
     const tc = await stored.toolchain();
     if (!task && !await hasKnownBuild(git, car.tip, tc.toolchain)) {
@@ -695,7 +703,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     for (const r of all) {
       const { car, facts, judged } = r;
       if (ranFor(facts.runs, "pull_request") || (judged.state === "none" && !judged.untested)) continue;
-      const noneToRun = await noPrCi(repo, facts, rules, mainHead, (git) => git.haveCar({ id: car.id, commit_sha: car.tip, branch: car.branch, fork: car.fork }));
+      const noneToRun = await noPrCi(repo, facts, rules, mainHead, (git) => haveTipOf(git, car));
       // Whatever the other checks came to, the tip has not ended while its CI did not run: failures the default branch has too do not
       // let it land.
       if (!noneToRun) { r.untested = true; r.judged = { ...judged, ended: false }; }
@@ -935,7 +943,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     if (repo === undefined) return out;
     const run = runId(repo);
     const refused: { car: number; summary: string; at: string }[] = [];
-    const refuse = (car: Car, error: string, waits?: "limit" | "pause", cause?: unknown): void => {
+    const refuse = (car: Car, error: string, waits?: "limit" | "pause" | "answer", cause?: unknown): void => {
       out.set(car.id, { ok: false, error, ...(waits ? { waits } : {}), ...(cause !== undefined ? { cause } : {}) });
       const summary = waits ? null : o.refused?.(car, error) ?? null;
       if (summary !== null) refused.push({ car: car.id, summary, at: at() });
@@ -950,24 +958,26 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         if (await git.hasCommit(car.tip)) ready.push(car);
         else refuse(car, TIP_MISSING);
       } catch (e) {
-        refuse(car, textOf(e));
+        refuse(car, textOf(e), "answer");
       }
     }
     // Time passes between building and pushing: the members must still be open at their car heads, or pushed past the approved
     // version the car holds and may land (riding.ts), which the items' rows then decide.
-    // A read GitHub fails is a start that did not go through: it counts a try (startPending), so a car whose members cannot be read
-    // ends after its last try instead of failing the pass again each time. A rate limit counts none: the callers wait it out.
+    // A member GitHub could not be read for holds back its own car, which counts no try (startPending): nothing was refused.
     // Only their state, draft flag and head are read: the members' checks are a heavy query on a repo with many checks per head.
     if (ready.length) {
       try {
-        const heads = new Map((await readHeads(deps.querier, repo, [...new Set(ready.flatMap((c) => c.members.map((m) => m.number)))])).map((h) => [h.number, h]));
+        const unread = new Map<number, unknown>();
+        const heads = new Map((await readHeads(deps.querier, repo, [...new Set(ready.flatMap((c) => c.members.map((m) => m.number)))], (n, e) => { unread.set(n, e); })).map((h) => [h.number, h]));
         ready = ready.filter((car) => {
+          const lacks = car.members.find((m) => unread.has(m.number));
+          if (lacks) { refuse(car, `the members could not be read: ${textOf(unread.get(lacks.number))}`, "answer"); return false; }
           const open = car.members.every((m) => { const h = heads.get(m.number); return h?.state === "OPEN" && !h.is_draft && (h.head_oid === m.head || mayRide(car, m)); });
           if (!open) refuse(car, MEMBER_LEFT);
           return open;
         });
       } catch (e) {
-        for (const car of ready) isRateLimited(e) ? refuse(car, textOf(e), "limit", e) : refuse(car, `the members could not be read: ${textOf(e)}`);
+        for (const car of ready) isRateLimited(e) ? refuse(car, textOf(e), "limit", e) : refuse(car, `the members could not be read: ${textOf(e)}`, "answer");
         ready = [];
       }
     }
@@ -992,7 +1002,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           if (m) open.set(car.id, { number: Number(m[1]), url });
         }
       } catch (e) {
-        for (const car of ready) refuse(car, textOf(e));
+        for (const car of ready) refuse(car, textOf(e), "answer");
         ready = [];
       }
     }
@@ -1014,7 +1024,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       }
       const grant = !coreOn ? { refused: "the item core is off" } : guard?.disabled ? { refused: repoDisabledText(repo) }
         : await guardRepo(db, repo, "merge", "pipeline", undefined, { members, reads: { repoGate: async () => guard!, trainBreak: async () => off } });
-      if ("refused" in grant) { log(`  ${grant.refused}`); refuse(car, NOT_GRANTED); continue; }
+      if ("refused" in grant) { log(`  ${grant.refused}`); refuse(car, NOT_GRANTED, "answer"); continue; }
       g = grant;
       may.push(car);
     }
@@ -1022,7 +1032,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       try {
         fork = await forkOf(w, g, deps.exec, login, repo, { run });
       } catch (e) {
-        for (const car of may.splice(0)) refuse(car, textOf(e));
+        for (const car of may.splice(0)) refuse(car, textOf(e), "answer");
       }
     }
 
@@ -1079,12 +1089,12 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       for (const car of may) {
         try {
           const pr = await startOne(car);
-          if (typeof pr === "string") { refuse(car, pr); continue; }
+          if (typeof pr === "string") { refuse(car, pr, noAnswer(new Error(pr)) ? "answer" : undefined); continue; }
           opened.push({ car, pr, at: at() });
           starting.set(car.id, { branch: car.branch, pr });
         } catch (e) {
           if (e instanceof JobEndedError) throw e;
-          refuse(car, textOf(e));
+          refuse(car, textOf(e), noAnswer(e) ? "answer" : undefined);
         }
       }
     });
@@ -1115,7 +1125,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     async start(car) {
       const r = (await startAll([car])).get(car.id)!;
       if (!r.ok && r.waits === "limit") throw r.cause;
-      return r.ok ? r : { ok: false, error: r.error };
+      return r.ok ? r : { ok: false, error: r.error, ...(r.waits ? { waits: r.waits } : {}) };
     },
 
     startAll,

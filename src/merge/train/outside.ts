@@ -61,7 +61,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED, UNREPORTED_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
-import { baseLookup, rebuildStart } from "./commits.ts";
+import { baseLookup, haveTip, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
@@ -244,7 +244,7 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
   }
   for (const [i, c] of stack.entries()) {
     if (c.tip === c.base) continue;
-    if (!(await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }))) throw new Error(`${c.branch}: its tip ${short(c.tip)} is not in the cache and could not be fetched`);
+    if (!(await haveTip(ctx, c))) throw new Error(`${c.branch}: its tip ${short(c.tip)} is not in the cache and could not be fetched`);
     const byHand = stack.slice(0, i + 1).flatMap((x) => x.members.filter((m) => mergedByHand(ctx, m)));
     if ((await landingTree(ctx.git, mainHead, c.tip, byHand)) === null) return i;
   }
@@ -810,6 +810,7 @@ export async function startCars(ctx: PassCtx, cars: readonly Car[], o: Pick<Star
     const now = results.get(c.id) as Extract<CarStart, { ok: false }>;
     if (now.waits === "pause") ctx.log(`  ${c.branch}: its CI starts once its PRs are back in the merge queue`);
     else if (now.waits === "limit") ctx.log(`  ${c.branch}: its CI start waits for GitHub's rate limit: ${r.error}`);
+    else if (now.waits === "answer") ctx.log(`  ${c.branch}: its CI start is tried again by the next pass: ${r.error}`);
     if (now.waits) return c;
     const summary = refused(c, r.error);
     if (summary === null) return c;
@@ -840,7 +841,7 @@ async function startEach(ctx: PassCtx, cars: readonly Car[], o: StartAllOptions)
       await handOverCarBranch(ctx.db, ctx.repo, { branch: c.branch, fork: r.fork, pr: r.pr.number }, c.id);
     } else if (r.error === NOT_GRANTED && (await pausedMembers(ctx, c.members)).length) {
       r = { ...r, waits: "pause" };
-    } else {
+    } else if (!r.waits) {
       const summary = o.refused?.(c, r.error) ?? null;
       if (summary !== null) await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
     }

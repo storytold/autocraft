@@ -224,6 +224,19 @@ test("a process with no clone of the repo ejects a failed car's PR and rebuilds 
   await w.db.close();
 });
 
+test("a car whose branch moved on lands from a clone without its tip, which GitHub still has by its id", async () => {
+  const w = await world();
+  const { m0, c2, cars, waiting } = await twoCars(w);
+  const train = await loadTrain(w.db, REPO);
+  const events: MergeEvent[] = [];
+  const ctx = await elsewhere(w, train.cars, waiting, fakeCi().ci, events);
+  await w.git.must(["push", "--quiet", "--force", "https://github.com/home-org/app.git", `${c2}:refs/pull/902/head`, ...cars.map((c) => `${m0}:refs/heads/${c.branch}`)]);
+  await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.equal(await w.remoteMain(), c2);
+  assert.deepEqual(events.filter((e) => e.kind === "left-car"), []);
+  await w.db.close();
+});
+
 test("a failed car is traced on a clone without its commits once they are fetched, and is not judged while they cannot be", async () => {
   const w = await world();
   const m0 = await w.commit("base");
@@ -1853,6 +1866,31 @@ test("PRs at the top of the queue that each take a slot and that no car can take
   await w.db.close();
 });
 
+test("a car GitHub gives no answer for keeps its place and the tries it counted, however often its start fails, and starts once GitHub answers", async () => {
+  for (const tries of [0, CAR_PUBLISH_TRIES - 1]) {
+    const w = await world();
+    const { cars, waiting, heads } = await twoCars(w);
+    const top = cars[1]!;
+    const summary = tries ? `CI not started (start try ${tries}): GitHub refused the push` : null;
+    await updateCars(w.db, REPO, [{ id: top.id, at: T0, set: { state: "checking", pr: null, prAt: null, fork: null, summary } }]);
+    const { ci } = fakeCi();
+    let down = true;
+    const start: CarCi["start"] = async (car) => (down ? { ok: false, error: "push failed: HTTP 502", waits: "answer" } : ci.start(car));
+    const events: MergeEvent[] = [];
+    const pass = async (hour: number) => {
+      const ctx = { ...ctxOf(w, waiting, heads, { ...ci, start }, events), now: new Date(Date.parse(T0) + hour * 3_600_000) };
+      return (await startPending(ctx, await loadTrain(w.db, REPO), {})).cars.map((c) => [c.id, c.state]);
+    };
+    for (let hour = 1; hour <= CAR_PUBLISH_TRIES + 1; hour++) assert.deepEqual(await pass(hour), [[cars[0]!.id, "open"], [top.id, "checking"]]);
+    const row = await w.db.k.selectFrom("merge_batches").select("summary").where("id", "=", top.id).executeTakeFirstOrThrow();
+    assert.match(row.summary!, tries ? new RegExp(`start try ${tries}\\).*502`) : /^CI not started yet: .*502/);
+    down = false;
+    assert.deepEqual(await pass(CAR_PUBLISH_TRIES + 2), [[cars[0]!.id, "open"], [top.id, "open"]]);
+    assert.deepEqual(events.filter((e) => e.kind === "left-car"), []);
+    await w.db.close();
+  }
+});
+
 test("a merge pause started during a pass counts no start try on a newly closed car, while a hold still does", async () => {
   for (const kind of ["paused", "held"] as const) {
     const w = await world();
@@ -2563,7 +2601,7 @@ async function realCi(w: W, workflow: string | null, required: readonly string[]
     if (tip) return ok({ workflow_runs: gh.runs(tip).map((r) => ({ id: 1, name: "CI", workflow_id: 1, event: "pull_request", head_sha: tip, created_at: T0, ...r })) });
     if (path.includes("/jobs?")) return ok({ jobs: [] });
     if (path.includes("/check-runs?")) return ok({ check_runs: [{ name: "Review bot", status: gh.bot ? "completed" : "in_progress", conclusion: gh.bot, completed_at: gh.bot ? T0 : null }] });
-    if (path.endsWith("/status")) return ok({ statuses: [] });
+    if (path.includes("/status?")) return ok({ statuses: [] });
     if (path.includes("/rules/branches/")) return ok([{ type: "required_status_checks", parameters: { required_status_checks: required.map((context) => ({ context })) } }]);
     const pr = Number(/\/pulls\/(\d+)$/.exec(path)?.[1]);
     if (pr) return ok({ head: { sha: [...open.values()].find((p) => p.number === pr)?.tip }, ...gh.pr(pr) });
