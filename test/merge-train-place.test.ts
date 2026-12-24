@@ -83,6 +83,7 @@ const TABLE: Record<Kind, Case[]> = {
   "head-moved": [
     { what: "the author pushes", stays: true, alone: false, head: NEW, act: (w) => moved(w, false) },
     { what: "AutoCraft's own fix is pushed", stays: true, alone: false, head: NEW, act: (w) => moved(w, true) },
+    { what: "the author pushes, and then a review finds a part that stops the automatic rule", stays: false, head: NEW, act: async (w) => { await byRule(w); await moved(w, false); await parts(w, part("listed", { stop: "regression", class: "regression" })); await recheckItem(w.db, PR, at(1), "recheck"); } },
   ],
   "checks-changed": [
     { what: "the PR's own CI turns red", stays: true, alone: false, act: (w) => ownCi(w, "failure", [{ name: "test", state: "failure" }]) },
