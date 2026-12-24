@@ -2771,19 +2771,18 @@ test("when the conflict of several cars is gone, each gets a new PR and its CI",
   }
 });
 
-test("a car whose CI never starts, or lacks a required check, has its PR reopened a few times, then replaced once, and then waits for a person", async () => {
+test("a car whose CI never starts has its PR reopened a few times, then replaced once, and then waits for a person", async () => {
   // The bot passed, failed (as on the default branch, or not known), never ended, or a required check is missing.
-  for (const [bot, required, asMain, ran] of [["success", []], ["skipped", []], ["failure", []], ["failure", [], true], [null, []], ["success", ["test"]], ["failure", ["test"], true], ["success", ["test"], false, true]] as const) {
+  for (const [bot, required, asMain] of [["success", []], ["skipped", []], ["failure", []], ["failure", [], true], [null, []], ["success", ["test"]], ["failure", ["test"], true]] as const) {
     const w = await world();
     const { gh, pass, cars } = await realCi(w, CI_FILE, required);
-    const what = `bot ${bot}${asMain ? " as main" : ""}, required ${required.join() || "none"}${ran ? ", CI ran" : ""}`;
+    const what = `bot ${bot}${asMain ? " as main" : ""}, required ${required.join() || "none"}`;
     gh.asMain = !!asMain;
     gh.bot = bot;
     gh.actions = false;
-    if (ran) gh.runs = () => [{ status: "completed", conclusion: "success" }];
     const waits = (await pass()).cars;
     assert.deepEqual(waits.map((c) => c.id), cars.map((c) => c.id), what);
-    assert.ok(waits[0]!.summary?.startsWith(ran ? UNREPORTED_NOTE : SILENT_NOTE), what);
+    assert.ok(waits[0]!.summary?.startsWith(SILENT_NOTE), what);
     const steps: { asked: number; pr: number }[] = [];
     let last: Car[] = [];
     for (let i = 1; i <= 8; i++) {
@@ -2798,13 +2797,28 @@ test("a car whose CI never starts, or lacks a required check, has its PR reopene
     assert.deepEqual(steps.slice(0, 3), [1, 2, 3].map((asked) => ({ asked, pr: 901 })), `${what}: once per wait, not once per pass`);
     assert.ok(steps[3]!.pr !== 901, `${what}: then a new PR`);
     assert.deepEqual(new Set(steps.slice(3).map((x) => `${x.asked} ${x.pr}`)).size, 1, `${what}: only once`);
-    assert.ok(last[0]!.summary?.startsWith(ran ? UNREPORTED_NOTE : SILENT_PERSON_NOTE), `${what}: ${last[0]!.summary}`);
+    assert.ok(last[0]!.summary?.startsWith(SILENT_PERSON_NOTE), `${what}: ${last[0]!.summary}`);
     if (bot === "success" && !required.length) {
       gh.runs = () => [{ status: "completed", conclusion: "success" }];
       assert.deepEqual((await pass()).merged, [1, 2], "the CI GitHub starts at last lands the cars");
     }
     await w.db.close();
   }
+});
+
+test("a car whose CI ran keeps its runs however late a required check reports, and lands once it does", async () => {
+  const w = await world();
+  const { gh, pass, cars } = await realCi(w, CI_FILE, ["test"]);
+  gh.bot = "success";
+  gh.runs = () => [{ status: "completed", conclusion: "success" }];
+  for (let i = 0; i < 6; i++) {
+    const r = await pass();
+    assert.deepEqual([r.merged, r.ejected, r.cars.map((c) => c.id)], [[], [], cars.map((c) => c.id)]);
+    assert.ok(r.cars[0]!.summary?.startsWith(UNREPORTED_NOTE));
+    gh.now += 5 * 3_600_000;
+  }
+  assert.deepEqual(gh.asked, [], "no PR is closed and reopened");
+  await w.db.close();
 });
 
 test("a car whose conflict GitHub never works out again is rebuilt on a new PR once the report bound is over", async () => {

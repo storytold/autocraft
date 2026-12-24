@@ -866,7 +866,7 @@ async function shieldedCars(ctx: PassCtx, train: Train, green: ReadonlySet<numbe
 /**
  * What each car's reading (readTips) asks for, before its failures are handled. A car on whose PR no check reports waits for the CI report bound; then its PR is closed and reopened, a few
  * times, then the car is rebuilt once on a new PR, and then a person is asked while it waits (silence.ts askForRuns). A required check that never reports on the car is a setup problem of the repo, not a PR's: the
- * car waits with that named, its CI is asked for again the same way, and it is never ejected or split for it. A car whose read failed waits for the next pass. Of the cars from one
+ * car's CI ran, so it keeps its runs and waits with that named, and it is never ejected or split for it. A car whose read failed waits for the next pass. Of the cars from one
  * that conflicts with the default branch up (outside.ts conflictAt), those with no CI at their last read get CONFLICT_NOTE: when a later head ends the conflict instead, they are
  * rebuilt at once on new PRs (below), where they would wait out the report bound. A read that finds their CI takes
  * the note off (ci.ts).
@@ -963,9 +963,6 @@ async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, C
     // while the check is missing, and failure.ts names this wait when nothing new failed.
     if (r.unreported?.length && !r.untested && r.state !== "failed") {
       wait(car, `${UNREPORTED_NOTE}: ${r.unreported.join(", ")}`);
-      // The workflow that reports it may be one GitHub created no run for. The note tells a person meanwhile.
-      const rebuilt = await asked(car, silenceOf(ctx, car));
-      if (rebuilt) return rebuilt;
       continue;
     }
     if (r.state === "none" || (r.untested && r.state !== "failed")) {
