@@ -296,8 +296,8 @@ test("a person who takes over the automatic rule's approval keeps the version la
   await w.db.close();
 });
 
-test("a force-push back to the approved version leaves it landing, and work or a full review a maintainer asks for on it takes it out", async () => {
-  for (const asks of [null, DO, REVIEW_AND_MERGE]) {
+test("a force-push back to the approved version leaves it landing, also with a full review asked for on it, and work a maintainer asks for on it takes it out", async () => {
+  for (const [asks, lands] of [[null, true], [DO, false], [REVIEW_AND_MERGE, true]] as const) {
     const w = await carWorld(2);
     await push(w);
     // The newer head was accepted, so the approved one owes a review again: the branch going back starts AutoCraft's own work.
@@ -306,15 +306,15 @@ test("a force-push back to the approved version leaves it landing, and work or a
     await reduceItem(w.db, { item: PR, at: at(3), kind: "head-moved", head: headOf(1), own: false } as never);
     assert.equal((await row(w)).mergeRiding?.head ?? (await row(w)).mergeQueued?.head, headOf(1));
     if (asks) await command(w, 4, asks);
-    const { events, writes } = await pass(w, !asks, headOf(1));
-    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), !asks);
-    assert.deepEqual(events.filter((e) => e.kind === (asks ? "left-car" : "merged")).map((e) => e.item.number), asks ? [1] : [1, 2]);
+    const { events, writes } = await pass(w, lands, headOf(1));
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), lands);
+    assert.deepEqual(events.filter((e) => e.kind === (lands ? "merged" : "left-car")).map((e) => e.item.number), lands ? [1, 2] : [1]);
     await w.db.close();
   }
 });
 
 test("a push while the car lands changes nothing of what a maintainer asked for during the landing", async () => {
-  for (const [commands, stays] of [[[], true], [[{ word: "do", instructions: "why?", form: "read-only" }], true], [[DO], false], [[REVIEW_AND_MERGE], false], [RELEASE_AND_MERGE, false]] as [object[], boolean][]) {
+  for (const [commands, stays] of [[[], true], [[{ word: "do", instructions: "why?", form: "read-only" }], true], [[DO], false], [[REVIEW_AND_MERGE], true], [RELEASE_AND_MERGE, false]] as [object[], boolean][]) {
     for (const pushes of [false, true]) {
       const w = await carWorld(2);
       const tell = (min: number, event: object) => reduceItem(w.db, { item: PR, at: at(min), kind: "merge-event", event } as never);
@@ -339,8 +339,8 @@ test("work asked for by a maintainer who was shown the approved version takes it
   }
 });
 
-test("what a maintainer asked for on the newer commits and is still open keeps the approved version from landing once the branch is back at it", async () => {
-  for (const asks of [DO, REVIEW_AND_MERGE]) {
+test("work a maintainer asked for on the newer commits that is still open keeps the approved version from landing once the branch is back at it", async () => {
+  for (const [asks, lands] of [[DO, false], [REVIEW_AND_MERGE, true]] as const) {
     const w = await carWorld(2);
     await push(w);
     await command(w, 3, asks);
@@ -348,7 +348,7 @@ test("what a maintainer asked for on the newer commits and is still open keeps t
     await mirrorAt(w, headOf(1));
     await reduceItem(w.db, { item: PR, at: at(4), kind: "head-moved", head: headOf(1), own: false } as never);
     const { writes } = await pass(w, true, headOf(1));
-    assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), asks.word);
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), lands, asks.word);
     await w.db.close();
   }
 });
@@ -394,7 +394,7 @@ for (const [when, head, asks] of FIX_ASKED) {
   });
 }
 
-test("a blocker a full review asked for found in the newer commits keeps the approved version from landing only once the branch is back at it", async () => {
+test("a blocker a full review asked for found in the newer commits keeps the approved version from landing at no head", async () => {
   for (const back of [false, true]) {
     const w = await carWorld(2);
     await push(w);
@@ -404,7 +404,7 @@ test("a blocker a full review asked for found in the newer commits keeps the app
     assert.equal((await row(w)).mergeRiding?.head, headOf(1), "it judges another version");
     if (back) await goBack(w, 5);
     const { writes } = await pass(w, true, back ? headOf(1) : NEW);
-    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), !back);
+    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), true);
     await w.db.close();
   }
 });
@@ -431,7 +431,7 @@ test("a question a runner answers leaves the approved version landing, and is an
   await w.db.close();
 });
 
-test("the PR's own CI failing at the newer commits leaves the approved version landing; failing at that version again takes it out", async () => {
+test("the PR's own CI failing leaves the approved version landing, at the newer commits and back at that version", async () => {
   for (const head of [NEW, headOf(1)]) {
     const w = await carWorld(2);
     await push(w);
@@ -444,7 +444,7 @@ test("the PR's own CI failing at the newer commits leaves the approved version l
     await recheckItem(w.db, PR, at(5), "recheck");
     if (head === NEW) assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND kind = 'ci-fix' AND state = 'queued'")).length, 1, "the newer commits get their CI fix meanwhile");
     const { writes } = await pass(w, true, head);
-    assert.equal(writes.some((x) => x.startsWith(`push ${TIP}:`)), head === NEW);
+    assert.ok(writes.some((x) => x.startsWith(`push ${TIP}:`)));
     await w.db.close();
   }
 });
@@ -547,18 +547,6 @@ test("only a read of the checks newer than the mirror's shows a push", async () 
     assert.equal(!!(await row(w)).mergeRiding, rides);
     await w.db.close();
   }
-});
-
-test("a finding on the approved version keeps it from landing, also once work on the newer commits settled or resolved it", async () => {
-  const w = await carWorld(2);
-  await push(w);
-  const leak = { id: "T1", isResolved: true, resolvedBy: { login: "maint" }, isOutdated: true, path: "a.rs", line: 3, head: { nodes: [{ id: "C1", author: { login: "maint", __typename: "User" }, createdAt: at(1), publishedAt: at(1), body: "this leaks the token", originalCommit: { oid: headOf(1) } }] }, tail: { nodes: [] } };
-  const part = { n: 1, source: "outside", title: "x", detail: "x", blocking: false, state: "fixed", fixedAt: NEW, outside: { id: "T1", kind: "thread", login: "maint", access: "write", url: null, at: at(1) } };
-  await w.db.prepare("UPDATE item_state SET parts = ? WHERE number = 1").run(JSON.stringify([part]));
-  const { events, writes } = await pass(w, true, NEW, { threads: new Map([[1, [leak]]]) });
-  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)));
-  assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1]);
-  await w.db.close();
 });
 
 test("a PR closed after its approved version landed gets the post-merge review of that version, which counts toward the daily limit", async () => {

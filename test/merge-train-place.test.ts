@@ -78,7 +78,7 @@ const TABLE: Record<Kind, Case[]> = {
   "outside-read": [{ what: "another reviewer's finding is read", stays: true, act: async (w) => { await saveOutsideRead(w.db, PR, HEAD, [FINDING], at(1)); await send(w, { kind: "outside-read", head: HEAD, readAt: at(1) }); } }],
   "outside-listed": [event("a fix-up lists findings", { kind: "outside-listed", taskId: 1, n: 3 })],
   "outside-fix": [event("a fix-up of the version before has a change", { kind: "outside-fix", taskId: 1 })],
-  "draft-changed": [{ what: "it becomes a draft", stays: false, act: async (w) => { await sql(w, "UPDATE items SET is_draft = 1 WHERE number = 1"); await send(w, { kind: "draft-changed", draft: true }); } }],
+  "draft-changed": [{ what: "it becomes a draft", stays: false, act: async (w) => { for (const t of ["items", "pr_checks"]) await sql(w, `UPDATE ${t} SET is_draft = 1 WHERE repo = 'app' AND number = 1`); await send(w, { kind: "draft-changed", draft: true }); } }],
   "base-changed": [{ what: "its base changes", stays: false, act: async (w) => { await sql(w, "UPDATE items SET base_ref = 'dev' WHERE number = 1"); await send(w, { kind: "base-changed", base: "dev" }); } }],
   "mergeable-changed": [{ what: "GitHub says it conflicts", stays: true, act: async (w) => { await sql(w, "UPDATE pr_checks SET mergeable = 'CONFLICTING' WHERE number = 1"); await send(w, { kind: "mergeable-changed", mergeable: "conflicting" }); } }],
   comment: [event("someone comments", { kind: "comment", author: "maint", commentId: "c1" })],
