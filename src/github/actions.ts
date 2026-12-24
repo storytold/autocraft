@@ -14,6 +14,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "act-request-reviewers": "Requested review",
   "batch-pr-close": "Closed PR",
   "batch-pr-edit": "Edited PR",
+  "batch-pr-reopen": "Reopened PR",
   "merge": "Merged",
   "merge-version": "Merged the approved version",
   "main-fast-forward": "Merged",

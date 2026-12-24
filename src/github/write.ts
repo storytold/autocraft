@@ -1414,6 +1414,26 @@ export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: stri
 }
 
 /**
+ * Closes and reopens an integration batch PR no workflow run was created for: GitHub starts a PR's workflows again when it is reopened.
+ * The PR is read live first; one a call before closed and did not reopen is only reopened. One that is merged or not at `head` is
+ * refused (`sent: false`). `attempt` tells one call apart from the car's earlier ones. Under the grant of the car's push.
+ */
+export async function ghReopenBatchPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number; head: string; attempt: number }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  const ref = refOf(o.repo, o.number), to = ["--repo", `${slugOf(o.repo)}`];
+  const read = await exec("gh", ["api", `repos/${slugOf(o.repo)}/pulls/${o.number}`]);
+  if (read.code !== 0) return read;
+  const pr = JSON.parse(read.stdout) as { state?: string; merged?: boolean; head?: { sha?: string } | null };
+  if (pr.merged || pr.head?.sha !== o.head) return { code: 1, stdout: "", stderr: `${ref}: ${pr.merged ? "it is merged" : `it is not at ${o.head.slice(0, 7)}`}, so it is not reopened`, sent: false };
+  if (pr.state !== "closed") {
+    const closed = await viaGh(w, idOf(w, g), exec, "batch-pr-close", ref, { ...details, reopens: true }, ["pr", "close", String(o.number), ...to], undefined, onceKey("reopens", o.head, o.attempt));
+    if (closed.code !== 0) return closed;
+  }
+  return viaGh(w, idOf(w, g), exec, "batch-pr-reopen", ref, { ...details, head: o.head }, ["pr", "reopen", String(o.number), ...to], undefined, onceKey("reopen", o.head, o.attempt));
+}
+
+/**
  * Closes a fork's PR AutoCraft carries in a pull request of its own (src/item/carry.ts), with a comment that links it, only while it
  * is still at the carried `head`: a live read that finds it open at another head refuses the close (someone pushed, and the work
  * goes on there). Under the repo grant of the PR's merge, which the carry serves.
@@ -1659,6 +1679,15 @@ async function rerunOf(identity: string, exec: Exec, repo: string, runId: number
   } catch {
     return fail("the run could not be read");
   }
+}
+
+/** Reruns, whole, one Actions run of a PR's head commit that GitHub keeps waiting for an approval it no longer takes. */
+export async function ghRerunHeld(w: Writer, exec: Exec, g: Guarded<"approve-ci">, runId: number, details: Details = {}): Promise<ExecResult> {
+  exec = await laneExec(w, g, exec);
+  const run = await rerunOf(await idOf(w, g), exec, g.repo, runId, g.head);
+  if ("off" in run) return run.off;
+  return viaGh(w, idOf(w, g), exec, "ci-rerun", refOf(g.repo, g.number), { ...details, run: runId, all: true },
+    ["run", "rerun", String(runId), "--repo", `${slugOf(g.repo)}`], undefined, run);
 }
 
 /** Reruns the failed jobs of one Actions run of a PR's head commit. */

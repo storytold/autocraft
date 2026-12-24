@@ -22,6 +22,9 @@ export const RUNS_DENIED = "denied";
  */
 export const notWaitingKey = (id: number): string => `gone:${id}`;
 
+/** The key in a row's `failed` map of a run that was asked to run again since GitHub kept it waiting after its approval: once per head. */
+export const heldRerunKey = (id: number): string => `rerun:${id}`;
+
 /** A non-zero number that stands for a set of waiting runs, so a later reading can tell whether they changed. */
 export function runsSig(runs: readonly { id: number }[]): number {
   let h = 7;

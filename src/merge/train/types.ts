@@ -138,8 +138,6 @@ export type Car = {
   rerunRefusedAt: string | null;
   /** The merge.culprit call it waits for; null: none asked. */
   culpritCall: number | null;
-  /** The one rebuild of a car on which no check reported within the CI report bound. */
-  silentRebuilt: boolean;
   /** Its integration branch was deleted after it ended. */
   branchGone: boolean;
   /** The task it waits on (AutoCraft's tip build in a repo with no CI), or null. */
@@ -193,7 +191,6 @@ export type NewCar = {
   parentId?: number | null;
   /** `checking` while resolutions are missing or its PR is not open yet. */
   state?: "checking" | "open";
-  silentRebuilt?: boolean;
   taskId?: number | null;
   /** Car.carFixes. */
   carFixes?: number[];
@@ -375,9 +372,10 @@ export type TipGreen = { green: true } | { green: false; why: string; pending: b
 
 /**
  * What the start of a car's CI came to. `waits`: the start is no failed try: GitHub's rate limit (`limit`, with its error as `cause`)
- * held back the reads before it, or a merge pause, an unread check of its head or findings being judged (`pause`) hold a member out of the queue.
+ * held back the reads before it, or a merge pause, an unread check of its head or findings being judged (`pause`) hold a member out of the queue, or nothing was refused about this car
+ * (`answer`): GitHub, the network or git gave no answer, or a switch or the write budget holds every start back.
  */
-export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause"; cause?: unknown };
+export type CarStart = { ok: true; pr: { number: number; url: string }; fork: string; at: string } | { ok: false; error: string; waits?: "limit" | "pause" | "answer"; cause?: unknown };
 
 export type StartAllOptions = {
   /** Ended cars whose runs still going are cancelled first (`cancel`). */
@@ -413,6 +411,11 @@ export interface CarCi {
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
   rerunFailed(car: Car, runIds: readonly number[], kind?: RerunKind): Promise<RerunStart>;
+  /**
+   * Closes and reopens the car's PR, for the `time`th time, so that GitHub creates the workflow runs it did not: `asked`, `again` (no
+   * answer, or a member is held: the next pass asks), or `refused` (that PR cannot be reopened). Absent (a stand-in): `refused`.
+   */
+  askRuns?(car: Car, time: number): Promise<"asked" | "again" | "refused">;
   /** Cancels the car's runs still going (`force`: with GitHub's force-cancel, for runs a cancel did not end); whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
   cancel(car: Car, force?: boolean): Promise<boolean>;
   /**

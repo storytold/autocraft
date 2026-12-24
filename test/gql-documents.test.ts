@@ -7,7 +7,10 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { assertValidGql } from "./gql.ts";
 import { COMMENTS, COMMON, itemsQuery, PR_EXTRA, PR_FULL } from "../src/mirror.ts";
-import { checksQuery, headsQuery } from "../src/github/pr-checks.ts";
+import { checksQuery, HEAD_FIELDS } from "../src/github/pr-checks.ts";
+import { prsQuery } from "../src/github/read-prs.ts";
+import { OUTSIDE_FIELDS } from "../src/task/review/discussion.ts";
+import { MEMBER_FIELDS } from "../src/merge/train/live-reads.ts";
 import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
@@ -85,12 +88,13 @@ function scan(file: string, src: string): Found[] {
 const walk = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : []);
 
-const KNOWN: Record<string, string> = { ORG: "home-org", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD, THREAD_COMMENTS };
+const KNOWN: Record<string, string> = { ORG: "home-org", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD, OUTSIDE_FIELDS, THREAD_COMMENTS };
 
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {
   "mirror.ts": (["issue", "pr"] as const).flatMap((k) => (["full", "light"] as const).map((d) => itemsQuery(k, d))),
-  "github/pr-checks.ts": [checksQuery([1, 2, 3]), headsQuery([1, 2, 3])],
+  "github/pr-checks.ts": [checksQuery([1, 2, 3])],
+  "github/read-prs.ts": [prsQuery([1, 2, 3], HEAD_FIELDS), prsQuery([1, 2, 3], MEMBER_FIELDS)],
   "mainci/index.ts": [mainCiQuery(["a", "b"])],
   "labels/github.ts": [repoLabelsQuery(), nodeIdsQuery([1, 2])],
   "github/write.ts": [addLabelsMutation(3)],

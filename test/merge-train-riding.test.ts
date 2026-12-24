@@ -5,6 +5,8 @@ import { afterEach, test } from "node:test";
 import { sensitiveRules, type SensitiveRead } from "../src/core/sensitive-read.ts";
 import { loadItemRow, loadSensitive, saveSensitive } from "../src/data/item/index.ts";
 import { countMerges, loadTrain, savePrHeadFailures } from "../src/data/merge/index.ts";
+import { saveGates } from "../src/data/mirror/index.ts";
+import { gateRow } from "../src/merge/writer-reviews.ts";
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
@@ -37,7 +39,7 @@ async function push(w: World): Promise<void> {
 }
 
 /** One merge pass with GitHub showing PR 1 at `head`; its events go to the item core. */
-async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; lost?: ReadonlySet<string>; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
+async function pass(w: World, green: boolean, head = NEW, o: { threads?: ReadonlyMap<number, unknown[]>; back?: boolean; silent?: boolean; red?: boolean; lost?: ReadonlySet<string>; during?: () => Promise<void> } = {}): Promise<{ events: MergeEvent[]; writes: string[] }> {
   const events: MergeEvent[] = [];
   const { calls } = await asJob(w.db, () => onePass(w.db, {
     green, heads: new Map([[1, head]]), ...o, ...(process.env.LOG ? { log: console.log } : {}),
@@ -215,14 +217,36 @@ test("an approved version whose commit is gone from GitHub leaves the car at its
   await w.db.close();
 });
 
-test("an approved version whose car had its one rebuild and whose CI never starts is ejected, and the new head goes on without it", async () => {
+test("a PR in a car keeps its place in the queue however often GitHub gave no answer for its reviews, and leaves it for one that holds it", async () => {
+  const w = await carWorld(1);
+  await w.db.prepare("INSERT INTO review_gates (repo, number, failures, failed_at) VALUES ('app', 1, 5, ?) ON CONFLICT (repo, number) DO UPDATE SET failures = 5, failed_at = excluded.failed_at").run(at(1));
+  await recheckItem(w.db, PR, at(2), "recheck");
+  assert.equal((await row(w)).mergeQueued?.head, headOf(1));
+  await saveGates(w.db, [gateRow("app", 1, [{ login: "dana", state: "CHANGES_REQUESTED", at: at(2) }], at(3))]);
+  await recheckItem(w.db, PR, at(4), "recheck");
+  assert.equal((await row(w)).mergeQueued ?? null, null);
+  await w.db.close();
+});
+
+test("an approved version whose car's CI never starts rides on, and the car's PR is closed and reopened for its CI", async () => {
   const w = await carWorld(1);
   await push(w);
   const began = new Date(PASS_AT.getTime() - 24 * 60 * 60_000).toISOString();
-  await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1, pr_at = ?, created_at = ?").run(began, began);
+  await w.db.prepare("UPDATE merge_batches SET pr_at = ?, created_at = ?").run(began, began);
   const { events, writes } = await pass(w, false, NEW, { silent: true });
+  assert.deepEqual(events.filter((e) => e.kind === "ejected" || e.kind === "left-car"), []);
+  assert.deepEqual(writes, ["pr close", "pr reopen"]);
+  assert.equal((await row(w)).mergeRiding?.head, headOf(1));
+  await w.db.close();
+});
+
+test("an approved version whose car of one fails again is ejected, and the new head goes on without it", async () => {
+  const w = await carWorld(1);
+  await push(w);
+  await w.db.prepare("UPDATE merge_batches SET ci_reruns = 1").run();
+  const { events, writes } = await pass(w, false, NEW, { red: true });
   assert.deepEqual(events.filter((e) => e.kind === "ejected").map((e) => [e.item.number, e.head]), [[1, headOf(1)]]);
-  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), "its CI never ran, so it does not land");
+  assert.ok(!writes.some((x) => x.startsWith(`push ${TIP}:`)), "it does not land");
   const after = await row(w);
   assert.deepEqual([after.mergeRiding ?? null, after.goal, after.approved?.login], [null, "merge", "maint"]);
   assert.deepEqual(await w.rows("SELECT scope, head_at_start FROM tasks WHERE number = 1 AND state = 'queued'"), [{ scope: "delta", head_at_start: NEW }], "the ejected version starts no work: the new head's review goes on");

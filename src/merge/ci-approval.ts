@@ -5,11 +5,13 @@
 import { ciAt } from "./ci-state.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { loadChecks } from "../data/mirror/index.ts";
-import { loadRunApprovals, markRereads, notWaitingKey, recordRuns as saveRuns, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
+import { loadRunApprovals, markRereads, notWaitingKey, recordRuns as saveRuns, heldRerunKey, RUNS_DENIED, runsSig, saveRunResults } from "../data/merge/index.ts";
 import type { RunApproval, RunResult, RunsInput, Suite, WaitingRun } from "../data/merge/types.ts";
 import type { Db } from "../db/index.ts";
 import { guardBatchRuns, type LandMember, type Live } from "../github/guard.ts";
-import { ghApproveRun, NOT_WAITING, type Writer } from "../github/write.ts";
+import { ghApproveRun, ghRerunHeld, NOT_WAITING, type Writer } from "../github/write.ts";
+import { diffInfra } from "../github/push-error.ts";
+import { rateLimited } from "../github/unsent.ts";
 import type { Exec } from "../github/git.ts";
 import { slugOf } from "../owners.ts";
 
@@ -79,7 +81,7 @@ export function overallsFrom(prs: readonly { repo: string; number: number; head:
  * A run GitHub accepted is approved at most once per TTL window, and one it answered 'not waiting for approval' for at most once per head.
  * Both go into `approved`, which a checks sync empties once `approved_at` is older than its TTL; one answered 'not waiting' for also
  * carries its notWaitingKey mark in the head's `failed` map, which stays until the head moves. When only runs so held still show
- * `action_required` it returns STALE_RUNS_NOTE, which leaves them to a person.
+ * `action_required` each is rerun once (rerunHeld); then it returns STALE_RUNS_NOTE, which leaves them to a person.
  * `given`: the head's row as the caller read it, and where the result goes: a caller with several batches reads and stores them together.
  * The batch pass calls it each time it finds runs waiting at the tip. Returns what it did, for the pass's log.
  */
@@ -100,7 +102,10 @@ export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live:
   const todo = runs.filter((r) => r.event === "pull_request" && !answered(r.id) && (stored.failed[String(r.id)] ?? 0) < MAX_RUN_FAILURES);
   if (!todo.length) {
     if (stored.reread) await save({ key, runs, approved: [], failed: stored.failed, approvedNow: false });
-    if (runs.some((r) => r.event === "pull_request" && answered(r.id))) return STALE_RUNS_NOTE;
+    const held = runs.filter((r) => r.event === "pull_request" && answered(r.id));
+    const again = held.filter((r) => !(heldRerunKey(r.id) in stored.failed));
+    if (again.length) return await rerunHeld(db, d, batch, members, again, async (failed) => save({ key, runs, approved: [], failed: { ...stored.failed, ...failed }, approvedNow: false }));
+    if (held.length) return STALE_RUNS_NOTE;
     return runs.length ? "no run AutoCraft may approve" : "no runs wait";
   }
   const g = await guardBatchRuns(db, batch, members, d.live);
@@ -124,4 +129,23 @@ export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live:
   await save({ key, runs: left, approved: done, failed, approvedNow: done.length > 0 });
   if (denied) return "GitHub refused the identity the approval of runs";
   return `approved ${done.length} of ${todo.length} runs${stopped ? `; stopped: ${stopped}` : ""}`;
+}
+
+/** Reruns the runs `held` once each, under the grant of their approval; `mark` stores which GitHub answered for. One it gave no answer for is asked again by the next pass. */
+async function rerunHeld(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: readonly LandMember[], held: readonly WaitingRun[], mark: (failed: Record<string, number>) => Promise<void>): Promise<string> {
+  const g = await guardBatchRuns(db, batch, members, d.live);
+  if ("refused" in g) return `not rerun: ${g.refused}`;
+  const failed: Record<string, number> = {};
+  let started = 0, why = "";
+  for (const run of held) {
+    let r;
+    try { r = await ghRerunHeld(d.w, d.exec, g, run.id, { head: batch.head, workflow: run.name }); }
+    catch (e) { why = String((e as Error).message ?? e); break; }
+    if (r.code !== 0) why = r.stderr || r.stdout;
+    if (r.code !== 0 && (r.sent === false || rateLimited(why) || diffInfra(why) !== null || /could not be read/.test(why))) continue;
+    failed[heldRerunKey(run.id)] = 1;
+    if (r.code === 0) started++;
+  }
+  if (Object.keys(failed).length) await mark(failed);
+  return `reran ${started} of ${held.length} runs GitHub kept waiting after their approval${why ? `: ${why.replace(/\s+/g, " ").slice(0, 200)}` : ""}`;
 }

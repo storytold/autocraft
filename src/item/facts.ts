@@ -56,7 +56,7 @@ import { sharedName } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { answerHolds, readLogged, sensitiveReader, sensitiveRules, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
-import { APPROVER_READ_FAILURES, heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { APPROVER_READ_FAILURES, heldBy, instructionsOf, instructs, readReviewIds, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, MainView, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
@@ -2487,10 +2487,6 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const takeoverAt = c.inWorkflow && c.reviews.length === c.by.length ? takeoverAtOf(clock, c.hours) : null;
     return { by: c.by, reviews: c.reviews, clock, takeoverAt, takeover: takeoverRan(tasks, c.reviews, clock) };
   };
-  const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
-    const g = gates.get(keyOf(k));
-    return g && Number(g.failures) >= REVIEW_READ_FAILURES && g.failed_at ? { failures: Number(g.failures), at: g.failed_at } : null;
-  };
   const tripSet = new Set(trips.keys());
 
   /**
@@ -2732,7 +2728,6 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
       changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
-      reviewsUnread: reviewsUnreadOf(k),
     };
     // A car base an earlier conflict task found takes no resolution at this head: the questions are read only then. The newest 500
     // tasks are the facts' window; when it is full and holds no finding, the whole history is read, as runConflict reads it.

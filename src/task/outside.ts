@@ -151,11 +151,8 @@ export async function readOutside(db: Db, q: Querier, item: ItemKey, head: strin
   return { ok: true, open: open!.open };
 }
 
-/**
- * readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. `anyHead`: a PR at
- * another head is no failure, and the caller tells by the PR's own head (`headRefOid`).
- */
-export async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean, anyHead = false): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
+/** readOutside's read of GitHub, with nothing stored: the PR with its reviews and threads, or why the read failed. */
+async function fetchOutside(q: Querier, item: ItemKey, head: string, limits?: (e: unknown) => boolean): Promise<{ ok: true; pr: LivePr } | { ok: false; error: string; moved?: true }> {
   let pr: LivePr | null | undefined;
   try {
     const res = (await q.query(OUTSIDE_QUERY, { ...ghRepo(item.repo), number: item.number })) as { repository?: { pullRequest?: LivePr | null } | null } | null;
@@ -165,12 +162,12 @@ export async function fetchOutside(q: Querier, item: ItemKey, head: string, limi
     if (limits?.(e)) throw e;
     return { ok: false, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200) };
   }
-  if (!anyHead && pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
+  if (pr.headRefOid && pr.headRefOid !== head) return { ok: false, error: `GitHub gave head ${pr.headRefOid.slice(0, 7)}, not ${head.slice(0, 7)}`, moved: true };
   return { ok: true, pr };
 }
 
 /**
- * The open outside findings of each of `prs` (fetchOutside), of one repo, with one access check per author of them all. `held`: GitHub's
+ * The open outside findings of each of `prs` (each with OUTSIDE_FIELDS), of one repo, with one access check per author of them all. `held`: GitHub's
  * rate limit held back the check of one of that PR's authors, so its findings may lack theirs.
  */
 export async function outsideOpen(db: Db, repo: string, prs: readonly LivePr[], own: (login: string | null) => boolean, check: CheckWrites = freshWrites): Promise<{ open: OutsideRef[]; held?: string }[]> {

@@ -1,4 +1,4 @@
-// The round-trip budget of one repo's merge pass over a train whose cars' CI runs (src/merge/train/pass.ts readCars): the real pass
+// The round-trip budget of one repo's merge pass over a train whose cars' CI runs (src/merge/train/pass.ts judgeCars): the real pass
 // with the real car CI (src/merge/train/ci.ts) over a fake `gh`, so every stored run and check goes through the database as in
 // production. One pass in which GitHub shows what is stored already, and one in which every car's run and checks changed.
 import assert from "node:assert/strict";

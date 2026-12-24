@@ -44,17 +44,18 @@ export const ISSUE_DISCUSSION_QUERY = `query($owner: String!, $name: String!, $n
 }`;
 
 /**
- * The part of DISCUSSION_QUERY outside findings come from (outsideFindings), with the PR's head: the merge's live read of them
- * (src/task/outside.ts readOutside).
+ * The part of DISCUSSION_QUERY outside findings come from (outsideFindings), with the PR's head: the live read of one PR's
+ * (src/task/outside.ts readOutside), and a landing's of all its members' (src/merge/train/live-reads.ts).
  */
-export const OUTSIDE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      headRefOid
+export const OUTSIDE_FIELDS = `headRefOid
       reviews(last: 100) { nodes { id url author { login __typename } createdAt submittedAt body state commit { oid } } }
       reviewThreads(last: 100) { nodes { id isResolved resolvedBy { login } isOutdated path line originalLine
         head: comments(first: 1) { nodes { id url author { login __typename } createdAt publishedAt body originalCommit { oid } } }
-        tail: comments(last: 3) { nodes { id author { login __typename } createdAt publishedAt body } } } }
+        tail: comments(last: 3) { nodes { id author { login __typename } createdAt publishedAt body } } } }`;
+export const OUTSIDE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      ${OUTSIDE_FIELDS}
     }
   }
 }`;

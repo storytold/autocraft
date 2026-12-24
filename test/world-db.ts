@@ -13,6 +13,7 @@ import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { memberReads } from "./helpers/member-reads.ts";
 
 export const T0 = "2026-01-01T00:00:00Z";
 export const T1 = "2026-01-02T00:00:00Z";
@@ -69,6 +70,8 @@ export async function world() {
     spent: 0, remaining: 5000,
     async query(query: string, vars: object) {
       const v = vars as { n?: number; id?: string; body?: string };
+      const members = memberReads(query);
+      if (members) return members;
       if (query.includes("reviewThreads")) return { repository: { pullRequest: { author: null, comments: { nodes: [] }, reviews: { nodes: [] }, formal: { nodes: [] }, reviewThreads: { nodes: [] } } } };
       if (query.includes("latestOpinionatedReviews")) return { repository: { pullRequest: { reviewDecision: null, latestOpinionatedReviews: { nodes: [] } } } };
       if (query.includes("viewer")) return { viewer: { login: "pipeline-bot", id: "U1" } };

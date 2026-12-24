@@ -24,6 +24,7 @@ import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
 import type { RerunStart, TrainDeps } from "../src/merge/train/types.ts";
+import { rememberRequired } from "../src/merge/required-checks.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { tmpdir, world } from "./world-db.ts";
@@ -192,7 +193,7 @@ test("a car whose tip is not in the git cache does not start: nothing reaches Gi
   assert.equal(pushes.length, 0, "no push was recorded");
 });
 
-test("a car whose members GitHub cannot read does not start: the start fails, so it counts a try, and a rate limit still waits", async () => {
+test("a car whose members GitHub cannot read does not start, and neither that nor a rate limit counts a try", async () => {
   const { db, deps } = await setup({});
   const gh: string[] = [];
   const git: TrainDeps["exec"] = async (cmd, args, o) => {
@@ -208,8 +209,36 @@ test("a car whose members GitHub cannot read does not start: the start fails, so
   const r = await githubCarCi(db, { ...deps, exec: git, querier: failing("gh: HTTP 504"), root }).start(car!);
   assert.equal(r.ok, false);
   assert.match(r.ok ? "" : r.error, /HTTP 504/, "the start says why");
+  assert.equal(!r.ok && r.waits, "answer");
   assert.deepEqual(gh, [], "nothing was pushed or opened");
   await assert.rejects(githubCarCi(db, { ...deps, exec: git, querier: failing("rate limited"), root }).start(car!), /rate limited/, "a rate limit counts no try");
+});
+
+test("a start whose fork GitHub refuses to make counts a try, and one it gave no answer for counts none", async () => {
+  for (const [why, waits] of [["HTTP 403: Resource not accessible by personal access token", undefined], ["HTTP 502: Bad Gateway", "answer"]] as const) {
+    const w = await world();
+    await coreOn(w.db);
+    const member = sha("5");
+    await w.pr(5, { head: member });
+    const row = await ensureItemRow(w.db, { repo: "app", number: 5 }, "pr", NOW);
+    const by = { login: "op", at: NOW, via: "github" as const };
+    assert.ok(await writeItemRow(w.db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+    const gh: TrainDeps["exec"] = async (cmd, args, o) => {
+      if (cmd === "git") return exec(cmd, args, o);
+      if (args[1] === "user") return { code: 0, stdout: JSON.stringify({ login: "box", id: 7, node_id: "U_box" }), stderr: "" };
+      if (args[0] === "repo" && args[1] === "fork") return { code: 1, stdout: "", stderr: why };
+      return { code: args[0] === "api" ? 1 : 0, stdout: "", stderr: "HTTP 404: Not Found" };
+    };
+    const root = tmpdir("train-ci-fork");
+    const cache = new BatchGit(gh, root, "app");
+    await cache.init();
+    const tip = (await exec("git", ["-C", cache.dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "car"])).stdout.trim();
+    const [car] = await openBurst(w.db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }] }], NOW, "t");
+    const r = await githubCarCi(w.db, { exec: gh, querier: w.gh.querier, now: () => new Date(NOW), root, mainHead: async () => null }).start(car!);
+    assert.ok(!r.ok && r.error.includes(why), JSON.stringify(r));
+    assert.equal(r.waits, waits, why);
+    await w.db.close();
+  }
 });
 
 test("a large car's start reads its members' heads in one or two light queries, without their checks", async () => {
@@ -374,6 +403,39 @@ test("the line a car waits on follows its checks: the first check that reports r
   assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
 });
 
+test("an incomplete answer about a car's runs never reads as a car whose CI did not start, and a failure on a later page counts", async () => {
+  const tip = sha("a"), ran = run(7, "completed", "success");
+  const lint = check("lint", "completed", "success", 7), many = Array.from({ length: 100 }, (_, i) => check(`shard ${i}`, "completed", "success", 7));
+  const ok = (v: unknown): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
+  const at = { ...ran, head_sha: tip };
+  // The rules another test's repo of the same name had are kept for a while.
+  rememberRequired("app", Date.parse(NOW), new Set(), false, false);
+  type Answers = { runs: object; checks?: object[]; run?: ExecResult };
+  const cases: Record<string, { answers: Answers; runIds: number[]; reads: string }> = {
+    "the list lacks a run the car had": { answers: { runs: { workflow_runs: [] }, run: ok(at) }, runIds: [7], reads: "green" },
+    "the list lacks a run a check names": { answers: { runs: { workflow_runs: [] }, run: ok(at) }, runIds: [], reads: "green" },
+    "the run the list lacks cannot be read": { answers: { runs: { workflow_runs: [] }, run: { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" } }, runIds: [7], reads: "unread" },
+    "GitHub counts runs it does not list": { answers: { runs: { total_count: 1, workflow_runs: [] }, checks: [check("bot", "completed", "success")] }, runIds: [], reads: "unread" },
+    "the 101st check failed": { answers: { runs: { workflow_runs: [ran] }, checks: [...many, check("last", "completed", "failure", 7)] }, runIds: [7], reads: "failed" },
+  };
+  for (const [what, { answers, runIds, reads }] of Object.entries(cases)) {
+    const { db, deps } = await setup({});
+    const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+    await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { runIds, prAt: "2026-12-01T08:00:00.000Z" } }]);
+    const exec: TrainDeps["exec"] = async (cmd, args) => {
+      const path = args[1] ?? "", page = Number(/&page=(\d+)/.exec(path)?.[1] ?? 1);
+      if (path.includes("/actions/runs?")) return ok(page > 1 ? { ...answers.runs, workflow_runs: [] } : JSON.parse(JSON.stringify(answers.runs).replaceAll('"id":7', `"head_sha":"${tip}","id":7`)));
+      if (path.includes("/check-runs")) { const all = answers.checks ?? [lint]; return ok({ total_count: all.length, check_runs: all.slice((page - 1) * 100, page * 100) }); }
+      if (path.includes("/status")) return ok({ statuses: [] });
+      if (path.endsWith("/actions/runs/7")) return answers.run!;
+      return await deps.exec(cmd, args);
+    };
+    const r = (await githubCarCi(db, { ...deps, exec }).readAll!([(await loadCars(db, [car!.id])).get(car!.id)!])).get(car!.id)!;
+    assert.equal(r instanceof Error ? "unread" : r.state, reads, what);
+    await db.close();
+  }
+});
+
 test("a rerun GitHub did not start gives the rerun back unless the refusal is final or has gone on too long, and a rate limit or a GitHub error is no refusal", async () => {
   const RATE = "HTTP 429: API rate limit exceeded";
   const DENIED = "HTTP 403: Resource not accessible by integration";
@@ -472,7 +534,7 @@ test("a red car of one whose AutoCraft CI check failed reruns that check and wai
   await db.close();
 });
 
-test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved once per tip, then left to a person", async () => {
+test("a fork run GitHub keeps at action_required after it stopped accepting approval is approved and rerun once per tip, then left to a person", async () => {
   const tip = sha("a"), member = sha("5");
   const w = await world();
   const db = w.db;
@@ -486,9 +548,11 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   const fork = { head_repository: { full_name: "pipeline-bot/app" }, repository: { full_name: "o/app" } };
   const tips: Record<string, Tip> = { [tip]: { runs: [{ ...run(1, "completed", "action_required"), ...fork }] } };
   const gh = fakeGh(tips);
-  let approvals = 0;
+  let approvals = 0, reruns = 0;
   const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
     if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    if (args[0] === "run" && args[1] === "rerun") { reruns++; return { code: 0, stdout: "", stderr: "" }; }
+    if (/actions\/runs\/1$/.test(args[1] ?? "")) return { code: 0, stdout: JSON.stringify({ head_sha: tip, status: "completed", run_attempt: 1 }), stderr: "" };
     return gh(cmd, args);
   };
   const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
@@ -500,7 +564,10 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   assert.equal((await read()).state, "approval");
   assert.equal(approvals, 1, "the waiting run is approved");
   assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
-  assert.equal(approvals, 1, "a run GitHub answered for at this tip is not approved again");
+  assert.deepEqual([approvals, reruns], [1, 1], "a run GitHub answered for at this tip is not approved again, but rerun");
+  assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "nobody is asked yet");
+  assert.equal((await read()).state, "approval");
+  assert.deepEqual([approvals, reruns], [1, 1]);
   assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car says a person acts on the run");
 
   tips[tip] = { runs: [{ ...run(1, "completed", "success"), ...fork }], checks: [check("test", "completed", "success")] };
@@ -542,6 +609,8 @@ test("a fork run GitHub answered 'not waiting' for is not approved again at the 
   let approvals = 0;
   const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
     if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    if (args[0] === "run" && args[1] === "rerun") return { code: 1, stdout: "", stderr: "run 1 cannot be rerun" };
+    if (/actions\/runs\/1$/.test(args[1] ?? "")) return { code: 0, stdout: JSON.stringify({ head_sha: tip, status: "completed", run_attempt: 1 }), stderr: "" };
     return gh(cmd, args);
   };
   const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
@@ -556,7 +625,7 @@ test("a fork run GitHub answered 'not waiting' for is not approved again at the 
   mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 3_600_000 + 60_000 });
   try {
     await recordRuns(db, [{ repo: "app", number: 9, head_oid: tip, state: "OPEN", cross_repo: true, suites: [{ id: 1, name: "CI", event: "pull_request", status: "COMPLETED", conclusion: "ACTION_REQUIRED" }] }]);
-    assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
+    for (let i = 0; i < 2; i++) assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
     assert.equal(approvals, 1, "the run GitHub answered 'not waiting' for at this tip is not approved again");
     assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car still says a person acts on the run");
   } finally {

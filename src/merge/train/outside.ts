@@ -61,7 +61,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED, UNREPORTED_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { allByHand, landingTree, mergedByHand, movedOffHead } from "./by-hand.ts";
-import { baseLookup, rebuildStart } from "./commits.ts";
+import { baseLookup, haveTip, rebuildStart } from "./commits.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { defaultBranch, endedCarPrs, resolvingNow } from "./reads.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
@@ -75,6 +75,28 @@ const short = (sha: string): string => sha.slice(0, 7);
 
 /** The cars the train built, bottom first. Cars from before the train (no burst) are left to the pass, which supersedes them. */
 export const stackOf = (train: Train): Car[] => train.cars.filter((c) => c.burstId !== null);
+
+/** How long after a landing GitHub may still give a default branch head from before it. An older head after that is a rewind. */
+const STALE_HEAD_MS = 10 * 60_000;
+
+/**
+ * The default branch's head by what GitHub just gave (`read`): an ancestor of the train's own last landing (`main`), read within
+ * STALE_HEAD_MS of it, is an answer from before that landing, so the head is the landing's commit. Null when GitHub gave none, or when
+ * git cannot tell the two apart yet: the pass waits.
+ */
+export async function headNow(ctx: PassCtx, main: MainMark | null | undefined, read: string | null): Promise<string | null> {
+  if (!read || main?.by !== "train" || read === main.sha || ctx.now.getTime() - Date.parse(main.at) > STALE_HEAD_MS) return read;
+  try {
+    if (!(await ctx.git.hasCommit(main.sha)) && !(await ctx.git.fetchCommit(ownerOf(ctx.repo), ghNameOf(ctx.repo), main.sha))) return null;
+    // The landing's history is whole in the clone: a head it lacks is no part of it.
+    if (!(await ctx.git.hasCommit(read)) || (await ctx.git.git(["merge-base", "--is-ancestor", read, main.sha])).code !== 0) return read;
+  } catch (e) {
+    ctx.log(`merge ${ctx.repo}: the default branch head ${short(read)} could not be compared with the train's landing: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
+    return null;
+  }
+  ctx.log(`merge ${ctx.repo}: GitHub gave the default branch head ${short(read)} from before the train's landing at ${short(main.sha)}; the landing's is used`);
+  return main.sha;
+}
 
 /**
  * Whether `mainHead` is an outside push: not the head the train accepted, and not the tip of one of its own cars (a landing whose
@@ -222,7 +244,7 @@ export async function conflictFrom(ctx: PassCtx, train: Train, mainHead: string)
   }
   for (const [i, c] of stack.entries()) {
     if (c.tip === c.base) continue;
-    if (!(await ctx.git.haveCar({ id: c.id, commit_sha: c.tip, branch: c.branch, fork: c.fork }))) throw new Error(`${c.branch}: its tip ${short(c.tip)} is not in the cache and could not be fetched`);
+    if (!(await haveTip(ctx, c))) throw new Error(`${c.branch}: its tip ${short(c.tip)} is not in the cache and could not be fetched`);
     const byHand = stack.slice(0, i + 1).flatMap((x) => x.members.filter((m) => mergedByHand(ctx, m)));
     if ((await landingTree(ctx.git, mainHead, c.tip, byHand)) === null) return i;
   }
@@ -266,7 +288,7 @@ export function mergeUnchecked(ctx: Pick<PassCtx, "marks" | "byHand">, train: Tr
  * Why car `c`, which did not land in this pass, is held up by something its own CI does not end, so no car above it waits for its
  * landing; null when it is not. `r`: its reading, absent when its CI has not started or could not be read, or a required check never
  * reports (the pass before noted that on the car); `green`: its run counts green. A car whose CI did not run (`untested`) is not held up
- * by a check that did not report: the CI report bound rebuilds or fails it (pass.ts judgeCars). A pause does not count while the car's CI runs, which
+ * by a check that did not report: the CI report bound has its CI asked for again (pass.ts judgeCars). A pause does not count while the car's CI runs, which
  * often outlasts it, nor while it holds every PR of the repo (riding.ts rebuildServes): a rebuild would start nothing and end the cars.
  */
 function heldUp(ctx: PassCtx, c: Car, r: CarCiReading | undefined, green: boolean): string | null {
@@ -369,8 +391,6 @@ export type RebuildOptions = {
    * change. Their PRs are closed and the cars rebuilt from them get new ones.
    */
   newPr?: ReadonlySet<number>;
-  /** Those of `newPr` this rebuild is the one rebuild of at the CI report bound (ci.ts silentCar): the cars rebuilt from them carry `silentRebuilt`. */
-  silent?: ReadonlySet<number>;
   /** Rebuilds on the given base also while a car conflicts with the default branch: a triage's fix is found only there (resolve.ts carFixLookup). */
   keepBase?: true;
   /**
@@ -651,7 +671,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       const inQueue = same && entries.some((x) => x.item.number === built.merged[0]!.number && x.head === built.merged[0]!.head);
       const alone = aloneOf(entries, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
       cars.push({
-        repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.carry ? l.parent.id : o.packParent ?? l.parent.id, state: "checking", ...(o.silent?.has(l.parent.id) && !l.carry ? { silentRebuilt: true } : {}), ...l.carry,
+        repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.carry ? l.parent.id : o.packParent ?? l.parent.id, state: "checking", ...l.carry,
         // A repin's hold does not replace the wait note of a car that waits for its triage (ci.ts heldForTriage reads it); its
         // start step (pass.ts startPending) reads the repin from its tip.
         ...(built.held && !l.carry?.summary?.startsWith(CAR_FIX_NOTE) ? { summary: built.held } : {}),
@@ -673,8 +693,6 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     // A car that waits takes a PR too: its start (pass.ts startPending) finds the PR open on its branch.
     // Packed cars all name the first old car as their parent, so they take what is there: each is a new commit, whose push starts its CI.
     for (const [id, same] of reusePrs(slots, cars.filter((c) => o.pack || !renewed.has(c.parentId!)))) taken.set(id, same);
-    // On the same PR at the same tip nothing starts a car's CI again: a car that had its one rebuild still has had it.
-    for (const c of cars) if (!o.pack && taken.get(c.parentId!) && old.some((x) => x.id === c.parentId && x.silentRebuilt)) c.silentRebuilt = true;
     const opened = await replaceWithRides(ctx, old, superseded, cars, at, `train:${repo}:${at}`, o.accepted);
     committed = true;
     if (o.accepted) ctx.acceptedHead = o.accepted.mark.sha;
@@ -784,6 +802,7 @@ export async function startCars(ctx: PassCtx, cars: readonly Car[], o: Pick<Star
     const now = results.get(c.id) as Extract<CarStart, { ok: false }>;
     if (now.waits === "pause") ctx.log(`  ${c.branch}: its CI starts once its PRs are back in the merge queue`);
     else if (now.waits === "limit") ctx.log(`  ${c.branch}: its CI start waits for GitHub's rate limit: ${r.error}`);
+    else if (now.waits === "answer") ctx.log(`  ${c.branch}: its CI start is tried again by the next pass: ${r.error}`);
     if (now.waits) return c;
     const summary = refused(c, r.error);
     if (summary === null) return c;
@@ -814,7 +833,7 @@ async function startEach(ctx: PassCtx, cars: readonly Car[], o: StartAllOptions)
       await handOverCarBranch(ctx.db, ctx.repo, { branch: c.branch, fork: r.fork, pr: r.pr.number }, c.id);
     } else if (r.error === NOT_GRANTED && (await pausedMembers(ctx, c.members)).length) {
       r = { ...r, waits: "pause" };
-    } else {
+    } else if (!r.waits) {
       const summary = o.refused?.(c, r.error) ?? null;
       if (summary !== null) await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
     }

@@ -158,7 +158,7 @@ test("a car whose tip stays missing from the git cache is rebuilt on its base at
   assert.deepEqual(core, ["merged", "merged"]);
 });
 
-test("a landing GitHub's repository rules refuse is pushed once: its PRs ask a person with the rule's text and no later pass pushes it again", async () => {
+test("a landing GitHub's repository rules refuse is pushed three times: then its PRs ask a person with the rule's text and no later pass pushes it again", async () => {
   const pushes: string[] = [];
   let questions: { number: number; kind: string; text: string }[] = [];
   const { real, core } = await run(null, async (s) => {
@@ -182,7 +182,7 @@ test("a landing GitHub's repository rules refuse is pushed once: its PRs ask a p
     questions = (await q.all(q.k.selectFrom("questions").select(["number", "kind", "text"]).where("repo", "=", REPO).where("state", "=", "open"))).map((r) => ({ number: Number(r.number), kind: r.kind, text: r.text }));
   } });
   assert.deepEqual([...real.unknown.keys()], []);
-  assert.equal(pushes.length, 1, "the refused push is not made again with nothing changed");
+  assert.deepEqual([pushes.length, new Set(pushes).size], [3, 1], "the refused push is not made again once a person was asked");
   assert.deepEqual(core, ["asking", "asking"]);
   assert.equal(questions.length, 2);
   for (const x of questions) assert.ok(x.kind === "cannot" && x.text.includes("approval from someone other than the last pusher"), x.text);

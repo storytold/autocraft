@@ -24,15 +24,16 @@ import { mergeCheckOn } from "../check.ts";
 import { recalledRequired, rememberRequired } from "../required-checks.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
-import { allFailing, CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
+import { allFailing, CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, TIP_MISSING, UNREPORTED_NOTE, type SilentVerdict } from "./ci.ts";
 import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { endTriages, handleFailures, inTriage, rebuildWithTriageFix, settleGreen, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { targetsOf } from "./redmain.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { acceptOutside, conflictAt, endHeldWait, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, redHoldMs, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptOutside, conflictAt, endHeldWait, handleOutside, headNow, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, redHoldMs, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
+import { askForRuns, silenceOf } from "./silence.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { lookupsBut, rebuildServes, ridesIn, staysRiding } from "./riding.ts";
@@ -126,7 +127,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const { seen, history }: PassReads["series"] = dryRun ? { seen: null, history: [] } : reads.series;
   // A release reads every head again and tries every car of one again: marks another code version noted are forgotten.
   const marks: TrainMarks = reads.marks.version === codeVersion() ? reads.marks : { version: codeVersion(), unreadable: {}, single: {} };
-  const mainHead = await d.mainHead(repo, branch);
+  const headRead = await d.mainHead(repo, branch);
   const queue = [...queued];
   // Whether the repo's rules require up-to-date branches (outside.ts strictOf). AutoCraft's own merge check is the freshness gate
   // wherever it is on, whatever the rules read showed. While GitHub could not be asked, now or before (the marks keep the last answer
@@ -142,6 +143,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (newRules) marks.rules = newRules;
   const upToDate = rules ?? true;
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.judged?.size ? { judged: o.judged } : {}), riding, ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
+  const mainHead = await headNow(ctx, before.main, headRead);
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
@@ -270,7 +272,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     asks = read.asks;
     // 4. Failures, with every car's reading. A red car under a green one waits for that one's landing.
     const readTrain = train;
-    const handled = await handleFailures(ctx, train, read.readings, { ...o.failure, rebuild: { ...rebuild, newPr: read.newPr }, silent: read.silent, shielded });
+    const handled = await handleFailures(ctx, train, read.readings, { ...o.failure, rebuild: { ...rebuild, newPr: read.newPr }, shielded });
     train = handled.train;
     if (handled.nothingNew && head === mainHead) train = await rebuildOnRepairedHead(ctx, train, handled.nothingNew, counted, mainHead, rebuild);
     if (landing) {
@@ -488,7 +490,9 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
   return { ...train, cars: train.cars.filter((c) => c.burstId !== null) };
 }
 
-const START_TRY = /\(start try (\d+)\)/;
+const START_TRY = /\(start try (\d+)[,)]/;
+/** The starts since the last counted try that got no answer, as the car's note keeps them. */
+const NO_ANSWER = /(\d+) without an answer\)/;
 
 /** The fixed refusals of a car's start, kept whole in its summary. */
 const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
@@ -597,8 +601,9 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * with it before it starts (failure.ts rebuildWithTriageFix). A car whose tip is not in the git cache is built again at once on its
  * base (the same members on the same base give the same tip) and started, without counting a start try, once the base is in the
  * cache; the cars above it keep their PRs and runs. Only when a member left the queue (no start of the car would pass), that build
- * gives another commit or fails, or the start still misses the tip, are it and the cars above rebuilt. A base that cannot be had
- * counts as a try. A car with a repin waiting whose tip is not in the cache is built again that way before the repin is looked at,
+ * gives another commit or fails, or the start still misses the tip, are it and the cars above rebuilt. A base GitHub does not have
+ * counts as a try, and so does every refusal of the car itself; a start that GitHub, the network or git gave no answer for, or that a
+ * switch or the write budget held back (CarStart `waits`), counts none and is made again after the same periods. A car with a repin waiting whose tip is not in the cache is built again that way before the repin is looked at,
  * and rebuilt with the cars above it when the build does not give the tip: it never starts on the tip from before its repin.
  * Otherwise the start is tried again after
  * each CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
@@ -658,7 +663,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     // it, so a tip this clone lacks is built again first: it is no failure of the repin. While its base cannot be had (`noBase`),
     // the repin is not looked at and the start counts a try.
     const repin = repins.has(car.tip);
-    let noBase: string | null = null;
+    let noBase: MissingBase | null = null;
     if (repin && !await ctx.git.hasCommit(car.tip)) {
       noBase = await baseMissing(ctx, stackOf(train), idx);
       if (!noBase) {
@@ -680,15 +685,16 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? car : c)) };
     }
     const tries = Number(START_TRY.exec(car.summary ?? "")?.[1] ?? 0);
-    const delay = (CAR_PUBLISH_RETRY_MIN[Math.min(Math.max(tries - 1, 0), CAR_PUBLISH_RETRY_MIN.length - 1)] ?? 1) * 60_000;
-    if (tries > 0 && ctx.now.getTime() - Date.parse(car.updatedAt) < delay) continue;
+    const misses = Number(NO_ANSWER.exec(car.summary ?? "")?.[1] ?? 0);
+    const delay = (CAR_PUBLISH_RETRY_MIN[Math.min(Math.max(tries, misses, 1) - 1, CAR_PUBLISH_RETRY_MIN.length - 1)] ?? 1) * 60_000;
+    if ((tries > 0 || misses > 0) && ctx.now.getTime() - Date.parse(car.updatedAt) < delay) continue;
     // A car whose tip the cache lost may be rebuilt with the cars above it, so none of those is started with it.
     const alone = !ctx.ci.startAll || !await ctx.git.hasCommit(car.tip).catch(() => true);
     if (alone) {
       const over = await startDue();
       if (over) return over;
     }
-    due.push({ idx, car, tries, left: gone.length > 0, noBase });
+    due.push({ idx, car, tries, misses, left: gone.length > 0, noBase });
     if (alone) {
       const over = await startDue();
       if (over) return over;
@@ -698,16 +704,19 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
 }
 
 /**
- * A car startPending starts: its place in the stack, the start tries it counted, and whether a member left the queue. `noBase`: it
- * waits for its repin, and its lost tip cannot be built again because of this: it counts a try and is not started.
+ * A car startPending starts: its place in the stack, the start tries it counted, the starts since then that got no answer (`misses`), and whether a member left the queue. `noBase`: it
+ * waits for its repin, and its lost tip cannot be built again because of this: it is not started, and counts a try only when the
+ * base is `gone`.
  */
-type DueCar = { idx: number; car: Car; tries: number; left: boolean; noBase: string | null };
+type DueCar = { idx: number; car: Car; tries: number; misses: number; left: boolean; noBase: MissingBase | null };
 
 /** Starts `due` together and carries out what came of each (startPending). `over`: the cars were rebuilt, so no other car starts in this pass. */
 async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], rebuild: RebuildOptions): Promise<{ train: Train; over: boolean }> {
   const at = ctx.now.toISOString();
   const triesOf = new Map(due.map((d) => [d.car.id, d.tries]));
   const tryNote = (tries: number, why: string): string => `CI not started (start try ${tries + 1}): ${why}`.slice(0, 400);
+  // What says nothing about the car adds no try; the note keeps those it has.
+  const waitNote = (tries: number, misses: number, why: string): string => `CI not started (${tries ? `start try ${tries}, ` : ""}${misses + 1} without an answer): ${why}`.slice(0, 400);
   const start = async (cars: readonly Car[]): Promise<Map<number, CarStart>> => {
     if (!cars.length) return new Map();
     const r = await startCars(ctx, cars, {
@@ -720,9 +729,10 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
     return r.results;
   };
   const results = await start(due.filter((d) => !d.noBase).map((d) => d.car));
-  for (const { idx, car, tries, left, noBase } of due) {
-    let r: CarStart = noBase ? { ok: false, error: `${TIP_MISSING}, and ${noBase}` } : results.get(car.id)!;
-    if (noBase && tries + 1 < CAR_PUBLISH_TRIES) await note(ctx, car, tryNote(tries, `${TIP_MISSING}, and ${noBase}`));
+  for (const { idx, car, tries, misses, left, noBase } of due) {
+    let r: CarStart = noBase ? { ok: false, error: `${TIP_MISSING}, and ${noBase.why}`, ...(noBase.gone ? {} : { waits: "answer" }) } : results.get(car.id)!;
+    if (noBase?.gone && tries + 1 < CAR_PUBLISH_TRIES) await note(ctx, car, tryNote(tries, `${TIP_MISSING}, and ${noBase.why}`));
+    if (!r.ok && r.waits === "answer") await note(ctx, car, waitNote(tries, misses, fixedWhy(r.error)));
     // A pause that started during the pass refuses the start: it counts no start try either.
     if (r.ok || r.waits) continue;
     let why = fixedWhy(r.error);
@@ -743,7 +753,8 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
         if (r.error === TIP_MISSING) return { train: await rebuildUnder(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild), over: true };
         why = fixedWhy(r.error);
       } else {
-        why = `${TIP_MISSING}, and ${missing}`;
+        why = `${TIP_MISSING}, and ${missing.why}`;
+        if (!missing.gone) { await note(ctx, car, waitNote(tries, misses, why)); continue; }
         if (tries + 1 < CAR_PUBLISH_TRIES) await note(ctx, car, tryNote(tries, why));
       }
     }
@@ -762,15 +773,17 @@ async function startDueCars(ctx: PassCtx, train: Train, due: readonly DueCar[], 
 
 /**
  * Brings the base of the stack's car `idx` into the git cache for its rebuild: the default branch for the bottom car, the tip of the
- * car below (fetched from the branch it was pushed to) for a car above. Why the base is not there, or null when it is.
+ * car below (fetched from the branch it was pushed to) for a car above. Why the base is not there, or null when it is. `gone`: GitHub
+ * does not have it; else the fetch failed, which says nothing of it.
  */
-async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Promise<string | null> {
+type MissingBase = { why: string; gone: boolean };
+async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Promise<MissingBase | null> {
   const car = stack[idx]!;
   try {
     if (await haveBase(ctx, car.base, idx > 0 ? stack[idx - 1]! : null)) return null;
-    return `its base ${short(car.base)} could not be fetched`;
+    return { why: `its base ${short(car.base)} could not be fetched`, gone: true };
   } catch (e) {
-    return `its base ${short(car.base)} could not be fetched: ${errorOf(e)}`;
+    return { why: `its base ${short(car.base)} could not be fetched: ${errorOf(e)}`, gone: false };
   }
 }
 
@@ -862,11 +875,11 @@ function shieldedCars(ctx: PassCtx, train: Train, green: ReadonlySet<number>, tr
 }
 
 /**
- * What each car's reading (readTips) asks for, before its failures are handled. A car on whose PR no check reports waits for the CI report bound, is then rebuilt once, and then
- * counts as failed with no culprit. A required check that never reports on the car is a setup problem of the repo, not a PR's: the
- * car waits with that named and is never ejected or split for it. A car whose read failed waits for the next pass. Of the cars from one
+ * What each car's reading (readTips) asks for, before its failures are handled. A car on whose PR no check reports waits for the CI report bound; then its PR is closed and reopened, a few
+ * times, then the car is rebuilt once on a new PR, and then a person is asked while it waits (silence.ts askForRuns). A required check that never reports on the car is a setup problem of the repo, not a PR's: the
+ * car waits with that named, its CI is asked for again the same way, and it is never ejected or split for it. A car whose read failed waits for the next pass. Of the cars from one
  * that conflicts with the default branch up (outside.ts conflictAt), those with no CI at their last read get CONFLICT_NOTE: when a later head ends the conflict instead, they are
- * rebuilt at once on new PRs (below), where the report bound, which ran on meanwhile, would fail them. A read that finds their CI takes
+ * rebuilt at once on new PRs (below), where they would wait out the report bound. A read that finds their CI takes
  * the note off (ci.ts).
  *
  * A car no pull request workflow ran on and whose PR GitHub finds to conflict with the default branch (CarCiReading `conflicts`) gets no CI
@@ -874,25 +887,24 @@ function shieldedCars(ctx: PassCtx, train: Train, green: ReadonlySet<number>, tr
  * waits for the cars below: each car's PR is compared with the default branch, which does not hold those cars yet. GitHub's answer
  * counts beside AutoCraft's own check of the cars (outside.ts acceptOutside): the two differ where the histories have several merge
  * bases (a car's PR branched off a newer default branch than the car's root). Once the conflict is gone, nothing starts the CI of a PR
- * that did not change, so the car is rebuilt at once on a new PR, which is not the one rebuild the report bound allows. The same goes
+ * that did not change, so the car is rebuilt at once on a new PR. The same goes
  * after a report bound with no answer from GitHub.
  *
- * Whatever other checks say, a car whose CI did not run is under the report bound, so it always gets on: its CI starts, it is rebuilt, or
- * it fails. Of those that other checks failed, failure.ts first handles the new failures. `newPr`: the cars no CI will start on where
+ * Whatever other checks say, a car whose CI did not run is under the report bound, so its CI is always asked for
+ * again, and it never fails for want of it. Of those that other checks failed, failure.ts first handles the new failures. `newPr`: the cars no CI will start on where
  * they are (a conflict was seen, or the bound is over): a rebuild gives them a new PR, but one made because the default branch moved, or
- * to end a conflict with it, reuses every PR, since it pushes a new commit to each. `silent`: those of them the bound is over for.
+ * to end a conflict with it, reuses every PR, since it pushes a new commit to each.
  * `asks`: GitHub had no answer yet, so the next pass asks again. While a merge pause holds every PR (riding.ts rebuildServes) nothing is
- * rebuilt or failed here: a rebuild would end the cars and start none. The pass after the pause does it.
+ * rebuilt here: a rebuild would end the cars and start none. The pass after the pause does it.
  *
  * A car under a green one (`shielded`) is left as it is: it lands with that one, whatever its own CI did.
  *
  * The report bound does not count for a car paused for a red car below it, whose note took the place of the one
  * that said why no CI ran: failure.ts resumePaused brings it back, on a new PR since no CI ran on this one.
  */
-async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, CarCiReading | Error>, mainHead: string, rebuild: RebuildOptions, shielded: ReadonlySet<number> = new Set()): Promise<{ train: Train; readings: Map<number, CarCiReading>; newPr: Set<number>; silent: Set<number>; asks: boolean }> {
+async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, CarCiReading | Error>, mainHead: string, rebuild: RebuildOptions, shielded: ReadonlySet<number> = new Set()): Promise<{ train: Train; readings: Map<number, CarCiReading>; newPr: Set<number>; asks: boolean }> {
   const readings = new Map<number, CarCiReading>();
   const newPr = new Set<number>();
-  const silent = new Set<number>();
   let asks = false;
   const conflict = conflictAt(ctx, train);
   const stack = stackOf(train).slice(0, conflict < 0 ? undefined : conflict);
@@ -900,7 +912,7 @@ async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, C
     const r = read.get(car.id);
     if (!r || r instanceof Error || !(r.untested || r.state === "none")) continue;
     if (r.conflicts || car.summary?.startsWith(CONFLICT_NOTE) || isPaused(car)) newPr.add(car.id);
-    else if (silentCar(car, ctx.params.ciMs, ctx.now).kind !== "wait") { newPr.add(car.id); silent.add(car.id); }
+    else if (ctx.marks?.asked?.[car.tip] || silenceOf(ctx, car).kind !== "wait") newPr.add(car.id);
   }
   // What the cars wait for, stored in one write once every car was looked at.
   const notes: CarUpdate[] = [];
@@ -911,7 +923,13 @@ async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, C
     notes.push({ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH });
     ctx.log(`  ${car.branch}: ${summary}`);
   };
-  // Only over no note or one of the same wait: any other names what the car waits for. A failure at the report bound stands.
+  const asked = async (car: Car, v: SilentVerdict): Promise<Awaited<ReturnType<typeof judgeCars>> | null> => {
+    if (v.kind === "wait" || v.kind === "person") return null;
+    await noted();
+    const after = await askForRuns(ctx, train, car, v, { ...rebuild, newPr });
+    return after && { train: after, readings, newPr, asks };
+  };
+  // Only over no note or one of the same wait: any other names what the car waits for.
   for (const car of conflict > 0 && !ctx.reads?.noCi ? stackOf(train).slice(conflict) : []) {
     const silentYet = car.summary === null ? !car.runIds.length : car.summary.startsWith(SILENT_NOTE) && !car.summary.startsWith(CONFLICT_NOTE);
     if (car.state === "open" && car.pr && silentYet && !car.failedJob?.startsWith(SILENT_NOTE)) wait(car, `${CONFLICT_NOTE}; it waits for the cars below`);
@@ -923,7 +941,7 @@ async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, C
       ctx.log(`  ${car.branch}: its CI could not be read: ${errorOf(got)}; waits`);
       continue;
     }
-    let r: CarCiReading = got;
+    const r: CarCiReading = got;
     if (shielded.has(car.id)) { readings.set(car.id, r); continue; }
     if (r.conflicts === null) asks = true;
     // On a stack built on the head no tip conflicts: GitHub's answer is from before the branch or the PR moved.
@@ -934,7 +952,7 @@ async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, C
       const text = `GitHub finds that ${car.branch} conflicts with the default branch at ${short(mainHead)} and starts no CI on it; rebuilt on that head`;
       // Not while the head is not the accepted one or moved on since the pass read it: the next pass tries again.
       const stays = !rebuildServes(ctx) || train.main?.sha !== mainHead || await movedOffHead(ctx, mainHead);
-      return { train: stays ? train : await rebuildOnHead(ctx, train, mainHead, text, rebuild), readings, newPr, silent, asks };
+      return { train: stays ? train : await rebuildOnHead(ctx, train, mainHead, text, rebuild), readings, newPr, asks };
     }
     if (r.conflicts !== undefined && car.summary?.startsWith(CONFLICT_NOTE)) {
       // GitHub works the answer out again whenever the default branch moves, which is also what ends the conflict: until it has a new
@@ -950,34 +968,30 @@ async function judgeCars(ctx: PassCtx, train: Train, read: ReadonlyMap<number, C
       const text = r.conflicts === false ? "its PR no longer conflicts with the default branch; rebuilt to start its CI"
         : "GitHub did not say again whether its PR conflicts with the default branch; rebuilt to start its CI";
       ctx.log(`  ${car.branch}: ${text}`);
-      return { train: await rebuildUnder(ctx, train, idx, car.base, { text, cause: "silent" }, { ...rebuild, newPr }), readings, newPr, silent, asks };
+      return { train: await rebuildUnder(ctx, train, idx, car.base, { text, cause: "silent" }, { ...rebuild, newPr }), readings, newPr, asks };
     }
     // A failed car goes on to failure handling (a PR that breaks a workflow file also leaves its checks unreported); it cannot land
     // while the check is missing, and failure.ts names this wait when nothing new failed.
     if (r.unreported?.length && !r.untested && r.state !== "failed") {
       wait(car, `${UNREPORTED_NOTE}: ${r.unreported.join(", ")}`);
+      // The workflow that reports it may be one GitHub created no run for. The note tells a person meanwhile.
+      const rebuilt = await asked(car, silenceOf(ctx, car));
+      if (rebuilt) return rebuilt;
       continue;
     }
     if (r.state === "none" || (r.untested && r.state !== "failed")) {
       if (isPaused(car)) continue;
-      const v = silentCar(car, ctx.params.ciMs, ctx.now, r.untested);
+      const v = silenceOf(ctx, car, r.untested);
       // Right after its start no check has reported yet, which says nothing.
-      if (v.kind === "wait") { if (!startedNow(car) && !heldForTriage(car)) wait(car, v.note); continue; }
-      // A failed car whose triage was asked goes on to the failure step, which follows that triage.
-      if (!rebuildServes(ctx) && (v.kind === "rebuild" || !heldForTriage(car))) continue;
-      // A moved car above it that waits for its triage is rebuilt in its place with its triage kept (outside.ts rebuildUnder).
-      if (v.kind === "rebuild") { await noted(); return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, newPr, silent: new Set([...silent, car.id]) }), readings, newPr, silent, asks }; }
-      const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
-      // Once: the failure step's own notes on the car, and when it wrote them, stand from then on.
-      if (!car.failedJob?.startsWith(SILENT_NOTE)) notes.push({ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH });
-      // Not ended: its CI never ran, so having no failure the default branch lacks does not let it land (greenCars).
-      r = { ...r, state: "failed", first, ended: false };
-      train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, failedJob: v.note, firstFailedAt: c.firstFailedAt ?? first.at } : c)) };
+      if (v.kind !== "wait" || (!startedNow(car) && !heldForTriage(car))) wait(car, v.note);
+      const rebuilt = await asked(car, v);
+      if (rebuilt) return rebuilt;
+      continue;
     }
     readings.set(car.id, r);
   }
   await noted();
-  return { train, readings, newPr, silent, asks };
+  return { train, readings, newPr, asks };
 }
 
 /** The readings of `cars` by id, each car's error in place of one: in one go where the CI side can (CarCi.readAll). */
@@ -988,7 +1002,7 @@ async function readEach(ctx: PassCtx, cars: readonly Car[], mainHead: string): P
   return out;
 }
 
-export { UNREPORTED_NOTE } from "./ci.ts";
+export { SILENT_PERSON_NOTE, UNREPORTED_NOTE } from "./ci.ts";
 
 async function note(ctx: PassCtx, car: Car, summary: string): Promise<void> {
   if (car.summary === summary) return;

@@ -15,7 +15,7 @@ import { partsMatching } from "../commands/parts.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
-import { APPROVER_READ_RETRY_MS, REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
+import { APPROVER_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
 import { namedFailure } from "../merge/flakes.ts";
 import { TRAIN_NAME } from "../core/scope.ts";
@@ -602,15 +602,9 @@ export function nextPr(f: PrFacts): Next {
     if (!change || change.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
     if (change.change === "none") return noChangeFix(f, change);
   }
-  // CI is green, or red with no new failures. A writer's changes-requested review holds the PR out of the queue, and so, for a
-  // while, do reviews the landing could not read.
+  // CI is green, or red with no new failures. A writer's changes-requested review holds the PR out of the queue.
   const held = reviewHold(f);
   if (held) return held;
-  const unread = f.merge.reviewsUnread;
-  if (unread) {
-    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once).
-    return unreadWait(f, unread.at, REVIEW_READ_RETRY_MS, `its reviews could not be read from GitHub ${unread.failures} times in a row`);
-  }
   // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
