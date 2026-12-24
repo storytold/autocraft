@@ -806,7 +806,8 @@ const gaveWay = (task: Task, riders: readonly number[]): string =>
 /**
  * Case 5 for a car whose triage was asked: it waits in its place while the session runs, and once a fix is made (and no merge pause
  * holds the fixed PR), the car and every car above it are rebuilt, the fix merged in its PR's place (on a moved car, recorded onto it first: fixOntoMoved). The wait ends at
- * carFixWaitMs after the ask: a session still running is cancelled (`car-fix-ended`). Null when no fix is coming (no task started, it
+ * carFixWaitMs after the ask: a session still running is cancelled (`car-fix-ended`). It does not end while a merge pause holds every PR
+ * (outside.ts pauseHolds), when no rebuild could take the fix, and a fix made by then is taken once the pause lifted. Null when no fix is coming (no task started, it
  * ended without one, or the wait ran out) or the fixed PR rides in the car after a push (riding.ts), so it is not queued at that head
  * again, or the fix gives way to other versions that ride there (fixGivesWay): the car is handled as any red car, with the session's
  * verdict when it gave one (triageVerdict).
@@ -824,7 +825,8 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
   };
   if (!task || !last) return await ended("no triage of the car started");
   const until = fixUntil(ctx, car.fixAt!);
-  if (at >= until) {
+  const ready = task.state === "done" && task.outcome === "pushed" && queuedAt(ctx, last) && !!car.summary?.startsWith(CAR_FIX_NOTE);
+  if (at >= until && !ready && !pauseHolds(ctx, train)) {
     if (isLive(task) && !ctx.dryRun) {
       // The triage names the car it was asked for, which a moved car is not.
       await ctx.emit({ kind: "car-fix-ended", item: { repo: ctx.repo, number: last.number }, head: last.head, car: task.trigger.carFix?.car ?? car.id, reason: `the car's wait for it ended at ${until.slice(11, 16)} UTC` });

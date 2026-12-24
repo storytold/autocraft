@@ -160,6 +160,21 @@ test("a triage's verdict waits while a merge pause holds every PR, and is carrie
   assert.deepEqual(kinds(await pass(w, moved), "ejected"), [1]);
 });
 
+test("the wait for a triage's fix outlasts its bound while a merge pause holds every PR, and the fix goes in once it lifts", async () => {
+  const w = await carWorld(2);
+  const at = PASS_AT.toISOString();
+  const task = await insertTask(w.db, { item: { repo: "app", number: 2 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: 1, tip: TIP, base: "b".repeat(40), prs: [1, 2] } }, requestedBy: null, headAtStart: headOf(2) }, T0);
+  await moveTask(w.db, task.id, ["queued"], { state: "done", at, outcome: "pushed", result: { summary: "fixed", carFix: { commit: "f1".padEnd(40, "0"), tip: TIP } } });
+  await w.db.prepare("UPDATE merge_batches SET ci_reruns = 1, fix_at = '2020-01-01T00:00:00.000Z', fix_task = ?, summary = ?").run(task.id, `${CAR_FIX_NOTE}; it waits for its triage in task #${task.id}`);
+  for (const n of [1, 2]) await pause(w, n);
+  const red = { red: true, green: false };
+  await pass(w, red);
+  assert.deepEqual(await numbers(w), [[1, 2]]);
+  for (const n of [1, 2]) await w.db.prepare("UPDATE item_state SET merge_paused = NULL, merge_head = ?, merge_mode = 'batch', merge_queued_at = ? WHERE number = ?").run(headOf(n), T0, n);
+  assert.deepEqual(kinds(await pass(w, red), "ejected"), []);
+  assert.match(String((await w.rows("SELECT summary FROM merge_batches WHERE id = 1"))[0]!.summary), /CI fix from task #\d+ is in/);
+});
+
 test("the time a red car waits under a green one while a merge pause holds every PR does not count toward its hold", async () => {
   for (const paused of [true, false]) {
     const w = await carWorld(3, 3);
