@@ -152,8 +152,6 @@ export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why:
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
-/** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
-const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
 /** Results GitHub gives a job or run that it or a machine ended: a run never started, a job over its time limit, a lost runner. */
 const STOPPED_RESULTS = new Set(["cancelled", "timed_out", "stale", "startup_failure"]);
 const APPROVAL = "action_required";

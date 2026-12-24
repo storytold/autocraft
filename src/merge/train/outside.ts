@@ -410,7 +410,7 @@ export type CarCarry = Pick<NewCar, "moved" | "fixAt" | "fixTask" | "culpritCall
 /**
  * What a moved car carries over from `row` (the red car it moves, or the moved car rebuilt on top again): the triage, the culprit
  * call, the reruns and the wait note, so the verdict is read and carried out on it. Not its first failed job: the moved car runs
- * fresh CI, and a car with a first failed job reads as failed; the hold counts from the red car's (failure.ts redSince).
+ * fresh CI, and a car with a first failed job reads as failed.
  */
 export const carryOf = (row: Car): CarCarry => ({ moved: true, fixAt: row.fixAt, fixTask: row.fixTask, culpritCall: row.culpritCall, ciReruns: row.ciReruns, ciRerunAt: row.ciRerunAt, summary: row.summary });
 
@@ -431,7 +431,7 @@ export async function movedOnTop(ctx: PassCtx, car: Car): Promise<{ members: Car
  * The triage moved car `c` waits for: its CI has not started, and the triage it carries, asked for the red car it
  * moved from, still runs, with its triaged PR out of the queue meanwhile. Null when it waits for none: a car that is not moved, whose
  * CI started, whose triage ended (failure.ts waitsForTriage and rebuildWithTriageFix handle it), or whose triage was asked for the car
- * itself (a moved car that ran and failed: failure.ts askCarFix pauses the cars above it).
+ * itself (a moved car that ran and failed).
  */
 async function movedTriage(ctx: PassCtx, c: Car): Promise<Task | null> {
   if (!c.moved || c.fixAt === null || c.fixTask === null || c.state !== "checking" || c.pr) return null;

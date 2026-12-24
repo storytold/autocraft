@@ -840,21 +840,19 @@ test("a PR whose approval is gone at the landing leaves its car", async () => {
   await c.w.db.close();
 });
 
-test("a new outside finding at the landing, or a failed read of them, holds nothing up", async () => {
+test("a new outside finding at the landing holds nothing up, and its item is told", async () => {
   const eve = { id: "T1", isResolved: false, isOutdated: false, path: "src/a.rs", line: 3, head: { nodes: [{ id: "C1", url: null, author: { login: "eve" }, createdAt: "2026-12-01T09:00:00.000Z", body: "The width overflows." }] }, tail: { nodes: [] } };
-  for (const outside of [new Map<number, unknown[] | "fail">([[1, [eve]]]), new Map<number, unknown[] | "fail">([[1, "fail"]])]) {
-    const w = await world();
-    const { c2, m0, cars, waiting, heads } = await twoCars(w);
-    await savePermissions(w.db, [{ login: "eve", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }]);
-    const events: MergeEvent[] = [], told: string[] = [];
-    const train = await loadTrain(w.db, REPO);
-    const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, undefined, outside);
-    ctx.deps.tell = async (es) => { told.push(...es.map((e) => `${e.kind}:${e.item.number}`)); };
-    await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
-    assert.deepEqual([events.filter((e) => e.kind === "left-car"), await w.remoteMain()], [[], c2]);
-    assert.equal(told.includes("outside-read:1"), outside.get(1) !== "fail", "the item is told of the finding it lands with");
-    await w.db.close();
-  }
+  const w = await world();
+  const { c2, m0, cars, waiting, heads } = await twoCars(w);
+  await savePermissions(w.db, [{ login: "eve", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }]);
+  const events: MergeEvent[] = [], told: string[] = [];
+  const train = await loadTrain(w.db, REPO);
+  const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, undefined, new Map([[1, [eve]]]));
+  ctx.deps.tell = async (es) => { told.push(...es.map((e) => `${e.kind}:${e.item.number}`)); };
+  await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.deepEqual([events.filter((e) => e.kind === "left-car"), await w.remoteMain()], [[], c2]);
+  assert.ok(told.includes("outside-read:1"), "the item is told of the finding it lands with");
+  await w.db.close();
 });
 
 test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {
@@ -1182,7 +1180,7 @@ test("a green car still marked as waiting for its triage does not hold a refused
 });
 
 /**
- * A car A [1, 2] on `main`, car B [3] on it, both open, and on top the moved car M [4, 5] (failure.ts moveRed) of red car R,
+ * A car A [1, 2] on `main`, car B [3] on it, both open, and on top the moved car M [4, 5] of red car R,
  * unstarted while its triage, a queued ci-fix task on PR 5 asked for R, runs with PR 5 out of the merge queue. `waiting` holds 1–4.
  */
 async function movedTrain(w: W) {

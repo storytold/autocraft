@@ -6,7 +6,6 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
-import { emit } from "../item/events.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";

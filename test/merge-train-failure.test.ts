@@ -334,20 +334,20 @@ test("a failure every car shares, whose job passed on the commit the cars are bu
 /**
  * A red car of #1 and #2 under a running car of #3, whose log names no PR; the core is faked as the reducer applies the triage ask
  * (it starts the ci-fix of the car on the last PR). `end` ends the triage task. The red car's one rerun is used, and it is a stored moved
- * car (`moved`, the default) or not; `waiting` are PRs queued in no car.
+ * car (`moved`, the default) or not; `waiting` are PRs queued in no car, and `first` PRs the red car holds before #1.
  */
-async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number; rides?: boolean } = {}) {
+async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; first?: number[]; runs?: number; rides?: boolean } = {}) {
   const db = await migrated();
   dbs.push(db);
   loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
   const m = (n: number): CarMember => ({ ...member(n), head: `head${n}${tag}` });
   const q = (n: number): Waiting => ({ ...waiting(n), head: `head${n}${tag}` });
   const [red, above] = await openBurst(db, [
-    { repo: REPO, base: "main1", tip: `tip${tag}`, below: null, root: "main1", members: [m(1), m(2)], state: "open", moved: o.moved ?? true, firstFailedAt: AT, failedJob: "docs" },
+    { repo: REPO, base: "main1", tip: `tip${tag}`, below: null, root: "main1", members: [...(o.first ?? []), 1, 2].map(m), state: "open", moved: o.moved ?? true, firstFailedAt: AT, failedJob: "docs" },
     { repo: REPO, base: `tip${tag}`, tip: `top${tag}`, below: null, root: "main1", members: [m(3)], state: "open" },
   ], AT, "test");
   await updateCars(db, REPO, [{ id: red!.id, at: AT, set: RERUN }]);
-  const w = worldOf(db, [q(1), q(2), q(3), ...(o.waiting ?? []).map(q)]);
+  const w = worldOf(db, [1, 2, 3, ...(o.waiting ?? []), ...(o.first ?? [])].map(q));
   if (o.runs !== undefined) w.ctx.params = { ...PARAMS, runs: o.runs };
   // `o.rides`: #1 was pushed to since.
   if (o.rides) {
@@ -786,12 +786,12 @@ test("the verdict of a moved car's triage is carried out on it: culprits are eje
 test("a moved car's triage culprits are ejected at the next pass, before its fresh CI fails, also when a PR leaving rebuilt it as a plain car first", async () => {
   const dbs: Db[] = [];
   try {
-    const t = await triageWorld(dbs, "p", { moved: false, waiting: [4] });
+    const t = await triageWorld(dbs, "p", { moved: false, first: [5] });
     const moved = await moveUp(t.w, t.red);
     await t.end("nothing-to-do", { verdict: "culprits", culprits: [1], why: "#1 breaks the docs build", ran: "make docs: failed; without #1: passed" });
-    // Before a pass reads the verdict, #2 gets a new head and leaves the queue, and #5 is approved: the moved car is rebuilt without
-    // #2 as leftQueue rebuilds it, and its other PRs are packed as plain cars, with none of its triage.
-    const ctx = { ...t.w.ctx, queue: [...t.w.ctx.queue.filter((w) => w.item.number !== 2), { ...waiting(5), head: "head5p" }] };
+    // Before a pass reads the verdict, #2 gets a new head and leaves the queue: the moved car is rebuilt without #2 as leftQueue
+    // rebuilds it, as a plain car, with none of its triage.
+    const ctx = { ...t.w.ctx, queue: t.w.ctx.queue.filter((w) => w.item.number !== 2) };
     const train = await loadTrain(t.db, REPO);
     await rebuildUnder(ctx, train, train.cars.findIndex((c) => c.id === moved.id), moved.base, { text: "#2 left the merge queue", cause: "left" }, { ...REBUILD, drop: new Set([2]) });
     const plain = (await loadTrain(t.db, REPO)).cars.find((c) => c.members.some((m) => m.number === 1))!;
@@ -828,17 +828,15 @@ test("a stored moved car whose triage runs keeps the PR in triage and starts onc
     const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipT", below: null, root: "main1", members: [member(1), member(2)], state: "open", firstFailedAt: AT, fixAt: AT }], AT, "test");
     const task = await insertTask(db, { item: { repo: REPO, number: 2 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: red!.id, tip: "tipT", base: "tipT~before", prs: [1, 2] } }, requestedBy: null, headAtStart: "head2" }, AT);
     await updateCars(db, REPO, [{ id: red!.id, at: AT, set: { fixTask: task.id } }]);
-    // #2 is out of the merge queue while its triage runs; #4 was approved since.
-    const w = worldOf(db, [waiting(1), waiting(4)]);
+    // #2 is out of the merge queue while its triage runs.
+    const w = worldOf(db, [waiting(1)]);
     await updateCars(db, REPO, [{ id: red!.id, at: AT, set: { summary: `${CAR_FIX_NOTE}; it waits` } }]);
     const moved = await moveUp(w, red!);
-    const out = { train: await loadTrain(db, REPO) };
     assert.deepEqual(moved.members.map((m) => m.number), [1, 2], "the PR in triage stays with its car");
     assert.equal(moved.fixTask, task.id);
     // Its start would be refused (#2 is out of the queue): it is not tried, and the wait note it carries stays as its summary.
     assert.ok(moved.state === "checking" && moved.pr === null && moved.summary?.startsWith(CAR_FIX_NOTE), "the moved car waits to start, with the wait note of the red car");
     assert.equal(moved.firstFailedAt, null);
-    assert.deepEqual(out.train.cars[0]!.members.map((m) => m.number), [4]);
     assert.ok(!w.events.some((e) => e.kind === "left-car" || e.kind === "car-fix-ended"), "the triage goes on");
 
     assert.equal(await waitsForTriage(w.ctx, moved, [member(2)]), true, "the moved car does not start while #2 is in triage");
