@@ -2401,3 +2401,39 @@ test("a stored car fix follows compatible rebuilds of the car below", async (t) 
     });
   }
 });
+
+test("a car fix is refused when a merge below its PR's merge carries more than its two parents", async (t) => {
+  const w = await world();
+  t.after(() => w.db.close());
+  const who = { name: "t", email: "t@example.com" };
+  const treeOf = async (file: string) => {
+    const blob = (await w.git.must(["hash-object", "-w", "--stdin"], { input: `${file}\n` })).trim();
+    return (await w.git.must(["mktree"], { input: `100644 blob ${blob}\t${file}\n` })).trim();
+  };
+  const merge = async (tree: string, ...parents: string[]) => await w.git.mergeCommit(tree, parents, "Merge", who, await w.git.fixedDate(parents));
+  const m0 = await w.commit("base");
+  const p2 = await w.commit("pr 2", m0);
+  const p1 = await w.commit("pr 1", m0);
+  const fixTree = await treeOf("ci-fix");
+  const madeOn = async (below: string, head: string) => {
+    const own = await merge(await w.git.treeOf(below), below, head);
+    return await merge(fixTree, own);
+  };
+  const refused = async (commit: string, base: string) => await madeWithOthers(w.git, { commit, head: p2, remote: null, branch: null }, base);
+
+  // A retired fix of PR 1 is in the tree of PR 1's merge; the fix of PR 2 was made on top of it.
+  const rebuilt = await merge(await w.git.treeOf(m0), m0, p1);
+  const withFix = await merge(await treeOf("fix-of-pr-1"), m0, p1);
+  assert.ok(await refused(await madeOn(withFix, p2), rebuilt), "the retired fix of the lower PR is not brought back with the fix above it");
+  const grown = await merge(await w.git.treeOf(m0), m0, await w.commit("pr 1 grew", p1));
+  assert.equal(await refused(await madeOn(rebuilt, p2), grown), null, "a lower merge of its two parents alone is rebuilt");
+
+  // A merge of the default branch that added a file of its own and was force-pushed away is not brought back.
+  const r = await w.commit("r", m0);
+  const b = await w.commit("b", m0);
+  const main = await w.commit("main", r, b);
+  const plain = await merge(await w.git.treeOf(m0), r, b);
+  const removed = await merge(await treeOf("only-in-merge"), r, b);
+  assert.equal(await refused(await madeOn(plain, p2), main), null, "a merge of its two parents alone");
+  assert.ok(await refused(await madeOn(removed, p2), main), "a merge with a file of its own");
+});
