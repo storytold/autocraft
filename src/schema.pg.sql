@@ -4270,6 +4270,7 @@ ALTER TABLE task_runs ADD COLUMN IF NOT EXISTS no_log_checks text COLLATE "C";
 ALTER TABLE task_runs ADD COLUMN IF NOT EXISTS turn_state text COLLATE "C";
 ALTER TABLE item_state ADD COLUMN IF NOT EXISTS review_asked_at text COLLATE "C";
 ALTER TABLE merge_batches ADD COLUMN IF NOT EXISTS rerun_refused_at text COLLATE "C";
+ALTER TABLE merge_batches ADD COLUMN IF NOT EXISTS infra_reruns bigint NOT NULL DEFAULT 0;
 ALTER TABLE merge_batches ADD COLUMN IF NOT EXISTS pr_retired bigint NOT NULL DEFAULT 0;
 ALTER TABLE merge_batches ADD COLUMN IF NOT EXISTS runs_ended bigint NOT NULL DEFAULT 0;
 ALTER TABLE item_event_inbox ADD COLUMN IF NOT EXISTS event_key text COLLATE "C";

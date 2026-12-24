@@ -32,14 +32,14 @@ import { readHeads } from "../../github/pr-checks.ts";
 import { isRateLimited, rateLimited, refusedWrite } from "../../github/unsent.ts";
 import { beginGroup, endGroup, ghCancelOwnRuns, ghCancelRuns, ghClosePr, ghEditBatchPr, ghForceCancelRuns, ghOpenPr, ghRerunMainFailed, inGroup, openRunsAt, plannedWrite, pushOwnBranch, readJobRun, runEnding, type RunEnding, type Writer } from "../../github/write.ts";
 import { AUTO_RULE, ciReportBoundMs, MERGE_CHECK_NAME, type By, type FailingTest, type ItemRow } from "../../item/contract.ts";
-import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
+import { headFailures, readHead, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
 import { repoDisabledText } from "../../core/scope.ts";
 import { loadCoreOn, loadRepoGuards, trainBreak, type AlongWrite } from "../../data/control/index.ts";
 import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { JobEndedError } from "../../runner/job-scope.ts";
-import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
+import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN, CAR_LOG_READ_MS } from "../../stages/registry.ts";
 import { hasKnownBuild } from "../../task/build-check.ts";
 import type { JobStep } from "../../task/ci-logs.ts";
 import { checkedOut, failedInSetup } from "../../task/ci-triage.ts";
@@ -50,7 +50,7 @@ import { repoHasNoCi } from "../no-ci.ts";
 import { prTriggersAt, type PrTrigger } from "./pr-workflows.ts";
 import { ENDED_RUNS, takeStoredCi, type FirstReads } from "./reads.ts";
 import { carMembers, carVerdicts, mayRide } from "./riding.ts";
-import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunStart, SetupFailures, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
+import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, CarStart, FirstFailure, OwnCi, RerunKind, RerunStart, InfraFailures, StartAllOptions, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
@@ -60,8 +60,8 @@ const ACTOR = "batch";
  */
 export const FINAL_RERUN_REFUSAL = /cannot be re-?tried|over a month|too old|workflow file .*(deleted|not found)|workflow is disabled/i;
 /**
- * How long, from a red car's first refused try, a rerun GitHub refused without a final refusal is asked again, pass after pass. Past it
- * the refusal counts as the rerun used, so the car is split or ejected instead of waiting on a refusal that does not clear.
+ * How long, from a red car's first refused try, a rerun GitHub refused without a final refusal is asked again, pass after pass (a rate
+ * limit, a GitHub or network error and a missing token do not count). Past it the refusal counts as the rerun used, so the car is split or ejected instead of waiting on a refusal that does not clear.
  */
 export const RERUN_REFUSED_MAX_MS = 30 * 60_000;
 
@@ -88,9 +88,9 @@ export const NOT_GRANTED = "not every PR in the car is in the merge queue at its
 export const TIP_MISSING = "the car's tip is not in the git cache";
 /** The summary start of a red car whose failure went to the triage session (src/merge/train/failure.ts case 5); the queue view reads it. */
 export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model session triages it in a workspace";
-/** The summary start of a car whose CI was cancelled while a car below it is red (failure.ts pauseAbove); it is rebuilt after. */
+/** The summary start of a car whose CI was cancelled while a car below it is red; it is rebuilt after. */
 export const PAUSED_NOTE = "its CI was cancelled while a car below it is red";
-/** Whether the car's CI was cancelled for a red car below it (failure.ts pauseAbove). */
+/** Whether the car's CI was cancelled for a red car below it. */
 export const isPaused = (car: Pick<Car, "summary">): boolean => !!car.summary?.startsWith(PAUSED_NOTE);
 /** Whether the car waits for its model triage or is paused for one: the triaged PR is out of the queue while its CI fix task runs. */
 export const heldForTriage = (car: Car): boolean => isPaused(car) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
@@ -141,15 +141,20 @@ export type TipRules = { optional: (name: string) => boolean; required: Readonly
  * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
  * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
  * `untested`: a `none` tip on which checks did report and ended well, but no pull request workflow ran: at least one of them succeeded
- * (`passed`), or all were skipped or neutral (`skipped`). `setup`: a failed tip's failures, when a job of it failed in its setup.
+ * (`passed`), or all were skipped or neutral (`skipped`). `infra`: a failed tip's failures, when GitHub or its machines
+ * ended a job of it. `open`: CarCiReading `open`.
  */
-export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[]; untested?: "passed" | "skipped"; setup?: SetupFailures };
+export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[]; untested?: "passed" | "skipped"; infra?: InfraFailures; open: number[] };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
 /** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
 const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
+/** Results GitHub gives a job or run that it or a machine ended: a run never started, a job over its time limit, a lost runner. */
+const STOPPED_RESULTS = new Set(["cancelled", "timed_out", "stale", "startup_failure"]);
 const APPROVAL = "action_required";
+/** The status of a job or run that waits for a person to let a deployment go on. */
+const WAITS = "waiting";
 const awaitsApproval = (r: { status: string; conclusion: string | null }): boolean => r.status === APPROVAL || r.conclusion === APPROVAL;
 
 /**
@@ -168,24 +173,32 @@ export function latestRuns(runs: readonly TipRun[]): TipRun[] {
 }
 
 /**
- * The failed checks `failed` of a tip, split into those that say nothing about the car's code and the rest; null when no job failed in
- * its setup (ci-triage.ts failedInSetup). With such a failure go the jobs of its run that ended because of it: one cancelled after it
- * (GitHub stops the rest of a matrix), and one that started after it and checked out no code (a job that sums up the others). A name
- * that several jobs carry counts only when all of them do.
+ * The failed checks `failed` of a tip by what ended their jobs (InfraFailures); null when GitHub or its machines ended none. A job that
+ * failed or was ended before any of the repo's code ran in it (ci-triage.ts failedInSetup) is `setup`, with the jobs GitHub cancelled
+ * after it (the rest of a matrix); any other job ended without a result of its own is `stopped`. A job that started after one of them
+ * and checked out no code (it sums up the others) goes with it. A name that several jobs carry counts as its worst one.
  */
-export function setupFailures(f: TipFacts, failed: readonly string[]): SetupFailures | null {
-  const setup = new Set<string>(), rest = new Set<string>();
+export function infraFailures(f: TipFacts, failed: readonly string[]): InfraFailures | null {
+  type Kind = "setup" | "stopped" | "other";
+  const RANK: Record<Kind, number> = { setup: 0, stopped: 1, other: 2 };
+  const kinds = new Map<string, Kind>();
+  const add = (name: string, kind: Kind): void => { const had = kinds.get(name); if (had === undefined || RANK[kind] > RANK[had]) kinds.set(name, kind); };
   for (const r of latestRuns(f.runs)) {
     const bad = (f.jobs.get(r.id) ?? []).filter((j) => j.status === "completed" && !PASSED.has(j.conclusion ?? ""));
-    const broke = bad.filter((j) => FAILED_RESULTS.has(j.conclusion ?? "") && failedInSetup(j.steps));
-    const since = broke.flatMap((j) => (j.at ? [j.at] : [])).sort()[0];
-    const follows = (j: TipJob): boolean => since !== undefined
-      && (j.conclusion === "cancelled" ? (j.at ?? "") >= since : (j.startedAt ?? "") >= since && !!j.steps?.length && !checkedOut(j.steps));
-    for (const j of bad) (broke.includes(j) || follows(j) ? setup : rest).add(j.name);
+    if (!bad.length && r.status === "completed" && STOPPED_RESULTS.has(r.conclusion ?? "")) add(`${r.name}: ${r.conclusion}`, "stopped");
+    const since = (js: readonly TipJob[]): string | undefined => js.flatMap((j) => (j.at ? [j.at] : [])).sort()[0];
+    const broke = bad.filter((j) => failedInSetup(j.steps));
+    const brokeAt = since(broke);
+    const follows = (j: TipJob, at: string | undefined): boolean => at !== undefined && (j.startedAt ?? "") >= at && !!j.steps?.length && !checkedOut(j.steps);
+    const setup = (j: TipJob): boolean => broke.includes(j) || (brokeAt !== undefined && j.conclusion === "cancelled" && (j.at ?? "") >= brokeAt) || follows(j, brokeAt);
+    const stopped = bad.filter((j) => !setup(j) && STOPPED_RESULTS.has(j.conclusion ?? ""));
+    const stoppedAt = since(stopped);
+    for (const j of bad) add(j.name, setup(j) ? "setup" : stopped.includes(j) || follows(j, stoppedAt) ? "stopped" : "other");
   }
   const names = [...new Set(failed)];
-  const checks = names.filter((n) => setup.has(n) && !rest.has(n));
-  return checks.length ? { checks, other: names.filter((n) => !checks.includes(n)) } : null;
+  const of = (kind: Kind): string[] => names.filter((n) => (kinds.get(n) ?? "other") === kind);
+  const out: InfraFailures = { setup: of("setup"), stopped: of("stopped"), other: of("other") };
+  return out.setup.length || out.stopped.length ? out : null;
 }
 
 /** Whether a workflow for `event` ran on the tip, or runs or waits to: a run whose jobs were all skipped tested nothing. */
@@ -213,6 +226,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   const failures: FirstFailure[] = [];
   const pending: string[] = [];
   const approval: string[] = [];
+  const open: number[] = [];
   const fail = (runId: number, job: string, at: string | null) => {
     if (!failures.some((x) => x.runId === runId && x.job === job)) failures.push({ runId, job, at: at ?? now });
   };
@@ -238,9 +252,10 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     for (const j of badJobs) if (!optional(j.name)) fail(r.id, j.name, j.at);
     if (r.status !== "completed") {
       // A run that goes on only for optional jobs does not hold the tip.
-      const open = (jobs ?? []).filter((j) => j.status !== "completed");
-      const onlyOptional = !!jobs && jobs.length > 0 && open.every((j) => optional(j.name));
+      const left = (jobs ?? []).filter((j) => j.status !== "completed");
+      const onlyOptional = !!jobs && jobs.length > 0 && left.every((j) => optional(j.name));
       if (!onlyOptional) pending.push(`${r.name}: ${r.status || "not started"}`);
+      if (!onlyOptional && r.status !== WAITS && !(left.length > 0 && left.every((j) => optional(j.name) || j.status === WAITS))) open.push(r.id);
       continue;
     }
     const result = r.conclusion ?? "";
@@ -261,16 +276,16 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   const ended = settled && !missing.length;
   const first = failures.length ? failures.reduce((a, b) => (b.at < a.at ? b : a)) : null;
   if (first) {
-    const setup = setupFailures(f, failures.map((x) => x.job));
-    return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported, ...(setup ? { setup } : {}) };
+    const infra = infraFailures(f, failures.map((x) => x.job));
+    return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported, ...(infra ? { infra } : {}), open };
   }
-  if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}`, ended };
-  if (!any) return { state: "none", first: null, why: "no check has reported", ended };
-  if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}`, ended };
-  if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, ended, ...unreported };
-  if (!ranFor(f.runs, "pull_request")) return { state: "none", first: null, why: "no pull request workflow has run", ended: false, untested: succeeded ? "passed" : "skipped" };
-  if (!succeeded) return { state: "failed", first: { runId: 0, job: NONE_SUCCEEDED, at: now }, why: NONE_SUCCEEDED, ended };
-  return { state: "green", first: null, why: null, ended };
+  if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}`, ended, open };
+  if (!any) return { state: "none", first: null, why: "no check has reported", ended, open };
+  if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}`, ended, open };
+  if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, ended, ...unreported, open };
+  if (!ranFor(f.runs, "pull_request")) return { state: "none", first: null, why: "no pull request workflow has run", ended: false, untested: succeeded ? "passed" : "skipped", open };
+  if (!succeeded) return { state: "failed", first: { runId: 0, job: NONE_SUCCEEDED, at: now }, why: NONE_SUCCEEDED, ended, open };
+  return { state: "green", first: null, why: null, ended, open };
 }
 
 /** The checks and statuses of a tip as the car's stored rows: required ones by the rules, optional ones by the repo's setting. Pure. */
@@ -663,7 +678,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       // Whatever the other checks came to, the tip has not ended while its CI did not run: failures the default branch has too do not
       // let it land.
       if (!noneToRun) { r.untested = true; r.judged = { ...judged, ended: false }; }
-      else if (judged.untested === "passed") r.judged = { state: "green", first: null, why: null, ended: true };
+      else if (judged.untested === "passed") r.judged = { state: "green", first: null, why: null, ended: true, open: [] };
       else if (judged.untested) build.push(r);
     }
     const silent = all.filter((r) => r.judged.state === "none" && !r.judged.untested);
@@ -720,7 +735,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const [ownRuns] = await db.together(() => Promise.all([own.length ? loadCiRunsAt(db, own) : new Map<string, CiRunRow>(), recordCars(db, repo, records, takeStoredCi(o.reads, records.map((r) => r.car)))]));
     for (const [i, { car, judged: j, untested }] of judged.entries()) {
       const mine = j.state === "failed" && car.pr ? ownCiOf(ownRuns.get(ciRunKey({ repo, number: car.pr.number, head: car.tip }))) : null;
-      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}), ...(j.setup ? { setup: j.setup } : {}) });
+      out.set(car.id, { state: j.state, runs: records[i]!.runs, first: j.first, at: at(), ended: j.ended, ...(j.unreported ? { unreported: j.unreported } : {}), ...(untested ? { untested: true as const } : {}), ...(conflicts.has(car.id) ? { conflicts: conflicts.get(car.id)! } : {}), ...(mine ? { ownCi: mine } : {}), ...(j.infra ? { infra: j.infra } : {}), ...(j.state === "failed" ? { open: j.open } : {}) });
     }
     return out;
   }
@@ -1113,36 +1128,41 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (r.kind === "skip") return /gate checks passed/.test(r.why) ? [] : [uncomparable(car.failedJob ?? "unknown")];
       const names = r.failure.checks.map((c) => c.name);
       const unreadable = (): FailingTest[] => (names.length ? names : [car.failedJob ?? "unknown"]).map(uncomparable);
-      if (r.permanent) return unreadable();
+      if (r.permanent) {
+        // Kept as unread, with no other note: the job has no log, which is the machine's doing (failure.ts infraOf).
+        if (stored?.state !== "unread" || !current) await savePrHeadFailures(db, { repo: car.repo, headSha: car.tip, state: "unread", keys: {}, reason: oneLine(r.why), readAt: stamp });
+        return unreadable();
+      }
       if (stored?.state !== "unread" || !current) {
         await savePrHeadFailures(db, { repo: car.repo, headSha: car.tip, state: "unread", keys: {}, reason: oneLine(r.why), readAt: stamp });
         return "unread";
       }
-      // Logs still unread past the bound count as new failures, so a car never waits on them for good.
-      return now().getTime() - Date.parse(stored.readAt) >= UNREAD_BOUND_MS ? unreadable() : "unread";
+      // Logs still unread past the bound count as new failures that name nothing, so a car never waits long on them; a later pass still
+      // tries to read them.
+      return now().getTime() - Date.parse(stored.readAt) >= CAR_LOG_READ_MS ? unreadable() : "unread";
     },
 
-    async rerunFailed(car, runIds): Promise<RerunStart> {
+    async rerunFailed(car, runIds, kind?: RerunKind): Promise<RerunStart> {
+      const rest = kind === "rest";
       const ownRun = await ownCiRun(car);
-      const own = ownRun?.state === "ended" && ownRun.conclusion !== null && OWN_CI_RERUN.has(ownRun.conclusion) ? ownRun : null;
+      const own = !rest && ownRun?.state === "ended" && ownRun.conclusion !== null && OWN_CI_RERUN.has(ownRun.conclusion) ? ownRun : null;
       // Nothing the train can rerun failed (a status, another app's check): no pass could start a rerun, so it is used.
       if (!runIds.length && !own && car.buildState !== "failed") {
         log(`  ${car.branch}: no failed run of its tip can be rerun`);
         return "used";
       }
       const stamp = at();
-      // Recorded before the calls: one rerun per tip, also when this process dies in the middle of them. A rerun that starts or
-      // counts as used ends the car's refusals, so the stamp clears their start.
-      await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, rerunRefusedAt: null, firstFailedAt: null, failedJob: null } }]);
-      // A rerun surely not started for some run is no rerun of it: the stamp is taken back, so the next pass asks again (for every
-      // failed run, also when others started). A request that may have gone out (no `sent: false`, no refusal, not the run read
-      // before it) keeps the stamp, and the car waits for the rerun. A refusal GitHub keeps (FINAL_RERUN_REFUSAL) is the rerun used,
-      // and so is a refusal that went on for RERUN_REFUSED_MAX_MS since the car's first refused try: a refusal that never clears (a
-      // deleted run, a missing permission) must not hold the car for good. The bound counts from the first refusal, not the first
-      // failure, so a car that waited on other things before its first try still gets its tries. The take-back records that first
-      // refusal (the car's `rerunRefusedAt`, set to this try's stamp when the car had none) and restores the first failure.
+      const counts = kind === "infra" ? { infraReruns: car.infraReruns + 1 } : { ciReruns: car.ciReruns + 1 };
+      // Recorded before the calls: one rerun, also when this process dies in the middle of them. A rerun that starts or counts as used
+      // ends the car's refusals, so the stamp clears their start. The rest of a rerun is no rerun of its own: its stamp stands.
+      if (!rest) await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ...counts, ciRerunAt: stamp, rerunRefusedAt: null, firstFailedAt: null, failedJob: null } }]);
+      // Nothing started: the stamp is taken back, so the next pass asks again. A refusal records when the car's first one was (the car's
+      // `rerunRefusedAt`, this try's stamp when it had none): the bound counts from it, not from the first failure, so a car that waited
+      // on other things before its first try still gets its tries. A rate limit, a GitHub or network error or a missing token is no
+      // refusal: it neither starts that bound nor uses the rerun, however long it lasts.
       const refusedAt = car.rerunRefusedAt ?? stamp;
-      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, rerunRefusedAt: refusedAt, firstFailedAt: car.firstFailedAt ?? stamp, failedJob: car.failedJob } }]);
+      const back = (refused: boolean) => updateCars(db, car.repo, [{ id: car.id, at: at(), set: rest ? { rerunRefusedAt: refused ? refusedAt : car.rerunRefusedAt }
+        : { ciReruns: car.ciReruns, infraReruns: car.infraReruns, ciRerunAt: car.ciRerunAt, rerunRefusedAt: refused ? refusedAt : car.rerunRefusedAt, firstFailedAt: car.firstFailedAt ?? stamp, failedJob: car.failedJob } }]);
       const expired = Date.parse(stamp) - Date.parse(refusedAt) >= RERUN_REFUSED_MAX_MS;
       if (car.buildState === "failed" && car.taskId !== null) {
         try {
@@ -1153,11 +1173,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         } catch (e) {
           log(`  ${car.branch}: the tip build could not be queued again: ${oneLine(String((e as Error).message ?? e), 120)}`);
           if (expired) return "used";
-          await back();
+          await back(true);
           return "again";
         }
       }
-      let started = 0, maybe = false, final = false, again = false, ownAgain = false;
+      let started = 0, final = 0, refused = false, ownAgain = false;
       // AutoCraft's own CI runs again in its build pods (a database write, no GitHub grant); its fresh check replaces the failed one.
       if (own) {
         const r = await rerunCi(db, { repo: own.repo, number: own.number, head: own.head }, ACTOR, stamp);
@@ -1166,23 +1186,32 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       }
       if (runIds.length) {
         const g = await carGrant(car);
-        if (!g) again = true;
+        if (!g) refused = true;
         else for (const id of runIds) {
           const r = await ghRerunMainFailed(w, g, deps.exec, { repo: car.repo, head: car.tip, runId: id }, { batch: car.branch });
           if (r.code === 0) { started++; continue; }
           const why = oneLine(r.stderr || r.stdout, 160);
-          const unsent = r.sent === false || refusedWrite(why) || why.startsWith(`run ${id} not rerun:`);
-          if (FINAL_RERUN_REFUSAL.test(why) && !rateLimited(why)) final = true;
-          else if (!unsent) maybe = true;
-          else again = true;
+          const unread = why.startsWith(`run ${id} not rerun:`);
+          if (r.sent === false || rateLimited(why)) { /* No answer about the run: asked again. */ }
+          else if (FINAL_RERUN_REFUSAL.test(why)) final++;
+          else if (refusedWrite(why) || /belongs to another commit/.test(why)) refused = true;
+          // The request may have gone out and its answer was lost: the car waits, and a run that did not start again is asked for as the
+          // rest of the rerun (failure.ts decideFailure).
+          else if (!unread) started++;
           log(`  ${car.branch}: run ${id} not rerun: ${why}`);
         }
       }
       // A refused AutoCraft CI rerun is asked again whatever the workflow runs did: a workflow rerun alone would let the car be
       // decided on an AutoCraft CI failure that never ran again.
-      if (ownAgain && !expired) { await back(); return "again"; }
-      if (again && !final && !maybe && !expired) { await back(); return "again"; }
-      return started > 0 || maybe ? "started" : "used";
+      if (ownAgain && !expired) { await back(true); return "again"; }
+      if (started) {
+        // The rest is asked again while it does not start, within the same bound.
+        if (rest && car.rerunRefusedAt === null) await back(true);
+        return "started";
+      }
+      if (final === runIds.length || (refused && expired)) return "used";
+      await back(refused);
+      return "again";
     },
 
     cancel,

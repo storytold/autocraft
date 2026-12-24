@@ -126,9 +126,14 @@ export type Car = {
   /** When its first failed job was seen, and that job's name. */
   firstFailedAt: string | null;
   failedJob: string | null;
-  /** Reruns of its failed jobs (at most one per tip), and when the last one was asked for. */
+  /**
+   * Reruns of its failed jobs (failure.ts MAX_RERUNS per tip), and when the last one, of either kind, was asked for: null beside a count
+   * when none could start.
+   */
   ciReruns: number;
   ciRerunAt: string | null;
+  /** Reruns of jobs GitHub or its machines ended (failure.ts infraOf): they say nothing about the car's code and use up no other rerun. */
+  infraReruns: number;
   /** When its first refused rerun was taken back: the refusal bound counts from it. Null: none refused, or a rerun started or counts as used since. */
   rerunRefusedAt: string | null;
   /** The merge.culprit call it waits for; null: none asked. */
@@ -151,7 +156,7 @@ export type Car = {
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
   /**
-   * The PRs of a red car moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that car's
+   * The PRs of a red car moved to the top of the train while its failure is diagnosed: it carries that car's
    * triage, culprit call, reruns and wait note. `parentId` names that red car, or, for a moved car rebuilt while it waits for its
    * triage (outside.ts rebuildUnder), the moved car it rebuilt, whose parents lead back to the red car (outside.ts movedFrom). A
    * moved car is never moved again.
@@ -256,7 +261,7 @@ export type Params = {
  * those below to land because they conflict with the default branch, and are rebuilt then (outside.ts conflictAt; no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-/** `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
+/** `red`: stored by an earlier version only (the failed car ahead). `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
 export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 /**
@@ -334,7 +339,8 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
  * `unreported`: required checks that never reported on the tip once everything else ended: a setup problem of the repo's checks, not
  * of a PR, so a car that did not fail waits and is never ejected or split for it. `untested`: other checks reported on the tip,
  * with whatever `state` they give, but its pull request CI did not run, in a repo not known to have none: the car lands only once it
- * did. `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
+ * did. `open`: the workflow runs still going that may still fail a job that counts, not one that only waits for a person's approval or
+ * runs optional jobs (absent: every run still going). `conflicts`: with no pull request workflow run on the tip, whether GitHub finds that the car's PR conflicts with the default branch, where it starts no CI (null: it does not say yet; absent:
  * not asked, or the PR is not open at the tip).
  */
 /**
@@ -345,19 +351,24 @@ export type CarCiState = "none" | "approval" | "pending" | "failed" | "green";
 export type OwnCi = { state: "running"; since: string } | { state: "ended"; since: string; passed: boolean };
 
 /**
- * The failed checks of a red tip on which a job failed in its setup (ci.ts setupFailures): `checks` failed there, before any of the
- * repo's code ran, or only follow such a failure; `other` are the rest.
+ * The failed checks of a red tip some of whose jobs GitHub or its machines ended (ci.ts infraFailures). `setup`: jobs none of whose code
+ * ran yet; `stopped`: jobs ended while their code may have run, which a change that hangs also brings about; `other`: the rest. A job
+ * that only reports such a job goes with it.
  */
-export type SetupFailures = { checks: string[]; other: string[] };
+export type InfraFailures = { setup: string[]; stopped: string[]; other: string[] };
 
-export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; setup?: SetupFailures };
+export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFailure | null; at: string; ended: boolean; unreported?: string[]; untested?: true; conflicts?: boolean | null; ownCi?: OwnCi; infra?: InfraFailures; open?: number[] };
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
- * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first refused try), `used` (no rerun can start:
- * nothing can be rerun, the refusal is final, or it went on past that bound; the car is handled as one whose rerun was used).
+ * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first refused try; a rate limit, a GitHub or
+ * network error or a missing token counts as no refusal), `used` (no rerun can start: nothing can be rerun, the refusal is final, or
+ * it went on past that bound; the car is handled as one whose rerun was used).
  */
 export type RerunStart = "started" | "again" | "used";
+
+/** `infra`: the rerun counts in Car.infraReruns. `rest`: runs the last rerun was asked for too and that did not start: no new rerun. */
+export type RerunKind = "infra" | "rest";
 
 /** The tip-green check on an exact commit (a car's tip, or a lone PR's head before a car of one). */
 export type TipGreen = { green: true } | { green: false; why: string; pending: boolean };
@@ -401,7 +412,7 @@ export interface CarCi {
   /** The failing tests and locations of the car's tip (stored in pr_head_failures); `unread` while a log is not read yet. */
   failing(car: Car): Promise<FailingTest[] | "unread">;
   /** Reruns the failed jobs of the runs, and in a repo whose CI AutoCraft runs, its failed AutoCraft CI run at the tip. */
-  rerunFailed(car: Car, runIds: readonly number[]): Promise<RerunStart>;
+  rerunFailed(car: Car, runIds: readonly number[], kind?: RerunKind): Promise<RerunStart>;
   /** Cancels the car's runs still going; whether they are cancelled (or none was going), false when no cancel could be asked of GitHub. */
   cancel(car: Car): Promise<boolean>;
   /**
@@ -447,8 +458,10 @@ export type FailureFacts = {
   failing: FailingTest[] | "unread";
   /** The failures are all the repo's known flakes (src/merge/flakes.ts). */
   knownFlake: boolean;
-  /** Every new failure is a job that failed in its setup, or follows one, and the car's rerun is not used. Absent: not so. */
-  setup?: true;
+  /** GitHub or its machines ended every job that newly failed (InfraFailures: `stopped` when one of them may have run code). Absent: not so. */
+  infra?: "setup" | "stopped";
+  /** A failed job's log could not be read just now, so it is not known whether it names a PR. */
+  logUnread?: true;
   /**
    * Culprits the trace or the triage session named; else the triage session's or the culprit call's answer: `asking` while the call
    * runs, `flake` when either judged a flake, `none` when neither named a PR (the session's `unclear` included).
@@ -466,15 +479,15 @@ export type FailureFacts = {
 };
 
 /**
- * What to do with a red car. `wait`: until `why` ends; `rerun`: rerun its failed jobs once on the same commit; `eject`: drop the
+ * What to do with a red car. `wait`: until `why` ends; `rerun`: rerun its failed jobs on the same commit; `eject`: drop the
  * culprits, cancel the car, rebuild everything behind as one layered batch; `split`: K stacked parts, members in order; `outside`:
  * the failure points outside the car (redmain.ts takes it); `car-fix`: the car's last PR gets the triage session (`needs-car-fix`), which
  * fixes the car where the fix is clear, and the car is rebuilt with the fix. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
-  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "setup-rerun" | "tip-run" | "main-rerun" }
+  | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "runs-going" | "infra" | "tip-run" | "main-rerun" }
   | { kind: "car-fix" }
-  | { kind: "rerun"; why: "known-flake" | "model-flake" | "setup" | "single"; runIds: number[]; requeue?: number[] }
+  | { kind: "rerun"; why: "known-flake" | "untraced" | "model-flake" | "infra" | "rest"; runIds: number[] }
   | { kind: "eject"; culprits: Culprit[] }
   | { kind: "split"; parts: CarMember[][]; requeue?: number[] }
   | { kind: "outside"; failing: FailingTest[] };

@@ -9,9 +9,13 @@ import type { BatchGit } from "./batch-git.ts";
 import type { Location } from "../core/failure-locations.ts";
 
 /** Locations read from a failure; more than this many are not followed. */
-export const MAX_LOCATIONS = 10;
-/** More suspects than this is no trace: the batch is split as before. */
-export const MAX_SUSPECTS = 3;
+export const MAX_LOCATIONS = 24;
+/**
+ * The most suspects a car of `prs` PRs may have; more is no trace. One change that breaks what others use shows as errors in the lines
+ * of many PRs, so a trace that names a good part of the car points at none of them. A big car is expected to hold several culprits of
+ * their own: at most one in ten of its PRs, up to 8.
+ */
+export const maxSuspects = (prs: number): number => Math.max(3, Math.min(8, Math.floor(prs / 10)));
 
 /**
  * The members of the batch the failure points at, each with the reason in one line. A location blamed to a commit

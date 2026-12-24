@@ -811,6 +811,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
   // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
   ["merge_batches", "rerun_refused_at", "TEXT"],
+  // How often the car's failed jobs were rerun because GitHub or its machines ended them (src/merge/train/failure.ts infraOf), apart
+  // from ci_reruns.
+  ["merge_batches", "infra_reruns", "INTEGER NOT NULL DEFAULT 0"],
   // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
   // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
   ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],

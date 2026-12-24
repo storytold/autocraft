@@ -833,13 +833,11 @@ test("a held PR leaves its built car on the next pass: the car and those above a
 });
 
 /**
- * Three open cars: car 1 [1] on `main`, car 2 [2] on it and car 3 [3, 4] on that. Car 2 is red since `failedAt` and carries the note
- * of its wait for the car below; car 1 still runs, or (`below: "ended"`) has a failed job of its own, so car 2 waits for nothing. PR 3
- * is held and PR 5 waits in no car. With `moved`, car 2 is a moved car (failure.ts moveRed) carrying that note: its own CI failed
- * since `failedAt` ("failed"), or still runs with no failed job of its own ("running"). Runs leftQueue and returns the red car's id,
- * the whole train after (kept cars included) and the events.
+ * Three open cars: car 1 [1] on `main`, car 2 [2] on it and car 3 [3, 4] on that. Car 2 is red and waits for car 1, which still runs.
+ * PR 3 is held and PR 5 waits in no car. Runs leftQueue and returns the red car's id, the whole train after (kept cars included) and
+ * the events.
  */
-async function leftAboveRed(failedAt: string, below: "running" | "ended" = "running", moved: "no" | "failed" | "running" = "no") {
+async function leftAboveRed() {
   const w = await world();
   const m0 = await w.commit("base");
   await w.pushMain(m0);
@@ -850,12 +848,11 @@ async function leftAboveRed(failedAt: string, below: "running" | "ended" = "runn
   const c3 = await w.commit("Merge #3, #4", c2, pr3, pr4);
   const [a, b, c] = await openBurst(w.db, [
     { repo: REPO, base: m0, tip: c1, below: null, root: m0, members: [{ number: 1, head: pr1, resolved: false }], state: "open" },
-    { repo: REPO, base: c1, tip: c2, below: null, root: m0, members: [{ number: 2, head: pr2, resolved: false }], state: "open", ...(moved !== "no" && { moved: true }) },
+    { repo: REPO, base: c1, tip: c2, below: null, root: m0, members: [{ number: 2, head: pr2, resolved: false }], state: "open" },
     { repo: REPO, base: c2, tip: c3, below: null, root: m0, members: [{ number: 3, head: pr3, resolved: false }, { number: 4, head: pr4, resolved: false }], state: "open" },
   ], T0, "test");
   await updateCars(w.db, REPO, [a!, b!, c!].map((x, i) => ({ id: x.id, at: T0, set: { pr: { number: 901 + i, url: `https://github.com/home-org/app/pull/${901 + i}` }, fork: "home-org/app", prAt: T0 } })));
-  await updateCars(w.db, REPO, [{ id: b!.id, at: T0, set: { firstFailedAt: moved === "running" ? null : failedAt, summary: "its CI failed; it waits for the car below, whose CI still runs" } }]);
-  if (below === "ended") await updateCars(w.db, REPO, [{ id: a!.id, at: T0, set: { firstFailedAt: T0 } }]);
+  await updateCars(w.db, REPO, [{ id: b!.id, at: T0, set: { firstFailedAt: T0, summary: "its CI failed; it waits for the car below, whose CI still runs" } }]);
   const waiting = await queue(w.db, [{ number: 1, head: pr1 }, { number: 2, head: pr2 }, { number: 3, head: pr3 }, { number: 4, head: pr4 }, { number: 5, head: pr5 }]);
   await hold(w.db, 3);
   const { ci } = fakeCi();
@@ -867,39 +864,10 @@ async function leftAboveRed(failedAt: string, below: "running" | "ended" = "runn
   return { red: b!.id, after, events };
 }
 
-test("a car a PR left above a red car waiting for a running car below is rebuilt with its own PRs only, not the waiting ones", async () => {
-  const { red, after, events } = await leftAboveRed(T0);
+test("a car a PR left above a red car that waits is rebuilt on it with the waiting PRs: its tip tests everything below", async () => {
+  const { red, after, events } = await leftAboveRed();
   assert.equal(after.cars[1]!.id, red, "the red car is kept");
-  assert.deepEqual(after.cars.slice(2).map((c) => c.members.map((m) => m.number)), [[4]], "the rebuilt car holds the old car's PR that stayed");
-  assert.ok(!events.some((e) => e.kind === "joined-car" && e.item.number === 5), "the waiting PR joins no car");
-  assert.ok(!after.cars.some((c) => c.members.some((m) => m.number === 5)));
-});
-
-test("once the red car's hold ended, the waiting PRs are packed into the rebuild above it", async () => {
-  const { red, after, events } = await leftAboveRed(new Date(Date.parse(T0) - 2 * 3_600_000).toISOString());
-  assert.equal(after.cars[1]!.id, red, "the red car is kept");
-  assert.deepEqual(after.cars.slice(2).flatMap((c) => c.members.map((m) => m.number)).sort(), [4, 5], "the waiting PR is packed with the old car's PR");
-  assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 5));
-});
-
-test("a red car's note of a wait that ended, with no car below running, holds no waiting PR off it", async () => {
-  const { red, after, events } = await leftAboveRed(T0, "ended");
-  assert.equal(after.cars[1]!.id, red, "the red car is kept");
-  assert.deepEqual(after.cars.slice(2).flatMap((c) => c.members.map((m) => m.number)).sort(), [4, 5], "step 5 stacks cars on it, so the waiting PR is packed");
-  assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 5));
-});
-
-test("a moved car whose own CI failed and waits for a running car below holds the waiting PRs off it, outside its triage", async () => {
-  const { red, after, events } = await leftAboveRed(T0, "running", "failed");
-  assert.equal(after.cars[1]!.id, red, "the moved car is kept");
-  assert.deepEqual(after.cars.slice(2).map((c) => c.members.map((m) => m.number)), [[4]], "the rebuilt car holds the old car's PR that stayed");
-  assert.ok(!events.some((e) => e.kind === "joined-car" && e.item.number === 5), "the waiting PR joins no car");
-});
-
-test("a moved car whose CI still runs holds no waiting PR off it, whatever note it carried over", async () => {
-  const { red, after, events } = await leftAboveRed(T0, "running", "running");
-  assert.equal(after.cars[1]!.id, red, "the moved car is kept");
-  assert.deepEqual(after.cars.slice(2).flatMap((c) => c.members.map((m) => m.number)).sort(), [4, 5], "the waiting PR is packed");
+  assert.deepEqual(after.cars.slice(2).flatMap((c) => c.members.map((m) => m.number)).sort(), [4, 5]);
   assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 5));
 });
 
@@ -2023,7 +1991,7 @@ test("the highest green car lands with a red car below it, before that one's fai
     const events = await pass([...queued], [two.id], [one.id, ...(red ? [three.id] : [])]);
     assert.deepEqual(events.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 3], name);
     assert.ok(!events.some((e) => e.kind === "ejected" || e.kind === "needs-car-fix"), `${name}: the red car that landed is not judged`);
-    assert.ok(!last.calls.some((c) => c.car === one.id || c.car === two.id), `${name}: no run of the landed cars is asked again`);
+    assert.ok(!last.calls.some((c) => c.op === "start" && (c.car === one.id || c.car === two.id)), `${name}: no CI of the landed cars is started again`);
     assert.deepEqual((await cars()).map((c) => c.prs), red ? [[4]] : [], `${name}: then the car above has its turn`);
     await w.db.close();
   }
@@ -2292,7 +2260,7 @@ test("a car whose CI did not start does not fail at its second report bound whil
   await w.db.close();
 });
 
-test("a car paused for a red car's triage does not fail at its report bound, and runs its CI on a new PR once the triage ended", async () => {
+test("a stored paused car above a red car in triage does not fail at its report bound, and runs its CI on a new PR at once", async () => {
   const { w, m0, heads, one, car, pass, cars, noRun } = await conflictWorld();
   const two = await car([3], one.tip, one.id);
   await w.db.prepare("UPDATE merge_batches SET silent_rebuilt = 1 WHERE id = ?").run(two.id);
@@ -2304,11 +2272,7 @@ test("a car paused for a red car's triage does not fail at its report bound, and
     { id: one.id, at, set: { fixAt: at, fixTask: task.id, summary: `${CAR_FIX_NOTE}; it waits` } },
     { id: two.id, at, set: { summary: `${PAUSED_NOTE} (car)` } },
   ]);
-  await pass([1, 3], [], [one.id]);
   const paused = (await loadCars(w.db, [two.id])).get(two.id)!;
-  assert.deepEqual([(await cars()).map((c) => c.id), paused.firstFailedAt], [[one.id, two.id], null], "it waits for the triage");
-
-  await moveTask(w.db, task.id, ["queued"], { state: "done", at, outcome: "nothing-to-do", result: { summary: "a flake", carTriage: { verdict: "flake", culprits: [], why: "the runner ran out of disk", ran: null } } });
   const events = await pass([1, 3], [], [one.id]);
   assert.ok(!events.some((e) => e.kind === "ejected" || e.kind === "left-car"));
   const [below, above] = (await loadTrain(w.db, REPO)).cars;

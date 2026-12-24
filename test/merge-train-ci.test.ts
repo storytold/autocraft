@@ -91,7 +91,7 @@ test("a tip is green only when every run and check on that exact commit ended an
   assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
 });
 
-test("a failed job counts as a setup failure only when nothing but setup ran in it, and the jobs that only report it go with it", async () => {
+test("a failed job counts as the machines' only when nothing but setup ran in it or GitHub ended it, and the jobs that only report it go with it", async () => {
   type Step = [string, string];
   const at = (minute: number) => `2026-12-01T10:0${minute}:00Z`;
   const ran = (name: string, conclusion: string, from: number, to: number, steps: Step[]) =>
@@ -104,11 +104,13 @@ test("a failed job counts as a setup failure only when nothing but setup ran in 
     const tip = sha("a");
     const { db, deps } = await setup({ [tip]: { runs: [run(1, "completed", "failure")], checks: jobs.map((j) => check(j.name, "completed", j.conclusion)), jobs: { 1: jobs } } });
     const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
-    return (await githubCarCi(db, deps).read((await loadCars(db, [car!.id])).get(car!.id)!)).setup;
+    return (await githubCarCi(db, deps).read((await loadCars(db, [car!.id])).get(car!.id)!)).infra;
   };
-  assert.deepEqual(await setupOf(build, gate, stopped), { checks: ["build", "gate", "windows"], other: [] });
+  assert.deepEqual(await setupOf(build, gate, stopped), { setup: ["build", "gate", "windows"], stopped: [], other: [] });
   const tests = ran("test", "failure", 1, 2, [...start, ["Install tools", "success"], ["Run cargo test", "failure"]]);
-  assert.deepEqual(await setupOf(build, tests), { checks: ["build"], other: ["test"] }, "a job that ran the code is a failure of its own");
+  assert.deepEqual(await setupOf(build, tests), { setup: ["build"], stopped: [], other: ["test"] }, "a job that ran the code is a failure of its own");
+  assert.deepEqual(await setupOf(ran("test", "timed_out", 1, 2, [...start, ["Run cargo test", "cancelled"]]), gate), { setup: [], stopped: ["test", "gate"], other: [] }, "a job ended while its code ran may be the code's doing");
+  assert.deepEqual(await setupOf(ran("build", "cancelled", 1, 2, [["Set up job", "success"], ["Setup", "cancelled"]])), { setup: ["build"], stopped: [], other: [] }, "a setup the job's time limit ended is one");
   assert.equal(await setupOf(tests, gate), undefined, "a summary of a real failure is no setup failure");
   assert.equal(await setupOf(ran("package", "failure", 1, 2, [...start, ["Build", "success"], ["Install the package", "failure"]])), undefined, "a job whose code ran before is none either");
   assert.equal(await setupOf(ran("audit", "failure", 1, 2, [...start, ["Run acme/dependency-audit@v1", "failure"]])), undefined, "nor is an action that checks the code");
@@ -353,14 +355,16 @@ test("the line a car waits on follows its checks: the first check that reports r
   assert.deepEqual((await loadCarChecks(db, [car!.id])).get(car!.id), stored, "a read that sees the same checks leaves them as they are");
 });
 
-test("a rerun GitHub did not start gives the rerun back (also when other runs started) unless the refusal is final or has gone on too long", async () => {
+test("a rerun GitHub did not start gives the rerun back unless the refusal is final or has gone on too long, and a rate limit or a GitHub error is no refusal", async () => {
   const RATE = "HTTP 429: API rate limit exceeded";
   const DENIED = "HTTP 403: Resource not accessible by integration";
   const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString();
-  const cases: { name: string; first: string | null; refusedAt?: string; refuse: Record<number, string>; reruns: number; returned: RerunStart }[] = [
+  const cases: { name: string; first: string | null; refusedAt?: string; unanswered?: true; refuse: Record<number, string>; reruns: number; returned: RerunStart }[] = [
     { name: "a permission refusal at the first try is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 0, returned: "again" },
-    { name: "a run that could not be read is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 404: Not Found" }, reruns: 0, returned: "again" },
-    { name: "one run started and another was rate limited: the refused one is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 2: RATE }, reruns: 0, returned: "again" },
+    { name: "a run that could not be read is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 404: Not Found", 2: "HTTP 404: Not Found" }, reruns: 0, returned: "again" },
+    { name: "one run started and another was rate limited: the car waits for the started one, and the other is asked for later", first: "2026-12-01T10:05:00.000Z", refuse: { 2: RATE }, reruns: 1, returned: "started" },
+    { name: "a rate limit is no refusal, however long it lasts", first: "2026-12-01T08:00:00.000Z", refusedAt: ago(RERUN_REFUSED_MAX_MS), refuse: { 1: RATE, 2: RATE }, reruns: 0, returned: "again" },
+    { name: "nor does it start the bound", first: "2026-12-01T10:05:00.000Z", refuse: { 1: RATE, 2: RATE }, unanswered: true, reruns: 0, returned: "again" },
     { name: "a final refusal is the rerun used", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old", 2: "run 2 cannot be retried: it is over a month old" }, reruns: 1, returned: "used" },
     { name: "a final refusal beside a run that started waits for that run", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old" }, reruns: 1, returned: "started" },
     { name: "a first refusal long after the first failure is asked again: the bound counts from the first refusal", first: "2026-12-01T08:00:00.000Z", refuse: { 1: DENIED, 2: DENIED }, reruns: 0, returned: "again" },
@@ -397,7 +401,7 @@ test("a rerun GitHub did not start gives the rerun back (also when other runs st
     if (!c.reruns) {
       assert.equal(after.ciRerunAt, null, `${c.name}: the stamp is taken back`);
       assert.equal(after.firstFailedAt, c.first, `${c.name}: the first failure stays`);
-      assert.equal(after.rerunRefusedAt, c.refusedAt ?? NOW, `${c.name}: the first refusal, which the bound counts from, is kept or recorded`);
+      assert.equal(after.rerunRefusedAt, c.unanswered ? null : c.refusedAt ?? NOW, `${c.name}: the first refusal, which the bound counts from, is kept or recorded`);
     } else assert.equal(after.rerunRefusedAt, null, `${c.name}: a rerun that started or counts as used ends the refusals`);
     await db.close();
   }

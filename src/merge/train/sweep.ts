@@ -19,7 +19,7 @@ export const BRANCH_SWEEP = 10;
 /**
  * Closes the PR of each ended car that is still open, but a spare one while queued PRs wait for a car (SPARE_PR_KEEP_MS; a merged car's PR
  * GitHub marks merged once its tip is on the default branch, so it is left to that), then deletes the integration branches of ended
- * cars whose PR is merged or closed, or that never opened one, but the red car a moved car came from (failure.ts moveRed). A delete GitHub refuses for good (a branch on a fork the app cannot write to, 403/404/422) ends the attempt: the branch is left in place and
+ * cars whose PR is merged or closed, or that never opened one, but the red car a moved car came from. A delete GitHub refuses for good (a branch on a fork the app cannot write to, 403/404/422) ends the attempt: the branch is left in place and
  * recorded as gone. A transient failure (5xx, network, rate limit, paced) is tried again in the next pass. Cleanup of
  * AutoCraft's own branches passes whatever the switches say (close-own). `branches`: the ended cars' branches (loadEndedCarBranches)
  * once the pass's cars ended and started, read here when absent.
