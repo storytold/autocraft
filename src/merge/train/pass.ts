@@ -64,6 +64,8 @@ export type PassOptions = {
   paused?: ReadonlyMap<number, string>;
   /** PRs whose approved version rides in a car after a push (PassCtx.riding). */
   riding?: readonly Riding[];
+  /** Those of the queue's PRs whose landing an earlier pass started and did not end (unendedLanding). */
+  landing?: ReadonlySet<number>;
   /**
    * True once the job's time is up (StepContext.timeUp). Asked in step 6 before each new place after the first: once true, the
    * places not told wait for the next pass, which starts telling at the first of them (placeFrom), and the pass has `left`.
@@ -156,6 +158,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     log(`merge ${repo}: whether the default branch's rules require up-to-date branches could not be read; the cars stay as they are until the next pass reads it`);
     return { events, cars: carChanges(repo, before, await lastReads(ctx, before.cars, false)) };
   }
+  // Before anything that rebuilds a car: a rebuilt car starts only with its members back in the queue.
+  const unended = !dryRun && !!o.landing?.size;
+  if (unended) train = await unendedLanding(ctx, train, mainHead, o.landing!);
   if (!dryRun) await takeUnstarted(ctx, train);
   if (!dryRun && !upToDate) ctx.byHand = await loadMergedByHand(ctx, train, branch);
   // 1. An outside push first: it records the head on first sight. In a repo that requires up-to-date branches it rebuilds the
@@ -242,7 +247,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (!dryRun) {
     // 2. A landing that pushed but did not record, then every car's runs, and the landing: the highest car that counts green, with every
     // car below it, whatever a run of these came to. It comes before anything that rebuilds or ends a car.
-    train = await landedAlready(ctx, train, mainHead);
+    if (!unended) train = await landedAlready(ctx, train, mainHead);
     const tips = await readTips(ctx, train, mainHead);
     const counted = await greenCars(ctx, train, readOf(tips), mainHead);
     const { green } = counted;
@@ -462,6 +467,23 @@ export function closeOf(train: Train, waiting: readonly Waiting[], params: Param
 }
 
 // ---- steps ----------------------------------------------------------------------
+
+/**
+ * A landing an earlier pass started and did not end (its process was killed, its time ran out, or it threw): one whose push went
+ * through is recorded (land.ts landedAlready), also under a later push to the default branch. Else its cars stand as they are, and its PRs `landing`, which
+ * the landing took out of the queue, are back in it before the pass goes on. Returns the train after.
+ */
+async function unendedLanding(ctx: PassCtx, train: Train, mainHead: string, landing: ReadonlySet<number>): Promise<Train> {
+  const after = await landedAlready(ctx, train, mainHead, true);
+  const heads = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
+  for (const c of stackOf(after)) {
+    for (const m of c.members) {
+      if (landing.has(m.number) && heads.get(m.number) === m.head) await ctx.emit({ kind: "refused", item: key(ctx.repo, m.number), head: m.head, reason: "the landing stopped before the default branch moved; it is tried again", canClear: true, batch: c.id });
+    }
+  }
+  await ctx.applied?.();
+  return after;
+}
 
 /**
  * The cut-over: every active car the code before the train built (no burst) is superseded, its integration PR closed with

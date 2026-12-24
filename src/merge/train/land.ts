@@ -175,13 +175,13 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
  * an outside push), holds it. That car and every car below are recorded landed with no push. A car of one left from a landing that
  * never pushed is superseded, so its PR goes back to the queue. Then a merge check left as success on a commit that is not on the
  * default branch, of a PR that is not merged (a stop between the post and the push, or a reopen that failed), goes back in progress
- * (reopenUnlanded). Returns the train after.
+ * (reopenUnlanded). `begun`: a landing is known to have started, so its push is looked for below later pushes in any repo. Returns the train after.
  */
-export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string): Promise<Train> {
+export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string, begun = false): Promise<Train> {
   if (ctx.dryRun) return train;
   const stack = stackOf(train);
   let top = stack.findIndex((c) => c.tip === mainHead && c.tip !== c.base);
-  if (top < 0 && !strictOf(ctx) && train.main?.by === "outside") top = await mergedInto(ctx, stack, mainHead);
+  if (top < 0 && (begun || (!strictOf(ctx) && train.main?.by === "outside"))) top = await mergedInto(ctx, stack, mainHead);
   let after = train;
   if (top >= 0) {
     ctx.log(`merge ${ctx.repo}: ${stack[top]!.branch} is on the default branch; recorded as landed`);
@@ -550,6 +550,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     } catch (e) {
       await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [])).catch((x: unknown) => ctx.log(`  ${topCar.branch}: its GitHub writes were not recorded: ${String((x as Error).message ?? x).slice(0, 160)}`));
       await reopen();
+      // Out of the queue since their `merge-started`, whether the push went out or not: the next pass looks for it first.
+      const why = `the landing did not end: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`;
+      try { for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: true, batch: topCar.id }); } catch (x) { ctx.log(`  ${topCar.branch}: its PRs were not put back in the queue: ${String((x as Error).message ?? x).slice(0, 160)}; the next pass does`); }
       throw e;
     }
     if (r.code !== 0) {

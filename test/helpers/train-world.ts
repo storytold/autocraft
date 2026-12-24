@@ -84,9 +84,10 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * reads a PR's reviews. `pushFails`: whether GitHub refuses a push of this refspec. `createFails`: what every PR creation fails with.
  * `heads`: the PRs GitHub shows at another head than headOf. `back`: what lands holds those heads (commits were taken back). `threads`: the review threads of a PR. `apply`: takes each event the pass tells.
  * `ended`: when the green CI ended (T0). `lost`: PR heads GitHub no longer has, which a rebuild cannot build.
+ * `main`: the default branch's head (MAIN).
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; main?: string; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
@@ -103,6 +104,8 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
     if (cmd !== "gh") {
       const of = args.indexOf("--is-ancestor");
       if (of >= 0 && !o.back && [...(o.heads?.values() ?? [])].includes(args[of + 1]!)) return { code: 1, stdout: "", stderr: "" };
+      // No car's tip is on the default branch the cars were built on.
+      if (of >= 0 && args[of + 2] === MAIN && args[of + 1] !== MAIN) return { code: 1, stdout: "", stderr: "" };
       if (args.includes("push") && o.pushFails?.(args[args.length - 1]!)) return { code: 1, stdout: "", stderr: "the remote end hung up unexpectedly" };
       if (args.includes("push")) calls.writes.push(`push ${args[args.length - 1]}`);
       // The commit before a tip's last merge.
@@ -154,7 +157,7 @@ export async function onePass(db: Db, o: PassOptions): Promise<{ told: Map<strin
   const told = new Map<string, number>();
   const tell = (kind: string, n = 1): void => { told.set(kind, (told.get(kind) ?? 0) + n); };
   const train: TrainDeps = {
-    ...outside(o.green, calls, o), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => MAIN,
+    ...outside(o.green, calls, o), now: () => PASS_AT, root: tmpdir("merge-train-git"), mainHead: async () => o.main ?? MAIN,
     writer: { mint: async () => "installation-token" }, permission: async () => ({ kind: "ok", permission: "write" }),
     tell: async (events) => tell("outside-read", events.length),
   };
