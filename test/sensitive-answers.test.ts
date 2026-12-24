@@ -119,26 +119,23 @@ test("an answer of earlier rules keeps a PR in its car until the head is read ag
   assert.deepEqual((await loadSensitive(w.db, [ITEM])).get("app#1")?.answer, { head: HEAD, base: "main", rules: sensitiveRules(), reasons: README, at: at(2) });
 });
 
-test("a check GitHub's rate limit keeps unread holds the car for half an hour, whichever process reads, and then leaves it", async () => {
-  const { w, github, recheck } = await ruleCar();
+test("a check GitHub's rate limit keeps unread leaves the PR its car, which does not land however long it takes, and asks nobody", async () => {
+  const { w, github, recheck, lands } = await ruleCar();
   github.says = LIMITED;
-  for (const min of [1, 11, 21, 30]) {
+  for (const min of [1, 11, 31, 61, 181]) {
     forgetFactsCaches();
     const row = await recheck(min);
-    assert.equal(row.mergePaused?.head, HEAD, `kept after ${min} minutes`);
-    assert.ok(row.wait?.kind === "github" && row.wait.detail.until === at(31), "the wait says until when");
+    assert.deepEqual([row.state, row.mergeQueued, row.mergePaused?.head], ["waiting", null, HEAD], `after ${min} minutes`);
+    assert.equal(await lands(), false, `after ${min} minutes`);
   }
-  forgetFactsCaches();
-  const row = await recheck(31);
-  assert.deepEqual([row.state, row.mergeQueued, row.mergePaused ?? null], ["waiting", null, null]);
-  assert.equal((await w.db.prepare("SELECT id FROM effects WHERE kind = 'leave-merge'").all()).length, 1, "the train is told, so the others land");
-  assert.equal((await recheck(41)).state, "waiting", "nobody is asked about GitHub's limit");
+  assert.equal((await w.db.prepare("SELECT id FROM effects WHERE kind = 'leave-merge'").all()).length, 0);
   github.says = [];
-  assert.equal((await recheck(51)).mergeQueued?.head, HEAD, "it joins the queue again once the check is read");
+  assert.equal((await recheck(191)).mergeQueued?.head, HEAD, "it is in the queue again once the check is read");
+  assert.equal(await lands(), true);
 });
 
 test("failed reads of the diff count across processes, the third asks a person, and a reset of the tries or an answer starts the count again", async () => {
-  const { w, github, recheck } = await ruleCar();
+  const { w, github, recheck, lands } = await ruleCar();
   const unread = async () => (await loadSensitive(w.db, [ITEM])).get("app#1")?.unread;
   const failures = async () => { const u = await unread(); return u ? u.diffs + u.others : undefined; };
   github.says = { diffError: "HTTP 404" };
@@ -146,28 +143,30 @@ test("failed reads of the diff count across processes, the third asks a person, 
     forgetFactsCaches();
     const row = await recheck(min);
     assert.deepEqual([row.state, await failures()], [state, count], `after ${min} minutes`);
-    assert.equal(row.mergePaused?.head === HEAD, state === "waiting", "it stays in its car until a person is asked");
+    assert.deepEqual([row.mergeQueued, row.mergePaused?.head, await lands()], [null, HEAD, false], `it stays in its car, which does not land, after ${min} minutes`);
   }
   assert.equal(github.reads, 3, "no read during a backoff");
   await w.db.prepare("UPDATE item_state SET tries_since = ? WHERE repo = 'app' AND number = 1").run(at(10));
   await recheck(11);
   assert.equal(await failures(), 1);
   github.says = [];
-  await recheck(13);
+  assert.equal((await recheck(13)).mergeQueued?.head, HEAD);
   assert.equal(await unread(), null);
+  assert.equal(await lands(), true);
 });
 
-test("a check that fails beside the diff leaves the car like any other, and asks a person only after two hours", async () => {
-  const { w, github, recheck } = await ruleCar();
+test("a check that fails beside the diff keeps the car from landing like any other, and asks a person only after two hours", async () => {
+  const { w, github, recheck, lands } = await ruleCar();
   // The reader's own exception, as a manifest GitHub does not give.
   installFactsDeps({ readHead: async () => ({ kind: "skip", why: "not read in this test" }), sensitive: async () => { github.reads++; throw new Error("unexpected token"); } });
   for (let min = 1; min < 121; min += 10) {
     forgetFactsCaches();
     const row = await recheck(min);
-    assert.deepEqual([row.state, row.mergePaused?.head === HEAD], ["waiting", min < 31], `after ${min} minutes`);
+    assert.deepEqual([row.state, row.mergePaused?.head, await lands()], ["waiting", HEAD, false], `after ${min} minutes`);
   }
   assert.ok(github.reads > 3, "it is read on");
-  assert.equal((await recheck(125)).state, "asking");
+  const asked = await recheck(125);
+  assert.deepEqual([asked.state, asked.mergePaused?.head, await lands()], ["asking", HEAD, false]);
   const [q] = await w.db.prepare("SELECT text FROM questions WHERE repo = 'app' AND number = 1 AND state = 'open'").all() as { text: string }[];
   assert.match(q!.text, /unexpected token/);
 
@@ -179,26 +178,27 @@ test("a check that fails beside the diff leaves the car like any other, and asks
   forgetFactsCaches();
   const row = await recheck(157);
   assert.equal(row.mergeQueued?.head, HEAD, "it is back in the queue");
+  assert.equal(await lands(), true);
   assert.deepEqual(await w.db.prepare("SELECT state FROM questions WHERE repo = 'app' AND number = 1").all(), [{ state: "withdrawn" }]);
 });
 
 test("only failures of the diff itself count toward its question", async () => {
-  const { github, recheck } = await ruleCar();
+  const { github, recheck, lands } = await ruleCar();
   for (const [min, says, state] of [[1, { error: "HTTP 502" }, "waiting"], [3, { error: "HTTP 502" }, "waiting"], [9, { diffError: "too large" }, "waiting"], [25, { diffError: "too large" }, "waiting"], [41, { diffError: "too large" }, "asking"]] as const) {
     github.says = says;
-    assert.equal((await recheck(min)).state, state, `after ${min} minutes`);
+    assert.deepEqual([(await recheck(min)).state, await lands()], [state, false], `after ${min} minutes`);
   }
 });
 
 test("a stored answer that does not read as a list of reasons is none", async () => {
-  const { w, github, recheck } = await ruleCar();
+  const { w, github, recheck, lands } = await ruleCar();
   await recheck(1);
   for (const reasons of ["not json", "null", '{"a":1}', "[1]"]) {
     forgetFactsCaches();
     github.says = LIMITED;
     await w.db.prepare("UPDATE sensitive_answers SET reasons = ?, unread = NULL WHERE number = 1").run(reasons);
     const row = await recheck(2);
-    assert.deepEqual([row.mergeQueued, row.mergePaused?.head], [null, HEAD], reasons);
+    assert.deepEqual([row.mergeQueued, row.mergePaused?.head, await lands()], [null, HEAD, false], reasons);
   }
 });
 

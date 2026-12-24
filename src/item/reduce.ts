@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, carTriage, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, carTriage, causeHolds, contentUnread, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, placeHolds, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
@@ -2946,14 +2946,14 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const ride = row2.mergeRiding ?? null;
     const riding = ride && !TERMINAL_STATES.includes(state) && state !== "parked" && ridesOn(ride, facts, n, said) ? ride : null;
     // The approved version of a PR that had its place in the queue at its head keeps it, whatever next() decided (placeHolds), unless a
-    // person asked for a change of it: the work goes on beside it, and the train tests and lands that version. Under a merge pause the
-    // place is held out of the queue (ItemRow.mergePaused): its car stays, and lands once the pause lifts. A merge call in flight holds
-    // the place itself (MergeStarted `stands`).
+    // person asked for a change of it: the work goes on beside it, and the train tests and lands that version. Under a merge pause, or
+    // with the automatic rule's content check unread (contentUnread), the place is held out of the queue (ItemRow.mergePaused): its car
+    // stays, and lands once that ends. A merge call in flight holds the place itself (MergeStarted `stands`).
     const was = original.mergeQueued ?? original.mergePaused ?? wasQueued;
     const holds = (head: string): boolean => facts.kind === "pr" && facts.github.head === head && it.merged === null && approved && !said?.work && placeHolds(facts, head);
     const calling = !!row2.mergeStarted && facts.kind === "pr" && facts.merge.inFlight !== null;
     const placed = !queued && was && !riding && !calling && (was !== wasQueued || stood) && holds(was.head) ? { head: was.head, at: was.at } : null;
-    const paused = placed && ((facts.kind === "pr" && facts.paused.merge) || mergePauseOf(n)) ? placed : null;
+    const paused = placed && ((facts.kind === "pr" && (facts.paused.merge || contentUnread(facts))) || mergePauseOf(n)) ? placed : null;
     if (placed && !paused) queued = placed;
     // A place that comes back beside other work, after a merge pause or a merge call, wakes the pass as a merge does.
     const back: Effect[] = placed && !paused && !original.mergeQueued ? [{ item, as: null, key: `request-merge:${itemId(item)}:${placed.head}:${at}`, kind: "request-merge", head: placed.head }] : [];

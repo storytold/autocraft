@@ -732,8 +732,9 @@ export type Ignored = { item: ItemKey; head: string | null; pin?: never } | { pi
 export type MergeQueued = { head: string; at: string };
 
 /**
- * A PR held out of its repo's merge queue by a merge pause that keeps its place there (ItemRow.mergePaused). `judging`: only in rows a
- * process of the version before wrote, for a PR whose outside findings a task judged: it is in the queue (src/data/item/index.ts itemRowOf).
+ * A PR held out of its repo's merge queue by a merge pause, or an unread check of its content, that keeps its place there
+ * (ItemRow.mergePaused). `judging`: only in rows a process of the version before wrote, for a PR whose outside findings a task judged:
+ * it is in the queue (src/data/item/index.ts itemRowOf).
  */
 export type MergePaused = MergeQueued & { judging?: string };
 
@@ -866,8 +867,9 @@ export type ItemRow = {
    */
   mergeQueued: MergeQueued | null;
   /**
-   * Set while a merge pause (a switch, the merge breaker, the daily merge limit) holds a PR that has its place in the merge queue out of
-   * it, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * Set while a merge pause (a switch, the merge breaker, the daily merge limit) or an unread check of its content (next.ts
+   * contentUnread) holds a PR that has its place in the merge queue out of it, at the head it was queued at (`head`, with `at` when it
+   * was queued there): the merge
    * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
    * Any other result clears it. Absent or null: none.
    */
