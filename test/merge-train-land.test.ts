@@ -12,7 +12,7 @@ import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { loadCars, loadOutsideHistory, loadOutsideSeen, loadTrain, loadTrainMarks, openBurst, recordEjections, saveMainMark, saveOutsideSeen, saveTrainMarks, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
 import { savePermissions } from "../src/data/access/index.ts";
-import { insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
+import { insertSession, insertTask, moveTask, saveOutsideRead } from "../src/data/task/index.ts";
 import { runQueue } from "../src/merge/adapter.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
@@ -628,18 +628,20 @@ test("a push GitHub refuses for a person's reason is tried again for a few passe
 test("reviews GitHub never gives are judged by the mirror's last ones once enough landings failed, and by none it does not hold whole and current", async () => {
   const APPROVED: LiveReview = { login: "mira", state: "APPROVED", at: "2026-11-30T00:00:00.000Z" };
   // `waits`: the PR stays unread and the car below it lands.
-  const cases: Record<string, { gate?: LiveReview[] | null; newer?: true; upper: "lands" | "leaves" | "waits" }> = {
+  const cases: Record<string, { gate?: LiveReview[] | null; newer?: true; outside?: true; upper: "lands" | "leaves" | "waits" }> = {
     "no writer asks for changes": { gate: [APPROVED], upper: "lands" },
     "a writer asks for changes": { gate: [{ ...APPROVED, state: "CHANGES_REQUESTED" }], upper: "leaves" },
     "the mirror could not hold them whole": { gate: null, upper: "waits" },
     "the mirror has none": { upper: "waits" },
     "a review is newer than them": { gate: [APPROVED], newer: true, upper: "waits" },
   };
-  for (const [what, { gate, newer, upper }] of Object.entries(cases)) {
+    "a review is newer than them, and the outside findings were read since": { gate: [APPROVED], newer: true, outside: true, upper: "waits" },
+  for (const [what, { gate, newer, outside, upper }] of Object.entries(cases)) {
     const l = await landingWith((q) => (reviewRead(q) && q.includes("pr2:") ? down() : undefined));
     if (gate !== undefined) await saveGates(l.w.db, [{ ...gateRow(REPO, 2, gate ?? [], T0), ...(gate ? {} : { reviews: null }) }]);
     if (newer) await l.w.db.prepare("INSERT INTO comments (id, repo, number, kind, author, body, created_at) VALUES ('c1', 'app', 2, 'review', 'dana', 'no', ?)").run("2026-12-01T10:01:00.000Z");
     assert.equal(await l.pass(), l.c1, `${what}: the car below lands`);
+    if (outside) await saveOutsideRead(l.w.db, { repo: REPO, number: 2 }, l.heads.get(2)!, [], "2026-12-01T10:02:00.000Z");
     for (const minute of [0, 1]) assert.equal(await l.pass(minute), l.c1, `${what}: three failures in a row are not yet an outage`);
     assert.equal(await l.pass(4), upper === "lands" ? l.c2 : l.c1, what);
     assert.deepEqual(l.left(), upper === "leaves" ? [2] : [], what);
