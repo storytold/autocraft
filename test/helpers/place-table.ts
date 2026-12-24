@@ -1,10 +1,10 @@
-// PRs whose approved version has its place in the merge train, and what happens on them: the table of test/merge-train-place.test.ts,
+// PRs whose approved version has its place in the merge train, and what happens on them: the table of test/merge-train-place*.test.ts,
 // a decision per kind of item event, and the steps it is made of. A step is of one PR, so one world holds a PR per case.
 import assert from "node:assert/strict";
 import type { SensitiveRead } from "../../src/core/sensitive-read.ts";
 import { savePermissions } from "../../src/data/access/index.ts";
 import { loadItemRow, openQuestion, saveSensitive } from "../../src/data/item/index.ts";
-import { savePrHeadFailures } from "../../src/data/merge/index.ts";
+import { loadTrain, savePrHeadFailures } from "../../src/data/merge/index.ts";
 import { saveGates } from "../../src/data/mirror/index.ts";
 import { insertRun, insertTask, saveOutsideRead } from "../../src/data/task/index.ts";
 import { AUTO_RULE, type ItemEvent, type ItemKey, type ItemRow } from "../../src/item/contract.ts";
@@ -15,7 +15,7 @@ import { forgetTold } from "../../src/merge/train/pass.ts";
 import type { TaskSpec } from "../../src/task/contract.ts";
 import { asJob } from "../budgets/budget.ts";
 import { T0, type World } from "../world-db.ts";
-import { carWorld, headOf, onePass, PASS_AT } from "./train-world.ts";
+import { awaitLockfile, carWorld, headOf, lockfileDone, onePass, PASS_AT, TIP } from "./train-world.ts";
 
 /** A PR of a place world: `head`, the head it was approved and queued at. */
 export type Pr = { w: World; item: ItemKey; head: string };
@@ -224,3 +224,41 @@ export const TABLE: Record<Kind, Case[]> = {
 };
 /** Kinds with no row above: a merge by hand is the car's to keep (by-hand.ts), and a carry is of a PR that has no work of its own. */
 export const ELSEWHERE: readonly Kind[] = ["merged", "carried", "carry-back"];
+
+export type Named = Case & { name: string };
+export const CASES: Named[] = Object.entries(TABLE).flatMap(([kind, cases]) => cases.map((c) => ({ ...c, name: `${kind}: ${c.what}` })));
+
+export const leavers = (events: readonly MergeEvent[]): number[] => events.flatMap((e) => (e.kind === "left-car" && !e.landed ? [e.item.number] : [])).sort((a, b) => a - b);
+
+/** A world with a PR per case, in which each case happened to its PR; `after` runs right after each. */
+export async function happened(cases: readonly Named[], o: { start?: (w: World) => Promise<unknown>; after?: (pr: Pr, c: Named) => Promise<void> } = {}): Promise<{ w: World; prs: Pr[]; moved: Pr[] }> {
+  const { w, prs } = await placeWorld(cases.length);
+  await o.start?.(w);
+  for (const [i, c] of cases.entries()) {
+    await c.act(prs[i]!);
+    await o.after?.(prs[i]!, c);
+  }
+  return { w, prs, moved: prs.filter((_, i) => cases[i]!.moves) };
+}
+
+const REPINNED = "9".repeat(40);
+/** Each gives whether the car went on as it was after its cases happened. */
+export const PHASES: Record<string, (cases: readonly Named[]) => Promise<{ kept: boolean; events: MergeEvent[]; w: World }>> = {
+  "a car whose CI runs": async (cases) => {
+    const { w, prs, moved } = await happened(cases);
+    const { events } = await pass(w, { green: false, moved });
+    const { cars } = await loadTrain(w.db, "app");
+    return { w, events, kept: cars.length === 1 && cars[0]!.id === 1 && prs.every((c) => cars[0]!.members.some((m) => m.number === c.item.number && m.head === c.head)) };
+  },
+  "a car whose CI has not started": async (cases) => {
+    const { w, moved } = await happened(cases, { start: (x) => awaitLockfile(x.db) });
+    await lockfileDone(w.db, REPINNED);
+    const { events, writes } = await pass(w, { green: false, moved });
+    return { w, events, kept: writes.some((x) => x.startsWith(`push ${REPINNED}:`)) };
+  },
+  "the landing of a green car": async (cases) => {
+    const { w, moved } = await happened(cases);
+    const { events, writes } = await pass(w, { green: true, moved });
+    return { w, events, kept: writes.some((x) => x.startsWith(`push ${TIP}:`)) };
+  },
+};

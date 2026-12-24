@@ -1,36 +1,20 @@
 // What becomes of an approved version that has its place in a merge car at whatever happens on its PR (src/item/riding.ts placeHolds),
 // over the real item core, train, guard and writes and a fake GitHub. The table (test/helpers/place-table.ts) is the specification: a
-// decision per kind of item event. The cases share worlds, a PR each, and one case per outcome of placeHolds that ends a place is
-// also alone in a car.
+// decision per kind of item event. The cases share worlds, a PR each; test/merge-train-place-alone.test.ts has one case per outcome
+// of placeHolds that ends a place alone in a car.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import { loadTrain } from "../src/data/merge/index.ts";
 import { guardLand, type Live } from "../src/github/guard.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
-import type { MergeEvent } from "../src/merge/train/events.ts";
-import { byRule, contentSays, ELSEWHERE, forget, newOf, OTHER, pass, placeWorld, row, sql, TABLE, unreadContent, type Case, type Pr } from "./helpers/place-table.ts";
-import { awaitLockfile, headOf, lockfileDone, TIP } from "./helpers/train-world.ts";
-import type { World } from "./world-db.ts";
+import { byRule, CASES, contentSays, ELSEWHERE, forget, happened, leavers, newOf, OTHER, pass, PHASES, placeWorld, row, sql, TABLE, unreadContent, type Named, type Pr } from "./helpers/place-table.ts";
+import { headOf, TIP } from "./helpers/train-world.ts";
 
 afterEach(forget);
 
-type Named = Case & { name: string };
-const CASES: Named[] = Object.entries(TABLE).flatMap(([kind, cases]) => cases.map((c) => ({ ...c, name: `${kind}: ${c.what}` })));
 const STAYS = CASES.filter((c) => c.stays);
 const namesOf = (cases: readonly Named[], prs: readonly Pr[], is: (pr: Pr, c: Named) => boolean): string[] => cases.filter((c, i) => is(prs[i]!, c)).map((c) => c.name);
-const leavers = (events: readonly MergeEvent[]): number[] => events.flatMap((e) => (e.kind === "left-car" && !e.landed ? [e.item.number] : [])).sort((a, b) => a - b);
-
-/** A world with a PR per case, in which each case happened to its PR; `after` runs right after each. */
-async function happened(cases: readonly Named[], o: { start?: (w: World) => Promise<unknown>; after?: (pr: Pr, c: Named) => Promise<void> } = {}): Promise<{ w: World; prs: Pr[]; moved: Pr[] }> {
-  const { w, prs } = await placeWorld(cases.length);
-  await o.start?.(w);
-  for (const [i, c] of cases.entries()) {
-    await c.act(prs[i]!);
-    await o.after?.(prs[i]!, c);
-  }
-  return { w, prs, moved: prs.filter((_, i) => cases[i]!.moves) };
-}
 
 test("in a car whose CI runs: the item keeps or ends the place as decided, the guard lands no other version, and the train rebuilds the car without those that left", async () => {
   const { w, prs, moved } = await happened(CASES, { after: async (pr, c) => {
@@ -49,44 +33,12 @@ test("in a car whose CI runs: the item keeps or ends the place as decided, the g
   await w.db.close();
 });
 
-const REPINNED = "9".repeat(40);
-/** Each gives whether the car went on as it was after its cases happened. */
-const PHASES: Record<string, (cases: readonly Named[]) => Promise<{ kept: boolean; events: MergeEvent[]; w: World }>> = {
-  "a car whose CI runs": async (cases) => {
-    const { w, prs, moved } = await happened(cases);
-    const { events } = await pass(w, { green: false, moved });
-    const { cars } = await loadTrain(w.db, "app");
-    return { w, events, kept: cars.length === 1 && cars[0]!.id === 1 && prs.every((c) => cars[0]!.members.some((m) => m.number === c.item.number && m.head === c.head)) };
-  },
-  "a car whose CI has not started": async (cases) => {
-    const { w, moved } = await happened(cases, { start: (x) => awaitLockfile(x.db) });
-    await lockfileDone(w.db, REPINNED);
-    const { events, writes } = await pass(w, { green: false, moved });
-    return { w, events, kept: writes.some((x) => x.startsWith(`push ${REPINNED}:`)) };
-  },
-  "the landing of a green car": async (cases) => {
-    const { w, moved } = await happened(cases);
-    const { events, writes } = await pass(w, { green: true, moved });
-    return { w, events, kept: writes.some((x) => x.startsWith(`push ${TIP}:`)) };
-  },
-};
-
 for (const [phase, run] of Object.entries(PHASES)) {
   test(`${phase} goes on with every version that stays`, async () => {
     const { w, kept, events } = await run(STAYS);
     assert.deepEqual(leavers(events), []);
     assert.equal(kept, true);
     await w.db.close();
-  });
-}
-
-for (const c of CASES.filter((x) => x.flow)) {
-  test(`${c.name}: the approved version leaves a car that has not started, and a green one, which does not land`, async () => {
-    for (const phase of ["a car whose CI has not started", "the landing of a green car"]) {
-      const { w, kept, events } = await PHASES[phase]!([c]);
-      assert.deepEqual([kept, leavers(events)], [false, [2]], phase);
-      await w.db.close();
-    }
   });
 }
 
