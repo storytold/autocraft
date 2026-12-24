@@ -87,13 +87,13 @@ export async function leaveQueue(db: World["db"], n: number): Promise<void> {
  * `main`: the default branch's head (MAIN).
  * `calls`: where the pass's GitHub writes go, for a caller that reads them after a pass that throws.
  */
-export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; /** With `red`: the tips it ended red on, else all. */ redTips?: ReadonlySet<string>; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; /** The PRs GitHub shows as drafts, which the tables do not know. */ drafts?: ReadonlySet<number>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; main?: string; apply?: ApplyMergeEvent };
+export type PassOptions = { green: boolean; silent?: boolean; /** The CI ended red, with a failure the default branch does not have. */ red?: boolean; /** With `red`: the tips it ended red on, else all. */ redTips?: ReadonlySet<string>; log?: (l: string) => void; during?: () => Promise<void>; pushFails?: (refspec: string) => boolean; createFails?: string; calls?: Calls; heads?: ReadonlyMap<number, string>; /** The PRs GitHub shows as drafts, which the tables do not know. */ drafts?: ReadonlySet<number>; threads?: ReadonlyMap<number, unknown[]>; back?: boolean; ended?: string; lost?: ReadonlySet<string>; main?: string; /** The repo requires branches up to date with the default branch. */ strict?: boolean; apply?: ApplyMergeEvent };
 
 /** What the fake GitHub was asked to change, in order. */
 export type Calls = { writes: string[] };
 
 /** GitHub and git as the pass sees them: one run at every tip, green or going on; pushes and PR edits succeed. */
-function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "redTips" | "during" | "pushFails" | "createFails" | "heads" | "drafts" | "threads" | "back" | "ended"> = {}): Pick<TrainDeps, "exec" | "querier"> {
+function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "red" | "redTips" | "during" | "pushFails" | "createFails" | "heads" | "drafts" | "threads" | "back" | "ended" | "strict"> = {}): Pick<TrainDeps, "exec" | "querier"> {
   const ok = (v: unknown): ExecResult => ({ code: 0, stdout: typeof v === "string" ? v : JSON.stringify(v), stderr: "" });
   const missing: ExecResult = { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
   /** The open integration PR of each branch: the started car's, and those the pass opens. */
@@ -131,7 +131,7 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
     if (/commits\/\w+\/check-runs/.test(path)) return ok({ check_runs: [{ name: "test", ...runAt(/commits\/(\w+)/.exec(path)![1]!), started_at: T0, completed_at: green ? o.ended ?? T0 : null, details_url: "https://github.com/o/app/actions/runs/5/job/1" }] });
     if (/commits\/\w+\/status/.test(path)) return ok({ statuses: [] });
     if (/actions\/runs\/\d+\/jobs/.test(path)) return ok({ jobs: [] });
-    if (path.includes("/rules/branches/")) return ok([]);
+    if (path.includes("/rules/branches/")) return ok(o.strict ? [{ type: "required_status_checks", parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: "test" }] } }] : []);
     const pr = Number(/\/pulls\/(\d+)$/.exec(path)?.[1]);
     if (pr) return ok({ state: "open", user: { login: "box" }, head: { ref: [...prs].find(([, n]) => n === pr)?.[0], ...(pr === 9000 ? { sha: TIP } : {}), repo: { full_name: "box/app" } } });
     if (/\/check-runs/.test(args.join(" "))) { calls.writes.push("check-run"); return ok({ id: 77 }); }

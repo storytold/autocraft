@@ -588,9 +588,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     } catch (e) {
       await endGroup(w, group, landingFailed(ctx.db, repo, check?.rows() ?? [])).catch((x: unknown) => ctx.log(`  ${topCar.branch}: its GitHub writes were not recorded: ${String((x as Error).message ?? x).slice(0, 160)}`));
       await reopen();
-      // Out of the queue since their `merge-started`, whether the push went out or not: the next pass looks for it first.
-      const why = `the landing did not end: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`;
-      try { for (const m of members) await ctx.emit({ kind: "refused", item: { repo, number: m.number }, head: m.head, reason: why, canClear: true, batch: topCar.id }); } catch (x) { ctx.log(`  ${topCar.branch}: its PRs were not put back in the queue: ${String((x as Error).message ?? x).slice(0, 160)}; the next pass does`); }
+      // Nothing says here whether the push went through: the PRs stay marked as landing, and the next pass looks for the push first (pass.ts unendedLanding).
       throw e;
     }
     if (r.code !== 0) {

@@ -53,10 +53,17 @@ test("a landing killed before its push leaves its cars as they are, and the next
   assert.deepEqual(kinds(events, "merged"), [1, 2, 3]);
 });
 
-test("a landing that throws at its push puts its PRs back in the queue in the same pass", async () => {
-  const w = await carWorld(3, 2);
-  await assert.rejects(pass(w, { pushFails: (ref) => { if (ref.includes("refs/heads/main")) throw new Error("out of time"); return false; } }));
-  assert.deepEqual((await w.rows("SELECT number FROM item_state WHERE merge_head IS NOT NULL ORDER BY number")).map((r) => Number(r.number)), [1, 2, 3]);
+test("a landing that throws at its push is recorded by the next pass when the push went through, and made again when it did not", async () => {
+  for (const through of [true, false]) {
+    const w = await carWorld(3, 2);
+    await assert.rejects(pass(w, { strict: true, pushFails: (ref) => { if (ref.includes("refs/heads/main")) throw new Error("out of time"); return false; } }));
+    // Someone pushed to the default branch after the landing.
+    const calls = { writes: [] as string[] };
+    const events = await pass(w, { strict: true, calls, ...(through ? { main: "9".repeat(40) } : {}) });
+    const what = `the push went through: ${through}`;
+    assert.deepEqual([kinds(events, "left-car"), kinds(events, "merged")], [[], [1, 2, 3]], what);
+    assert.deepEqual([calls.writes.some((x) => x.endsWith(":refs/heads/main")), (await loadTrain(w.db, "app")).cars], [!through, []], what);
+  }
 });
 
 test("a landing killed after its push is recorded by the next pass, also when the default branch moved on since", async () => {
