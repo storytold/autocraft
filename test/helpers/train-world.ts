@@ -6,7 +6,7 @@ import { setCallContext } from "../../src/agents/call.ts";
 import { savePermissions } from "../../src/data/access/index.ts";
 import { claimMergeLane, MERGE_LANE_LEASE_MS, wakeMergeLane } from "../../src/data/merge/lanes.ts";
 import { addCarRepin } from "../../src/data/merge/repins.ts";
-import { openBurst, saveMainMark, updateCars } from "../../src/data/merge/train.ts";
+import { openBurst, saveMainMark, saveTrainMarks, updateCars } from "../../src/data/merge/train.ts";
 import type { Db } from "../../src/db/index.ts";
 import type { ExecResult } from "../../src/github/exec.ts";
 import { runQueue, type ApplyMergeEvent } from "../../src/merge/adapter.ts";
@@ -43,6 +43,8 @@ export async function carWorld(n: number, cars = 1): Promise<World> {
   })), at, "test");
   await updateCars(w.db, "app", opened.map((car, i) => ({ id: car.id, at, set: { pr: { number: 9000 + i, url: `https://github.com/o/app/pull/${9000 + i}` }, fork: "box/app", prAt: at } })));
   await saveMainMark(w.db, "app", { sha: MAIN, by: "train", at });
+  // As an earlier pass read them: a pass stores the repo's rules only when they changed.
+  await saveTrainMarks(w.db, "app", { version: null, unreadable: {}, single: {}, rules: { names: [], strict: false, workflows: false } }, at);
   // Read just now: how old a permission is goes by the wall clock.
   await savePermissions(w.db, [{ login: "maint", repo: "app", permission: "write", checkedAt: new Date().toISOString() }] as never);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('pipeline_login', 'box') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();

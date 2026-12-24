@@ -137,7 +137,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const rules = (await mergeCheckOn(db, repo)) || !ci.upToDate ? true : await ci.upToDate(repo).catch((e: unknown) => { if (e instanceof JobEndedError) throw e; return null; });
   const known = recalledRequired(repo);
   const newRules = known?.names && known.strict !== null && known.workflows !== null ? { names: [...known.names].sort(), strict: known.strict, workflows: known.workflows } : null;
-  if (newRules && !dryRun && JSON.stringify(newRules) !== JSON.stringify(kept)) { marks.rules = newRules; await saveTrainMarks(db, repo, marks, now.toISOString()); }
+  // Stored in the wave of the pass's last reads.
+  const saveRules = !!newRules && JSON.stringify(newRules) !== JSON.stringify(kept);
+  if (newRules) marks.rules = newRules;
   const upToDate = rules ?? true;
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.judged?.size ? { judged: o.judged } : {}), riding, ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
 
@@ -340,7 +342,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       : after.close ? { kind: "pace", until: new Date(now.getTime() + params.paceMs).toISOString() } : after.wait;
   }
   if (dryRun) return { events, cars: [] };
-  const last = await lastReads(ctx, before.cars, anyWaitsBehind(repo, ctx.queue));
+  const [last] = await db.together(() => Promise.all([lastReads(ctx, before.cars, anyWaitsBehind(repo, ctx.queue)), saveRules ? saveMarks(ctx) : null]));
   await sweepQuietly(ctx, train, last.endedBranches);
   await keepUnstarted(ctx, train);
   // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait. Once the job's time is up the places
