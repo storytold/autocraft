@@ -31,7 +31,7 @@ import { freshWrite, type PermissionFn, type WriteCheck } from "../../remote/per
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { leasesOf, type Leases } from "../../runner/leases.ts";
 import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
-import { APPROVER_READ_FAILURES, heldBy, heldReason, REVIEW_READ_FAILURES } from "../changes-requested.ts";
+import { APPROVER_READ_FAILURES, heldBy, heldReason } from "../changes-requested.ts";
 import { gateRow, writerReviews } from "../writer-reviews.ts";
 import { allTasksOf } from "../../data/task/index.ts";
 import { loadTrackedRepos, readConfig, repoGates, SETTINGS, type AlongWrite } from "../../data/control/index.ts";
@@ -82,12 +82,12 @@ const PERSON_REFUSALS = 3;
 const PERSON_REFUSED_WAIT_MS = 60_000;
 const PERSON_REFUSED_GAP_MS = 60 * 60_000;
 
-/** Counts a landing GitHub refused for a reason a person clears: whether it is time to ask one. */
-async function askPerson(ctx: PassCtx): Promise<boolean> {
+/** Counts a landing of `tip` GitHub refused for a reason a person clears: whether it is time to ask one. */
+async function askPerson(ctx: PassCtx, tip: string): Promise<boolean> {
   if (!ctx.marks) return true;
   const had = ctx.marks.refused;
-  const times = (had && ctx.now.getTime() - Date.parse(had.at) <= PERSON_REFUSED_GAP_MS ? had.times : 0) + 1;
-  if (times >= PERSON_REFUSALS) delete ctx.marks.refused; else ctx.marks.refused = { times, at: ctx.now.toISOString() };
+  const times = (had?.tip === tip && ctx.now.getTime() - Date.parse(had.at) <= PERSON_REFUSED_GAP_MS ? had.times : 0) + 1;
+  if (times >= PERSON_REFUSALS) delete ctx.marks.refused; else ctx.marks.refused = { tip, times, at: ctx.now.toISOString() };
   await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, ctx.now.toISOString());
   return times >= PERSON_REFUSALS;
 }
@@ -320,8 +320,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch moves from ${short(plan.expected)} to ${short(tip)}` });
     return train;
   }
-  if (ctx.marks?.refused && ctx.now.getTime() - Date.parse(ctx.marks.refused.at) < PERSON_REFUSED_WAIT_MS) {
-    ctx.log(`  ${repo}: GitHub refused the last landing; the next one waits a minute`);
+  if (ctx.marks?.refused?.tip === tip && ctx.now.getTime() - Date.parse(ctx.marks.refused.at) < PERSON_REFUSED_WAIT_MS) {
+    ctx.log(`  ${repo}: GitHub refused the landing of ${short(tip)}; the next try waits a minute`);
     return train;
   }
 
@@ -436,8 +436,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       return train;
     }
     // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the PR's car for
-    // the next pass and lands the highest green car below it (when `green` is given), until it failed REVIEW_READ_FAILURES times in a
-    // row; then what the mirror last held decides, so the rest lands. So do other reviewers' new open findings that would start a
+    // the next pass and lands the highest green car below it (when `green` is given), until it failed in enough
+    // landings in a row (live-reads.ts); then the reviews the mirror last held decide, so the rest lands. So do other reviewers' new open findings that would start a
     // fix-up, read live beside it (src/task/outside.ts): the planner starts it. The approver's write access is read
     // last, since the landing is pushed as the app and GitHub checks nobody's. A PR that leaves does so as an ejected one does: the
     // cars from its own are rebuilt without it, and a car of one ends. Not under a car held for its triage (keptForTriage): the PR
@@ -553,7 +553,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     if (posted && !posted.ok) {
       const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
       ctx.log(`  ${topCar.branch}: not landed: ${why}`);
-      return await refused(why, !posted.denied || !(await askPerson(ctx)));
+      return await refused(why, !posted.denied || !(await askPerson(ctx, tip)));
     }
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
@@ -573,7 +573,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       // A push the rules refuse, pass after pass (askPerson), waits for a person: each PR asks, leaves the queue and so its car, and is not landed again until a
       // yes, a new head or a move of the default branch (src/item/facts.ts). Any other refusal (the default branch moved, GitHub or
       // the network) is read again by the next pass, which sees the new head as an outside push if it moved.
-      return await refused(why, !(rules !== null || PERSON_REFUSAL.test(why)) || !(await askPerson(ctx)));
+      return await refused(why, !(rules !== null || PERSON_REFUSAL.test(why)) || !(await askPerson(ctx, tip)));
     }
     if (ctx.marks?.refused) {
       delete ctx.marks.refused;
@@ -656,8 +656,8 @@ type LiveReading = { out: string } | { unread: string } | { open: OutsideRef[] }
  * reviewers' open findings, many members per query (live-reads.ts readMembers); a member an earlier pass read minutes ago is not read again
  * (keptReadings). Once every member is read, all of it is stored in one write, which takes the members' leases (`leases`), and each item is told of an outside reading with open
  * findings, or that is not the one stored before (ItemEvent `outside-read`), so the findings it lands with are named. A member leaves when a writer's review holds it,
- * never because a read failed: one whose read failed, or found the PR at another head, waits, and from its REVIEW_READ_FAILURES'th
- * failed read in a row it is judged by the reviews and findings the mirror last held (lastKnown). When GitHub's rate limit holds back a read, what was read
+ * never because a read failed: one whose read failed, or found the PR at another head, waits, and once
+ * the reads of enough landings failed (keepReadings) it is judged by the reviews the mirror last held (lastKnown). When GitHub's rate limit holds back a read, what was read
  * until then is stored and told, and its error is thrown.
  * A member its car keeps although its PR was pushed to (`car`) is judged by the findings on the version that lands (discussion.ts
  * versionOf), as they stood when it began to ride (ItemRow.mergeRiding). That reading says nothing of the PR's head, so it is not
@@ -715,19 +715,18 @@ async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember
   const news = reads.outside.filter((o) => o.open.length > 0 || stored.news.has(o.item.number)).map((o) => ({ item: o.item, at: o.at, kind: "outside-read" as const, head: o.head, readAt: o.at }));
   if (news.length) await (ctx.deps.tell ?? ((events) => emitTogether(db, events)))(news).catch((e: unknown) => ctx.log(`  ${repo}: the outside readings were not told to the items: ${e instanceof Error ? e.message : String(e)}`));
   const again = !!limit || unread.length > 0 || moved.length > 0 || !leases.held();
-  await keepReadings(ctx, again ? new Map([
+  const due = await keepReadings(ctx, again ? new Map([
     ...[...kept.keys()].map((n) => [n, ctx.marks!.read![n]!] as const), ...reads.outside.map((o) => [o.item.number, { head: o.head, at: o.at }] as const),
-  ]) : null);
+  ]) : null, limit ? [] : unread);
   if (limit) throw limit.error;
   for (const n of moved) out.set(n, { unread: "GitHub shows it at another head" });
-  const failures = (n: number): number => Math.max(stored.gates.get(n) ?? 0, stored.outside.get(n) ?? 0);
-  const last = await lastKnown(ctx, unread.filter((m) => failures(m.number) >= REVIEW_READ_FAILURES));
+  const last = await lastKnown(ctx, due, own);
   for (const m of unread) {
     const mirror = last.get(m.number);
     if (!mirror) { out.set(m.number, { unread: "its reviews and other reviewers' findings could not be read" }); continue; }
-    const by = heldBy(mirror.reviews, instructed.get(m.number) ?? new Map());
-    ctx.log(`  ${repo}#${m.number}: its reviews and findings could not be read ${failures(m.number)} times in a row; ${by.length ? "the last ones read hold it" : "it lands on the last ones read"}`);
-    out.set(m.number, by.length ? { out: heldReason(by) } : { open: mirror.open });
+    const by = heldBy(mirror, instructed.get(m.number) ?? new Map());
+    ctx.log(`  ${repo}#${m.number}: its reviews and findings could not be read landing after landing; ${by.length ? "the last reviews read hold it" : "it lands on the last reviews read"}`);
+    out.set(m.number, by.length ? { out: heldReason(by) } : { open: [] });
   }
   return out;
 }

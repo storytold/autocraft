@@ -562,8 +562,8 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * check of the cars' merge onto that head (src/merge/train/outside.ts mergeUnchecked), with the tip of the lowest car that conflicts
  * and waits for the cars below it to land (`conflict`; absent when every car merges). `unread`, by car id: since when the car waits for
  * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `read`, by PR number: the head and time of
- * the live readings of a landing that waits for others (src/merge/train/live-reads.ts). `asked`, by car id: how often its PR was closed
- * and reopened to start its CI, and when last (src/merge/train/silence.ts). `refused`: the landings in a row GitHub refused for a reason a person clears, and
+ * the live readings of a landing that waits for others, and `unreadMembers`: the landings in a row that could not read a PR, since when
+ * (src/merge/train/live-reads.ts). `asked`, by car tip: how often its PR was closed and reopened, then replaced, to start its CI, and when last (src/merge/train/silence.ts). `refused`: the landings of a tip in a row GitHub refused for a reason a person clears, and
  * the last of them (src/merge/train/land.ts). `version`: the code version that noted them (a
  * release forgets them).
  */
@@ -574,8 +574,9 @@ export type TrainMarks = {
   merges?: { head: string; tip: string; conflict?: string };
   unread?: Record<string, { since: string; at: string }>;
   read?: Record<string, { head: string; at: string }>;
-  asked?: Record<string, { times: number; at: string }>;
-  refused?: { times: number; at: string };
+  asked?: Record<string, { times: number; at: string; refused?: true }>;
+  refused?: { tip: string; times: number; at: string };
+  unreadMembers?: Record<string, { head: string; times: number; since: string }>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */

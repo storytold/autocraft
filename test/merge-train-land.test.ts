@@ -21,7 +21,7 @@ import { gateRow } from "../src/merge/writer-reviews.ts";
 import { handleOutside, headNow, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/train/pass.ts";
-import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, PAUSED_NOTE, SILENT_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
+import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, PAUSED_NOTE, SILENT_NOTE, SILENT_PERSON_NOTE, TIP_MISSING, UNREPORTED_NOTE } from "../src/merge/train/ci.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { handleFailures, startLayers } from "../src/merge/train/failure.ts";
 import { madeWithOthers } from "../src/merge/train/resolve.ts";
@@ -566,14 +566,14 @@ async function landingWith(fault: (q: string, pass: number) => unknown) {
   const events: MergeEvent[] = [];
   let n = 0;
   const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
-  const pass = async () => {
+  const pass = async (minute = 0) => {
     const at = ++n;
-    const ctx = ctxOf(w, two.waiting, two.heads, fakeCi().ci, events);
+    const ctx = { ...ctxOf(w, two.waiting, two.heads, fakeCi().ci, events), now: new Date(Date.parse(T0) + minute * 60_000) };
     const github = ctx.deps.querier;
     const query = async (q: string, v: object) => fault(q, at) ?? await github.query(q, v);
     const train = await loadTrain(w.db, REPO);
     const green = new Set(two.cars.map((c) => c.id));
-    await land({ ...ctx, marks, deps: { ...ctx.deps, querier: { spent: 0, remaining: 5000, query } as never } }, train, planLanding(train, green, two.m0), green);
+    await land({ ...ctx, marks, deps: { ...ctx.deps, querier: { spent: 0, remaining: 5000, query } as never } }, train, planLanding(train, green, await w.remoteMain()), green);
     return await w.remoteMain();
   };
   const left = () => events.flatMap((e) => (e.kind === "left-car" ? [e.item.number] : []));
@@ -625,15 +625,24 @@ test("a push GitHub refuses for a person's reason is tried again for a few passe
   await w.db.close();
 });
 
-test("reviews GitHub never gives are judged by the mirror's last ones: the PR lands, or leaves for the review that holds it", async () => {
-  for (const held of [false, true]) {
-    const l = await landingWith((q) => (reviewRead(q) && q.includes("pr1:") ? down() : undefined));
-    if (held) await saveGates(l.w.db, [gateRow(REPO, 1, [{ login: "mira", state: "CHANGES_REQUESTED", at: "2026-11-30T00:00:00.000Z" }], T0)]);
-    for (let i = 1; i <= 2; i++) assert.equal(await l.pass(), l.m0, "it waits first");
-    assert.deepEqual(l.left(), []);
-    const main = await l.pass();
-    if (held) assert.deepEqual([main, l.left()], [l.m0, [1]]);
-    else assert.deepEqual([main, l.left()], [l.c2, []]);
+test("reviews GitHub never gives are judged by the mirror's last ones once enough landings failed, and by none it does not hold whole and current", async () => {
+  const APPROVED: LiveReview = { login: "mira", state: "APPROVED", at: "2026-11-30T00:00:00.000Z" };
+  // `waits`: the PR stays unread and the car below it lands.
+  const cases: Record<string, { gate?: LiveReview[] | null; newer?: true; upper: "lands" | "leaves" | "waits" }> = {
+    "no writer asks for changes": { gate: [APPROVED], upper: "lands" },
+    "a writer asks for changes": { gate: [{ ...APPROVED, state: "CHANGES_REQUESTED" }], upper: "leaves" },
+    "the mirror could not hold them whole": { gate: null, upper: "waits" },
+    "the mirror has none": { upper: "waits" },
+    "a review is newer than them": { gate: [APPROVED], newer: true, upper: "waits" },
+  };
+  for (const [what, { gate, newer, upper }] of Object.entries(cases)) {
+    const l = await landingWith((q) => (reviewRead(q) && q.includes("pr2:") ? down() : undefined));
+    if (gate !== undefined) await saveGates(l.w.db, [{ ...gateRow(REPO, 2, gate ?? [], T0), ...(gate ? {} : { reviews: null }) }]);
+    if (newer) await l.w.db.prepare("INSERT INTO comments (id, repo, number, kind, author, body, created_at) VALUES ('c1', 'app', 2, 'review', 'dana', 'no', ?)").run("2026-12-01T10:01:00.000Z");
+    assert.equal(await l.pass(), l.c1, `${what}: the car below lands`);
+    for (const minute of [0, 1]) assert.equal(await l.pass(minute), l.c1, `${what}: three failures in a row are not yet an outage`);
+    assert.equal(await l.pass(4), upper === "lands" ? l.c2 : l.c1, what);
+    assert.deepEqual(l.left(), upper === "leaves" ? [2] : [], what);
     await l.w.db.close();
   }
 });
@@ -1896,15 +1905,19 @@ test("a car GitHub gives no answer for keeps its place and the tries it counted,
     await updateCars(w.db, REPO, [{ id: top.id, at: T0, set: { state: "checking", pr: null, prAt: null, fork: null, summary } }]);
     const { ci } = fakeCi();
     let down = true;
-    const start: CarCi["start"] = async (car) => (down ? { ok: false, error: "push failed: HTTP 502", waits: "answer" } : ci.start(car));
+    let starts = 0;
+    const start: CarCi["start"] = async (car) => { starts++; return down ? { ok: false, error: "push failed: HTTP 502", waits: "answer" } : ci.start(car); };
     const events: MergeEvent[] = [];
     const pass = async (hour: number) => {
       const ctx = { ...ctxOf(w, waiting, heads, { ...ci, start }, events), now: new Date(Date.parse(T0) + hour * 3_600_000) };
       return (await startPending(ctx, await loadTrain(w.db, REPO), {})).cars.map((c) => [c.id, c.state]);
     };
     for (let hour = 1; hour <= CAR_PUBLISH_TRIES + 1; hour++) assert.deepEqual(await pass(hour), [[cars[0]!.id, "open"], [top.id, "checking"]]);
+    const before = starts;
+    await pass(CAR_PUBLISH_TRIES + 1.1);
+    assert.equal(starts, before, "not again before its wait is over");
     const row = await w.db.k.selectFrom("merge_batches").select("summary").where("id", "=", top.id).executeTakeFirstOrThrow();
-    assert.match(row.summary!, tries ? new RegExp(`start try ${tries}\\).*502`) : /^CI not started yet: .*502/);
+    assert.match(row.summary!, tries ? new RegExp(`start try ${tries}, ${CAR_PUBLISH_TRIES + 1} without an answer\\).*502`) : new RegExp(`\\(${CAR_PUBLISH_TRIES + 1} without an answer\\).*502`));
     down = false;
     assert.deepEqual(await pass(CAR_PUBLISH_TRIES + 2), [[cars[0]!.id, "open"], [top.id, "open"]]);
     assert.deepEqual(events.filter((e) => e.kind === "left-car"), []);
@@ -2235,7 +2248,8 @@ test("a car that conflicts with the default branch does not wait for a car below
 
 test("a car that holds only an approved version pushed to since holds nothing up: a switch or a check that never reports ends the wait of a conflict above it, and a repaired default branch rebuilds it", async () => {
   for (const why of ["switch", "unreported", "repaired"] as const) {
-    const { w, m0, head, heads, one, stack, pass, cars, mainCi, unreported, ride } = await conflictWorld();
+    const { w, m0, head, heads, one, stack, pass, cars, mainCi, unreported, reopens, ride } = await conflictWorld();
+    reopens.on = true;
     const riding = [await ride()];
     const others = new Map([[2, heads.get(2)!], [3, heads.get(3)!]]);
     let events: MergeEvent[];
@@ -2729,26 +2743,34 @@ test("when the conflict of several cars is gone, each gets a new PR and its CI",
   }
 });
 
-test("a car whose CI never starts is asked for again in place from the report bound on, whatever other checks say, and neither fails nor is rebuilt", async () => {
+test("a car whose CI never starts, or lacks a required check, has its PR reopened a few times, then replaced once, and then waits for a person", async () => {
   // The bot passed, failed (as on the default branch, or not known), never ended, or a required check is missing.
-  for (const [bot, required, asMain] of [["success", []], ["skipped", []], ["failure", []], ["failure", [], true], [null, []], ["success", ["test"]], ["failure", ["test"], true]] as const) {
+  for (const [bot, required, asMain, ran] of [["success", []], ["skipped", []], ["failure", []], ["failure", [], true], [null, []], ["success", ["test"]], ["failure", ["test"], true], ["success", ["test"], false, true]] as const) {
     const w = await world();
     const { gh, pass, cars } = await realCi(w, CI_FILE, required);
-    const what = `bot ${bot}${asMain ? " as main" : ""}, required ${required.join() || "none"}`;
+    const what = `bot ${bot}${asMain ? " as main" : ""}, required ${required.join() || "none"}${ran ? ", CI ran" : ""}`;
     gh.asMain = !!asMain;
     gh.bot = bot;
     gh.actions = false;
+    if (ran) gh.runs = () => [{ status: "completed", conclusion: "success" }];
     const waits = (await pass()).cars;
     assert.deepEqual(waits.map((c) => c.id), cars.map((c) => c.id), what);
-    assert.ok(waits[0]!.summary?.startsWith(SILENT_NOTE), what);
-    for (let i = 1; i <= 6; i++) {
+    assert.ok(waits[0]!.summary?.startsWith(ran ? UNREPORTED_NOTE : SILENT_NOTE), what);
+    const steps: { asked: number; pr: number }[] = [];
+    let last: Car[] = [];
+    for (let i = 1; i <= 8; i++) {
       gh.now += 5 * 3_600_000;
       for (let same = 0; same < 2; same++) {
         const r = await pass();
-        assert.deepEqual([r.merged, r.ejected, r.cars.map((c) => c.id), r.cars.map((c) => c.firstFailedAt && c.failedJob?.startsWith(SILENT_NOTE))].flat().filter((x) => typeof x === "number"), cars.map((c) => c.id), what);
-        assert.equal(gh.asked.filter((c) => c === cars[0]!.id).length, i, `${what}: once per wait, not once per pass`);
+        assert.deepEqual([r.merged, r.ejected, r.cars.map((c) => c.tip)], [[], [], cars.map((c) => c.tip)], what);
+        last = r.cars;
       }
+      steps.push({ asked: gh.asked.filter((c) => c === cars[0]!.id).length, pr: last[0]!.pr!.number });
     }
+    assert.deepEqual(steps.slice(0, 3), [1, 2, 3].map((asked) => ({ asked, pr: 901 })), `${what}: once per wait, not once per pass`);
+    assert.ok(steps[3]!.pr !== 901, `${what}: then a new PR`);
+    assert.deepEqual(new Set(steps.slice(3).map((x) => `${x.asked} ${x.pr}`)).size, 1, `${what}: only once`);
+    assert.ok(last[0]!.summary?.startsWith(ran ? UNREPORTED_NOTE : SILENT_PERSON_NOTE), `${what}: ${last[0]!.summary}`);
     if (bot === "success" && !required.length) {
       gh.runs = () => [{ status: "completed", conclusion: "success" }];
       assert.deepEqual((await pass()).merged, [1, 2], "the CI GitHub starts at last lands the cars");
@@ -2777,12 +2799,13 @@ test("a car GitHub keeps finding in conflict, also on the default branch's head,
   const { gh, pass, head } = await realCi(w, CI_FILE);
   gh.pr = () => ({ mergeable: false });
   assert.equal((await pass()).cars[0]!.base, head);
-  const ids = (await pass()).cars.map((c) => c.id);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     gh.now += 5 * 3_600_000;
-    const r = await pass();
-    assert.deepEqual([r.ejected, r.cars.map((c) => c.id)], [[], ids]);
+    assert.deepEqual((await pass()).ejected, []);
   }
+  const ids = (await pass()).cars.map((c) => c.id);
+  gh.now += 5 * 3_600_000;
+  assert.deepEqual((await pass()).cars.map((c) => c.id), ids);
   assert.ok(gh.asked.length > 0);
   await w.db.close();
 });

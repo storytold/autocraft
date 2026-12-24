@@ -104,7 +104,7 @@ export const TIP_BUILD_JOB = "AutoCraft tip build";
 const PR_URL = /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\/pull\/(\d+)$/;
 const oneLine = (s: string, n = 300): string => s.replace(/\s+/g, " ").trim().slice(0, n);
 /** Whether a write of a car's start failed with no word about the car: GitHub or the network gave no answer, a rate limit, or a write that could not go out. */
-const noAnswer = (e: unknown): boolean => e instanceof WritePacedError || isUnsent(e) || rateLimited(String((e as Error)?.message ?? e)) || infraOf(e) === "service";
+const noAnswer = (e: unknown): boolean => e instanceof WritePacedError || isUnsent(e) || rateLimited(String((e as Error)?.message ?? e)) || infraOf(e) === "service" || /is not visible yet/.test(String((e as Error)?.message ?? e));
 const textOf = (e: unknown): string => oneLine(String((e as Error).message ?? e));
 
 /** A GitHub login as it may be named in a PR text; anything else (not a login) is not named. */
@@ -322,26 +322,41 @@ export const SILENT_NOTE = "no check reported on the car's PR";
 /** Summary prefix of a car whose CI GitHub does not start because its PR conflicts with the default branch (pass.ts readCars). */
 export const CONFLICT_NOTE = `${SILENT_NOTE}: GitHub starts no CI on a PR that conflicts with the default branch`;
 
-export type SilentVerdict = { kind: "wait"; until: string; note: string } | { kind: "ask"; note: string };
+/**
+ * Summary prefix of a car whose CI GitHub starts neither when its PR is reopened nor on a new one: a person looks at the repository
+ * (src/health-checks.ts trainSilentCheck). The car keeps its place, and the other cars go on.
+ */
+export const SILENT_PERSON_NOTE = `${SILENT_NOTE} by its CI, also after its PR was reopened and replaced; a person checks why the repository starts none`;
+/** The times a car's PR is closed and reopened before it is replaced once. `CarAsks.times` past it: it was replaced. */
+export const CAR_RUNS_ASKS = CAR_RUNS_ASK_MIN.length;
+/** How often GitHub was asked for the CI of a car's tip, and when last (TrainMarks `asked`). `refused`: GitHub does not reopen its PR, which is due for a new one. */
+export type CarAsks = { times: number; at: string; refused?: true };
+
+export type SilentVerdict = { kind: "wait" | "ask" | "replace" | "person"; note: string };
 
 /**
  * A car whose CI did not report (no check did; `untested`: only checks that are not its CI): it waits until twice the repo's CI time, at least
- * 30 minutes, after its PR opened; then GitHub is asked for its CI again in place (silence.ts askForRuns), and again after each
- * CAR_RUNS_ASK_MIN in turn from the last time (`asked`). That GitHub stays silent never fails a car. Pure.
+ * 30 minutes, after its PR opened; then its PR is closed and reopened (`ask`), again after each CAR_RUNS_ASK_MIN in turn, then replaced once
+ * (`replace`), and when the new PR is silent at its own bound a person is asked (`person`). That GitHub stays silent never fails a car. Pure.
  */
-export function silentCar(car: Pick<Car, "prAt" | "createdAt">, ciMs: number, now: Date, untested = false, asked?: { times: number; at: string }): SilentVerdict {
+export function silentCar(car: Pick<Car, "prAt" | "createdAt">, ciMs: number, now: Date, untested = false, asked?: CarAsks): SilentVerdict {
   const silent = untested ? `${SILENT_NOTE} by its CI` : SILENT_NOTE;
   const bound = ciReportBoundMs(ciMs);
   const minutes = Math.round(bound / 60_000);
   const opened = Date.parse(car.prAt ?? car.createdAt);
-  // A PR opened after the last time is another one.
-  const last = asked && Date.parse(asked.at) >= opened ? asked : undefined;
-  const due = last ? Date.parse(last.at) + CAR_RUNS_ASK_MIN[Math.min(last.times, CAR_RUNS_ASK_MIN.length) - 1]! * 60_000 : opened + bound;
-  if (now.getTime() >= due) return { kind: "ask", note: `${silent} within ${minutes} minutes; its PR is closed and reopened to start its CI` };
-  const until = new Date(due).toISOString();
-  return { kind: "wait", until, note: last
-    ? `${silent} within ${minutes} minutes; its PR was closed and reopened ${last.times === 1 ? "once" : `${last.times} times`} to start its CI, the next time at ${until.slice(11, 16)} UTC`
-    : `${silent} yet; the ${minutes}-minute bound ends at ${until.slice(11, 16)} UTC` };
+  const times = asked?.times ?? 0;
+  // Counted from the last time its PR was reopened, or from when a newer PR opened.
+  const again = asked && !asked.refused && times <= CAR_RUNS_ASKS && Date.parse(asked.at) >= opened;
+  const due = again ? Date.parse(asked.at) + CAR_RUNS_ASK_MIN[times - 1]! * 60_000 : opened + bound;
+  if (now.getTime() < due) {
+    const at = `${new Date(due).toISOString().slice(11, 16)} UTC`;
+    return { kind: "wait", note: again
+      ? `${silent} within ${minutes} minutes; its PR was closed and reopened ${times === 1 ? "once" : `${times} times`} to start its CI, which has until ${at}`
+      : `${silent} yet; the ${minutes}-minute bound ends at ${at}` };
+  }
+  if (times > CAR_RUNS_ASKS) return { kind: "person", note: SILENT_PERSON_NOTE };
+  return times === CAR_RUNS_ASKS ? { kind: "replace", note: `${silent} after its PR was closed and reopened; it gets a new PR` }
+    : { kind: "ask", note: `${silent} within ${minutes} minutes; its PR is closed and reopened to start its CI` };
 }
 
 // ---- GitHub ------------------------------------------------------------------------
@@ -686,8 +701,9 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     for (const car of cars) {
       try {
         const facts = await factsAt(repo, car.tip, car.runIds);
-        // A car whose runs GitHub counts but does not list is not one whose CI did not start.
-        if (facts.partial && !ranFor(facts.runs, "pull_request")) throw new Error("GitHub's list of its runs is not complete");
+        // A car whose runs GitHub counts but does not list is not one whose CI did not start, until it goes on past the report bound.
+        const late = now().getTime() >= Date.parse(car.prAt ?? car.createdAt) + ciReportBoundMs(o.reads?.params.ciMs ?? 0);
+        if (facts.partial && !late && !ranFor(facts.runs, "pull_request")) throw new Error("GitHub's list of its runs is not complete");
         read.push({ car, facts });
       } catch (e) {
         out.set(car.id, e instanceof Error ? e : new Error(String(e)));
@@ -1003,7 +1019,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           if (m) open.set(car.id, { number: Number(m[1]), url });
         }
       } catch (e) {
-        for (const car of ready) refuse(car, textOf(e), "answer");
+        for (const car of ready) refuse(car, textOf(e), noAnswer(e) ? "answer" : undefined);
         ready = [];
       }
     }
@@ -1033,7 +1049,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       try {
         fork = await forkOf(w, g, deps.exec, login, repo, { run });
       } catch (e) {
-        for (const car of may.splice(0)) refuse(car, textOf(e), "answer");
+        for (const car of may.splice(0)) refuse(car, textOf(e), noAnswer(e) ? "answer" : undefined);
       }
     }
 

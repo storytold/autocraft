@@ -4,8 +4,8 @@ import type { Querier } from "../mirror.ts";
 import { ghRepo } from "../owners.ts";
 import { isRateLimited } from "./unsent.ts";
 
-/** Failed queries after which a read asks no more: GitHub is out, and what is left counts as not read. */
-const FAILED_QUERIES_MAX = 8;
+/** Failed queries in a row after which a read asks no more: GitHub is out, and what is left counts as not read. One PR among 100 that fails every query it is in takes 9. */
+const FAILED_QUERIES_MAX = 10;
 
 /**
  * `got`: each PR GitHub returned, with the time its query went out. `missing`: PRs GitHub answered twice that it does not have.
@@ -30,6 +30,7 @@ export async function readPrs<T extends object>(client: Querier, repo: string, n
       try {
         const data = (await client.query(prsQuery(part, fields), { ...ghRepo(repo) })) as { repository?: Record<string, T | null> | null } | null;
         if (!data?.repository) throw new Error("GitHub returned no repository");
+        failures = 0;
         for (const n of part) {
           const pr = data.repository[`pr${n}`];
           if (pr) out.got.set(n, { pr, at }); else absent.push(n);

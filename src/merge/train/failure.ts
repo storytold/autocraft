@@ -55,14 +55,14 @@ import { mergedByHand } from "./by-hand.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { buildCarrying, carries, PUSHED_SINCE, rebuildServes, replaceWithRides, ridesIn, whyLeft } from "./riding.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, SILENT_NOTE, silentCar, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, uncomparable, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { baseLookup, CarUnreadError, forgetUnread, haveCars, readingCar, rebuildStart } from "./commits.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceable, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, redHoldMs, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
 import { carFixLookup, madeWithOthers, resolutionAsks, resolutionLookup } from "./resolve.ts";
-import { askForRuns } from "./silence.ts";
+import { askForRuns, silenceOf } from "./silence.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, FirstFailure, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
 
@@ -1311,11 +1311,9 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     // Only other checks failed, with nothing known to be new, and the car's CI did not run: it is under the report bound (pass.ts readCars),
     // unless the car is paused: resumePaused brings it back.
     if (isPaused(car)) return { train, red: null };
-    const v = silentCar(car, ctx.params.ciMs, ctx.now, true, ctx.marks?.asked?.[car.id]);
+    const v = silenceOf(ctx, car, true);
     if (car.summary !== v.note) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary: v.note }, onlyIf: ACTIVE_BATCH }]);
-    // With every PR paused a rebuild would end the cars and start none.
-    if (v.kind === "wait" || await askForRuns(ctx, train, car) || !rebuildServes(ctx)) return { train, red: null };
-    return { train: await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: v.note, cause: "silent" }, o.rebuild), red: null };
+    return { train: await askForRuns(ctx, train, car, v, o.rebuild ?? {}) ?? train, red: null };
   }
   if (facts.failing !== "unread" && !facts.failing.length) {
     // Nothing new: the landing decides once everything ended, which a required check that never reports keeps from happening.

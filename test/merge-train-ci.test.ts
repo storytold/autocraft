@@ -210,6 +210,33 @@ test("a car whose members GitHub cannot read does not start, and neither that no
   await assert.rejects(githubCarCi(db, { ...deps, exec: git, querier: failing("rate limited"), root }).start(car!), /rate limited/, "a rate limit counts no try");
 });
 
+test("a start whose fork GitHub refuses to make counts a try, and one it gave no answer for counts none", async () => {
+  for (const [why, waits] of [["HTTP 403: Resource not accessible by personal access token", undefined], ["HTTP 502: Bad Gateway", "answer"]] as const) {
+    const w = await world();
+    await coreOn(w.db);
+    const member = sha("5");
+    await w.pr(5, { head: member });
+    const row = await ensureItemRow(w.db, { repo: "app", number: 5 }, "pr", NOW);
+    const by = { login: "op", at: NOW, via: "github" as const };
+    assert.ok(await writeItemRow(w.db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+    const gh: TrainDeps["exec"] = async (cmd, args, o) => {
+      if (cmd === "git") return exec(cmd, args, o);
+      if (args[1] === "user") return { code: 0, stdout: JSON.stringify({ login: "box", id: 7, node_id: "U_box" }), stderr: "" };
+      if (args[0] === "repo" && args[1] === "fork") return { code: 1, stdout: "", stderr: why };
+      return { code: args[0] === "api" ? 1 : 0, stdout: "", stderr: "HTTP 404: Not Found" };
+    };
+    const root = tmpdir("train-ci-fork");
+    const cache = new BatchGit(gh, root, "app");
+    await cache.init();
+    const tip = (await exec("git", ["-C", cache.dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "car"])).stdout.trim();
+    const [car] = await openBurst(w.db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }] }], NOW, "t");
+    const r = await githubCarCi(w.db, { exec: gh, querier: w.gh.querier, now: () => new Date(NOW), root, mainHead: async () => null }).start(car!);
+    assert.ok(!r.ok && r.error.includes(why), JSON.stringify(r));
+    assert.equal(r.waits, waits, why);
+    await w.db.close();
+  }
+});
+
 test("a large car's start reads its members' heads in one or two light queries, without their checks", async () => {
   const { db, deps } = await setup({});
   const git: TrainDeps["exec"] = async (cmd, args, o) => (cmd === "git" ? exec(cmd, args, o) : { code: 1, stdout: "", stderr: "no GitHub in this test" });

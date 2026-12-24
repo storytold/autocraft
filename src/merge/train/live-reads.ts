@@ -64,21 +64,44 @@ export async function keptReadings(ctx: PassCtx, members: readonly LandMember[],
   return out;
 }
 
-/** Keeps `readings` (by PR number, the head and time of each) for the next passes, or with null forgets those kept: the landing had them all. */
-export async function keepReadings(ctx: PassCtx, readings: ReadonlyMap<number, { head: string; at: string }> | null): Promise<void> {
-  if (!ctx.marks || (!readings && !ctx.marks.read)) return;
-  if (readings) ctx.marks.read = Object.fromEntries(readings);
-  else delete ctx.marks.read;
-  await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, ctx.now.toISOString());
+/** The failed reads of a member in a row, by landings, from which it is judged by the mirror's last reviews, and the least time from the first of them. */
+const UNREAD_LANDINGS = 3;
+const UNREAD_MIN_MS = 3 * 60_000;
+
+/**
+ * Keeps `readings` (by PR number, the head and time of each) for the next passes and counts the failed read of each of `unread`; with
+ * null readings the landing had them all, and what was kept is forgotten. Returns those of `unread` whose reads failed long enough.
+ */
+export async function keepReadings(ctx: PassCtx, readings: ReadonlyMap<number, { head: string; at: string }> | null, unread: readonly LandMember[]): Promise<LandMember[]> {
+  const marks = ctx.marks;
+  if (!marks || (!readings && !marks.read && !marks.unreadMembers)) return [];
+  const at = ctx.now.toISOString(), had = marks.unreadMembers ?? {};
+  const counts = new Map(unread.map((m) => {
+    const was = had[m.number];
+    return [m.number, was?.head === m.head ? { ...was, times: was.times + 1 } : { head: m.head, times: 1, since: at }] as const;
+  }));
+  delete marks.read;
+  delete marks.unreadMembers;
+  if (readings) marks.read = Object.fromEntries(readings);
+  if (counts.size) marks.unreadMembers = Object.fromEntries(counts);
+  await saveTrainMarks(ctx.db, ctx.repo, marks, at);
+  return unread.filter((m) => { const c = counts.get(m.number)!; return c.times >= UNREAD_LANDINGS && ctx.now.getTime() - Date.parse(c.since) >= UNREAD_MIN_MS; });
 }
 
-/** What the mirror last said of `members`, whose live reads keep failing: no reviews and no findings where it holds none at their heads. */
-export async function lastKnown(ctx: PassCtx, members: readonly LandMember[]): Promise<Map<number, StoredReading>> {
-  if (!members.length) return new Map();
+/**
+ * The writers' reviews the mirror last held of `members`, whose live reads keep failing. A member is left out, so it stays unread, when
+ * the mirror holds none it could read whole, or shows a review newer than them.
+ */
+export async function lastKnown(ctx: PassCtx, members: readonly LandMember[], own: (login: string) => boolean): Promise<Map<number, WriterReview[]>> {
+  const out = new Map<number, WriterReview[]>();
+  if (!members.length) return out;
   const keys = members.map((m) => ({ repo: ctx.repo, number: m.number }));
   const [gates, outside] = await ctx.db.together(() => Promise.all([loadGates(ctx.db, keys), loadOutsideReads(ctx.db, keys)]));
-  return new Map(members.map((m) => {
-    const o = outside.get(itemId({ repo: ctx.repo, number: m.number }));
-    return [m.number, { reviews: reviewsOf(gates.get(`${ctx.repo}#${m.number}`)?.reviews) ?? [], open: o?.head === m.head ? o.open ?? [] : [] }];
-  }));
+  for (const m of members) {
+    const gate = gates.get(`${ctx.repo}#${m.number}`), o = outside.get(itemId({ repo: ctx.repo, number: m.number })) ?? null;
+    const reviews = reviewsOf(gate?.reviews);
+    const at = [gate?.read_at, o?.at].flatMap((x) => (x ? [x] : [])).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null;
+    if (reviews && newerActivity(o && { ...o, at }, own, m.head, [], ctx.now.toISOString()) === undefined) out.set(m.number, reviews);
+  }
+  return out;
 }

@@ -859,6 +859,22 @@ async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
 }
 
 /**
+ * A merge car whose CI GitHub starts neither when its PR is reopened nor on a new one (src/merge/train/silence.ts): the car waits in its
+ * place and only a person can say why the repository starts none. One entry per car; gone once its CI reports.
+ */
+async function trainSilentCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadCarsNoted }, { SILENT_PERSON_NOTE }] = await Promise.all([import("./data/merge/index.ts"), import("./merge/train/pass.ts")]);
+  const cars = await loadCarsNoted(db, SILENT_PERSON_NOTE);
+  if (!cars.length) return [ok("train-silent", "/merge-train", { group: "steps" })];
+  return cars.map((c) => ({
+    id: `train-silent:${c.repo}:${c.id}`, state: "warn", group: "steps", repo: c.repo, since: c.updatedAt, to: "/merge-train",
+    text: `GitHub starts no CI for merge car ${c.branch} in ${c.repo}, also after its pull request was reopened and replaced: check the repository's workflows (one that is disabled, a path filter the car does not match, no \`reopened\` trigger). The car waits, and the other cars go on`,
+    brief: "A merge car's CI does not start",
+  }) satisfies Check);
+}
+
+/**
  * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts readCars): a setup problem of the
  * repository, not of a PR, so a person sees the repo and the check here. Ok once no car waits for one.
  */
@@ -1108,7 +1124,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, trainSilentCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
