@@ -751,14 +751,14 @@ test("the approver's write access is read right before the landing: one who lost
   await lowered.w.db.close();
 });
 
-test("an outage that hides several approvers' access merges nothing and asks nobody, counts once however often the lane passes, and the PRs go on once a read works", async () => {
+test("an outage that hides several approvers' access holds the landing until the third counted failure, asks nobody and counts once however often the lane passes", async () => {
   for (const answer of [FAILED, { kind: "unavailable" }] as AppPermission[]) {
     const c = await approvedCars(() => answer);
     for (const minute of [0, 0, 1, 2, 6, 7]) await c.pass(minute);
     assert.deepEqual(c.left(), [], "passes in one outage window count one failure");
+    assert.equal(await c.w.remoteMain(), c.m0, "nothing landed yet");
     await c.pass(12);
-    assert.deepEqual(c.left().map((e) => e.number).sort(), [1, 2], "the third counted failure takes the PRs out of the train");
-    assert.equal(await c.w.remoteMain(), c.m0, "nothing landed on an unread permission");
+    assert.deepEqual([c.left(), await c.w.remoteMain()], [[], c.c2], "the third counted failure lands the PRs on the last known access");
 
     // An item reads the access again at most once in a while per process, so one kind of failure shows the recovery.
     for (const [number, login] of answer === FAILED ? [[1, "mira"], [2, "dana"]] as const : []) {
@@ -825,8 +825,9 @@ test("a read GitHub's rate limit holds back counts no failure, and a check that 
   await c.pass(20);
   await c.pass(30);
   assert.deepEqual(c.left(), [], "the failures before that check do not count");
+  assert.equal(await c.w.remoteMain(), c.m0);
   await c.pass(40);
-  assert.deepEqual(c.left().map((e) => e.number), [1]);
+  assert.deepEqual([c.left(), await c.w.remoteMain()], [[], c.c2]);
   await c.w.db.close();
 });
 
@@ -839,56 +840,21 @@ test("a PR whose approval is gone at the landing leaves its car", async () => {
   await c.w.db.close();
 });
 
-test("a fresh outside finding at the landing takes its PR out only while a fix-up would start for it, and a failed read takes nobody out", async () => {
-  const eve = { id: "T1", isResolved: false, isOutdated: false, path: "src/a.rs", line: 3, head: { nodes: [{ id: "C1", url: null, author: { login: "eve" }, createdAt: "2026-12-01T09:00:00.000Z", body: "The width overflows here." }] }, tail: { nodes: [] } };
-  const pass = async (before: (w: W) => Promise<void>, outside: Map<number, unknown[] | "fail">) => {
+test("a new outside finding at the landing, or a failed read of them, holds nothing up", async () => {
+  const eve = { id: "T1", isResolved: false, isOutdated: false, path: "src/a.rs", line: 3, head: { nodes: [{ id: "C1", url: null, author: { login: "eve" }, createdAt: "2026-12-01T09:00:00.000Z", body: "The width overflows." }] }, tail: { nodes: [] } };
+  for (const outside of [new Map<number, unknown[] | "fail">([[1, [eve]]]), new Map<number, unknown[] | "fail">([[1, "fail"]])]) {
     const w = await world();
-    const { m0, cars, waiting, heads } = await twoCars(w);
-    await savePermissions(w.db, [{ login: "eve", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }, { login: "sam", repo: REPO, permission: "read", checkedAt: new Date().toISOString() }]);
-    await before(w);
-    const events: MergeEvent[] = [];
+    const { c2, m0, cars, waiting, heads } = await twoCars(w);
+    await savePermissions(w.db, [{ login: "eve", repo: REPO, permission: "write", checkedAt: new Date().toISOString() }]);
+    const events: MergeEvent[] = [], told: string[] = [];
     const train = await loadTrain(w.db, REPO);
     const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, undefined, outside);
-    // The items have no checks here, so a re-check of one would take it out of the queue.
-    ctx.deps.tell = async () => {};
+    ctx.deps.tell = async (es) => { told.push(...es.map((e) => `${e.kind}:${e.item.number}`)); };
     await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
-    const out = { left: events.filter((e) => e.kind === "left-car").map((e) => e.item.number), moved: (await w.remoteMain()) !== m0 };
+    assert.deepEqual([events.filter((e) => e.kind === "left-car"), await w.remoteMain()], [[], c2]);
+    assert.equal(told.includes("outside-read:1"), outside.get(1) !== "fail", "the item is told of the finding it lands with");
     await w.db.close();
-    return out;
-  };
-  const found = new Map([[1, [eve]]]);
-  assert.deepEqual((await pass(async () => {}, found)).left, [1], "a fix-up would start: the PR leaves its car");
-  // Someone who cannot write to the repo, and someone whose permission nothing can read.
-  for (const login of ["sam", "stranger"]) {
-    const by = { ...eve, head: { nodes: [{ ...eve.head.nodes[0], author: { login } }] } };
-    assert.deepEqual(await pass(async () => {}, new Map([[1, [by]]])), { left: [], moved: true }, `${login} has no confirmed write access: the PR lands`);
   }
-  const resolved = (login: string, thread: object = eve) => new Map([[1, [{ ...thread, isResolved: true, resolvedBy: { login } }]]]);
-  assert.deepEqual((await pass(async () => {}, resolved("sam"))).left, [1], "someone without write access resolved the writer's thread: it still takes the PR out");
-  assert.deepEqual(await pass(async () => {}, resolved("eve")), { left: [], moved: true }, "a writer resolved it: the PR lands");
-  const rabbit = { ...eve, head: { nodes: [{ ...eve.head.nodes[0], author: { login: "coderabbitai", __typename: "Bot" } }] } };
-  assert.deepEqual(await pass(async () => {}, resolved("sam", rabbit)), { left: [], moved: true }, "anyone's resolution closes an app's thread");
-  const paused = await pass(async (w) => { await w.db.prepare("UPDATE tracked_repos SET fix_on = 0 WHERE name = ?").run(REPO); }, found);
-  assert.deepEqual(paused, { left: [], moved: true }, "the repo's Fix switch is off: it lands with the finding");
-  const usedUp = await pass(async (w) => {
-    const session = await insertSession(w.db, { item: { repo: REPO, number: 1 }, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: T0 });
-    for (let i = 0; i < 2; i++) {
-      const task = await insertTask(w.db, { item: { repo: REPO, number: 1 }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [], outsideOnly: true }, requestedBy: null, headAtStart: "a".repeat(40) }, T0);
-      await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "nothing-to-do", sessionId: session.id });
-    }
-  }, found);
-  assert.deepEqual(usedUp, { left: [], moved: true }, "the approval's outside fix-ups are used up: it lands with the finding");
-  const once = await pass(async (w) => {
-    const task = await insertTask(w.db, { item: { repo: REPO, number: 1 }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [], outsideOnly: true }, requestedBy: null, headAtStart: "a".repeat(40) }, T0);
-    await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "failed" });
-  }, found);
-  assert.deepEqual(once, { left: [], moved: true }, "a fix-up for the finding failed: it lands with it");
-  const denied = await pass(async (w) => {
-    await w.db.prepare("INSERT INTO items (repo, number, kind, state, title, author, head_oid, head_repo, maintainer_can_modify, created_at, updated_at) VALUES ('app', 1, 'pr', 'OPEN', 'PR 1', 'lee', 'h1', 'lee/app', 0, ?, ?)").run(T0, T0);
-  }, found);
-  assert.deepEqual(denied, { left: [], moved: true }, "the author's fork takes no push from AutoCraft: it lands with the finding");
-  const failed = await pass(async () => {}, new Map([[1, "fail"]]));
-  assert.deepEqual(failed, { left: [], moved: false }, "a failed read takes nobody out: the landing waits for the next pass");
 });
 
 test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {
@@ -999,11 +965,11 @@ async function leftAboveRed() {
   return { red: b!.id, after, events };
 }
 
-test("a car a PR left above a red car that waits is rebuilt on it with the waiting PRs: its tip tests everything below", async () => {
+test("a car a PR left above a red car that waits is rebuilt on it with its own other PRs, and takes in no waiting PR", async () => {
   const { red, after, events } = await leftAboveRed();
   assert.equal(after.cars[1]!.id, red, "the red car is kept");
-  assert.deepEqual(after.cars.slice(2).flatMap((c) => c.members.map((m) => m.number)).sort(), [4, 5]);
-  assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 5));
+  assert.deepEqual(after.cars.slice(2).map((c) => c.members.map((m) => m.number)), [[4]]);
+  assert.ok(!events.some((e) => e.item.number === 5), "#5 waits for a car of its own");
 });
 
 test("a car whose member's repo is paused keeps its integration PR open and does not land, and lands once the pause lifts", async () => {
@@ -1216,7 +1182,7 @@ test("a green car still marked as waiting for its triage does not hold a refused
 });
 
 /**
- * A packed car A [1, 2] on `main`, car B [3] on it, both open, and on top the moved car M [4, 5] (failure.ts moveRed) of red car R,
+ * A car A [1, 2] on `main`, car B [3] on it, both open, and on top the moved car M [4, 5] (failure.ts moveRed) of red car R,
  * unstarted while its triage, a queued ci-fix task on PR 5 asked for R, runs with PR 5 out of the merge queue. `waiting` holds 1–4.
  */
 async function movedTrain(w: W) {
@@ -1244,7 +1210,7 @@ async function movedTrain(w: W) {
   return { m0, cars: [a!, b!, m!], waiting, heads, task, summary };
 }
 
-test("a PR that left a car below a moved car waiting for its triage is rebuilt out: the cars are repacked and the moved car keeps its triage on top", async () => {
+test("a PR that left a car below a moved car waiting for its triage is rebuilt out: the cars are rebuilt one per old car and the moved car keeps its triage on top", async () => {
   const w = await world();
   const { m0, cars, waiting, heads, task, summary } = await movedTrain(w);
   const m = cars[2]!;
@@ -1260,8 +1226,7 @@ test("a PR that left a car below a moved car waiting for its triage is rebuilt o
   assert.ok(old.length === 3 && old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"), "A, B and the moved car are rebuilt because a PR left");
   const top = after.cars.at(-1)!;
   const under = after.cars.slice(0, -1);
-  assert.deepEqual(under.flatMap((c) => c.members.map((x) => x.number)).sort(), [2, 3], "the PRs below ride on without the held one");
-  assert.ok(under.length < 2, "packed into fewer cars than A and B");
+  assert.deepEqual(under.map((c) => c.members.map((x) => x.number)), [[2], [3]], "the PRs below ride on in their own cars, without the held one");
   assert.equal(under[0]!.base, m0);
   assert.deepEqual(top.members.map((x) => x.number), [4, 5], "the moved car keeps the PR its triage took out of the queue");
   assert.equal(top.moved, true);
@@ -1273,7 +1238,7 @@ test("a PR that left a car below a moved car waiting for its triage is rebuilt o
   await w.db.close();
 });
 
-test("a green packed car with a member that left does not cancel the moved car's triage through the landing guard", async () => {
+test("a green car with a member that left does not cancel the moved car's triage through the landing guard", async () => {
   const w = await world();
   const { m0, cars, waiting, heads, task } = await movedTrain(w);
   await hold(w.db, 1);
@@ -1286,12 +1251,12 @@ test("a green packed car with a member that left does not cancel the moved car's
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1], "only the held PR leaves; 4 and 5 stay in the moved car");
   assert.ok(!events.some((e) => e.kind === "car-fix-ended"), "the triage goes on");
   const top = after.cars.at(-1)!;
-  assert.notEqual(top.id, cars[2]!.id, "the moved car is rebuilt on top of the repacked cars");
+  assert.notEqual(top.id, cars[2]!.id, "the moved car is rebuilt on top of the rebuilt cars");
   assert.deepEqual(top.members.map((x) => x.number), [4, 5]);
   assert.equal(top.moved, true);
   assert.equal(top.fixTask, task.id);
   assert.equal(top.fixAt, cars[2]!.fixAt);
-  assert.deepEqual(after.cars.slice(0, -1).flatMap((c) => c.members.map((x) => x.number)).sort(), [2, 3]);
+  assert.deepEqual(after.cars.slice(0, -1).map((c) => c.members.map((x) => x.number)), [[2], [3]]);
   await w.db.close();
 });
 

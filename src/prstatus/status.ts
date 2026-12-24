@@ -1,6 +1,7 @@
 // The status comment of a started item, rendered from view() (design 7.3, 8.3): one comment per item, edited when its
 // `line` changes. Pure; the write is in write.ts. A change of the place in the merge queue past QUEUE_EXACT does not change
 // the line, so a merge or a new batch edits only the items near the front.
+import { ridesLine } from "../item/line.ts";
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
@@ -108,6 +109,7 @@ function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "dro
 export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
   const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
     : l.why === "cannot-push" ? t("Open findings of other reviewers that no fix-up worked through (AutoCraft cannot push to this branch: the author's fork does not allow edits by maintainers):")
+    : l.why === "merged" ? t("Open findings of other reviewers that no fix-up had worked through when the approved version merged:")
     : l.why === "failed" ? t("Open findings of other reviewers that no fix-up worked through (the fix-up for them did not finish):")
     : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
   return [head, ...l.findings.map((f) => {
@@ -308,7 +310,8 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   const people = peopleLine(v.people, approval !== null);
   if (people) out.push(people);
   if (approval) out.push(approval);
-  if (v.queue) out.push(queueLine(v.queue));
+  if (v.rides) out.push(ridesLine(v.rides));
+  else if (v.queue) out.push(queueLine(v.queue));
   if (v.landed) out.push(landedLine(v.landed, v.state));
   if (v.parts.length) {
     const s = partsShown(v, { login: o.login });

@@ -1,17 +1,17 @@
-// Other reviewers' findings on a PR that rides in a merge car (src/item/next.ts judgesOnly), over the real item core, train and guard and
-// a fake GitHub: the PR keeps its car while AutoCraft judges them, nothing lands meanwhile, and a finding to fix takes it out.
+// Other reviewers' findings on a PR in a merge car, over the real item core, train and guard and a fake GitHub: AutoCraft judges and
+// fixes them beside the car, which lands the approved version meanwhile.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { Command } from "../src/commands/contract.ts";
-import { effectsOf, loadItemRow, waitsDue } from "../src/data/item/index.ts";
+import { effectsOf, loadItemRow } from "../src/data/item/index.ts";
 import { bindTaskSession, endRun, insertRun, insertSession, insertTask, moveTask, saveOutsideRead, tasksOf } from "../src/data/task/index.ts";
 import { guardLand, guardTaskPush, type Live } from "../src/github/guard.ts";
-import { AUTO_RULE, JUDGING_HOLD_MS } from "../src/item/contract.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
-import { InfraError } from "../src/effects/infra.ts";
+import { views } from "../src/item/view.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
-import { pushPrHead } from "../src/task/gate.ts";
+import { statusText } from "../src/prstatus/status.ts";
 import type { OutsideOutcome, RunEnd, Task, TaskResult } from "../src/task/contract.ts";
 import { asJob } from "./budgets/budget.ts";
 import { carWorld, headOf, onePass, PASS_AT, TIP } from "./helpers/train-world.ts";
@@ -83,127 +83,60 @@ async function pass(w: World, ended: number | "running" = 0): Promise<{ landed: 
 const settled = (o: Partial<OutsideOutcome>): TaskResult => ({ summary: "Checked.", outsideN: 1, outside: [{ ...FINDING, n: 1, text: "The width overflows here.", outcome: "not-changed", reason: "src/a.rs:3 checks it", ...o } as OutsideOutcome] });
 const open: Live = async () => ({ state: "OPEN", head: HEAD, draft: false, mergeable: "MERGEABLE" });
 
-test("a merge command on a PR in its car keeps it there while the finding is judged, and the car lands once nothing is to be fixed", async () => {
+test("a car lands while a finding on one of its PRs is judged, and the finding is named", async () => {
   const w = await ruleCar();
   await say(w, 1, { word: "merge", fullReview: false });
   const fix = await claim(w, 2);
   assert.equal(fix.task.trigger.outsideOnly, true, "the new approval has the finding judged");
   const judged = await row(w);
-  assert.deepEqual([judged.state, judged.approved?.login, judged.mergePaused?.head, await left(w)], ["working", "maint", HEAD, 0]);
-  assert.deepEqual(await pass(w), { landed: false, gone: [], merged: [] });
-  assert.ok("refused" in await guardLand(w.db, "app", [{ number: 1, head: HEAD }], open));
-
-  await fix.ends({ end: "outcome", outcome: "nothing-to-do", result: settled({}) }, 5);
-  const check = await claim(w, 6);
-  assert.equal(check.task.scope, "fix-check", "the reason is checked");
-  assert.deepEqual(await pass(w), { landed: false, gone: [], merged: [] });
-  await check.ends({ end: "outcome", outcome: "replied", result: { summary: "The reason holds." } }, 8);
-  assert.deepEqual([(await row(w)).mergeQueued?.head, (await row(w)).mergePaused ?? null, await left(w)], [HEAD, null, 0]);
-  assert.deepEqual(await pass(w), { landed: true, gone: [], merged: [1, 2] });
+  assert.deepEqual([judged.state, judged.approved?.login, judged.mergeQueued?.head, await left(w)], ["working", "maint", HEAD, 0]);
+  assert.match(statusText([...(await views(w.db, [PR])).values()][0]!, { slug: null, base: null }).line, new RegExp(`approved version at ${HEAD.slice(0, 7)} stays in the merge train`));
+  const merged: number[] = [];
+  const { calls } = await asJob(w.db, () => onePass(w.db, { green: true, threads: new Map([[1, [THREAD]]]), apply: async (e) => { if (e.kind === "merged") merged.push(e.item.number); await reduceItem(w.db, { item: e.item, at: at(5), kind: "merge-event", event: e }); } }));
+  assert.ok(calls.writes.some((x) => x.startsWith(`push ${TIP}:`)));
+  assert.deepEqual(merged, [1, 2]);
+  const after = await row(w);
+  assert.deepEqual([after.state, after.outsideLeft?.why, after.outsideLeft?.findings.map((f) => f.id), (await live(w)).length], ["merged", "merged", ["T1"], 0]);
   await w.db.close();
 });
 
-test("a merge command while a finding of a rule-approved PR is judged already keeps its place too", async () => {
-  const w = await ruleCar();
-  await w.db.prepare("UPDATE tasks SET created_at = '2020-01-01T00:00:00.000Z' WHERE kind = 'fix'").run();
-  await recheckItem(w.db, PR, at(1), "recheck");
-  assert.ok((await row(w)).mergePaused?.judging, "a finding that starts a fix-up without a command holds the landing the same way");
-  await say(w, 2, { word: "merge", fullReview: false });
-  const held = await row(w);
-  assert.deepEqual([held.approved?.login, held.mergePaused?.head, held.mergePaused?.judging, await left(w)], ["maint", HEAD, at(1), 0]);
-  assert.deepEqual((await live(w)).map((t) => t.kind), ["fix"], "no review starts anew");
-  await w.db.close();
-});
-
-test("a finding to fix takes the PR out of its car before its fix is pushed", async () => {
+test("a fix-up of a PR in its car pushes, and the approved version rides on", async () => {
   const w = await ruleCar();
   await say(w, 1, { word: "merge", fullReview: false });
   const { task } = await claim(w, 2);
-  // Pushing before the item heard of the change is no lost fix: the layer's failure is tried again.
-  await assert.rejects(pushPrHead(w.db, { task, repo: "app", base: HEAD, commit: "f".repeat(40), diff: [] } as never, { live: open } as never), InfraError, "nothing is pushed while a car may land the head");
-  await reduceItem(w.db, { item: PR, at: at(4), kind: "outside-fix", taskId: task.id });
-  assert.deepEqual([(await row(w)).mergePaused ?? null, await left(w)], [null, 1]);
   assert.ok(!("refused" in await guardTaskPush(w.db, PR, task.id, HEAD, open)));
-  await recheckItem(w.db, PR, at(5), "recheck");
-  assert.equal((await row(w)).mergePaused ?? null, null, "it does not come back while the task runs");
-  assert.deepEqual((await pass(w)).gone, [1]);
+  const pushed = "f".repeat(40);
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run(pushed);
+  await reduceItem(w.db, { item: PR, at: at(4), kind: "head-moved", head: pushed, own: true, pusher: null });
+  assert.deepEqual([(await row(w)).mergeRiding?.head, await left(w)], [HEAD, 0]);
   await w.db.close();
 });
 
-test("a finding confirmed as blocking takes the PR out of its car, with no push too", async () => {
+test("a finding confirmed as blocking asks a person beside the car, and is filed when the car lands first", async () => {
   const w = await ruleCar();
   await say(w, 1, { word: "merge", fullReview: false });
   const fix = await claim(w, 2);
   await fix.ends({ end: "outcome", outcome: "failed", why: "the push check refused the change", result: settled({ outcome: "fixed", blocking: true, title: "The width overflows", body: "At src/a.rs:3." }) }, 5);
-  const after = await row(w);
-  assert.deepEqual([after.state, after.mergeQueued, after.mergePaused ?? null, await left(w)], ["asking", null, null, 1]);
-  assert.deepEqual(await pass(w).then((p) => p.gone), [1]);
+  assert.deepEqual([(await row(w)).state, (await row(w)).mergeQueued?.head, await left(w)], ["asking", HEAD, 0]);
+  await reduceItem(w.db, { item: PR, at: at(6), kind: "merge-event", event: { kind: "merged", item: PR, head: HEAD, sha: TIP, by: null } });
+  const filed = (await effectsOf(w.db, PR)).flatMap((e) => (e.effect.kind === "open-issue" ? [e.effect.title] : []));
+  assert.deepEqual(filed, ["The width overflows"]);
   await w.db.close();
 });
 
-/** Fix-up `fix` and the check of its reason end with nothing to fix. */
-async function nothingToFix(w: World, fix: Awaited<ReturnType<typeof claim>>, min: number, finding = FINDING): Promise<void> {
-  await fix.ends({ end: "outcome", outcome: "nothing-to-do", result: settled({ id: finding.id }) }, min);
-  await (await claim(w, min)).ends({ end: "outcome", outcome: "replied", result: { summary: "The reason holds." } }, min + 1);
-}
-
-test("a car waits for the judging of all its PRs together for one bounded time once its CI is green, and then lands the rest", async () => {
+test("a full review a person asked for that the landing came before is made after the merge", async () => {
   const w = await ruleCar();
-  await say(w, 1, { word: "merge", fullReview: false });
-  const fix = await claim(w, 2);
-  await recheckItem(w.db, PR, at(120), "recheck");
-  assert.equal((await row(w)).mergePaused?.head, HEAD);
-  assert.deepEqual((await pass(w, "running")).gone, [], "while its CI runs a judging holds nothing up, however long it takes");
-  assert.deepEqual((await pass(w, -20)).gone, []);
-  await nothingToFix(w, fix, 121);
-
-  // PR 2's judging begins as PR 1's is over: it has only what is left of the car's time.
-  await saveOutsideRead(w.db, { repo: "app", number: 2 }, headOf(2), [{ ...FINDING, id: "T2" }], at(122));
-  await recheckItem(w.db, { repo: "app", number: 2 }, at(122), "recheck");
-  const bound = JUDGING_HOLD_MS / 60_000;
-  assert.deepEqual(await pass(w, 1 - bound), { landed: false, gone: [], merged: [] });
-  assert.deepEqual((await pass(w, -bound)).gone, [2]);
-  assert.deepEqual((await pass(w)).merged, [1]);
-  await w.db.close();
-});
-
-test("a PR in no car keeps its place while it is judged for a bounded time, which a short time in the queue does not start anew", async () => {
-  const w = await ruleCar();
-  await w.db.prepare("UPDATE merge_batches SET state = 'superseded' WHERE repo = 'app'").run();
-  await say(w, 1, { word: "merge", fullReview: false });
-  await nothingToFix(w, await claim(w, 2), 10);
+  await say(w, 1, { word: "review" });
   assert.equal((await row(w)).mergeQueued?.head, HEAD);
-  await saveOutsideRead(w.db, PR, HEAD, [{ ...FINDING, id: "T2" }], at(13));
-  await recheckItem(w.db, PR, at(13), "recheck");
-  assert.equal((await row(w)).mergePaused?.judging, at(1));
-  await claim(w, 14);
-  const end = 1 + JUDGING_HOLD_MS / 60_000;
-  assert.deepEqual(await waitsDue(w.db, at(end - 1), { after: at(end - 2) }), []);
-  assert.deepEqual(await waitsDue(w.db, at(end), { after: at(end - 1) }), [PR], "its end re-plans the PR");
-  await recheckItem(w.db, PR, at(end), "recheck");
-  assert.deepEqual([(await row(w)).mergePaused ?? null, await left(w)], [null, 1]);
+  await reduceItem(w.db, { item: PR, at: at(6), kind: "merge-event", event: { kind: "merged", item: PR, head: HEAD, sha: TIP, by: null } });
+  assert.deepEqual((await live(w)).map((t) => [t.kind, t.scope]), [["review", "post-merge"]]);
   await w.db.close();
 });
 
-test("a merge command while a runner answers a question on the PR leaves it in its car", async () => {
+test("a row a process of the version before held out while a finding was judged is in the queue", async () => {
   const w = await ruleCar();
-  await insertTask(w.db, { item: PR, kind: "do", scope: "read-only", pushes: false, instruction: "why?", trigger: {}, requestedBy: { login: "maint", at: at(0), via: "github" }, headAtStart: HEAD }, at(0));
-  const chat = await claim(w, 1);
-  await say(w, 2, { word: "merge", fullReview: false });
-  assert.deepEqual([(await row(w)).mergePaused?.head, await left(w)], [HEAD, 0]);
-  assert.deepEqual(await pass(w), { landed: false, gone: [], merged: [] });
-  await chat.ends({ end: "outcome", outcome: "replied", result: { summary: "Because.", reply: "Because." } }, 3);
-  assert.deepEqual((await live(w)).map((t) => t.trigger.outsideOnly), [true], "the finding is judged once it is answered");
-  assert.deepEqual([(await row(w)).mergePaused?.head, await left(w)], [HEAD, 0]);
+  await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, merge_paused = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify({ head: HEAD, at: at(0), judging: at(1) }));
+  assert.ok(!("refused" in await guardLand(w.db, "app", [{ number: 1, head: HEAD }], open)));
+  assert.deepEqual(await pass(w), { landed: true, gone: [], merged: [1, 2] });
   await w.db.close();
-});
-
-test("a merge that asks for a full review or for work takes the PR out of its car", async () => {
-  for (const commands of [[{ word: "merge", fullReview: true }], [{ word: "do", form: "push", instructions: "rename the flag" }, { word: "merge", fullReview: false }]] as Command[][]) {
-    const w = await ruleCar();
-    await say(w, 1, ...commands);
-    assert.deepEqual([(await row(w)).mergeQueued, (await row(w)).mergePaused ?? null, await left(w)], [null, null, 1], JSON.stringify(commands));
-    assert.deepEqual((await pass(w)).gone, [1]);
-    await w.db.close();
-  }
 });

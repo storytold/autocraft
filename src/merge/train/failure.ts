@@ -62,11 +62,11 @@ import { allFailing, CAR_FIX_NOTE, failingOf as storedFailing, isPaused, PASSED,
 import { maxSuspects } from "../batch-blame.ts";
 import { baseLookup, CarUnreadError, forgetUnread, haveCars, readingCar, rebuildStart } from "./commits.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceable, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { conflictAt, liveCars, movedFrom, movedOnTop, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
+import { conflictAt, liveCars, movedFrom, pausedMembers, prSlots, rebuildFrom, rebuildUnder, reusePrs, stackOf, startCars, type RebuildOptions } from "./outside.ts";
 import { carAtBase, carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot, targetsOf } from "./redmain.ts";
 import { carFixLookup, madeWithOthers, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import { askForRuns, silenceOf } from "./silence.ts";
-import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, FirstFailure, NewCar, Params, PassCtx, Train } from "./types.ts";
+import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 import type { MergeEvent } from "./events.ts";
 
 /** A PR of a layer to build, at its head. */
@@ -770,7 +770,7 @@ export async function rebuildWithTriageFix(ctx: PassCtx, train: Train, idx: numb
 const ridersOf = (ctx: PassCtx, car: Car): number[] => car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number);
 
 /**
- * Whether the fix of car `car`'s triage is not taken for the versions that ride there: a car with a fix holds none (riding.ts mayRide),
+ * Whether the fix of car `car`'s triage is not taken for the versions that ride there: a car takes no fix while it holds one,
  * and the fix was made with their commits, so the car goes on with them and without it. Told once the fixed PR is back in the merge
  * queue, so whatever becomes of the car finds it there; from then on, whether it is queued or not.
  */
@@ -1176,19 +1176,18 @@ async function rerunEnded(ctx: PassCtx, before: Train, train: Train, readings: R
 }
 
 /**
- * Whether moved car `car` waits to start its CI, which needs every PR in the merge queue: its `gone` PRs are the one its triage took
- * out of the queue while the session runs, and the wait for the triage has not ended: the session runs, or has ended and the PR is not
- * back in the queue yet. Once the wait ended, a session still running is cancelled (`car-fix-ended`); the PR comes back to the queue,
- * and the car starts.
+ * Whether moved car `car` waits to start its CI for its triage, whose PR is in the merge queue (none in `gone`) or out of it (`gone`), and
+ * the wait for the triage has not ended: the session runs, or has ended and the PR is not back in the queue yet. Once the wait ended, a session still running is cancelled
+ * (`car-fix-ended`); the PR comes back to the queue, and the car starts.
  */
 export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarMember[]): Promise<boolean> {
-  if (!car.moved || car.fixTask === null || car.fixAt === null || gone.length !== 1) return false;
+  if (!car.moved || car.fixTask === null || car.fixAt === null || gone.length > 1) return false;
   const task = await loadTask(ctx.db, car.fixTask);
-  const m = gone[0]!;
+  const m = gone[0] ?? car.members[car.members.length - 1]!;
   if (!task || task.item.number !== m.number || task.headAtStart !== m.head) return false;
   const until = fixUntil(ctx, car.fixAt);
   // An ended session's PR comes back to the queue once the core read its end (as carFixed waits for it), within the wait.
-  if (!isLive(task)) return ctx.now.toISOString() < until;
+  if (!isLive(task)) return gone.length > 0 && ctx.now.toISOString() < until;
   if (ctx.now.toISOString() >= until && !ctx.dryRun) {
     await ctx.emit({ kind: "car-fix-ended", item: { repo: ctx.repo, number: m.number }, head: m.head, car: task.trigger.carFix?.car ?? car.id, reason: `the car's wait for it ended at ${until.slice(11, 16)} UTC` });
   }
@@ -1240,7 +1239,7 @@ async function withoutByHand(ctx: PassCtx, train: Train, car: Car, reading: CarC
   if (verdict.kind === "wait" && verdict.why === "rerun-running") return null;
   const text = `its CI failed, and ${list(merged)} merged on GitHub outside the merge queue; rebuilt without ${merged.length === 1 ? "it" : "them"}`;
   ctx.log(`  ${car.branch}: ${text}`);
-  return await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text, cause: "left" }, { ...o.rebuild, drop: new Set(merged), pack: true });
+  return await rebuildUnder(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text, cause: "left" }, { ...o.rebuild, drop: new Set(merged) });
 }
 
 /** The lowest red car's turn in handleFailures. Returns the train after. */

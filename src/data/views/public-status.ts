@@ -42,13 +42,13 @@ export async function loadPublicItems(db: Db, refs: { repo: string; number: numb
   return out;
 }
 
-/** The queue's rows of one repo (or of several): open PRs whose merge the item core has queued and that are not asking a person. */
+/** The queue's rows of one repo (or of several): open PRs the item core has in the merge queue. */
 function queuedPrs(db: Db, repos: string[], withHidden: boolean) {
   const q = queryDb(db);
   return q.k.selectFrom("main.item_state as s")
     .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .where(kx.inList(db, "s.repo", repos)).where("s.kind", "=", "pr").where("i.state", "=", "OPEN")
-    .where("s.merge_head", "is not", null).where(kx.inList(db, "s.state", ["working", "waiting"]))
+    .where("s.merge_head", "is not", null)
     .$if(!withHidden, (b) => b.where((eb) => eb.not(hidden(db, eb, "s.repo", "s.number", "i.labels"))));
 }
 

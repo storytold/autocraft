@@ -5,6 +5,7 @@ import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
 import type { RunEnd, TaskTrigger } from "../src/task/contract.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
+import { openBurst } from "../src/data/merge/index.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
@@ -44,6 +45,9 @@ async function setup(o: { canModify?: boolean; parts?: object[] } = {}): Promise
   await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10)], at(1));
   return w;
 }
+
+/** The PR is in a merge car whose CI runs, where a push of AutoCraft's own keeps the approved version. */
+const inCar = (w: World) => openBurst(w.db, [{ repo: "app", base: "b".repeat(40), tip: "c".repeat(40), below: null, root: "b".repeat(40), state: "open", members: [{ number: 1, head: HEAD, resolved: false }] }], at(0), "test");
 
 const recheck = (w: World, min: number) => recheckItem(w.db, item, at(min), "sweep");
 const fixes = async (w: World) => (await tasksOf(w.db, item)).filter((t) => t.kind === "fix");
@@ -193,15 +197,6 @@ async function fixRuns(w: World, path: string, push: PushAnswer, lint: GateDeps[
   return end;
 }
 
-test("a fix-up with a change to push takes its PR out of its merge car before the gate checks the change", async () => {
-  const w = await setup();
-  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
-  await w.db.prepare("UPDATE item_state SET merge_paused = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify({ head: HEAD, at: at(1), judging: at(2) }));
-  let atGate: unknown = "the gate did not run";
-  await fixRuns(w, "src/a.rs", { ok: true, head: PUSHED }, async () => { atGate = (await loadItemRow(w.db, item))!.mergePaused ?? null; return []; });
-  assert.equal(atGate, null);
-});
-
 test("a blocker a fix-up for outside findings fixed in a change the gate refused or could not check asks a person; one its push fixed asks nobody", async () => {
   const landed: PushAnswer = { ok: true, head: PUSHED };
   const lacking: GateDeps["lint"] = async () => { throw new PackagesMissingError("lint", "the image lacks ffmpeg", { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] }); };
@@ -227,6 +222,7 @@ test("a blocker a fix-up for outside findings fixed in a change the gate refused
 
 test("a finding of a draft review submitted after a fix-up was queued is newer than it, whenever the draft was started", async () => {
   const w = await setup();
+  await inCar(w);
   await fixEnds(w, OUTSIDE, FAILED, 5, true);
   await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), { ...finding("T2", -5), posted: at(20) }], at(21));
   await recheck(w, 22);
@@ -243,6 +239,7 @@ test("an older reading that ends later does not replace a newer one", async () =
 
 test("a finding newer than a failed fix-up for outside findings starts another, and asks nobody about the failed tries at the head", async () => {
   const w = await setup();
+  await inCar(w);
   await fixEnds(w, OUTSIDE, FAILED, 5, true);
   await saveOutsideRead(w.db, item, HEAD, [finding("T1", -10), finding("T2", 20)], at(21));
   await recheck(w, 22);
@@ -306,6 +303,7 @@ async function reviewed(w: World, id: string, author: string, min: number, step 
 
 test("review activity newer than the stored reading is read again at the same head, once for several events, and AutoCraft's own is not", async () => {
   const w = await setup();
+  await inCar(w);
   await saveOutsideRead(w.db, item, HEAD, [], at(1));
   await recheck(w, 2);
   assert.equal((await reads(w)).length, 0, "the reading at the head stands");
@@ -315,14 +313,14 @@ test("review activity newer than the stored reading is read again at the same he
   await reviewed(w, "R2", "eve", 5);
   assert.equal((await reads(w)).length, 1, "one read, still to be sent, covers both");
 
-  // The read finds eve's new thread: a fix-up starts, and the PR waits in its car.
+  // The read finds eve's new thread: a fix-up starts, and the PR keeps its place.
   assert.equal((await loadItemRow(w.db, item))?.mergeQueued?.head, HEAD, "nothing waited for the read");
   await saveOutsideRead(w.db, item, HEAD, [finding("T2", 5)], at(6));
   await w.db.prepare("UPDATE effects SET state = 'done', done_at = ? WHERE kind = 'outside-read'").run(at(6));
   await reduceItem(w.db, { item, at: at(6), kind: "outside-read", head: HEAD, readAt: at(6) }, deps);
   assert.ok((await fixes(w)).some((t) => t.state === "queued" && t.trigger.outsideOnly));
   const held = await loadItemRow(w.db, item);
-  assert.deepEqual([held?.mergeQueued, held?.mergePaused?.head], [null, HEAD], "nothing lands while it is judged");
+  assert.deepEqual([held?.mergeQueued?.head, held?.mergePaused ?? null], [HEAD, null], "it lands while it is judged");
   assert.ok(!(await effectsOf(w.db, item)).some((e) => e.effect.kind === "leave-merge"), "and it keeps its car");
   assert.equal((await reads(w)).length, 1, "the reading covers the activity");
 });

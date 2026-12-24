@@ -609,3 +609,7 @@ export function delayed(wait: Wait, now: string, ciMedianMs: number | null): boo
   if (bound === "ci-median-x2") return ciMedianMs !== null && elapsed > 2 * ciMedianMs;
   return elapsed >= bound;
 }
+
+/** The approved version that keeps its place in the merge train while other work on the PR goes on (View.rides). */
+export const ridesLine = (r: NonNullable<import("./contract.ts").View["rides"]>): string =>
+  (r.car ? t("The approved version at {head} stays in its merge car.", { head: r.head.slice(0, 7) }) : t("The approved version at {head} stays in the merge train.", { head: r.head.slice(0, 7) }));

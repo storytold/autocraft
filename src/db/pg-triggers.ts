@@ -12,6 +12,8 @@
 // item_changes rows are inserted by the row triggers themselves; the old core's planner consumes them by key (src/db/plan-triggers.ts).
 // The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
 import { widenTaskKindsPg } from "./task-kinds.ts";
+import { widenQueueStatesPg } from "./queue-states.ts";
+import { validateCheckPg } from "./widen-check.ts";
 import { createHash } from "node:crypto";
 import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_CHANNELS, TOPICS } from "./live.ts";
 import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
@@ -292,6 +294,9 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "pass records of ended tasks", table: "task_runs", run: () => passRecordsEndedPg(client) });
     await m.step({ label: "inbox event keys", table: "item_event_inbox", run: () => inboxKeysPg(client) });
     await m.step({ label: "plan task kind", table: "tasks", run: () => widenTaskKindsPg(client) });
+    await m.step({ label: "plan task kind checked", table: "tasks", run: () => validateCheckPg(client, "tasks", "tasks_kind_plan_check") });
+    await m.step({ label: "queue states", table: "item_state", run: () => widenQueueStatesPg(client) });
+    await m.step({ label: "queue states checked", table: "item_state", run: () => validateCheckPg(client, "item_state", "item_state_queue_check") });
     await m.step({ label: "outside-author daily budget only", table: "outside_holds", run: () => outsideBudgetOnlyPg(client) });
     await m.step({ label: "integration PRs of cars ended before spares", table: "merge_batches", run: () => carPrsRetiredPg(client) });
     // A table made before owners were explicit keeps the column's old default; an insert must name the owner.

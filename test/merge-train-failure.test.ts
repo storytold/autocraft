@@ -101,11 +101,12 @@ const withFixes = async (git: BatchGit, i: Parameters<typeof REBUILD.build>[1] &
   return { ...r, merged };
 };
 
-/** A stored moved car: `car`'s PRs built on top of the PRs of the cars above it and the waiting ones, with its triage or culprit call. */
+/** A stored moved car: `car`'s PRs built on top of the cars that were above it, with its triage or culprit call. */
 async function moveUp(w: World, car: Car): Promise<Car> {
   const train = await loadTrain(w.ctx.db, REPO);
   const idx = train.cars.findIndex((c) => c.id === car.id);
-  const after = await rebuildFrom(w.ctx, train, idx, car.base, { text: "moved to the top", cause: "below" }, { ...REBUILD, pack: true, onTop: await movedOnTop(w.ctx, car) });
+  const cars = [...train.cars.filter((c) => c.id !== car.id), train.cars[idx]!];
+  const after = await rebuildFrom(w.ctx, { ...train, cars }, idx, car.base, { text: "moved to the top", cause: "below" }, { ...REBUILD, onTop: { ...await movedOnTop(w.ctx, car), source: cars.length - 1 } });
   return after.cars.at(-1)!;
 }
 
@@ -792,7 +793,7 @@ test("a moved car's triage culprits are ejected at the next pass, before its fre
     // #2 as leftQueue rebuilds it, and its other PRs are packed as plain cars, with none of its triage.
     const ctx = { ...t.w.ctx, queue: [...t.w.ctx.queue.filter((w) => w.item.number !== 2), { ...waiting(5), head: "head5p" }] };
     const train = await loadTrain(t.db, REPO);
-    await rebuildUnder(ctx, train, train.cars.findIndex((c) => c.id === moved.id), moved.base, { text: "#2 left the merge queue", cause: "left" }, { ...REBUILD, drop: new Set([2]), pack: true });
+    await rebuildUnder(ctx, train, train.cars.findIndex((c) => c.id === moved.id), moved.base, { text: "#2 left the merge queue", cause: "left" }, { ...REBUILD, drop: new Set([2]) });
     const plain = (await loadTrain(t.db, REPO)).cars.find((c) => c.members.some((m) => m.number === 1))!;
     assert.ok(plain && !plain.moved && plain.fixTask === null && plain.members.some((m) => m.number === 5));
 

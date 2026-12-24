@@ -1,10 +1,10 @@
 // Members whose PR was pushed to while they are in a car (ItemRow.mergeRiding): the car keeps the approved version it was built with,
 // tests it and lands exactly that one, and the PR stays open with its newer commits. A rebuild takes that version along like a queued
 // PR (carries), and the ride moves to the rebuilt car in the write that ends the old one (replaceWithRides), so it is never in two
-// cars. A version the rebuilt car cannot hold as it was approved (a conflict to resolve, a CI fix of the car) leaves the train.
+// cars. A version the rebuilt car cannot hold as it was approved (a conflict to resolve, a CI fix of the car) leaves the train then.
 import { replaceCars, type CarUpdate, type MainAccepted, type RideMove } from "../../data/merge/index.ts";
 import type { LandMember } from "../../github/guard.ts";
-import { automatic, itemId, mergeRowAt, type ItemRow, type MergeRiding } from "../../item/contract.ts";
+import { automatic, itemId, mergeRowAt, type ItemRow } from "../../item/contract.ts";
 import { fixesOf, REPIN_BELOW, type BuildPr, type LaterPr } from "./build.ts";
 import { mayStay } from "./by-hand.ts";
 import type { BuiltCar, Car, CarFixLookup, CarMember, NewCar, PassCtx, ResolutionLookup } from "./types.ts";
@@ -24,10 +24,14 @@ export const ridesIn = (ctx: Pick<PassCtx, "riding">, car: Pick<Car, "id">, m: P
 
 /**
  * Whether car `car` may hold member `m` at a version its PR was pushed past: its CI started, or it is still to start, apart from a car
- * of one, which lands the PR's own head. Never with work of AutoCraft's for that PR's landing (mayStay). The stored membership's `keeps` says the same (src/data/merge/facts.ts).
+ * of one, which lands the PR's own head. Its tip holds that version with the work of AutoCraft's for its landing, if any. The stored
+ * membership's `keeps` says the same (src/data/merge/facts.ts).
  */
-export const mayRide = (car: Pick<Car, "state" | "burstId" | "carFixes" | "tip">, m: Pick<CarMember, "head" | "resolved">): boolean =>
-  car.burstId !== null && mayStay(car, m) && (car.state === "open" || (car.state === "checking" && car.tip !== m.head));
+export const mayRide = (car: Pick<Car, "state" | "burstId" | "tip">, m: Pick<CarMember, "head">): boolean =>
+  car.burstId !== null && (car.state === "open" || (car.state === "checking" && car.tip !== m.head));
+
+/** Whether a rebuild of car `car` may take the version of `m` that rides there along: not with work of AutoCraft's for its landing (mayStay), which a rebuilt car does not take for it. */
+const mayMove = (car: Pick<Car, "state" | "burstId" | "carFixes" | "tip">, m: Pick<CarMember, "head" | "resolved">): boolean => mayRide(car, m) && mayStay(car, m);
 
 /**
  * Whether member `m` stays in car `car` as it is, by a version that rides there. A car whose CI has not started keeps none whose PR is
@@ -38,7 +42,7 @@ export const staysRiding = (ctx: Pick<PassCtx, "riding" | "queue">, car: Car, m:
 
 /** Whether a rebuild of car `car` takes member `m` along at the version that rides there: not while a merge pause holds it, as a queued PR's. */
 export const carries = (ctx: Pick<PassCtx, "riding" | "queue" | "paused" | "gone">, car: Car, m: CarMember): boolean =>
-  ridesIn(ctx, car, m) && mayRide(car, m) && ctx.paused?.get(m.number) !== m.head && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
+  ridesIn(ctx, car, m) && mayMove(car, m) && ctx.paused?.get(m.number) !== m.head && !ctx.gone?.has(`${m.number}@${m.head}`) && !ctx.queue.some((w) => w.item.number === m.number);
 
 /** What a car build gives (build.ts buildCar). */
 type Built = BuiltCar & { later: LaterPr[]; held?: string };
@@ -76,7 +80,7 @@ export async function buildCarrying(prs: readonly BuildPr[], rides: ReadonlySet<
  * rides (PassCtx.riding) are then those of the new cars: one that ended meanwhile is in none, so the car that holds it does not start.
  */
 export async function replaceWithRides(ctx: PassCtx, old: readonly Car[], ended: readonly CarUpdate[], cars: readonly NewCar[], at: string, runId: string, accepted?: MainAccepted): Promise<Car[]> {
-  const from = new Map(old.flatMap((c) => c.members.flatMap((m) => (mayRide(c, m) ? [[`${m.number}@${m.head}`, c.id] as const] : []))));
+  const from = new Map(old.flatMap((c) => c.members.flatMap((m) => (mayMove(c, m) ? [[`${m.number}@${m.head}`, c.id] as const] : []))));
   const moves = cars.flatMap((c, to) => (c.carFixes?.length ? [] : c.members.flatMap((m): RideMove[] => {
     const car = from.get(`${m.number}@${m.head}`);
     return car === undefined || m.resolved ? [] : [{ from: car, to, number: m.number, head: m.head }];
@@ -106,10 +110,6 @@ export const rebuildServes = (ctx: Pick<PassCtx, "queue" | "riding" | "paused">)
  */
 export const carMembers = (car: Car): (CarMember & LandMember)[] =>
   car.members.map((m) => (car.state === "open" && mayRide(car, m) ? { ...m, car: car.id } : m));
-
-/** The ride member `m` lands by, from its item row as read now; null when the PR is queued at that head, or may not land there. */
-export const rideOf = (row: ItemRow | undefined, m: LandMember): MergeRiding | null =>
-  (row && row.mergeQueued?.head !== m.head && mergeRowAt(row, m.head, m.car) ? row.mergeRiding ?? null : null);
 
 /**
  * The verdicts of `car`'s members for a CI write of the car (guardRepo `members`), from their item rows; null when one is neither in the

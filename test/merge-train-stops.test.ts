@@ -41,13 +41,11 @@ for (const [what, stop] of Object.entries(STOPS)) {
   }
 }
 
-test("a landing leaves a PR another running job works, and keeps no lease of the others", async () => {
+test("a landing does not wait for another running job that works one of its PRs", async () => {
   const w = await carWorld(2);
   await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (7, 'fixup', '{}', 'pipeline', 'running', ?, ?)").run(T0, T0);
   await takeLeases(w.db, ["pr:app#2"], { id: 7, step: "fixup" });
-  assert.deepEqual((await asJob(w.db, () => onePass(w.db, { green: true }))).calls.writes, []);
-  assert.deepEqual(await w.rows("SELECT key, job_id FROM work_leases"), [{ key: "pr:app#2", job_id: 7 }]);
-  assert.equal((await loadTrain(w.db, "app")).cars.length, 1, "its car waits");
+  assert.ok((await asJob(w.db, () => onePass(w.db, { green: true }))).calls.writes.some((x) => x.endsWith(":refs/heads/main")));
   await w.db.close();
 });
 

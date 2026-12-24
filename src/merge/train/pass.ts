@@ -11,7 +11,7 @@ import { exec } from "../../github/exec.ts";
 import { mainHeadOf } from "../../github/fork.ts";
 import { fixupDir } from "../../github/git.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { ciReportBoundMs, JUDGING_HOLD_MS, type FailingTest, type ItemKey } from "../../item/contract.ts";
+import { ciReportBoundMs, type FailingTest, type ItemKey } from "../../item/contract.ts";
 import { mainFailingIn, MainView, newAgainst, repairedAt } from "../../mainci/no-new.ts";
 import { ghNameOf, ownerOf } from "../../owners.ts";
 import { codeVersion } from "../../runner/core-health.ts";
@@ -25,7 +25,7 @@ import { recalledRequired, rememberRequired } from "../required-checks.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
 import { allFailing, CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, TIP_MISSING, UNREPORTED_NOTE, type SilentVerdict } from "./ci.ts";
-import { allByHand, landingPart, loadMergedByHand, mergedByHand, movedOffHead } from "./by-hand.ts";
+import { allByHand, landingPart, loadMergedByHand, mayStay, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { endTriages, handleFailures, inTriage, rebuildWithTriageFix, settleGreen, waitsForTriage, type FailureOptions } from "./failure.ts";
@@ -58,12 +58,10 @@ export type PassOptions = {
   /** Failure handling's seams (the model read, log reads, the rebuild's builder); tests and the simulator replace them. */
   failure?: FailureOptions;
   /**
-   * PRs held out of the queue only by a merge pause, an unread check of their head or other reviewers' findings being judged, with the head each was queued at (ItemRow.mergePaused): their
+   * PRs held out of the queue only by a merge pause, with the head each was queued at (ItemRow.mergePaused): their
    * cars keep them (PassCtx.paused).
    */
   paused?: ReadonlyMap<number, string>;
-  /** PassCtx.judged. */
-  judged?: ReadonlySet<number>;
   /** PRs whose approved version rides in a car after a push (PassCtx.riding). */
   riding?: readonly Riding[];
   /**
@@ -142,7 +140,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const saveRules = !!newRules && JSON.stringify(newRules) !== JSON.stringify(kept);
   if (newRules) marks.rules = newRules;
   const upToDate = rules ?? true;
-  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.judged?.size ? { judged: o.judged } : {}), riding, ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), riding, ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
   const mainHead = await headNow(ctx, before.main, headRead);
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
@@ -288,15 +286,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     } else {
       // Only after the landing had its turn: a car that lands in this pass holds nothing up.
       const still = stillRead(readTrain, train, read.readings);
-      const greenStill = new Set([...green].filter((id) => still.has(id)));
-      const before = train;
-      const late = judgedTooLong(ctx, train, still, greenStill);
-      if (late.length) {
-        log(`merge ${repo}: ${late.map((m) => `#${m.number}`).join(", ")} held a car up for ${JUDGING_HOLD_MS / 60_000} min while other reviewers' findings were judged`);
-        ctx.paused = new Map([...ctx.paused!].filter(([n]) => !late.some((m) => m.number === n)));
-        train = await leftQueue(ctx, train, rebuild);
-      }
-      if (train === before) train = await endHeldWait(ctx, train, mainHead, still, greenStill, rebuild);
+      train = await endHeldWait(ctx, train, mainHead, still, new Set([...green].filter((id) => still.has(id))), rebuild);
     }
   }
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed. A PR
@@ -497,7 +487,7 @@ const NO_ANSWER = /(\d+) without an answer\)/;
 /** The fixed refusals of a car's start, kept whole in its summary. */
 const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
 
-/** Whether car member `m` is held out of the queue only by a merge pause, an unread check of its head or findings being judged, at its car head (PassCtx.paused). */
+/** Whether car member `m` is held out of the queue only by a merge pause, at its car head (PassCtx.paused). */
 const pausedAt = (ctx: PassCtx, m: CarMember): boolean => ctx.paused?.get(m.number) === m.head;
 
 /**
@@ -510,39 +500,10 @@ function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): Ca
 }
 
 /**
- * The members of the lowest car held up by the judging of other reviewers' findings on them alone (PassCtx.judged) once that lasted
- * JUDGING_HOLD_MS, whichever of its PRs was judged when; none before. It counts from when the car could have gone on without it: its CI,
- * or that of a car above it, which lands it too, ended green; its CI failed, whose rerun needs every PR queued; or its CI waits to
- * start. A car whose CI runs is not held up. Nor is one by the judging alone while a merge pause or an unread check holds a PR of it, or
- * while a red car is below it.
- */
-function judgedTooLong(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, green: ReadonlySet<number>): CarMember[] {
-  if (!ctx.judged?.size || !rebuildServes(ctx)) return [];
-  const stack = stackOf(train);
-  const endOf = (c: Car): string => readings.get(c.id)?.runs.flatMap((r) => (r.completedAt && !r.cancelled ? [r.completedAt] : [])).sort().at(-1) ?? c.firstFailedAt ?? c.updatedAt;
-  for (const [i, c] of stack.entries()) {
-    const r = readings.get(c.id);
-    // A red car under a green one lands with it.
-    const failed = r?.state === "failed" && !stack.slice(i).some((x) => green.has(x.id));
-    const held = c.members.filter((m) => pausedAt(ctx, m));
-    if (!held.length) {
-      if (failed) return [];
-      continue;
-    }
-    if (held.some((m) => !ctx.judged!.has(m.number))) return [];
-    const landable = failed ? [] : stack.slice(i).filter((x) => green.has(x.id)).map(endOf).sort();
-    const since = landable[0] ?? (!c.pr || r?.state === "approval" ? c.prAt ?? c.createdAt : r?.ended ? endOf(c) : null);
-    if (since === null) continue;
-    return ctx.now.getTime() >= Date.parse(since) + JUDGING_HOLD_MS ? held : [];
-  }
-  return [];
-}
-
-/**
  * Members that left the merge queue (held, released, closed, or anything else that ends their `merge`): the lowest car
- * holding a member no longer queued at its car head is rebuilt without it, and the cars above are repacked, as after an ejection;
- * each PR that left gets its `left-car`. A car whose CI started is no exception: a held PR never stays in a car that can land.
- * A member held out of the queue only by a merge pause, an unread check of its head or findings being judged (up to judgedTooLong), at its car head (PassCtx.paused), has not left: its car stays
+ * holding a member no longer queued at its car head is rebuilt without it, and the cars above with it, each with its own other PRs, as after
+ * an ejection: none takes in a waiting PR. Each PR that left gets its `left-car`. A car whose CI started is no exception: a held PR never stays in a car that can land.
+ * A member held out of the queue only by a merge pause, at its car head (PassCtx.paused), has not left: its car stays
  * as it is, and the landing's guard refuses it until the pause lifts and it is queued again.
  * Nor has a member whose PR someone pushed to since it joined (PassCtx.riding): the car tests and lands the approved version it holds.
  * Nor has a member merged by hand at its car head (PassCtx.byHand) left a car whose CI started: the car lands the others. The cars at the
@@ -553,8 +514,8 @@ function judgedTooLong(ctx: PassCtx, train: Train, readings: ReadonlyMap<number,
  * the car above it with the triage waiting; the landing leaves such a car alone too (land.ts land), when its guard or a review refuses
  * a member of it and it would not carry the triage car; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
  * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
- * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
- * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
+ * the same: the cars from it up, the moved car and the cars above it included, are rebuilt, the moved car in its place with its
+ * triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
  * A car that conflicts with the default branch (outside.ts conflictAt) is rebuilt
  * without a member that left, which may be what conflicts, unless the car waits for its own triage, which takes its PR out of the
  * queue. The cars above it keep one that left until they are rebuilt with it, and a triage of any of them holds no car below. Returns
@@ -588,7 +549,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
       return train;
     }
     ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}`);
-    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true });
+    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
   }
   return train;
 }
@@ -609,7 +570,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * each CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
  * repin, rebuild the cars one per old car; a moved car among them that waits for its triage is rebuilt in its place with its triage
  * kept (outside.ts rebuildUnder).
- * A car with a member held out of the queue only by a merge pause, an unread check of its head or findings being judged (PassCtx.paused) stays unstarted, with no start
+ * A car with a member held out of the queue only by a merge pause (PassCtx.paused) stays unstarted, with no start
  * try counted, until it is queued again. So do a car that conflicts with the default branch and the cars above it, until they are
  * rebuilt (outside.ts conflictAt).
  */
@@ -648,6 +609,7 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     }
     // A moved red car whose triage made a fix starts in a rebuild with it, not on the tip that lacks it.
     if (car.moved && car.fixTask !== null) {
+      if (await waitsForTriage(ctx, car, [])) continue;
       const over = await startDue();
       if (over) return over;
       try {
@@ -804,8 +766,8 @@ async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions, repin
   try {
     const repo = ctx.repo;
     const who = rebuild.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
-    const rides = new Set(car.members.filter((m) => ridesIn(ctx, car, m)).map((m) => m.number));
-    // A car that holds a version that rides took no CI fix (riding.ts buildCarrying).
+    // A version that rides is built as the car took it: with the work of AutoCraft's the car holds for it, and no other (riding.ts buildCarrying).
+    const rides = new Set(car.members.filter((m) => ridesIn(ctx, car, m) && mayStay(car, m)).map((m) => m.number));
     const look = lookupsBut(rides, { resolution: resolutionLookup(ctx.db, repo, ctx.git, ctx.reads?.resolutions), fix: rides.size ? async () => null : carFixLookup(ctx.db, repo, ctx.git, ctx.reads?.fixes) });
     const authors = await queueAuthors(ctx.db, [...ctx.queue, ...ctx.riding?.values() ?? []], ctx.reads?.access);
     const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, haveBase: baseLookup(ctx), prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, ...look, log: ctx.log, ...(repinWaits ? { repin: carSideHook(ctx.git) } : {}) });
@@ -849,8 +811,8 @@ const readOf = (tips: ReadonlyMap<number, CarCiReading | Error>): Map<number, Ca
   new Map([...tips].flatMap(([id, r]) => (r instanceof Error ? [] : [[id, r] as const])));
 
 /**
- * The cars that keep the landing at the cars below them: one with a PR held out of the queue only by a merge pause, an unread check or
- * findings being judged (outside.ts pausedCars), and one a member left. A PR its car's triage took out has not left: the landing ends
+ * The cars that keep the landing at the cars below them: one with a PR held out of the queue only by a merge pause
+ * (outside.ts pausedCars), and one a member left. A PR its car's triage took out has not left: the landing ends
  * the triage (failure.ts endTriages).
  */
 async function heldCars(ctx: PassCtx, train: Train): Promise<Set<number>> {
