@@ -16,7 +16,9 @@ import { insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
 import { runQueue } from "../src/merge/adapter.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
-import { handleOutside, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
+import { saveGates } from "../src/data/mirror/index.ts";
+import { gateRow } from "../src/merge/writer-reviews.ts";
+import { handleOutside, headNow, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/train/pass.ts";
 import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, PAUSED_NOTE, SILENT_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
@@ -544,23 +546,117 @@ test("a maintainer's changes-requested review read live at the landing keeps its
   await w3.db.close();
 });
 
-test("a landing whose review read fails waits for the next pass, and after three failed reads in a row the PR leaves so the rest lands", async () => {
+/** Lands the top car of twoCars in pass after pass; `fault` answers a query in GitHub's place, or throws. Both cars count green. */
+async function landingWith(fault: (q: string, pass: number) => unknown) {
   const w = await world();
-  const { m0, cars, waiting, heads } = await twoCars(w);
-  const failing = new Map<number, LiveReview[] | "fail">([[1, "fail"]]);
+  const two = await twoCars(w);
   const events: MergeEvent[] = [];
-  let train = await loadTrain(w.db, REPO);
-  await land(ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, failing), train, planLanding(train, new Set([cars[1]!.id]), m0));
-  assert.equal(await w.remoteMain(), m0, "nothing landed on a failed read");
-  assert.ok(!events.some((e) => e.kind === "left-car"), "and nobody left: the next pass reads again");
-  for (let pass = 2; pass <= 3; pass++) {
-    train = await loadTrain(w.db, REPO);
-    await land(ctxOf(w, waiting, heads, fakeCi().ci, events, w.git, failing), train, planLanding(train, new Set([cars[1]!.id]), m0));
+  let n = 0;
+  const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
+  const pass = async () => {
+    const at = ++n;
+    const ctx = ctxOf(w, two.waiting, two.heads, fakeCi().ci, events);
+    const github = ctx.deps.querier;
+    const query = async (q: string, v: object) => fault(q, at) ?? await github.query(q, v);
+    const train = await loadTrain(w.db, REPO);
+    const green = new Set(two.cars.map((c) => c.id));
+    await land({ ...ctx, marks, deps: { ...ctx.deps, querier: { spent: 0, remaining: 5000, query } as never } }, train, planLanding(train, green, two.m0), green);
+    return await w.remoteMain();
+  };
+  const left = () => events.flatMap((e) => (e.kind === "left-car" ? [e.item.number] : []));
+  return { w, ...two, pass, left };
+}
+const headRead = (q: string): boolean => q.includes("isDraft") && !q.includes("reviewThreads");
+const reviewRead = (q: string): boolean => q.includes("latestOpinionatedReviews");
+const down = (): never => { throw new Transient("HTTP 502: Bad Gateway"); };
+
+test("an answer GitHub does not give at a landing ends no car: what was read lands, and the next pass lands the rest", async () => {
+  const faults: Record<string, { fault: (q: string, pass: number) => unknown; first: "m0" | "c1" | "c2" }> = {
+    "no head is read": { fault: (q, pass) => (pass === 1 && headRead(q) ? down() : undefined), first: "m0" },
+    "the upper car's PR has no head read": { fault: (q, pass) => (pass === 1 && headRead(q) && q.includes("pr2:") ? down() : undefined), first: "c1" },
+    "a PR is missing from one answer": { fault: (() => { let once = false; return (q: string) => (headRead(q) && !once ? (once = true, { repository: { pr1: null, pr2: null } }) : undefined); })(), first: "c2" },
+    "no review is read": { fault: (q, pass) => (pass === 1 && reviewRead(q) ? down() : undefined), first: "m0" },
+    "the upper car's PR has no review read": { fault: (q, pass) => (pass === 1 && reviewRead(q) && q.includes("pr2:") ? down() : undefined), first: "c1" },
+  };
+  for (const [what, { fault, first }] of Object.entries(faults)) {
+    const l = await landingWith(fault);
+    assert.equal(await l.pass(), l[first], what);
+    assert.deepEqual(l.left(), [], `${what}: nobody left`);
+    if (first !== "c2") {
+      const tips = (await loadTrain(l.w.db, REPO)).cars.map((c) => c.tip);
+      assert.deepEqual(tips, first === "c1" ? [l.c2] : [l.c1, l.c2], `${what}: the other cars are as they were`);
+    }
+    if (first === "m0") assert.equal(await l.pass(), l.c2, `${what}: the next pass lands both`);
+    await l.w.db.close();
   }
-  const left = events.filter((e) => e.kind === "left-car");
-  assert.deepEqual(left.map((e) => e.item.number), [1], "the third failed read takes the PR out of the train");
-  assert.ok(left[0]!.kind === "left-car" && /could not be read/.test(left[0]!.reason));
-  assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR behind it rides a rebuilt car");
+});
+
+test("reviews GitHub never gives are judged by the mirror's last ones: the PR lands, or leaves for the review that holds it", async () => {
+  for (const held of [false, true]) {
+    const l = await landingWith((q) => (reviewRead(q) && q.includes("pr1:") ? down() : undefined));
+    if (held) await saveGates(l.w.db, [gateRow(REPO, 1, [{ login: "mira", state: "CHANGES_REQUESTED", at: "2026-11-30T00:00:00.000Z" }], T0)]);
+    for (let i = 1; i <= 2; i++) assert.equal(await l.pass(), l.m0, "it waits first");
+    assert.deepEqual(l.left(), []);
+    const main = await l.pass();
+    if (held) assert.deepEqual([main, l.left()], [l.m0, [1]]);
+    else assert.deepEqual([main, l.left()], [l.c2, []]);
+    await l.w.db.close();
+  }
+});
+
+test("a landing of 250 PRs takes far fewer queries than PRs, and one after a failed read asks only for what is missing", async () => {
+  const w = await world();
+  const m0 = await w.commit("base");
+  await w.pushMain(m0);
+  const head = await w.commit("pr", m0);
+  const tip = await w.commit("car", m0, head);
+  const prs = Array.from({ length: 250 }, (_, i) => ({ number: i + 1, head }));
+  const [car] = await openBurst(w.db, [{ repo: REPO, base: m0, tip, below: null, root: m0, state: "open", members: prs.map((p) => ({ ...p, resolved: false })) }], T0, "test");
+  const waiting = await queue(w.db, prs);
+  const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
+  const events: MergeEvent[] = [];
+  const pass = async (fails: boolean) => {
+    const ctx = ctxOf(w, waiting, new Map(prs.map((p) => [p.number, p.head])), fakeCi().ci, events);
+    const github = ctx.deps.querier;
+    let queries = 0;
+    const query = async (q: string, v: object) => { queries++; return fails && reviewRead(q) && q.includes("pr250:") ? down() : await github.query(q, v); };
+    const train = await loadTrain(w.db, REPO);
+    await land({ ...ctx, marks, deps: { ...ctx.deps, querier: { spent: 0, remaining: 5000, query } as never } }, train, planLanding(train, new Set([car!.id]), m0));
+    return queries;
+  };
+  const first = await pass(true);
+  assert.equal(await w.remoteMain(), m0);
+  const second = await pass(false);
+  assert.equal(await w.remoteMain(), tip, "the car lands with its CI");
+  assert.deepEqual(events.filter((e) => e.kind === "left-car"), []);
+  assert.ok(first < prs.length / 5 && second < first / 2, `${first} queries, then ${second}`);
+  await w.db.close();
+});
+
+test("a landing whose default branch moves during its reads merges onto the new head", async () => {
+  const w = await world();
+  const { m0, c2, cars, waiting, heads } = await twoCars(w);
+  const outside = await w.commit("outside", m0);
+  await w.pushMain(outside);
+  const events: MergeEvent[] = [];
+  const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events);
+  const train = await loadTrain(w.db, REPO);
+  await land({ ...ctx, upToDate: false, deps: { ...ctx.deps, mainHead: async () => outside } }, train, planLanding(train, new Set(cars.map((c) => c.id)), m0, new Set(), new Set(), false));
+  const main = await w.remoteMain();
+  for (const sha of [outside, c2]) assert.equal((await w.git.git(["merge-base", "--is-ancestor", sha, main])).code, 0);
+  assert.deepEqual(await merged(w.db), [1, 2]);
+  await w.db.close();
+});
+
+test("a default branch head from before the train's landing is a late answer for a while; any other head is taken as given", async () => {
+  const w = await world();
+  const { m0, c1, waiting, heads } = await twoCars(w);
+  const outside = await w.commit("outside", c1);
+  const main = { sha: c1, by: "train" as const, at: T0 };
+  const ctx = ctxOf(w, waiting, heads, fakeCi().ci, []);
+  assert.equal(await headNow(ctx, main, m0), c1);
+  assert.equal(await headNow(ctx, main, outside), outside);
+  assert.equal(await headNow({ ...ctx, now: new Date(Date.parse(T0) + 3_600_000) }, main, m0), m0, "a rewind is seen once an answer cannot be late any more");
   await w.db.close();
 });
 
