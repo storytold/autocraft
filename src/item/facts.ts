@@ -2433,7 +2433,7 @@ function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<t
 }
 
 /** MergeFacts.approverUnread from the PR's gate row and the approver's newest stored check. */
-function approverUnreadOf(gate: Gate | undefined, row: ItemRow, perm: RepoLevel | undefined): MergeFacts["approverUnread"] {
+export function approverUnreadOf(gate: Gate | undefined, row: ItemRow, perm: RepoLevel | undefined): MergeFacts["approverUnread"] {
   const login = runsAs(row);
   if (login === null || !row.approved || !gate?.approver_failed_at || Number(gate.approver_failures) < APPROVER_READ_FAILURES) return null;
   const at = Date.parse(gate.approver_failed_at);

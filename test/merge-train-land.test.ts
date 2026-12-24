@@ -36,6 +36,7 @@ import { addCarRepin } from "../src/data/merge/index.ts";
 import { mergePausedRows } from "../src/data/item/index.ts";
 import { type AppPermission, type PermissionFn } from "../src/remote/permission.ts";
 import { loadFacts } from "../src/item/facts.ts";
+import { computeChecks } from "../src/health-checks.ts";
 import { request } from "../src/commands/request.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
@@ -634,14 +635,14 @@ test("reviews GitHub never gives are judged by the mirror's last ones once enoug
     "the mirror could not hold them whole": { gate: null, upper: "waits" },
     "the mirror has none": { upper: "waits" },
     "a review is newer than them": { gate: [APPROVED], newer: true, upper: "waits" },
-  };
     "a review is newer than them, and the outside findings were read since": { gate: [APPROVED], newer: true, outside: true, upper: "waits" },
+  };
   for (const [what, { gate, newer, outside, upper }] of Object.entries(cases)) {
     const l = await landingWith((q) => (reviewRead(q) && q.includes("pr2:") ? down() : undefined));
     if (gate !== undefined) await saveGates(l.w.db, [{ ...gateRow(REPO, 2, gate ?? [], T0), ...(gate ? {} : { reviews: null }) }]);
     if (newer) await l.w.db.prepare("INSERT INTO comments (id, repo, number, kind, author, body, created_at) VALUES ('c1', 'app', 2, 'review', 'dana', 'no', ?)").run("2026-12-01T10:01:00.000Z");
-    assert.equal(await l.pass(), l.c1, `${what}: the car below lands`);
     if (outside) await saveOutsideRead(l.w.db, { repo: REPO, number: 2 }, l.heads.get(2)!, [], "2026-12-01T10:02:00.000Z");
+    assert.equal(await l.pass(), l.c1, `${what}: the car below lands`);
     for (const minute of [0, 1]) assert.equal(await l.pass(minute), l.c1, `${what}: three failures in a row are not yet an outage`);
     assert.equal(await l.pass(4), upper === "lands" ? l.c2 : l.c1, what);
     assert.deepEqual(l.left(), upper === "leaves" ? [2] : [], what);
@@ -808,13 +809,18 @@ test("an approver whose access was never read lands nothing, however many reads 
   let answer: AppPermission = FAILED;
   const c = await approvedCars((login) => (login === "dana" ? answer : { kind: "ok", permission: "write" }));
   const green = new Set(c.cars.map((x) => x.id));
-  for (const minute of [0, 6, 12, 18]) await c.pass(minute, green);
+  for (const minute of [0, 6, 12, 18]) await c.pass(minute, green, await c.w.remoteMain());
   assert.deepEqual([c.left(), await c.w.remoteMain()], [[], c.c1], "the car below lands meanwhile");
+  const warned = async () => (await computeChecks(c.w.db, Date.parse(T0) + 20 * 60_000)).filter((x) => x.id.startsWith("train-approver:") && x.state === "warn");
+  const [warning, ...more] = await warned();
+  assert.deepEqual(more, []);
+  assert.match(warning!.text, new RegExp(`${REPO}#2 .*dana`), "a health check names the PR that waits");
   answer = { kind: "ok", permission: "write" };
   const train = await loadTrain(c.w.db, REPO);
   assert.deepEqual(train.cars.map((x) => x.id), [c.cars[1]!.id]);
   await c.pass(24, green, c.c1);
   assert.deepEqual([c.left(), await c.w.remoteMain()], [[], c.c2]);
+  assert.deepEqual(await warned(), []);
   await c.w.db.close();
 });
 
