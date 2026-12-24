@@ -136,11 +136,11 @@ export type TipJob = { name: string; status: string; conclusion: string | null; 
 export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]>; /** GitHub counts more runs than it listed: that none of them is the tip's CI says nothing. */ partial?: true };
 /**
  * `optional`: whether a check is on the repo's optional list (optionalMatcher: exact names and `*` prefixes); `required`: checks the
- * default branch's rules require (null: the rules could not be read); `expected`: checks that must end in success on the tip whatever
+ * default branch's rules require (null: GitHub names none); `unknown`, `hidden`: as RequiredReading has them; `expected`: checks that must end in success on the tip whatever
  * the other lists say (AutoCraft CI in a repo whose CI AutoCraft runs): one not created yet keeps the tip pending; `workflows`: whether
  * the rules require a workflow of another repo to pass, which GitHub then runs on every PR (null: the rules could not be read).
  */
-export type TipRules = { optional: (name: string) => boolean; required: ReadonlySet<string> | null; expected?: readonly string[]; workflows?: boolean | null };
+export type TipRules = { optional: (name: string) => boolean; required: ReadonlySet<string> | null; unknown?: boolean; hidden?: boolean; expected?: readonly string[]; workflows?: boolean | null };
 /**
  * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
  * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
@@ -215,7 +215,7 @@ const NONE_SUCCEEDED = "no check succeeded (only skipped or neutral)";
  * `pending` while anything that counts has not ended; `green` only when everything that counts passed. A check the rules require
  * that ended skipped or neutral passes, as on GitHub. One that never reported once everything else ended stays `pending` and is named
  * in `unreported`: the repo's checks do not run on merge cars, which no PR causes. An expected check keeps the tip `pending` until it
- * reports and fails it with any end but success.
+ * reports and fails it with any end but success. While the required checks are unknown, no tip is green, `none` or ended.
  */
 export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgement {
   const expected = new Set(rules.expected ?? []);
@@ -226,7 +226,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   // A check no rule requires, which nothing in the repo's CI ends (another app's, or one that waits for a person), holds the tip only for
   // a while. A check that failed fails the tip whenever it does.
   const leftOut = (name: string, since: string | null | undefined): boolean =>
-    rules.required !== null && !required.has(name) && !expected.has(name) && !!since && Date.parse(now) - Date.parse(since) >= CAR_OTHER_CHECK_MS;
+    rules.required !== null && !rules.unknown && !rules.hidden && !required.has(name) && !expected.has(name) && !!since && Date.parse(now) - Date.parse(since) >= CAR_OTHER_CHECK_MS;
   const replaced = new Set(f.runs.filter((r) => !current.has(r.id)).map((r) => r.id));
   const checks = f.checks.filter((c) => c.name !== MERGE_CHECK_NAME && !(c.runId !== null && replaced.has(c.runId)));
   const failures: FirstFailure[] = [];
@@ -280,6 +280,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   const missing = [...required].filter((n) => !reported.has(n));
   // An expected check not created yet (AutoCraft CI starts after the PR opens) is still to come, not a check that never reports.
   for (const n of expected) if (!reported.has(n)) pending.push(`${n}: not started`);
+  if (rules.unknown) pending.push("the default branch's required checks could not be read");
   // A required check that never reported once everything else ended: named, so the car waits on the repo's checks.
   const settled = any && !pending.length && !approval.length;
   const unreported = settled && missing.length ? { unreported: missing } : {};
@@ -290,7 +291,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     return { state: "failed", first, why: `failed: ${failures.map((x) => x.job).join(", ")}`, ended, ...unreported, ...(infra ? { infra } : {}), open, failed: [...new Set(failures.map((x) => x.job))] };
   }
   if (approval.length) return { state: "approval", first: null, why: `waiting for a maintainer's approval: ${approval.join(", ")}`, ended, open };
-  if (!any) return { state: "none", first: null, why: "no check has reported", ended, open };
+  if (!any && !rules.unknown) return { state: "none", first: null, why: "no check has reported", ended, open };
   if (pending.length) return { state: "pending", first: null, why: `not finished: ${pending.join(", ")}`, ended, open };
   if (missing.length) return { state: "pending", first: null, why: `a required check never reported: ${missing.join(", ")}`, ended, ...unreported, open };
   if (!ranFor(f.runs, "pull_request")) return { state: "none", first: null, why: "no pull request workflow has run", ended: false, untested: succeeded ? "passed" : "skipped", open };
@@ -423,7 +424,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
    * active rules (readable without admin) and its classic protection. Classic protection's `strict` needs admin to read; without
    * it, the branch's summary tells whether classic protection requires any check: none counts as not strict, some as strict. A
    * ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate. So does a repo whose
-   * settings allow no merge commits. A reading that could not tell keeps the strictness read before (rememberRequired); with none, it is
+   * settings allow no merge commits. That summary also names the checks classic protection requires. A reading that could not tell keeps the strictness read before (rememberRequired); with none, it is
    * unknown while a read failed (null, read again by the next pass), and strict when GitHub answered and does not say.
    */
   async function rulesOf(repo: string): Promise<RequiredReading> {
@@ -435,11 +436,12 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     // Each side: true or false once read, null when it could not be read.
     let ruleStrict: boolean | null = null;
     let classicStrict: boolean | null = null;
+    let hidden = false;
     let failed = false;
     const ask = async (args: string[]): Promise<ExecResult> => {
       const x = await deps.exec("gh", ["api", ...args]);
-      // GitHub's own refusal (no admin, no protection) is an answer; anything else says nothing about the rules.
-      if (x.code !== 0 && !/HTTP 4(?!29)\d\d|not protected|not enabled|Upgrade to GitHub Pro/i.test(`${x.stderr} ${x.stdout}`) || rateLimited(x.code === 0 ? "" : `${x.stderr} ${x.stdout}`)) failed = true;
+      // GitHub's own refusal (no admin, no protection) is an answer; anything else, a login it does not take included, says nothing about the rules.
+      if (x.code !== 0 && !/HTTP 4(?!01|08|29)\d\d|not protected|not enabled|Upgrade to GitHub Pro/i.test(`${x.stderr} ${x.stdout}`) || rateLimited(x.code === 0 ? "" : `${x.stderr} ${x.stdout}`)) failed = true;
       return x;
     };
     const r = await ask([`repos/${slugOf(repo)}/rules/branches/${branch}`]);
@@ -473,16 +475,24 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     } else if (/Branch not protected|Required status checks not enabled|Upgrade to GitHub Pro/i.test(`${p.stderr} ${p.stdout}`)) {
       classicStrict = false;
     } else {
-      // No admin: the branch's summary shows whether classic protection requires any check, though not whether it is strict.
-      const b = await ask([`repos/${slugOf(repo)}/branches/${branch}`, "--jq", ".protection.required_status_checks.enforcement_level // \"off\""]);
-      if (b.code === 0 && b.stdout.trim()) classicStrict = b.stdout.trim() !== "off";
+      // No admin: the branch's summary shows whether classic protection requires any check, and which, though not whether it is strict.
+      const b = await ask([`repos/${slugOf(repo)}/branches/${branch}`, "--jq", ".protection.required_status_checks // {}"]);
+      hidden = true;
+      if (b.code === 0) {
+        try {
+          const v = JSON.parse(b.stdout) as { enforcement_level?: string; contexts?: string[]; checks?: { context?: string }[] };
+          classicStrict = (v.enforcement_level ?? "off") !== "off";
+          hidden = classicStrict && !v.contexts && !v.checks;
+          if (classicStrict && !hidden) names = new Set([...(names ?? []), ...(v.contexts ?? []), ...(v.checks ?? []).flatMap((c) => (c.context ? [c.context] : []))]);
+        } catch { /* not read */ }
+      }
     }
     // A repo whose settings allow no merge commits keeps a linear history: it lands by fast-forward only.
     const m = await ask([`repos/${slugOf(repo)}`, "--jq", ".allow_merge_commit"]);
     const linear = m.code === 0 && /^(true|false)$/.test(m.stdout.trim()) ? m.stdout.trim() === "false" : null;
     const sides = [ruleStrict, classicStrict, linear];
     const strict = sides.includes(true) ? true : sides.every((x) => x === false) ? false : failed ? null : memo?.strict ?? true;
-    rememberRequired(repo, failed ? 0 : now().getTime(), names, strict, workflows, !failed);
+    rememberRequired(repo, failed ? 0 : now().getTime(), names, strict, workflows, !failed, { hidden });
     return recalledRequired(repo)!;
   }
 
@@ -546,7 +556,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   /** What a tip of the repo is judged by; one reading serves every car of a pass. */
   async function tipRules(repo: string): Promise<TipRules> {
     const [optional, rules, ours] = await Promise.all([optionalChecks(db, repo), rulesOf(repo), ciRepos(db)]);
-    return { optional: optionalMatcher(optional), required: rules.names, expected: ours.has(repo) ? [CI_CHECK_NAME] : [], workflows: rules.workflows };
+    return { optional: optionalMatcher(optional), required: rules.names, unknown: !!rules.unknown, hidden: !!rules.hidden, expected: ours.has(repo) ? [CI_CHECK_NAME] : [], workflows: rules.workflows };
   }
 
   /** Whether GitHub finds that PR `number` conflicts with its base; null while it has not worked that out, undefined when the PR is not open at `sha`, so it never will. */
