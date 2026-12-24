@@ -1919,6 +1919,8 @@ async function conflictWorld() {
           : { state: "pending", runs: [], first: null, at: T0, ended: false }),
     },
   });
+  /** depsOf with the answer to whether the repo requires up-to-date branches (null: unread). */
+  const depsAt = (green: number[], upToDate: boolean | null): TrainDeps => { const d = depsOf(green, []); return { ...d, ci: { ...d.ci!, upToDate: async () => upToDate } }; };
   /** One pass; `green`: the cars whose CI is green, `red`: those whose CI ended red with test t1 only; the others still run. `paused`: PRs a merge pause holds; `riding`: the versions that ride after a push. */
   const pass = async (queued: number[], green: number[] = [], red: number[] = [], paused?: ReadonlyMap<number, string>, riding?: readonly Riding[]) => {
     last.checks = 0;
@@ -1951,7 +1953,7 @@ async function conflictWorld() {
     await w.db.prepare("UPDATE item_state SET approved_by = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL, merge_riding = ? WHERE repo = 'app' AND number = ?").run(approved.login, JSON.stringify(mark), number);
     return { ...waiting.find((x) => x.item.number === number)!, redMain: o.redMain ?? null, car, ride: mark };
   };
-  return { w, files, base, m0, head, heads, one, car, stack: () => car([2, 3], one.tip, one.id), pass, queuePass, cars, last, mainCi, unreported, untested, noRun, ride };
+  return { w, files, base, m0, head, heads, one, car, stack: () => car([2, 3], one.tip, one.id), pass, queuePass, cars, last, mainCi, unreported, untested, noRun, ride, depsAt };
 }
 
 test("a car above the bottom that conflicts with the default branch waits while the cars below keep their CI and land, then is rebuilt", async () => {
@@ -1995,6 +1997,15 @@ test("the highest green car lands with a red car below it, before that one's fai
     assert.deepEqual((await cars()).map((c) => c.prs), red ? [[4]] : [], `${name}: then the car above has its turn`);
     await w.db.close();
   }
+});
+
+test("while the repo's rules cannot be read and were not before, no car is rebuilt, landed or judged", async () => {
+  const { w, head, one, car, cars, depsAt } = await conflictWorld();
+  const two = await car([2], one.tip, one.id);
+  const pass = async () => (await trainPass(w.db, REPO, [], { log: () => {}, failure: { rebuild: { build: buildCar, who: { name: "t", email: "t@example.com" } } } }, depsAt([one.id, two.id], null))).events;
+  assert.deepEqual(await pass(), []);
+  assert.deepEqual([(await cars()).map((c) => c.id), await w.remoteMain()], [[one.id, two.id], head]);
+  await w.db.close();
 });
 
 test("a green car ends the triage of a red car below it and lands once the PR in triage is back in the merge queue; nothing is rebuilt meanwhile", async () => {

@@ -262,7 +262,7 @@ export const CAR_PUBLISH_RETRY_MIN: readonly number[] = [1, 2, 4, 8, 16, 30];
 export const HEAD_UNREADABLE_RETRY_MIN: readonly number[] = [10, 30, 60];
 /** Push or PR-creation failures after which a car ends and its PRs go back to the queue. */
 export const CAR_PUBLISH_TRIES = 5;
-/** The waits before a repo's next car starts after cars in a row failed to publish, one per failure in turn; after the last only a change ends the wait (pass.ts publishBackoff). */
+/** The waits before a repo's next car starts after cars in a row failed to publish, one per failure in turn; the last one repeats, and a change ends the wait sooner (pass.ts publishBackoff). */
 export const CAR_PUBLISH_BACKOFF_MIN: readonly number[] = [30, 60, 120, 240];
 /** How long a car in a repo with no CI waits for AutoCraft's build of its tip before the build counts as lost. */
 export const CAR_BUILD_MAX_MS = 3 * 3600_000;
@@ -281,6 +281,8 @@ export const CAR_INFRA_RERUN_MIN: readonly number[] = [0, 5, 15, 30, 60];
 export const CAR_RUNS_WAIT_MIN_MS = 3 * 3600_000;
 /** How long a failed job's log that cannot be read is tried again before its car is handled as one whose log names nothing. */
 export const CAR_LOG_READ_MS = 15 * 60_000;
+/** How long a car waits for a check its repo's rules do not require and that no job of its CI ends: another app's, or one that waits for a person. */
+export const CAR_OTHER_CHECK_MS = 2 * 3600_000;
 /** The least a red car may hold up what waits on it (src/merge/train/outside.ts redHoldMs: twice the repo's CI time, at least this). */
 export const RED_HOLD_MIN_MS = 60 * 60_000;
 /** The default hours a writer's changes-requested review stands with no activity of the author before a review takeover (setting review_takeover_hours). */
@@ -323,6 +325,7 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Red car hold", why: "A red car keeps its place while it waits, and new cars ride above it. What waits on it is bounded at twice the repo's CI time after its first failed job, at least this long: a car above it that conflicts with the default branch is then rebuilt with it, and one under a green car that a merge pause keeps from landing has its failure handled. A red car whose commits git cannot read or fetch waits as long from the first merge pass that could not read them, and is then handled without them", everyMs: RED_HOLD_MIN_MS, showsAs: "The car's summary" },
   { name: "Car runs wait", why: "A red car of two or more PRs is judged once every workflow run that can still fail a job has ended, so its culprits are named together, and any red car's failed jobs are rerun only then. Optional jobs, and jobs that wait for a person's approval, are not waited for. Runs still going at three times the repo's CI time after the first failed job, at least this long, are cancelled", everyMs: CAR_RUNS_WAIT_MIN_MS, showsAs: "The car's summary" },
   { name: "Car infrastructure rerun", why: "Failed jobs of a car that GitHub or its machines ended (cancelled, timed out, never started, failed in their setup, a network or runner error or no log at all), with no error in the code, are rerun in place after each of these periods in turn, counted from the end of its runs. The last period repeats while none of the repo's code ran in them; when it may have, the failure is handled as any other after the last one", everyMs: CAR_INFRA_RERUN_MIN.slice(1).map((m) => m * 60_000), showsAs: "The car's summary" },
+  { name: "Car other checks", why: "A check or commit status of another app, or a job that waits for a person to let a deployment go on, still pending on a car this long after it started, is left out when the default branch's rules do not require it, so the car lands without it. One that fails, whenever it does, fails the car", everyMs: CAR_OTHER_CHECK_MS, showsAs: "The car's checks" },
   { name: "Car log read", why: "The log of a car's failed job that could not be read is tried again by each merge pass for this long; then the failure counts as one whose log names nothing", everyMs: CAR_LOG_READ_MS, showsAs: "The car's summary" },
   { name: "Car conflict resolution", why: "A PR that does not merge cleanly onto its car's base waits for AutoCraft's conflict task at that base, and joins the last layer of a car once the resolution exists; one whose changes conflict with those of a PR whose resolution comes first waits in the queue until that resolution is in a car, its task ended or its item holds the task; the task's own limits bound it", everyMs: 60_000, showsAs: "The item's `task` wait (conflict)" },
   { name: "Red-main tip run", why: "A new failure no PR of a car explains, or the same new failure in two cars with different PRs, reruns CI once on the default branch's tip and waits for that run, under the CI report bound; a run that fails the same way adds the failure to the baseline and starts Fix red main. Merging goes on meanwhile", everyMs: 60_000, showsAs: "The car's summary" },

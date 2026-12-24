@@ -21,6 +21,7 @@ import { keepUnpushed, restoreUnpushed } from "../../build/clone-commit.ts";
 import { BatchGit } from "../batch-git.ts";
 import { baseLookup, CarUnreadError } from "./commits.ts";
 import { mergeCheckOn } from "../check.ts";
+import { recalledRequired, rememberRequired } from "../required-checks.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
 import { CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER_LEFT, NOT_GRANTED, SILENT_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
@@ -128,8 +129,16 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const mainHead = await d.mainHead(repo, branch);
   const queue = [...queued];
   // Whether the repo's rules require up-to-date branches (outside.ts strictOf). AutoCraft's own merge check is the freshness gate
-  // wherever it is on, whatever the rules read showed; a read that throws keeps the stricter landing.
-  const upToDate = (await mergeCheckOn(db, repo)) || !ci.upToDate || await ci.upToDate(repo).catch(() => true);
+  // wherever it is on, whatever the rules read showed. While GitHub could not be asked, now or before (the marks keep the last answer
+  // for every process), a pass over a train with cars rebuilds and lands nothing.
+  const kept = reads.marks.rules;
+  if (kept) marks.rules = kept;
+  if (kept && !recalledRequired(repo)) rememberRequired(repo, 0, new Set(kept.names), kept.strict, kept.workflows);
+  const rules = (await mergeCheckOn(db, repo)) || !ci.upToDate ? true : await ci.upToDate(repo).catch((e: unknown) => { if (e instanceof JobEndedError) throw e; return null; });
+  const known = recalledRequired(repo);
+  const newRules = known?.names && known.strict !== null && known.workflows !== null ? { names: [...known.names].sort(), strict: known.strict, workflows: known.workflows } : null;
+  if (newRules && !dryRun && JSON.stringify(newRules) !== JSON.stringify(kept)) { marks.rules = newRules; await saveTrainMarks(db, repo, marks, now.toISOString()); }
+  const upToDate = rules ?? true;
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.judged?.size ? { judged: o.judged } : {}), riding, ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
@@ -139,6 +148,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (!mainHead) {
     log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
     return { events, cars: [] };
+  }
+  if (rules === null && train.cars.length) {
+    log(`merge ${repo}: whether the default branch's rules require up-to-date branches could not be read; the cars stay as they are until the next pass reads it`);
+    return { events, cars: carChanges(repo, before, await lastReads(ctx, before.cars, false)) };
   }
   if (!dryRun) await takeUnstarted(ctx, train);
   if (!dryRun && !upToDate) ctx.byHand = await loadMergedByHand(ctx, train, branch);
@@ -301,12 +314,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const backoff = decision.close && !dryRun && !conflicts ? await publishBackoff(ctx, train) : null;
   if (decision.close && conflicts) {
     wait = { kind: "conflict" };
-  } else if (backoff?.until) {
+  } else if (backoff) {
     log(`merge ${repo}: cars of the repo did not publish; the next car starts after ${backoff.until.slice(11, 16)} UTC`);
     wait = { kind: "pace", until: backoff.until };
-  } else if (backoff) {
-    log(`merge ${repo}: ${backoff.failures} cars in a row did not publish; the next car starts once new code is released, the default branch moves or a PR is queued`);
-    wait = { kind: "publish" };
   } else if (decision.close) {
     const main = train.main?.sha ?? mainHead;
     // One asker for both builds: a PR the second build leaves out waits for a resolution the first asked for.
@@ -421,27 +431,27 @@ async function sweepQuietly(ctx: PassCtx, train: Train, branches: readonly Ended
 /**
  * The repo-level car publish backoff (registry "Car publish backoff"): after cars in a row ended because their CI never started, the
  * next car starts only after each CAR_PUBLISH_BACKOFF_MIN period in turn from the last of them in the last 24 hours; a car whose PR
- * opened ends the series. Past the last period another car starts only once something it depends on changed since the last
- * failure (publishWait). The time the next car may start (`until`), or that it waits for such a change (no `until`); null when it
- * may start now.
+ * opened ends the series. Past the last period another car starts after each further last period, or once something it depends on
+ * changed since the last failure (publishWait). The time the next car may start (`until`); null when it may start now.
  */
 async function publishBackoff(ctx: PassCtx, train: Train): Promise<PublishWait | null> {
   const { failures, releasedAt } = await publishReads(ctx, train);
   return publishWait(failures, { mainAt: train.main?.at ?? null, queuedAt: ctx.queue.map((w) => w.queuedAt), releasedAt }, ctx.now.getTime());
 }
 
-export type PublishWait = { until?: string; failures: number };
+export type PublishWait = { until: string; failures: number };
 
 /**
  * publishBackoff's rule over what it read: within the series, the period of the window's failures in a row (`count`) from the last
- * of them; past it (`inRow` over the series), a wait with no time that a change after the last failure of the row ends: a
+ * of them; past it (`inRow` over the series), the last period after the last failure, which a change since that failure ends sooner: a
  * release (`releasedAt`), a move of the default branch (`mainAt`), or a PR queued (`queuedAt`).
  */
 export function publishWait(f: PublishFailures, since: { mainAt: string | null; queuedAt: readonly string[]; releasedAt: string | null }, now: number): PublishWait | null {
   const last = f.lastInRowAt;
   if (last && f.inRow > CAR_PUBLISH_BACKOFF_MIN.length) {
     const changed = (since.mainAt !== null && since.mainAt > last) || since.queuedAt.some((at) => at > last) || (since.releasedAt !== null && since.releasedAt > last);
-    return changed ? null : { failures: f.inRow };
+    const until = Date.parse(last) + CAR_PUBLISH_BACKOFF_MIN.at(-1)! * 60_000;
+    return changed || until <= now ? null : { until: new Date(until).toISOString(), failures: f.inRow };
   }
   if (!f.count || !f.lastAt) return null;
   const until = Date.parse(f.lastAt) + CAR_PUBLISH_BACKOFF_MIN[f.count - 1]! * 60_000;

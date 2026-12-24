@@ -1,5 +1,6 @@
 // The train's car CI on GitHub (src/merge/train/ci.ts): green only on the exact commit with every check ended and passed, the first
 // failed job found while its run still goes on, and a car's failing set compared with its base's. GitHub is a fake `gh api`.
+import { CAR_OTHER_CHECK_MS } from "../src/stages/registry.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -256,6 +257,12 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   assert.equal(missing.ended, false, "a required check never reported");
   assert.deepEqual(missing.unreported, ["build"]);
   assert.equal(judge({ checks: [failed, build] }).ended, true);
+  // Pending checks of another app no rule requires hold the tip for a while only; a required one always does.
+  const old = new Date(Date.parse(NOW) - CAR_OTHER_CHECK_MS).toISOString();
+  const pending = (name: string, startedAt: string) => ({ name, status: "in_progress", conclusion: null, at: null, runId: null, startedAt });
+  assert.equal(judge({ checks: [failed, build, pending("bot", NOW)] }).ended, false);
+  assert.equal(judge({ checks: [failed, build, pending("bot", old)], statuses: [{ context: "deploy", state: "pending", at, createdAt: old }] }).ended, true);
+  assert.equal(judge({ checks: [failed, pending("build", old)] }).ended, false);
 });
 
 test("a run whose jobs were all skipped does not replace the run of the same workflow that runs or failed; a newer run that ran does", () => {
@@ -580,5 +587,7 @@ test("a repo requires up-to-date branches by a strict ruleset or strict classic 
   down = true;
   t += 60 * 60_000;
   assert.equal(await ci.upToDate!("flaky"), false, "a read that fails keeps the answer read before");
-  assert.equal(await ci.upToDate!("unread"), true, "with nothing read yet, the landing stays strict");
+  assert.equal(await ci.upToDate!("unread"), null, "with nothing read yet it is unknown");
+  down = false;
+  assert.equal(await ci.upToDate!("unread"), false, "and is read again at once");
 });

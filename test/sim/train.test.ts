@@ -335,14 +335,14 @@ test("a PR that fails in every car costs the clean PRs at most one rebuild, then
   assert.ok(text.some((x) => x.includes("rides alone: ") && /failed in car/.test(x)), "`merge queue` names the reason");
 });
 
-test("a red car of two in a slow triage moves to the top: the PRs above it land before the triage ends, and the culprit is ejected", async () => {
+test("a red car of two in a slow triage keeps its place and its run; the culprit is ejected, and every other PR lands", async () => {
   const t = await testDatabase("", "sqlite");
   const db = await t.open({ app: true });
   const w = simWorld(db, START);
   const real = (await coreSimDeps(w, { train: true, trainPass: runTrainPass })) as TrainMerge;
   const prs: ItemKey[] = [];
   await runScenario(w, {
-    name: "moved red car", repos: [REPO], maintainers: ["mira"], settleMs: 6 * 60 * MIN,
+    name: "red car in place", repos: [REPO], maintainers: ["mira"], settleMs: 6 * 60 * MIN,
     steps: [
       { atMs: 0, act: async (x) => {
         const s = sim(x);
@@ -363,20 +363,17 @@ test("a red car of two in a slow triage moves to the top: the PRs above it land 
   const merges = await q.all(q.k.selectFrom("main.merges").select(["number", "head_oid", "at"]).where("repo", "=", REPO).where("outcome", "=", "merged").orderBy("at"));
   const landedAt = (k: ItemKey): string | undefined => merges.find((m) => m.number === k.number)?.at;
   const triage = await q.get(q.k.selectFrom("main.tasks").select(["id", "ended_at"]).where("repo", "=", REPO).where("number", "=", prs[1]!.number).where("kind", "=", "ci-fix").orderBy("id"));
-  const moved = await q.all(q.k.selectFrom("merge_batches").select(["id", "parent_id"]).where("repo", "=", REPO).where("moved", "=", 1));
+  const moved = await q.all(q.k.selectFrom("merge_batches").select("id").where("repo", "=", REPO).where("moved", "=", 1));
   const ejections = await q.all(q.k.selectFrom("merge_ejections").select(["number", "head", "batch_id"]).where("repo", "=", REPO));
   await t.close();
 
   assert.deepEqual([...real.unknown.keys()], []);
   assert.deepEqual(w.state.trainFindings, []);
-  assert.equal(moved.length, 1, "the red car moved to the top once");
+  assert.equal(moved.length, 0);
   assert.ok(triage?.ended_at, "the triage ended");
-  for (const k of prs.slice(2)) {
-    const at = landedAt(k);
-    assert.ok(at && at < triage.ended_at!, `#${k.number} landed at ${at}, before the triage ended at ${triage.ended_at}`);
-  }
-  const out = ejections.find((e) => e.number === prs[1]!.number && e.batch_id === moved[0]!.id);
-  assert.ok(out, "the culprit is ejected from the moved car");
+  for (const k of prs.slice(2)) assert.ok(landedAt(k), `#${k.number} landed`);
+  const out = ejections.find((e) => e.number === prs[1]!.number);
+  assert.ok(out, "the culprit is ejected");
   assert.ok(!merges.some((m) => m.number === prs[1]!.number && m.head_oid === out.head), "the culprit never lands at the head it was ejected at");
   assert.ok(landedAt(prs[0]!), "its partner lands");
 });

@@ -261,7 +261,7 @@ export type Params = {
  * those below to land because they conflict with the default branch, and are rebuilt then (outside.ts conflictAt; no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-/** `red`: stored by an earlier version only (the failed car ahead). `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
+/** `red` (the failed car ahead) and `publish` (cars of the repo did not publish) are in stored waits of an earlier version only. */
 export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "conflict" | "repin" | "red" | "publish";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 /**
@@ -434,9 +434,10 @@ export interface CarCi {
   tipGreen(repo: string, sha: string, mainHead?: string): Promise<TipGreen>;
   /**
    * Whether the repo's rules require a branch up to date with the default branch before it merges (src/merge/required-checks.ts):
-   * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Absent: true.
+   * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Null: GitHub could not be read, now or
+   * before. Absent: true.
    */
-  upToDate?(repo: string): Promise<boolean>;
+  upToDate?(repo: string): Promise<boolean | null>;
 }
 
 // ---- failures -------------------------------------------------------------------
