@@ -41,7 +41,7 @@ function mergeBesideChat(f: PrFacts): Next | null {
 }
 
 /** Whether next() holds the PR out of the merge queue only for a merge pause: a switch, the merge breaker, the daily merge limit. */
-function mergePauseOf(n: Next): boolean {
+export function mergePauseOf(n: Next): boolean {
   if (n.type !== "wait" || n.wait.kind !== "paused") return false;
   const d = n.wait.detail;
   return (d.by === "switch" || d.by === "breaker" || d.by === "disabled" || d.by === "limit") && d.step === "merge";

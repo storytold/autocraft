@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, placeHolds, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
@@ -2946,7 +2946,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const holds = (head: string): boolean => facts.kind === "pr" && facts.github.head === head && it.merged === null && approved && !said?.work && placeHolds(facts, head);
     const calling = !!row2.mergeStarted && facts.kind === "pr" && facts.merge.inFlight !== null;
     const placed = !queued && was && !riding && !calling && (was !== wasQueued || stood) && holds(was.head) ? { head: was.head, at: was.at } : null;
-    const paused = placed && facts.kind === "pr" && facts.paused.merge ? placed : null;
+    const paused = placed && ((facts.kind === "pr" && facts.paused.merge) || mergePauseOf(n)) ? placed : null;
     if (placed && !paused) queued = placed;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
     // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
