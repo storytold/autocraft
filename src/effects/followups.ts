@@ -166,7 +166,8 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
 }
 
 /**
- * The follow-up issues to file for an item that merged: its listed parts (not yet filed) and its tasks' follow-ups. Each
+ * The follow-up issues to file for an item that merged: its listed parts (not yet filed), the planned ones nothing fixed before the
+ * merge, and its tasks' follow-ups. Each
  * effect has a key from the part or the task, so asking again adds nothing. A finding several tasks reported is filed once,
  * with the latest task's text; one a listed part has is filed as the part, and so is one at the same place (notFiled). Text
  * that names the product or the pipeline's account is not filed (the same refusal as the post-merge filing). A low-severity
@@ -211,7 +212,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
-    const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined && !uncounted(p));
+    const listed = row.parts.filter((p) => (p.state === "listed" || p.state === "planned") && p.filedAs === undefined && !uncounted(p));
     const { filed, named } = await placementRepos(db, item, listed);
     for (const p of listed) {
       const up = p.placement?.upstream;
@@ -357,12 +358,12 @@ export async function followUpCapHold(db: Db, row: EffectRow, now: string): Prom
  * (`reviewed`), it is due only when the merge landed more than that head: AutoCraft's CI fix of the merge car (`carFixed`) or a
  * conflict resolution made on AutoCraft's side (`combined`); it then carries `reviewed` and reads only that difference. Without
  * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
- * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
- * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
+ * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. `asked`: a full review a
+ * person asked for had not ended at the merge, so it is made after it. Parts still planned at the merge are filed (followUpEffects).
  * `landed`: only this version of the PR landed, exactly as it was, and the PR closed with newer commits: its own approval and tasks
  * count (ofLanded), and none is due when a pre-merge review read that head. Null: not due. `given`: the item's reads, when the caller made them.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean; landed?: MergeLanded } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean; asked?: boolean; landed?: MergeLanded } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
   void mergedSha;
   const { landed } = o;
   const approved = landed ? landed.approved : row.approved;
@@ -371,11 +372,9 @@ export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string
   if (hush) return null;
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
   if (landed && tasks.some((t) => t.kind === "review" && t.scope === "pre-merge" && t.state === "done" && t.outcome === "replied" && (t.result?.steeredTo ?? t.headAtStart) === landed.head)) return null;
-  // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
-  // post-merge review reads the whole change then, so that finding is filed or fixed from its result.
-  const unfixed = !!o.reviewed && row.parts.some((p) => p.state === "planned" && p.source === "review");
-  if (o.reviewed && !unfixed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
-  return o.carFixed || unfixed || changedSinceApproval({ approved }, landed ? tasks.filter((t) => ofLanded(landed, t)) : tasks) ? {} : null;
+  if (o.asked) return {};
+  if (o.reviewed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
+  return o.carFixed || changedSinceApproval({ approved }, landed ? tasks.filter((t) => ofLanded(landed, t)) : tasks) ? {} : null;
 }
 
 /** What happened to a post-merge finding's automatic fix: started, or why not. Stored in the filing effect's result, which the cap counts. */

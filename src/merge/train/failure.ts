@@ -1176,9 +1176,8 @@ async function triageWaits(ctx: PassCtx, car: Car): Promise<boolean> {
 }
 
 /**
- * Whether moved car `car` waits to start its CI, which needs every PR in the merge queue: its `gone` PRs are the one its triage took
- * out of the queue while the session runs (moveRed of a car whose triage already ran), and the wait for the triage has not ended: the
- * session runs, or has ended and the PR is not back in the queue yet. Once the wait ended, a session still running is cancelled
+ * Whether moved car `car` waits to start its CI for its triage, whose PR is in the merge queue (none in `gone`) or out of it (`gone`), and
+ * the wait for the triage has not ended: the session runs, or has ended and the PR is not back in the queue yet. Once the wait ended, a session still running is cancelled
  * (`car-fix-ended`); the PR comes back to the queue, and the car starts.
  */
 export async function waitsForTriage(ctx: PassCtx, car: Car, gone: readonly CarMember[]): Promise<boolean> {

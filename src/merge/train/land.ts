@@ -33,6 +33,7 @@ import { APPROVER_READ_WINDOW_MS } from "../../stages/registry.ts";
 import { APPROVER_READ_FAILURES, heldBy, heldReason, readReviews, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { gateRow, storedReviews } from "../writer-reviews.ts";
 import { isRateLimited } from "../../github/unsent.ts";
+import { lastAnswer } from "../../permissions/model.ts";
 import type { AlongWrite } from "../../data/control/index.ts";
 import { emitTogether } from "../../item/events.ts";
 import { fetchOutside, outsideOpen } from "../../task/outside.ts";

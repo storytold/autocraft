@@ -2207,10 +2207,11 @@ const OUTSIDE_LEFT_MAX = 30;
  * ItemRow.outsideLeft from the facts: an open PR's fresh outside findings at the head that start no fix-up (ReviewFacts.outside
  * `left`). A merged or closed PR keeps what it had, so its status comment still names them. Pure.
  */
-function outsideLeftOf(row: ItemRow, f: Facts): Pick<ItemRow, "outsideLeft"> {
+function outsideLeftOf(row: ItemRow, f: Facts, merged: boolean): Pick<ItemRow, "outsideLeft"> {
   if (f.kind !== "pr" || f.row.state === "merged" || f.row.state === "closed") return row.outsideLeft ? { outsideLeft: row.outsideLeft } : {};
   const o = f.review?.outside;
-  return o?.left && o.fresh.length ? { outsideLeft: { why: o.left, head: f.github.head, findings: o.fresh.slice(0, OUTSIDE_LEFT_MAX) } } : {};
+  const why = o?.left ?? (merged ? "merged" : undefined);
+  return o?.fresh.length && why ? { outsideLeft: { why, head: f.github.head, findings: o.fresh.slice(0, OUTSIDE_LEFT_MAX) } } : {};
 }
 
 /**
@@ -3000,7 +3001,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       // landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none runs when it landed nothing more.
       const reviewed = facts.kind === "pr" && facts.review.preMerge?.covered ? facts.github.head : null;
       const combined = facts.kind === "pr" && !!facts.landing.resolution?.commit;
-      const due = sha ? await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0, reviewed, combined }) : null;
+      const asked = facts.kind === "pr" && row2.fullReview && !facts.review.fullCovered && !facts.redMain;
+      const due = sha ? await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0, reviewed, combined, ...(asked ? { asked } : {}) }) : null;
       if (sha && due) {
         const trigger = { ...(carFixes.length ? { carFixes } : {}), ...(due.reviewed ? { reviewed: due.reviewed } : {}) };
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
@@ -3046,7 +3048,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     let final: ItemRow = {
       ...kept, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
       ...(riding || row2.mergeRiding ? { mergeRiding: riding } : {}), ...(row2.mergeLanded && state === "merged" ? { mergeLanded: null } : {}),
-      redMain: facts.kind === "pr" ? facts.redMain : null, ...outsideLeftOf(row2, facts), updatedAt: at,
+      redMain: facts.kind === "pr" ? facts.redMain : null, ...outsideLeftOf(row2, facts, state === "merged"), updatedAt: at,
       ...(row2.mergeStarted ? { mergeStarted: { ...call, ...(stands ? { stands: original.version } : {}) } as ItemRow["mergeStarted"] } : {}),
     };
     const rowWritten = !sameRow(final, stored) || (stands && version !== original.version);

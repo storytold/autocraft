@@ -108,6 +108,7 @@ function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "dro
 export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
   const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
     : l.why === "cannot-push" ? t("Open findings of other reviewers that no fix-up worked through (AutoCraft cannot push to this branch: the author's fork does not allow edits by maintainers):")
+    : l.why === "merged" ? t("Open findings of other reviewers that no fix-up had worked through when the approved version merged:")
     : l.why === "failed" ? t("Open findings of other reviewers that no fix-up worked through (the fix-up for them did not finish):")
     : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
   return [head, ...l.findings.map((f) => {
@@ -250,6 +251,10 @@ function queueLine(q: NonNullable<View["queue"]>): string {
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge train.", { place: q.place }) : t("In the merge train.");
 }
 
+/** The approved version that keeps its place in the merge train while other work on the PR goes on (View.rides). */
+export const ridesLine = (r: NonNullable<View["rides"]>): string =>
+  (r.car ? t("The approved version at {head} stays in its merge car.", { head: r.head.slice(0, 7) }) : t("The approved version at {head} stays in the merge train.", { head: r.head.slice(0, 7) }));
+
 /** The approved version of the PR that a merge car landed while the PR's newer commits did not (View.landed). */
 function landedLine(l: NonNullable<View["landed"]>, state: View["state"]): string {
   const v = { head: l.head.slice(0, 7), sha: l.sha.slice(0, 7) };
@@ -308,7 +313,8 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   const people = peopleLine(v.people, approval !== null);
   if (people) out.push(people);
   if (approval) out.push(approval);
-  if (v.queue) out.push(queueLine(v.queue));
+  if (v.rides) out.push(ridesLine(v.rides));
+  else if (v.queue) out.push(queueLine(v.queue));
   if (v.landed) out.push(landedLine(v.landed, v.state));
   if (v.parts.length) {
     const s = partsShown(v, { login: o.login });

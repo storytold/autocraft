@@ -1,7 +1,7 @@
 // view(item): everything a surface shows (design 8.3). Status comment, Discord, MCP get_item and the dashboard render it. T1.9.
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Part, Question, View, ViewLabel } from "./contract.ts";
-import { itemId, planQuestion, proposalOf } from "./contract.ts";
+import { itemId, planQuestion, proposalOf, TERMINAL_STATES } from "./contract.ts";
 import type { Break, Task, TaskRun } from "../task/contract.ts";
 import { ciMedianMsOf, eventLinesMany, fullReviewedAtHeads, issuesOfPrs, loadItemRow, loadItemRows, openQuestionsOf } from "../data/item/index.ts";
 import { latestBreaksOf, liveTasksMany, planTasksMany, runsOfTasks } from "../data/task/index.ts";
@@ -116,6 +116,13 @@ async function heldWhy(db: Db, held: ReadonlyMap<string, { item: ItemKey; call: 
  * item (the item page, get_item) or a few (the monitor's list of the reader's own work, at most YOUR_ITEMS) ask, so lists and the status comment pay nothing.
  */
 export type ViewOptions = { ciMedianMs?: number | null; now?: string; history?: boolean; waits?: boolean };
+
+/** View.rides. A wait on the merge train tells the place itself (line.ts). */
+function ridesOf(row: ItemRow): Pick<View, "rides"> {
+  const head = row.mergeQueued?.head ?? row.mergeRiding?.head;
+  const told = row.state === "waiting" && row.wait?.kind === "ci" && (row.wait.ref.startsWith("queue:") || row.wait.ref.startsWith("batch:"));
+  return head && !told && !TERMINAL_STATES.includes(row.state) ? { rides: { head, car: !!row.mergeRiding } } : {};
+}
 
 function queueFor(row: ItemRow, queues: ReadonlyMap<string, MergeQueue>): View["queue"] {
   if (!row.mergeQueued) return null;
@@ -347,6 +354,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     } : null,
     parts: shownParts(row.parts, open, o.description ?? null),
     ...(row.outsideLeft && { outsideLeft: row.outsideLeft }),
+    ...ridesOf(row),
     ...(row.mergeLanded && { landed: { head: row.mergeLanded.head, sha: row.mergeLanded.sha, at: row.mergeLanded.at } }),
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,

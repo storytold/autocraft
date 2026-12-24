@@ -130,8 +130,8 @@ export type PartState = "planned" | "listed" | "dropped" | "fixed";
  * but for a fix-up check's own finding (`check`: a check listed it, in its own words) and the stored app's follow-ups.
  */
 export type OutsideSource = { id: string; login: string; url: string | null; at: string; text: string; lens?: string; access?: "write" | "app" | "asked"; check?: true; unconfirmed?: "again" | "settled" };
-/** Why open outside findings start no fix-up before the merge (src/task/outside.ts outsideLeft). */
-export type OutsideWhy = "fixes-off" | "cannot-push" | "failed" | "used-up";
+/** Why no fix-up worked through open outside findings before the merge (src/task/outside.ts outsideLeft); `merged`: the approved version landed first. */
+export type OutsideWhy = "fixes-off" | "cannot-push" | "failed" | "used-up" | "merged";
 export type Part = {
   /** From 1, in the order the review or the person listed it; never reused on the item. */
   n: number;
@@ -1980,6 +1980,11 @@ export type View = {
   outsideLeft?: NonNullable<ItemRow["outsideLeft"]>;
   /** The approved version that landed while the PR's newer commits did not (ItemRow.mergeLanded); absent for none. */
   landed?: Pick<MergeLanded, "head" | "sha" | "at">;
+  /**
+   * The approved version that has its place in the merge train while the item's own state is about something else: work, a question, or a
+   * wait beside it, or newer commits. The item's line says the rest.
+   */
+  rides?: { head: string; car: boolean };
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).

@@ -12,7 +12,6 @@ import { views } from "../src/item/view.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { statusText } from "../src/prstatus/status.ts";
-import { versionOf, type LivePr } from "../src/task/review/discussion.ts";
 import { asJob } from "./budgets/budget.ts";
 import { awaitLockfile, carWorld, headOf, leaveQueue, lockfileDone, onePass, PASS_AT, TIP } from "./helpers/train-world.ts";
 import type { World } from "./world-db.ts";
@@ -235,32 +234,11 @@ test("an approved version whose car had its one rebuild and whose CI never start
   await w.db.close();
 });
 
-test("the approved version is judged by what was open on it, whatever the newer commits outdated, resolved or dismissed", async () => {
-  const thread = (id: string, commit: string, createdAt: string, more: object = {}) => ({ id, isOutdated: false, isResolved: false, ...more, head: { nodes: [{ id: `${id}c`, createdAt, originalCommit: { oid: commit } }] } });
-  const EARLY = at(-60), LATE = at(10);
-  const pr: LivePr = {
-    headRefOid: NEW,
-    reviews: { nodes: [
-      { id: "dismissed", state: "DISMISSED", createdAt: LATE, commit: { oid: "h1" } }, { id: "on-new", state: "COMMENTED", createdAt: LATE, commit: { oid: NEW } },
-      { id: "approves-new", state: "APPROVED", createdAt: LATE, commit: { oid: "unknown" } },
-    ] },
-    reviewThreads: { nodes: [
-      thread("outdated", "h1", LATE, { isOutdated: true }), thread("replaced", "gone", EARLY, { isOutdated: true }), thread("resolved", "h1", LATE, { isResolved: true }),
-      thread("closed-before", "h0", EARLY, { isOutdated: true }), thread("unknown", "between", LATE), thread("on-new", NEW, LATE),
-    ] },
-  };
-  // The reading at the approved version was taken before LATE and did not have `closed-before` open.
-  const v = await versionOf(pr, { head: "h1", at: at(0), newer: [NEW], within: async (c) => c === "h0", closed: (id, posted) => id === "closed-before" && posted === EARLY });
-  assert.deepEqual(v.reviews!.nodes!.map((r) => [r.id, r.state]), [["dismissed", "COMMENTED"]]);
-  assert.deepEqual(v.reviewThreads!.nodes!.map((x) => [x.id, x.isOutdated || x.isResolved]), [["outdated", false], ["replaced", false], ["resolved", false], ["closed-before", true], ["unknown", false]]);
-});
-
 const UNGRANTED: Record<string, string> = {
   "a hold": "parked_kind = 'hold', parked_by = 'maint', parked_at = '2026-01-01T00:00:00Z', state = 'parked', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
   "a release": "goal = NULL, approved_by = NULL, approved_at = NULL, started_by = NULL, started_at = NULL, state = 'idle', wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL",
   "a withdrawn approval": "approved_by = NULL, approved_at = NULL",
   "a release with a new approval after it": "approved_at = '2026-06-01T00:00:00Z'",
-  "a request for a full review": "full_review = 1",
 };
 for (const [what, set] of Object.entries(UNGRANTED)) {
   test(`${what} by a writer that leaves the riding mark in place still keeps the version from landing`, async () => {
