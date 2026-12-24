@@ -8,9 +8,10 @@ import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { loadTrain } from "../src/data/merge/index.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { MergeLaneLost } from "../src/data/merge/lanes.ts";
+import { loadParams } from "../src/merge/train/params.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import { asJob } from "./budgets/budget.ts";
-import { type Calls, carWorld, leaveQueue, onePass } from "./helpers/train-world.ts";
+import { type Calls, carWorld, leaveQueue, onePass, PASS_AT } from "./helpers/train-world.ts";
 import { T0, type World } from "./world-db.ts";
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
@@ -58,6 +59,16 @@ async function manyCarsWorld(): Promise<World> {
   await w.db.prepare("UPDATE tasks SET result = ? WHERE repo = 'app' AND number = 30").run(JSON.stringify({ uncovered: ["src/large.ts"] }));
   return w;
 }
+
+test("a rebuild of a large car puts at most the layer target in the bottom car and the rest in one car above it", async () => {
+  const w = await manyCarsWorld();
+  const { layer } = await loadParams(w.db, "app", PASS_AT);
+  await asJob(w.db, () => onePass(w.db, { green: false }));
+  const sizes = (await loadTrain(w.db, "app")).cars.map((c) => c.members.length);
+  assert.equal(sizes.length, 3, "two cars of the other PRs, though a run is left, and the risky PR's");
+  assert.ok(sizes[0]! <= layer && sizes[0]! < sizes[1]!, `the bottom car is within the target and the rest rides above it: ${sizes.join(", ")}`);
+  await w.db.close();
+});
 
 test("a push that fails among the starts of a rebuild's cars leaves its car to the next pass; the others start and every write is recorded", async () => {
   const w = await manyCarsWorld();
