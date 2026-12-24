@@ -566,6 +566,9 @@ export async function handOverCarBranch(db: Db, repo: string, o: { branch: strin
 const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: number }, car: number) => queryDb(db).k.updateTable("merge_batches").set({ branch_gone: 1 }).where("repo", "=", repo)
   .where("branch", "=", o.branch).where("fork", "=", o.fork).where("pr_number", "=", o.pr).where("id", "<>", car).where("state", "not in", ACTIVE_BATCH);
 
+/** What a refusal of a landing names: commits of the tip, or a file its pull requests change. */
+export type RefusedFor = { commits: string[] } | { file: string };
+
 /**
  * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts
  * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
@@ -575,8 +578,9 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `rules`: the default branch's required
  * checks as last read in full (src/merge/required-checks.ts), kept across releases too. `read`, by PR number: the head and time of
  * the live readings of a landing that waits for others, and `unreadMembers`: the landings in a row that could not read a PR, since when
- * (src/merge/train/live-reads.ts). `asked`, by car tip: how often its PR was closed and reopened, then replaced, to start its CI, and when last (src/merge/train/silence.ts). `refused`: the landings of a tip in a row GitHub refused for a reason a person clears, and
- * the last of them (src/merge/train/land.ts). `version`: the code version that noted them (a
+ * (src/merge/train/live-reads.ts). `asked`, by car tip: how often its PR was closed and reopened, then replaced, to start its CI, and when last (src/merge/train/silence.ts). `refused`: the landings of a tip in a row GitHub refused for a reason a person clears,
+ * and the last of them, with what it named when no pull request was at fault for it (`commits` or a `file`; absent: any landing is refused) and the tips of the
+ * cars above that wait with it, being refused before (`above`) (src/merge/train/land.ts). `version`: the code version that noted them (a
  * release forgets them).
  */
 export type TrainMarks = {
@@ -588,7 +592,7 @@ export type TrainMarks = {
   rules?: { names: string[]; strict: boolean; workflows: boolean; hidden?: true };
   read?: Record<string, { head: string; at: string }>;
   asked?: Record<string, { times: number; at: string; refused?: true }>;
-  refused?: { tip: string; times: number; at: string };
+  refused?: { tip: string; times: number; at: string; named?: RefusedFor; above?: string[] };
   unreadMembers?: Record<string, { head: string; times: number; since: string }>;
   /** Since when each car that is not green is left as it is for a green car above it, by car id (pass.ts shieldedCars). */
   shield?: Record<string, string>;

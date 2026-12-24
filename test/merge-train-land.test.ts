@@ -655,6 +655,37 @@ test("a refused landing takes out only the PR whose own commit GitHub names, and
   assert.deepEqual((await refusedPushes([0], workflow, Infinity, [1, 2])).out, []);
 });
 
+test("while a refused landing waits, the green car below lands when it holds nothing the refusal names, and a refusal of that one too holds both back", async () => {
+  for (const { named, all, pushed } of [
+    { named: "c2", all: false, pushed: ["c2", "c1", "c2"] },
+    { named: "c2", all: true, pushed: ["c2", "c1"] },
+    { named: "c1", all: true, pushed: ["c2", "c2"] },
+    { named: null, all: true, pushed: ["c2", "c2"] },
+  ] as const) {
+    const w = await world();
+    const l = await twoCars(w);
+    const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
+    const pushes: string[] = [];
+    const exec: Exec = async (cmd, args, o) => {
+      const tip = cmd === "git" && args.includes("push") ? args.at(-1)!.split(":")[0] : null;
+      if (!tip) return await w.exec(cmd, args, o);
+      pushes.push(tip === l.c1 ? "c1" : "c2");
+      if (tip === l.c1 && !all) return await w.exec(cmd, args, o);
+      return { code: 1, stdout: "", stderr: `remote: error: GH013: Repository rule violations found\nremote: - Commits must have verified signatures.\n${named ? `remote:   ${l[named]}` : ""}` };
+    };
+    const git = new BatchGit(exec, dirname(w.git.dir), REPO);
+    // c2 is tried again after a minute; a second refusal in a row waits five.
+    for (const minute of [0, 0.5, 0.7, 1.2]) {
+      const train = await loadTrain(w.db, REPO), green = new Set(l.cars.map((c) => c.id));
+      const waiting = l.waiting.filter((x) => train.cars.some((c) => c.members.some((m) => m.number === x.item.number)));
+      await land({ ...ctxOf(w, waiting, l.heads, fakeCi().ci, [], git), marks, now: new Date(Date.parse(T0) + minute * 60_000) }, train, planLanding(train, green, await w.remoteMain()), green);
+    }
+    assert.deepEqual(pushes, pushed, `names ${named}, refuses ${all ? "every push" : "c2"}`);
+    assert.equal(await w.remoteMain(), all ? l.m0 : l.c1);
+    await w.db.close();
+  }
+});
+
 test("a landing the day's merge limit has no room for lets the highest green car below it that fits land", async () => {
   const w = await world();
   const { m0, c1, cars, waiting, heads } = await twoCars(w);

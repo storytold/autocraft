@@ -15,6 +15,7 @@ import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import {
   carsLanded, landingBegun, landingByHand, landingFailed, landingTime, loadMergeCheck, MERGE_LANE_LEASE_MS, MergeLaneLost, openBurst, openSuccessMergeChecks, recordCarsLanded, saveLandingReads, saveTrainMarks, storedLanding, updateCars,
   type CarUpdate, type Landed, type LandingReads, type MergeCheckRow,
+  type RefusedFor, type TrainMarks,
 } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, landingStopped, liveOf, SWITCH_OFF, UNREAD, type LandMember } from "../../github/guard.ts";
@@ -82,9 +83,17 @@ const REFUSALS_TOLD = 3;
 /** When a tip GitHub refused `times` times in a row, last at `at`, is landed again (ms). */
 const landsAgainAt = (r: { times: number; at: string }): number => Date.parse(r.at) + LANDING_REFUSED_MIN[Math.min(r.times, LANDING_REFUSED_MIN.length) - 1]! * 60_000;
 
-/** Counts a landing of `tip` GitHub refused for a reason a person clears, until one goes through: how many in a row, and when it is tried again. */
-async function noteRefused(ctx: PassCtx, tip: string): Promise<{ times: number; retryAt: string }> {
-  const refused = { tip, times: (ctx.marks?.refused?.times ?? 0) + 1, at: ctx.now.toISOString() };
+/** Whether the landing of `tip` waits at `now` for the next try of one GitHub refused: its own, or that of a car below it tried in its place. */
+const refusedWaits = (r: TrainMarks["refused"], tip: string, now: Date): boolean => !!r && (r.tip === tip || !!r.above?.includes(tip)) && now.getTime() < landsAgainAt(r);
+
+/**
+ * Counts a landing of `tip` GitHub refused for a reason a person clears, until one goes through: how many in a row, and when it is tried
+ * again. `named`: what the refusal names, which a car below may not hold. The cars above it, of tips `above`, that wait for their own next
+ * try then wait for this one.
+ */
+async function noteRefused(ctx: PassCtx, tip: string, named: RefusedFor | null, above: readonly string[]): Promise<{ times: number; retryAt: string }> {
+  const last = ctx.marks?.refused, waiting = above.filter((t) => refusedWaits(last, t, ctx.now));
+  const refused = { tip, times: (last?.times ?? 0) + 1, at: ctx.now.toISOString(), ...(named ? { named } : {}), ...(waiting.length ? { above: waiting } : {}) };
   if (ctx.marks) {
     ctx.marks.refused = refused;
     await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, refused.at);
@@ -92,23 +101,34 @@ async function noteRefused(ctx: PassCtx, tip: string): Promise<{ times: number; 
   return { times: refused.times, retryAt: new Date(landsAgainAt(refused)).toISOString() };
 }
 
+/** What a refusal names, by what git printed (`text`): the commits in GitHub's own lines, else a workflow file; null when it names nothing. */
+function namedBy(text: string): RefusedFor | null {
+  const commits = [...new Set(text.split("\n").filter((l) => /^\s*remote:/.test(l)).flatMap((l) => l.match(/\b[0-9a-f]{40}\b/g) ?? []))];
+  const file = /(?:create or )?update workflow [`'"]([^`'"\s]+)[`'"]/.exec(text)?.[1];
+  return commits.length ? { commits } : file ? { file } : null;
+}
+
+/** The commits after `base` up to `head`, or whether `file` differs there, as `named` asks: one line each; null when git cannot tell. */
+async function namedIn(ctx: PassCtx, named: RefusedFor, base: string, head: string): Promise<string[] | null> {
+  const r = await ctx.git.git("commits" in named ? ["rev-list", head, `^${base}`] : ["diff", "--name-only", `${base}...${head}`, "--", named.file]);
+  return r.code === 0 ? r.stdout.split("\n").map((l) => l.trim()).filter((l) => l && (!("commits" in named) || named.commits.includes(l))) : null;
+}
+
 /**
  * The PRs of `members` (in landing order) a refusal of their push onto `expected` names, by what is in them: each commit GitHub's own lines name, held by the first
  * PR that brings it in, or a workflow file only one of them changes. None when it names a commit that is no PR's (the car's own merges
- * break the rule too), or names nothing: the repository's rules then refuse any landing. `text`: what git printed.
+ * break the rule too), or names nothing (null): the repository's rules then refuse any landing.
  */
-async function atFault(ctx: PassCtx, members: readonly LandMember[], text: string, expected: string): Promise<Set<number>> {
+async function atFault(ctx: PassCtx, members: readonly LandMember[], named: RefusedFor | null, expected: string): Promise<Set<number>> {
   const out = new Set<number>();
-  const commits = new Set(text.split("\n").filter((l) => /^\s*remote:/.test(l)).flatMap((l) => l.match(/\b[0-9a-f]{40}\b/g) ?? []));
-  const file = /(?:create or )?update workflow [`'"]([^`'"\s]+)[`'"]/.exec(text)?.[1];
-  if (!commits.size && !file) return out;
+  if (!named) return out;
+  const commits = new Set("commits" in named ? named.commits : []);
   for (const m of members) {
-    const r = await ctx.git.git(commits.size ? ["rev-list", m.head, `^${expected}`] : ["diff", "--name-only", `${expected}...${m.head}`, "--", file!]);
-    if (r.code !== 0) return new Set();
-    const has = r.stdout.split("\n").filter((l) => (commits.size ? commits.delete(l.trim()) : l.trim()));
-    if (has.length) out.add(m.number);
+    const found = await namedIn(ctx, named, expected, m.head);
+    if (!found) return new Set();
+    if ("file" in named ? found.length : found.filter((l) => commits.delete(l)).length) out.add(m.number);
   }
-  return commits.size || (file && out.size > 1) ? new Set() : out;
+  return commits.size || ("file" in named && out.size > 1) ? new Set() : out;
 }
 
 /** The summary of a car of one: no integration branch, the PR's head lands as it is. */
@@ -345,8 +365,13 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     return train;
   }
   const last = ctx.marks?.refused;
-  if (last?.tip === tip && ctx.now.getTime() < landsAgainAt(last)) {
+  if (last && refusedWaits(last, tip, ctx.now)) {
     ctx.log(`  ${repo}: GitHub refused the landing of ${short(tip)}; it is tried again at ${new Date(landsAgainAt(last)).toISOString().slice(11, 16)} UTC`);
+    // A car below lands meanwhile when it holds nothing of what the refusal names.
+    for (let i = top; last.named && green && (i = lowerGreen(cars, i, green)) >= 0;) {
+      if (refusedWaits(last, cars[i]!.tip, ctx.now) || !(await haveTip(ctx, cars[i]!))) continue;
+      if ((await namedIn(ctx, last.named, cars[0]!.base, cars[i]!.tip))?.length === 0) return await landLower(i + 1)!();
+    }
     return train;
   }
 
@@ -560,8 +585,11 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
     }
     /** `person`: only a person clears the refusal, with what git printed for a push. */
     const refused = async (why: string, person?: { text: string }): Promise<Train> => {
-      const out = person ? await atFault(ctx, members, person.text, expected) : new Set<number>();
-      const again = person && !out.size ? await noteRefused(ctx, tip) : null;
+      const named = person ? namedBy(person.text) : null;
+      const out = await atFault(ctx, members, named, expected);
+      // A landing's own merge commit is no car's: any other landing makes one too.
+      const ofTip = named && !("commits" in named && mergeSha && named.commits.includes(mergeSha)) ? named : null;
+      const again = person && !out.size ? await noteRefused(ctx, tip, ofTip, stack.slice(top + 1).map((c) => c.tip)) : null;
       const summary = again && again.times >= REFUSALS_TOLD ? `${LANDING_REFUSED_NOTE}: ${why}`.slice(0, 400) : `not landed: ${why}`;
       try {
         // A note the car has already keeps its time: health shows since when.
@@ -600,7 +628,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
       // pass, which sees the new head as an outside push if it moved.
       return await refused(why, rules !== null || PERSON_REFUSAL.test(why) ? { text: `${r.stderr}\n${r.stdout}` } : undefined);
     }
-    if (ctx.marks?.refused) {
+    // One refused for what this landing does not hold goes on waiting above it.
+    const still = ctx.marks?.refused;
+    if (ctx.marks && still && !(still.named && stack.slice(top + 1).some((c) => c.tip === still.tip))) {
       delete ctx.marks.refused;
       await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, at);
     }
