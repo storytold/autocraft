@@ -364,7 +364,7 @@ export type RebuildOptions = {
   newPr?: ReadonlySet<number>;
   /** Those of `newPr` this rebuild is the one rebuild of at the CI report bound (ci.ts silentCar): the cars rebuilt from them carry `silentRebuilt`. */
   silent?: ReadonlySet<number>;
-  /** Rebuilds on the given base also while a car conflicts with the default branch: a triage's fix is found only there (resolve.ts carFixLookup). */
+  /** Keep the base a triage fix was made for even while a car conflicts with the default branch. */
   keepBase?: true;
   /**
    * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'

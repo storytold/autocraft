@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadCars, loadEjections, loadEndedCarPrs, loadTrain, openBurst, recordCars, recordEjections, replaceCars, retireCarPrs, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { addCarFix, carFixesAt } from "../src/data/landing/index.ts";
+import { addCarFix, carFixesAt, carFixesOf, retireCarFixes } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { FailingTest } from "../src/item/contract.ts";
@@ -932,7 +932,8 @@ test("a moved car keeps waiting while its ended triage's PR is not back in the q
   try {
     const t = await movedInTriageWorld(db);
     const idx = t.out.train.cars.findIndex((c) => c.id === t.moved.id);
-    await addCarFix(db, REPO, { number: 2, head: "head2", base: "tipT~before", tip: "tipT", commit: "fix1", jobs: ["docs"], remote: null, branch: null, car: t.red.id, at: LATER, taskId: t.task.id });
+    const originalFix = { number: 2, head: "head2", base: "tipT~before", tip: "tipT", commit: "fix1", jobs: ["docs"], remote: null, branch: null, car: t.red.id, at: LATER, taskId: t.task.id };
+    await addCarFix(db, REPO, originalFix);
     await moveTask(db, t.task.id, ["queued"], { state: "done", at: LATER, outcome: "pushed", result: { summary: "fixed", carTriage: { verdict: "fix", culprits: [], why: "stale docs", ran: null }, carFix: { commit: "fix1", tip: "tipT" } } });
     assert.equal(await waitsForTriage(t.w.ctx, t.moved, [member(2)]), true, "the PR is not back in the queue yet: it is not dropped from the car");
     assert.equal(await rebuildWithTriageFix(t.w.ctx, t.out.train, idx, t.moved, REBUILD), null, "nothing to rebuild before the PR is back");
@@ -941,8 +942,16 @@ test("a moved car keeps waiting while its ended triage's PR is not back in the q
     const after = await rebuildWithTriageFix(t.w.ctx, t.out.train, idx, t.moved, REBUILD);
     const rebuilt = after?.cars.find((c) => c.parentId === t.moved.id);
     assert.deepEqual(rebuilt?.members.map((m) => m.number), [1, 2], "the moved car is rebuilt before its CI starts");
-    const fixes = await carFixesAt(db, { repo: REPO, number: 2 }, "head2");
-    assert.ok(fixes.some((f) => f.commit === "fix1" && f.base === `${t.moved.tip}~before`), "the fix is kept where the rebuild looks for it");
+    const item = { repo: REPO, number: 2 };
+    const fixes = await carFixesAt(db, item, "head2");
+    const movedFix = fixes.find((f) => f.commit === "fix1" && f.base === `${t.moved.tip}~before`);
+    assert.ok(movedFix, "the fix is kept where the rebuild looks for it");
+    assert.ok(fixes.some((f) => f.commit === "fix1" && f.base === originalFix.base));
+
+    await addCarFix(db, REPO, { ...originalFix, commit: "fix2", taskId: null });
+    await retireCarFixes(db, [movedFix.id], LATER);
+    assert.deepEqual((await carFixesOf(db, REPO)).map((f) => f.commit), ["fix2"], "retiring the moved copy also excludes the original copy from the builder");
+    assert.deepEqual((await carFixesAt(db, item, "head2")).map((f) => f.commit), ["fix2"]);
   } finally {
     await db.close();
   }

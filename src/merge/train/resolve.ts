@@ -28,10 +28,10 @@ export function resolutionLookup(db: Db, repo: string, git: BatchGit, known?: Pa
 }
 
 /**
- * The repo's car CI fixes (car_fixes, keyed by number, head and base), as the car builder reads them for every PR it merges: the
- * newest made onto `base` itself, else the newest made onto an ancestor of `base` (the PRs ahead of it in the car are the ones the
- * fix was made with, and maybe more). The repo's fixes are read once per lookup; a fix commit the cache lost is fetched from
- * AutoCraft's branch that holds it, and one that is gone from there, or does not apply to the car (madeWithOthers), is passed over.
+ * Look up car CI fixes (car_fixes) by PR number and head. Try fixes made onto `base` itself first, then fixes made onto other bases,
+ * newest first in each group. Read the repo's fixes once per lookup and fetch missing fix commits from the AutoCraft branch that
+ * holds them. Return the first fix that applies to the car (madeWithOthers), which passes over one whose lower merges carry changes
+ * of their own (a retired fix, a removed merge of the default branch).
  */
 export function carFixLookup(db: Db, repo: string, git: BatchGit, known?: PassReads["fixes"]): CarFixLookup {
   let all: Promise<readonly CarFix[]> | null = known ? Promise.resolve(known) : null;
@@ -39,39 +39,58 @@ export function carFixLookup(db: Db, repo: string, git: BatchGit, known?: PassRe
     const mine = (await (all ??= carFixesOf(db, repo))).filter((f) => f.number === number && f.head === head);
     if (!mine.length) return null;
     const onto = mine.filter((f) => f.base === base);
-    for (const f of mine) if (f.base !== base && (await git.git(["merge-base", "--is-ancestor", f.base, base])).code === 0) onto.push(f);
+    for (const f of mine) if (f.base !== base) onto.push(f);
     for (const f of onto) if (!await madeWithOthers(git, f, base)) return { id: f.id, commit: f.commit };
     return null;
   };
 }
 
 const OTHERS = "it was made with commits that are not in the car or below it";
+const CARRIES = "it was made on a merge below it that carries changes beyond its two parents (a CI fix, a resolution or a commit of the default branch's own), which the car's own merges may not hold";
 
 /**
  * Whether car fix `f` applies to its PR's merge onto `base`: null when every commit it was made on is in `base` or the PR's head, or is
  * one the train wrote (the fix, the merges of PRs, repins), which are the fix's first-parent line; else why it does not, and the car is
- * built without it. A history git cannot read is such a reason. 1 git call besides finding the commit.
+ * built without it. A history git cannot read is such a reason. A fix is applied as a tree, so a merge below the PR's own merge must
+ * also hold nothing but the merge of its two parents: a tree that carries more (a retired fix of a lower PR, a merge of the default
+ * branch that a rewrite removed) would come back with the fix, whatever the car is built from. 1 git call besides finding the commit,
+ * and one for each merge below the PR's own.
  */
 export async function madeWithOthers(git: BatchGit, f: Pick<CarFix, "commit" | "head" | "remote" | "branch">, base: string): Promise<string | null> {
   if (await git.keptCommit(f.commit, f.remote ?? undefined, f.branch ?? undefined) !== "kept") return `its commit ${f.commit.slice(0, 7)} is not in the cache`;
-  const r = await git.git(["rev-list", "--no-commit-header", "--format=%H%x09%P%x09%ce%x09%s", f.commit, "--not", base, f.head]);
+  const r = await git.git(["rev-list", "--no-commit-header", "--format=%H%x09%P%x09%T%x09%ce%x09%s", f.commit, "--not", base, f.head]);
   if (r.code !== 0) return `the commits ${f.commit.slice(0, 7)} was made on could not be read`;
   const listed = new Map(r.stdout.split("\n").filter(Boolean).map((l) => {
-    const [sha = "", parents = "", committer = "", subject = ""] = l.split("\t");
-    return [sha, { parents: parents.split(" ").filter(Boolean), committer, subject }] as const;
+    const [sha = "", parents = "", tree = "", committer = "", subject = ""] = l.split("\t");
+    return [sha, { parents: parents.split(" ").filter(Boolean), tree, committer, subject }] as const;
   }));
   let line = 0;
   /** The committer of the last merge commit passed on the way down. */
   let train: string | null = null;
+  /** The merges below the PR's own merge (the first on the line, with the PR's head as its second parent). */
+  const below: string[] = [];
+  let merges = 0;
   for (let at: string | undefined = f.commit; at !== undefined; line++) {
     const c = listed.get(at);
     if (!c) break;
     if (!c.parents.length) return OTHERS;
-    if (c.parents.length > 1) train = c.committer;
-    else if (at !== f.commit && !(c.subject.startsWith(REPIN_SUBJECT) && (train === null || c.committer === train))) return OTHERS;
+    if (c.parents.length > 1) {
+      train = c.committer;
+      if (at !== f.commit && !(merges++ === 0 && c.parents.length === 2 && c.parents[1] === f.head)) below.push(at);
+    } else if (at !== f.commit && !(c.subject.startsWith(REPIN_SUBJECT) && (train === null || c.committer === train))) return OTHERS;
     at = c.parents[0];
   }
-  return line === listed.size ? null : OTHERS;
+  if (line !== listed.size) return OTHERS;
+  for (const sha of below) {
+    const c = listed.get(sha)!;
+    if (c.parents.length !== 2) return CARRIES;
+    try {
+      if (await git.mergeTree(c.parents[0]!, c.parents[1]!) !== c.tree) return CARRIES;
+    } catch {
+      return `the merge ${sha.slice(0, 7)} below ${f.commit.slice(0, 7)} could not be read`;
+    }
+  }
+  return null;
 }
 
 /** A PR's own changes as seen from a car base: the newest commit of that base in its head (`from`) and the paths changed since. */

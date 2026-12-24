@@ -21,7 +21,7 @@ import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/tr
 import { CAR_FIX_NOTE, CONFLICT_NOTE, githubCarCi, NOT_GRANTED, PAUSED_NOTE, SILENT_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { startLayers } from "../src/merge/train/failure.ts";
-import { madeWithOthers } from "../src/merge/train/resolve.ts";
+import { carFixLookup, madeWithOthers } from "../src/merge/train/resolve.ts";
 import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { buildCar, type BuildInput } from "../src/merge/train/build.ts";
@@ -2369,4 +2369,71 @@ test("a car fix applies only on the commits it was made on", async () => {
   assert.ok(await refused(broken, car), "a history the cache does not hold");
   assert.ok(await refused(gone, car), "a fix commit the cache does not hold");
   await w.db.close();
+});
+
+test("a stored car fix follows compatible rebuilds of the car below", async (t) => {
+  const w = await world();
+  t.after(() => w.db.close());
+  const { m0, c1, c2, cars, heads } = await twoCars(w);
+  const p1 = heads.get(1)!;
+  const p2 = heads.get(2)!;
+  const who = { name: "t", email: "t@example.com" };
+  const blob = (await w.git.must(["hash-object", "-w", "--stdin"], { input: "CI fix\n" })).trim();
+  const tree = (await w.git.must(["mktree"], { input: `100644 blob ${blob}\tci-fix\n` })).trim();
+  const commit = await w.git.mergeCommit(tree, [c2], "Fix car CI", who, await w.git.fixedDate([c2]));
+  await addCarFix(w.db, REPO, { number: 2, head: p2, base: c1, tip: c2, commit, jobs: ["gate"], remote: null, branch: null, car: cars[1]!.id, at: T0, taskId: null });
+  const fix = carFixLookup(w.db, REPO, w.git);
+  const build = (base: string, number: number, head: string) => buildCar(w.git, { repo: REPO, base, prs: [{ number, head }], who, resolution: async () => null, fix });
+
+  const advanced = await w.commit("pr 1 grew", p1);
+  const rewritten = await w.commit("pr 1 rewritten", m0);
+  const outside = await w.commit("outside fast-forward", m0);
+  for (const [name, main, head, files] of [
+    ["the lower PR advances", m0, advanced, "ci-fix"],
+    ["main fast-forwards outside the train", outside, p1, "ci-fix"],
+    ["the lower PR is rewritten", m0, rewritten, ""],
+  ] as const) {
+    await t.test(name, async () => {
+      const lower = await build(main, 1, head);
+      const upper = await build(lower.tip, 2, p2);
+      assert.deepEqual(upper.merged.map((pr) => pr.number), [2]);
+      assert.equal((await w.git.must(["ls-tree", "--name-only", upper.tip])).trim(), files);
+    });
+  }
+});
+
+test("a car fix is refused when a merge below its PR's merge carries more than its two parents", async (t) => {
+  const w = await world();
+  t.after(() => w.db.close());
+  const who = { name: "t", email: "t@example.com" };
+  const treeOf = async (file: string) => {
+    const blob = (await w.git.must(["hash-object", "-w", "--stdin"], { input: `${file}\n` })).trim();
+    return (await w.git.must(["mktree"], { input: `100644 blob ${blob}\t${file}\n` })).trim();
+  };
+  const merge = async (tree: string, ...parents: string[]) => await w.git.mergeCommit(tree, parents, "Merge", who, await w.git.fixedDate(parents));
+  const m0 = await w.commit("base");
+  const p2 = await w.commit("pr 2", m0);
+  const p1 = await w.commit("pr 1", m0);
+  const fixTree = await treeOf("ci-fix");
+  const madeOn = async (below: string, head: string) => {
+    const own = await merge(await w.git.treeOf(below), below, head);
+    return await merge(fixTree, own);
+  };
+  const refused = async (commit: string, base: string) => await madeWithOthers(w.git, { commit, head: p2, remote: null, branch: null }, base);
+
+  // A retired fix of PR 1 is in the tree of PR 1's merge; the fix of PR 2 was made on top of it.
+  const rebuilt = await merge(await w.git.treeOf(m0), m0, p1);
+  const withFix = await merge(await treeOf("fix-of-pr-1"), m0, p1);
+  assert.ok(await refused(await madeOn(withFix, p2), rebuilt), "the retired fix of the lower PR is not brought back with the fix above it");
+  const grown = await merge(await w.git.treeOf(m0), m0, await w.commit("pr 1 grew", p1));
+  assert.equal(await refused(await madeOn(rebuilt, p2), grown), null, "a lower merge of its two parents alone is rebuilt");
+
+  // A merge of the default branch that added a file of its own and was force-pushed away is not brought back.
+  const r = await w.commit("r", m0);
+  const b = await w.commit("b", m0);
+  const main = await w.commit("main", r, b);
+  const plain = await merge(await w.git.treeOf(m0), r, b);
+  const removed = await merge(await treeOf("only-in-merge"), r, b);
+  assert.equal(await refused(await madeOn(plain, p2), main), null, "a merge of its two parents alone");
+  assert.ok(await refused(await madeOn(removed, p2), main), "a merge with a file of its own");
 });
