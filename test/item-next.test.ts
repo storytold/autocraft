@@ -1744,17 +1744,6 @@ describe("next() on a pull request", () => {
     await db.close();
   });
 
-  test("a PR whose reviews the landing could not read stays held on the backoff until a read succeeds, however many periods pass", () => {
-    const covered = { ...pr().review, finalCovered: true };
-    const at = "2026-11-29T09:00:00.000Z";
-    const unread = (now: string) => decide(pr({ now, row: approved(), review: covered, merge: { ...pr().merge, reviewsUnread: { failures: 3, at } } }));
-    for (const now of ["2026-11-29T09:05:00.000Z", "2026-11-29T09:15:00.000Z", "2026-11-29T11:00:00.000Z"]) {
-      const held = unread(now);
-      assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now, `held at ${now}: ${JSON.stringify(held)}`);
-    }
-    assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge", "a successful read resets the failures and the PR goes on");
-  });
-
   test("a PR whose approver's write access the landing could not read waits on the backoff and asks nobody, until a read succeeds", () => {
     const covered = { ...pr().review, finalCovered: true };
     const at = "2026-11-29T09:00:00.000Z";

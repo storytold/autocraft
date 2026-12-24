@@ -1415,11 +1415,6 @@ export type MergeFacts = {
    */
   changesRequested?: ChangesRequested | null;
   /**
-   * The landing's live read of the PR's reviews failed REVIEW_READ_FAILURES times in a row, the last at `at`, and the PR left its
-   * car: its merge waits the review-read backoff. A successful read (the mirror's sync, or the landing's) ends it. Absent or null: none.
-   */
-  reviewsUnread?: { failures: number; at: string } | null;
-  /**
    * The car base the train found the head not merging onto (`refused.conflict.main`), when an earlier conflict task of the item,
    * started at this head, ended finding that base cannot be built (TaskResult.carBase `unbuildable`, from the tasks table): its
    * detail and task. A `gone` end and a source size refusal do not count: both are read again. No conflict task

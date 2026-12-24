@@ -5,6 +5,8 @@ import { afterEach, test } from "node:test";
 import { sensitiveRules, type SensitiveRead } from "../src/core/sensitive-read.ts";
 import { loadItemRow, loadSensitive, saveSensitive } from "../src/data/item/index.ts";
 import { countMerges, loadTrain, savePrHeadFailures } from "../src/data/merge/index.ts";
+import { saveGates } from "../src/data/mirror/index.ts";
+import { gateRow } from "../src/merge/writer-reviews.ts";
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
@@ -212,6 +214,17 @@ test("an approved version whose commit is gone from GitHub leaves the car at its
   const { events } = await pass(w, false, NEW, { lost: new Set([headOf(1)]) });
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number).sort(), [1, 2]);
   assert.deepEqual([await members(w), (await row(w)).mergeRiding ?? null], [[["3@3a"]], null]);
+  await w.db.close();
+});
+
+test("a PR in a car keeps its place in the queue however often GitHub gave no answer for its reviews, and leaves it for one that holds it", async () => {
+  const w = await carWorld(1);
+  await w.db.prepare("INSERT INTO review_gates (repo, number, failures, failed_at) VALUES ('app', 1, 5, ?) ON CONFLICT (repo, number) DO UPDATE SET failures = 5, failed_at = excluded.failed_at").run(at(1));
+  await recheckItem(w.db, PR, at(2), "recheck");
+  assert.equal((await row(w)).mergeQueued?.head, headOf(1));
+  await saveGates(w.db, [gateRow("app", 1, [{ login: "dana", state: "CHANGES_REQUESTED", at: at(2) }], at(3))]);
+  await recheckItem(w.db, PR, at(4), "recheck");
+  assert.equal((await row(w)).mergeQueued ?? null, null);
   await w.db.close();
 });
 

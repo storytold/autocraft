@@ -563,8 +563,8 @@ const handOver = (db: Db, repo: string, o: { branch: string; fork: string; pr: n
  * and waits for the cars below it to land (`conflict`; absent when every car merges). `unread`, by car id: since when the car waits for
  * commits git could not read or fetch, and when that failed last (src/merge/train/commits.ts). `read`, by PR number: the head and time of
  * the live readings of a landing that waits for others (src/merge/train/live-reads.ts). `asked`, by car id: how often its PR was closed
- * and reopened to start its CI, and when last (src/merge/train/silence.ts). `refused`: the landings in a row GitHub refused for a reason a person clears, with the
- * first and last of them (src/merge/train/land.ts). `version`: the code version that noted them (a
+ * and reopened to start its CI, and when last (src/merge/train/silence.ts). `refused`: the landings in a row GitHub refused for a reason a person clears, and
+ * the last of them (src/merge/train/land.ts). `version`: the code version that noted them (a
  * release forgets them).
  */
 export type TrainMarks = {
@@ -575,7 +575,7 @@ export type TrainMarks = {
   unread?: Record<string, { since: string; at: string }>;
   read?: Record<string, { head: string; at: string }>;
   asked?: Record<string, { times: number; at: string }>;
-  refused?: { times: number; since: string; at: string };
+  refused?: { times: number; at: string };
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */

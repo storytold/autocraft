@@ -75,23 +75,21 @@ function ruleRefusal(text: string): string | null {
 
 /**
  * GitHub judges a push by checks, reviews and rules it may not have taken in yet (the merge check is posted seconds before), so a refusal
- * for a person is tried again first: a person is asked from the PERSON_REFUSALS'th landing in a row on, once they went on for
- * PERSON_REFUSED_MS. Refusals more than PERSON_REFUSED_GAP_MS apart are not in a row.
+ * for a person is tried again first: a person is asked at the PERSON_REFUSALS'th in a row, each PERSON_REFUSED_WAIT_MS or more after the
+ * one before. Refusals more than PERSON_REFUSED_GAP_MS apart are not in a row.
  */
 const PERSON_REFUSALS = 3;
-const PERSON_REFUSED_MS = 3 * 60_000;
+const PERSON_REFUSED_WAIT_MS = 60_000;
 const PERSON_REFUSED_GAP_MS = 60 * 60_000;
 
 /** Counts a landing GitHub refused for a reason a person clears: whether it is time to ask one. */
 async function askPerson(ctx: PassCtx): Promise<boolean> {
   if (!ctx.marks) return true;
-  const had = ctx.marks.refused, at = ctx.now.toISOString();
-  const row = had && ctx.now.getTime() - Date.parse(had.at) <= PERSON_REFUSED_GAP_MS ? had : { times: 0, since: at };
-  const now = { times: row.times + 1, since: row.since, at };
-  const ask = now.times >= PERSON_REFUSALS && ctx.now.getTime() - Date.parse(now.since) >= PERSON_REFUSED_MS;
-  if (ask) delete ctx.marks.refused; else ctx.marks.refused = now;
-  await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, at);
-  return ask;
+  const had = ctx.marks.refused;
+  const times = (had && ctx.now.getTime() - Date.parse(had.at) <= PERSON_REFUSED_GAP_MS ? had.times : 0) + 1;
+  if (times >= PERSON_REFUSALS) delete ctx.marks.refused; else ctx.marks.refused = { times, at: ctx.now.toISOString() };
+  await saveTrainMarks(ctx.db, ctx.repo, ctx.marks, ctx.now.toISOString());
+  return times >= PERSON_REFUSALS;
 }
 
 /** The summary of a car of one: no integration branch, the PR's head lands as it is. */
@@ -320,6 +318,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan, green?: R
   };
   if (ctx.dryRun) {
     for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch moves from ${short(plan.expected)} to ${short(tip)}` });
+    return train;
+  }
+  if (ctx.marks?.refused && ctx.now.getTime() - Date.parse(ctx.marks.refused.at) < PERSON_REFUSED_WAIT_MS) {
+    ctx.log(`  ${repo}: GitHub refused the last landing; the next one waits a minute`);
     return train;
   }
 

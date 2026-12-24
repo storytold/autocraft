@@ -609,10 +609,11 @@ test("a push GitHub refuses for a person's reason is tried again for a few passe
   const { m0, cars, waiting, heads } = await twoCars(w);
   const events: MergeEvent[] = [];
   const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
-  const exec: Exec = async (cmd, args, o) => (cmd === "git" && args.includes("push") ? { code: 1, stdout: "", stderr: "remote: error: GH013: Repository rule violations found\nremote: - Required status check \"x\" is expected." } : w.exec(cmd, args, o));
+  let pushes = 0;
+  const exec: Exec = async (cmd, args, o) => (cmd === "git" && args.includes("push") && ++pushes ? { code: 1, stdout: "", stderr: "remote: error: GH013: Repository rule violations found\nremote: - Required status check \"x\" is expected." } : w.exec(cmd, args, o));
   const git = new BatchGit(exec, dirname(w.git.dir), REPO);
   const asked: boolean[] = [];
-  for (const minute of [0, 1, 2, 5]) {
+  for (const minute of [0, 0.5, 1, 2]) {
     events.length = 0;
     const train = await loadTrain(w.db, REPO);
     const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events, git);
@@ -620,7 +621,7 @@ test("a push GitHub refuses for a person's reason is tried again for a few passe
     asked.push(events.some((e) => e.kind === "refused" && !e.canClear));
     assert.equal((await loadTrain(w.db, REPO)).cars.length, 2);
   }
-  assert.deepEqual(asked, [false, false, false, true]);
+  assert.deepEqual([asked, pushes], [[false, false, false, true], 3]);
   await w.db.close();
 });
 

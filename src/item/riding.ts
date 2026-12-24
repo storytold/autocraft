@@ -38,7 +38,7 @@ export function ridingOf(original: ItemRow, f: Facts, pushed: boolean, approval:
   if (ride.car !== car.id || ride.head !== car.head) return null;
   if (gh.state !== "open" || gh.draft || gh.base !== gh.defaultBranch) return null;
   if (row.parked || row.goal !== "merge" || !row.approved) return null;
-  if (merge.changesRequested || merge.reviewsUnread || !merge.approverCanWrite || merge.approverUnread) return null;
+  if (merge.changesRequested || !merge.approverCanWrite || merge.approverUnread) return null;
   if ((f.links?.waitsOn ?? []).some((l) => l.hold && l.state !== "merged")) return null;
   if (ride.approved?.login === AUTO_RULE && f.sensitiveBarred?.includes(ride.head)) return null;
   const newer = [gh.head, gh.checksHead, f.review.headLeft].filter((h): h is string => !!h && h !== ride.head && !ride.newer.includes(h));
