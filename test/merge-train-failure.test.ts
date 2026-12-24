@@ -9,6 +9,8 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addCarFix, addResolution, carFixesAt } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
+import { headFailures } from "../src/mainci/no-new.ts";
+import { CAR_LOG_READ_MS } from "../src/stages/registry.ts";
 import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
@@ -1148,6 +1150,39 @@ test("culprits are ejected together once every run ended, and a log that could n
     assert.deepEqual(out.train.cars.map((c) => c.members.map((m) => m.number)), [[1], [2, 3], [6]]);
   } finally {
     await db.close();
+  }
+});
+
+test("a car whose failure log stays unread is judged without it after a while", async () => {
+  const db = await migrated();
+  try {
+    const t = await setupWorld(db);
+    t.w.failing.set(t.red.tip, [CHANGED]);
+    const pass = async (at: string) => handleFailures(t.w.ctx, await loadTrain(db, REPO), new Map([[t.below.id, greenBelow], [t.red.id, { ...failed(), at }], [t.above.id, pendingReading()]]), { ...t.o, readLog: async () => "unread" as const });
+    await pass(new Date(Date.parse(AT) + CAR_LOG_READ_MS - 60_000).toISOString());
+    assert.deepEqual(t.w.reran, []);
+    await pass(new Date(Date.parse(AT) + CAR_LOG_READ_MS + 60_000).toISOString());
+    assert.deepEqual(t.w.reran, [[7]], "its failed jobs are rerun as those of any untraced failure");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a job that ended with a network error in its log and none in the code is rerun as GitHub's own failure, not as the car's one rerun", async () => {
+  const NETWORK = "warning: spurious network error (2 tries remaining): Could not resolve host: index.crates.io\n";
+  for (const [tail, infra] of [[NETWORK, true], [`${NETWORK}error[E0425]: cannot find value \`x\`\n`, false]] as const) {
+    const db = await migrated();
+    try {
+      const t = await setupWorld(db);
+      t.w.failing.set(t.red.tip, [{ id: "check:unit", check: "unit" }]);
+      const keys = headFailures({ head: t.red.tip, checks: [{ name: "unit", conclusion: "failure", runId: 7, steps: [{ job: "unit", step: "test", tail }] }] });
+      await savePrHeadFailures(db, { repo: REPO, headSha: t.red.tip, state: "read", keys, reason: null, readAt: AT });
+      const out = await handleFailures(t.w.ctx, await loadTrain(db, REPO), new Map([[t.below.id, greenBelow], [t.red.id, { ...failed(), at: LATER }], [t.above.id, pendingReading()]]), t.o);
+      const red = out.train.cars.find((c) => c.id === t.red.id)!;
+      assert.deepEqual([t.w.reran, red.infraReruns, red.ciReruns], [[[7]], infra ? 1 : 0, infra ? 0 : 1], tail);
+    } finally {
+      await db.close();
+    }
   }
 });
 

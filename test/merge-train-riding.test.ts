@@ -353,6 +353,17 @@ test("a push while the car lands changes nothing of what a maintainer asked for 
   }
 });
 
+test("a push that comes while a landing reads the reviews leaves the approved and tested version landing", async () => {
+  const w = await carWorld(2);
+  let pushed = false;
+  const { writes, events } = await pass(w, true, headOf(1), { during: async () => { if (!pushed) { pushed = true; await push(w); } } });
+  assert.ok(pushed);
+  assert.deepEqual(writes.filter((x) => x.startsWith("push ")), [`push ${TIP}:refs/heads/main`]);
+  assert.ok(!events.some((e) => e.kind === "left-car" && !e.landed));
+  assert.equal((await row(w)).acceptedHead, headOf(1), "the new head is accepted by nobody");
+  await w.db.close();
+});
+
 test("work asked for by a maintainer who was shown the approved version takes it out, although newer commits came since", async () => {
   for (const [shown, rides] of [[NEW, true], [headOf(1), false]] as const) {
     const w = await carWorld(2);

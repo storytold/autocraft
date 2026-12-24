@@ -2163,6 +2163,19 @@ test("the highest green car lands with a red car below it, before that one's fai
   }
 });
 
+test("a car whose CI never ran, or on which a required check never reports, lands under a green one and is not rebuilt or asked for its CI again", async () => {
+  for (const why of ["silent", "unreported"] as const) {
+    const { w, one, car, pass, cars, last, noRun, unreported } = await conflictWorld();
+    const two = await car([3], one.tip, one.id);
+    if (why === "silent") noRun.set(one.id, false);
+    else unreported.add(one.id);
+    const events = await pass([1, 3], [two.id]);
+    assert.deepEqual(events.filter((e) => e.kind === "merged").map((e) => e.item.number).sort(), [1, 3], why);
+    assert.deepEqual([await cars(), last.calls.filter((c) => c.op === "start")], [[], []], why);
+    await w.db.close();
+  }
+});
+
 test("a red car waits a bounded time for a green car above it whose landing does not go through, counted from when it first did", async () => {
   const { w, one, car, pass } = await conflictWorld();
   const two = await car([3], one.tip, one.id);
