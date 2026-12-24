@@ -26,7 +26,7 @@ export function next(facts: Facts): Next {
   return pacedHold(facts, facts.kind === "pr" ? mergeBesideChat(facts) ?? nextPr(facts) : nextIssue(facts));
 }
 
-/** The head a PR is in the merge queue at, or was queued at when only a merge pause holds it out (ItemRow.mergePaused). */
+/** The head a PR is in the merge queue at, or was queued at when only a merge pause, or an unread content check, holds it out (ItemRow.mergePaused). */
 export const queuedHead = (row: Pick<ItemRow, "mergeQueued" | "mergePaused">): string | null => (row.mergeQueued ?? row.mergePaused)?.head ?? null;
 
 /**
@@ -416,10 +416,10 @@ export function nextPr(f: PrFacts): Next {
   }
   // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
-  // A PR in the merge queue at that head was queued on an answer with no reasons, so an unread check holds only a head not queued yet.
+  // An unread check of a PR that has its place in the merge queue at that head holds only its merge (contentUnread).
   const sensitive = sensitiveSays(f, inCar);
-  const sensitiveUnread = placed || sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive);
-  if (sensitiveUnread) return sensitiveUnread;
+  const sensitiveUnread = sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive);
+  if (sensitiveUnread && (!placed || sensitiveUnread.type === "ask")) return sensitiveUnread;
   if (Array.isArray(sensitive) && sensitive.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
@@ -603,6 +603,7 @@ export function nextPr(f: PrFacts): Next {
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread && !placed) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
+  if (sensitiveUnread) return sensitiveUnread;
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
@@ -632,6 +633,16 @@ export function nextPr(f: PrFacts): Next {
 export function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] {
   const earlier = f.sensitiveEarlier;
   return !Array.isArray(f.sensitive) && earlier && (earlier.length || inCar) ? earlier : f.sensitive;
+}
+
+/**
+ * Whether the content check of the automatic rule's PR has no answer that lets its head merge or keeps it from it. A PR in the merge
+ * queue at that head keeps its place, held out of the queue as by a merge pause (ItemRow.mergePaused): it stays in its car, which
+ * does not land, and joins no other before the answer.
+ */
+export function contentUnread(f: PrFacts): boolean {
+  const says = sensitiveSays(f, f.merge.batch?.head === f.github.head);
+  return says !== undefined && !Array.isArray(says);
 }
 
 /**
