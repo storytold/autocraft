@@ -131,7 +131,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         review: reviewFacts(row, s.head, live, ownEdges([], live)),
-        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+        ci: { state: "green" }, merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } as unknown as Facts;
     },
     next: (f) => { s.nextCalls.push(itemId(f.item)); return s.decide(f); },

@@ -41,6 +41,14 @@ for (const [what, stop] of Object.entries(STOPS)) {
   }
 }
 
+test("a landing does not wait for another running job that works one of its PRs", async () => {
+  const w = await carWorld(2);
+  await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, state, requested_at, started_at) VALUES (7, 'fixup', '{}', 'pipeline', 'running', ?, ?)").run(T0, T0);
+  await takeLeases(w.db, ["pr:app#2"], { id: 7, step: "fixup" });
+  assert.ok((await asJob(w.db, () => onePass(w.db, { green: true }))).calls.writes.some((x) => x.endsWith(":refs/heads/main")));
+  await w.db.close();
+});
+
 test("a push that fails among the starts of a rebuild's cars leaves its car to the next pass; the others start and every write is recorded", async () => {
   const w = await carWorld(31);
   await leaveQueue(w.db, 31);
