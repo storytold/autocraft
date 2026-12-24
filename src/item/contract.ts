@@ -1494,6 +1494,12 @@ export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boo
  */
 export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
 
+/**
+ * Whether a pushing task goes on beside an open question of its item: a person's, and the triage of the PR's merge car (TaskTrigger
+ * `carFix`), which pushes nothing to the PR and which the car's other PRs wait for.
+ */
+export const goesBesideQuestion = (spec: Pick<TaskSpec, "requestedBy" | "trigger">): boolean => askedByPerson(spec) || spec.trigger.carFix !== undefined;
+
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
 

@@ -6,13 +6,15 @@ import { readFileSync } from "node:fs";
 import { afterEach, test } from "node:test";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
 import { guardTaskPush, PLACE_HELD, type Live } from "../src/github/guard.ts";
+import { addCarFix } from "../src/data/landing/index.ts";
 import { loadTrain, savePrHeadFailures } from "../src/data/merge/index.ts";
 import { saveGates } from "../src/data/mirror/index.ts";
-import { insertRun, insertTask, saveOutsideRead } from "../src/data/task/index.ts";
+import { insertRun, insertTask, moveTask, saveOutsideRead } from "../src/data/task/index.ts";
 import { AUTO_RULE, type ItemEvent } from "../src/item/contract.ts";
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../src/item/reduce.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
+import type { Car } from "../src/merge/train/types.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import type { TaskSpec } from "../src/task/contract.ts";
 import { asJob } from "./budgets/budget.ts";
@@ -47,12 +49,12 @@ async function moved(w: World, own: boolean): Promise<void> {
   await send(w, { kind: "head-moved", head: NEW, own, pusher: null });
 }
 
-/** A task of AutoCraft's on PR 1 that a runner took. */
-async function running(w: World, kind: TaskSpec["kind"], scope: string | null = null, trigger: object = {}): Promise<{ taskId: number; runId: number }> {
-  const task = await insertTask(w.db, { item: PR, kind, scope, pushes: kind !== "review" && scope !== "read-only", instruction: null, trigger, requestedBy: null, headAtStart: HEAD } as TaskSpec, at(0));
+/** A task of AutoCraft's on `item` that a runner took. */
+async function running(w: World, kind: TaskSpec["kind"], scope: string | null = null, trigger: object = {}, item = PR): Promise<{ taskId: number; runId: number }> {
+  const task = await insertTask(w.db, { item, kind, scope, pushes: kind !== "review" && scope !== "read-only", instruction: null, trigger, requestedBy: null, headAtStart: headOf(item.number) } as TaskSpec, at(0));
   await sql(w, "UPDATE tasks SET state = 'running' WHERE id = ?", task.id);
   const run = await insertRun(w.db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
-  await send(w, { kind: "run-claimed", taskId: task.id, runId: run.id, runner: "maint" }, 0);
+  await send(w, { kind: "run-claimed", item, taskId: task.id, runId: run.id, runner: "maint" }, 0);
   return { taskId: task.id, runId: run.id };
 }
 const runs = (what: string, kind: TaskSpec["kind"], scope: string | null = null, trigger: object = {}): Case => ({ what, stays: true, act: (w) => running(w, kind, scope, trigger) });
@@ -274,6 +276,65 @@ test("a push to a PR whose car holds a resolution of its conflict leaves the app
     assert.equal((await row(w)).mergeLanded?.head, HEAD);
     assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND scope = 'post-merge'")).length, 1);
     await w.db.close();
+  }
+});
+
+/** A pass over a car whose CI is red, after its rerun, with a failure no log names a PR for. */
+async function redPass(w: World): Promise<{ events: MergeEvent[]; cars: Car[] }> {
+  const events: MergeEvent[] = [];
+  await asJob(w.db, () => onePass(w.db, {
+    green: false, red: true, ...(process.env.LOG ? { log: console.log } : {}),
+    apply: async (e) => { events.push(e); await reduceItem(w.db, { item: e.item, at: at(5), kind: "merge-event", event: e }); },
+  }));
+  return { events, cars: (await loadTrain(w.db, "app")).cars };
+}
+
+test("a red car's triage starts at once beside whatever its last PR has: an open question and a review go on, a fix of AutoCraft's gives way, and the car is rebuilt with the triage's fix", async () => {
+  const LAST = { repo: "app", number: 2 };
+  const cases: [string, (w: World) => Promise<unknown>, "starts" | "none"][] = [
+    ["a finding, a question and a review", async (w) => {
+      await sql(w, "UPDATE item_state SET parts = ? WHERE number = 2", JSON.stringify([part("listed", { stop: "regression", class: "regression" })]));
+      await saveOutsideRead(w.db, LAST, headOf(2), [FINDING], at(1));
+      await recheckItem(w.db, LAST, at(1), "recheck");
+      assert.ok(await openQuestion(w.db, LAST));
+      await running(w, "review", "pre-merge", {}, LAST);
+    }, "starts"],
+    ["a fix of AutoCraft's", (w) => running(w, "fix", null, { parts: [1] }, LAST), "starts"],
+    ["a session a person started", async (w) => {
+      const { taskId } = await running(w, "do", "push", {}, LAST);
+      await sql(w, "UPDATE tasks SET requested_by = 'maint', requested_via = 'github' WHERE id = ?", taskId);
+    }, "none"],
+  ];
+  for (const [what, act, triage] of cases) {
+    const w = await carWorld(2);
+    await sql(w, "UPDATE merge_batches SET ci_reruns = 1");
+    await act(w);
+    const asked = await openQuestion(w.db, LAST);
+    const live = (await w.rows("SELECT id FROM tasks WHERE state IN ('queued', 'running')")).map((t) => Number(t.id));
+    const { events, cars } = await redPass(w);
+    const fix = (await w.rows("SELECT id, state FROM tasks WHERE kind = 'ci-fix'"))[0];
+    assert.equal(fix !== undefined, triage === "starts", what);
+    assert.equal((await loadItemRow(w.db, LAST))!.mergeQueued?.head, headOf(2), `${what}: it keeps its place`);
+    assert.ok(!events.some((e) => e.kind === "left-car" && e.item.number === 2 && triage === "starts"), what);
+    const states = new Map((await w.rows("SELECT id, kind, state FROM tasks")).map((t) => [Number(t.id), `${t.kind} ${t.state}`]));
+    assert.deepEqual(live.map((id) => states.get(id)), what === "a fix of AutoCraft's" ? ["fix cancelled"] : triage === "none" ? ["do running"] : ["review running"], what);
+    if (triage === "none") {
+      assert.ok(cars.every((c) => c.id !== 1), `${what}: the car is decided in the same pass, with no triage`);
+    } else {
+      assert.deepEqual(cars.map((c) => [c.id, c.fixTask]), [[1, Number(fix!.id)]], `${what}: the car waits in its place`);
+      assert.equal((await openQuestion(w.db, LAST))?.id, asked?.id, `${what}: the question stays open`);
+      await addCarFix(w.db, "app", { number: 2, head: headOf(2), base: "b".repeat(40), tip: TIP, commit: "f1".padEnd(40, "0"), jobs: ["test"], remote: null, branch: null, car: 1, at: at(6), taskId: Number(fix!.id) });
+      await moveTask(w.db, Number(fix!.id), ["queued", "running"], { state: "done", at: at(6), outcome: "pushed", result: { summary: "fixed", carFix: { commit: "f1".padEnd(40, "0"), tip: TIP } } });
+      await recheckItem(w.db, LAST, at(6), "recheck");
+      assert.equal((await openQuestion(w.db, LAST))?.id, asked?.id, `${what}: and after the triage`);
+      const after = await redPass(w);
+      assert.deepEqual(after.cars.map((c) => [c.parentId, c.members.map((m) => m.number)]), [[1, [1, 2]]], `${what}: the car is rebuilt with the fixed PR`);
+      assert.match(String((await w.rows("SELECT summary FROM merge_batches WHERE id = 1"))[0]!.summary), /is in, and the car is rebuilt with it/);
+    }
+    await w.db.close();
+    installFactsDeps({});
+    forgetFactsCaches();
+    forgetTold();
   }
 });
 

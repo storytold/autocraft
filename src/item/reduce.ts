@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, askedByPerson, automatic, itemId, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, automatic, goesBesideQuestion, itemId, proposalOf, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, harnessTask, INFRA_LAYERS, isIssueReview, outsideTitle, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type PrReview, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, carTriage, causeHolds, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, placeHolds, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
@@ -975,13 +975,18 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
           };
           break;
         }
-        // The car failed with no culprit in its log: while the PR is in that car, next() starts the car's triage (MergeFacts.carFix).
-        case "needs-car-fix":
+        // The car failed with no culprit in its log: next() starts the car's triage (carTriage). An item has one pushing task at a time,
+        // so one of AutoCraft's own that is live gives way when the triage can start then; next() starts it again after the triage.
+        case "needs-car-fix": {
           row.mergeRefused = {
             head: m.head, at: event.at, reason: `merge car ${m.car} failed with no pull request named in its log; a model triages the failure on the car`, canClear: true,
             batch: m.car, carFix: { car: m.car, tip: m.tip, base: m.base, prs: m.prs, failing: m.failing },
           };
+          const live = f?.kind === "pr" ? f.live.pushing?.task : undefined;
+          if (f?.kind === "pr" && live && !askedByPerson(live)
+            && carTriage({ ...f, row, live: { ...f.live, pushing: null }, merge: { ...f.merge, carFix: row.mergeRefused.carFix! } })) it.moves.push(cancelMove(live.id, event.at));
           break;
+        }
         // The car stopped waiting for its triage (its wait ran out): the session stops, and the PR waits in the car as before.
         case "car-fix-ended":
           if (row.mergeRefused?.carFix?.car === m.car) row.mergeRefused = null;
@@ -2844,9 +2849,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
     // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
     const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
-    // While a person's pushing task is live the item works or waits beside its open question (next.ts besideQuestion): the
+    // While a person's pushing task, or the triage of the PR's merge car, is live the item works or waits beside its open question (next.ts besideQuestion): the
     // question is asked and next()'s result stands, so the item is not stored as asking until a later step corrects it.
-    const runsBeside = !!facts.live.pushing && askedByPerson(facts.live.pushing.task) && (n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"));
+    const runsBeside = !!facts.live.pushing && goesBesideQuestion(facts.live.pushing.task) && (n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"));
     let askedBeside = false;
     if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
       if (runsBeside) {

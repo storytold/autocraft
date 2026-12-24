@@ -28,7 +28,7 @@ import { allFailing, CONFLICT_NOTE, githubCarCi, heldForTriage, isPaused, MEMBER
 import { allByHand, landingPart, loadMergedByHand, mayStay, mergedByHand, movedOffHead } from "./by-hand.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
-import { endTriages, handleFailures, inTriage, rebuildWithTriageFix, settleGreen, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { endTriages, handleFailures, rebuildWithTriageFix, settleGreen, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { targetsOf } from "./redmain.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { acceptOutside, conflictAt, endHeldWait, handleOutside, headNow, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, redHoldMs, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
@@ -250,15 +250,15 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       if (!allByHand(ctx, c)) break;
       green.delete(c.id);
     }
-    const plan = planLanding(train, green, mainHead, await heldCars(ctx, train), upToDate);
+    const plan = planLanding(train, green, mainHead, heldCars(ctx, train), upToDate);
     // What the pass goes on with: the default branch's head, once a landing moved it.
     let head = mainHead;
     if (plan.kind === "car") {
       landing = true;
-      await settleGreen(ctx, train, readOf(tips), green);
+      await settleGreen(ctx, train, readOf(tips), green, o.failure);
       const carried = stackOf(train).slice(0, plan.carried.length + 1);
-      if (await endTriages(ctx, carried)) log(`merge ${repo}: ${carried.at(-1)!.branch} is green and lands once the pull requests in triage below it are back in the merge queue`);
-      else train = await landNow(plan, green, readOf(tips));
+      await endTriages(ctx, carried);
+      train = await landNow(plan, green, readOf(tips));
       if (train.main?.by === "train" && !carried.some((c) => train.cars.some((x) => x.id === c.id))) head = train.main.sha;
     }
     // 3. Cars a member left (it is no longer queued at its car head); cars whose CI did not start; what each car left waits for.
@@ -509,23 +509,24 @@ function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): Ca
  * Nor has a member merged by hand at its car head (PassCtx.byHand) left a car whose CI started: the car lands the others. The cars at the
  * top of the stack that hold no other member end, and nothing is rebuilt for them.
  * The lowest car that waits for its model triage, or is paused for one, and every car above it are left to the failure step and the
- * start step: the triaged PR is out of the queue while its CI fix task runs, and the triage's verdict, the paused cars' resumption or
- * the landing's guard handles them. So is a car below it that lost a member, until the triage ends, since rebuilding it would close
+ * start step while the triage runs, whose verdict is on that car. When the PR the triage runs on is the one that left, the triage ends
+ * with it: the car is rebuilt without it at once. So is left a car below it that lost a member, until the triage ends, since rebuilding it would close
  * the car above it with the triage waiting; the landing leaves such a car alone too (land.ts land), when its guard or a review refuses
  * a member of it and it would not carry the triage car; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
  * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
  * the same: the cars from it up, the moved car and the cars above it included, are rebuilt, the moved car in its place with its
  * triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
  * A car that conflicts with the default branch (outside.ts conflictAt) is rebuilt
- * without a member that left, which may be what conflicts, unless the car waits for its own triage, which takes its PR out of the
- * queue. The cars above it keep one that left until they are rebuilt with it, and a triage of any of them holds no car below. Returns
+ * without a member that left, which may be what conflicts. The cars above it keep one that left until they are rebuilt with it, and a triage of any of them holds no car below. Returns
  * the train after.
  */
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
   const stack = stackOf(train);
   const conflict = conflictAt(ctx, train);
-  const held = stack.findIndex(heldForTriage);
+  // A moved car's triaged PR may be out of the queue while its triage runs (failure.ts waitsForTriage).
+  const triagedLeft = (c: Car): boolean => !c.moved && !isPaused(c) && leftOf(ctx, queued, c).some((m) => m.number === c.members.at(-1)!.number);
+  const held = stack.findIndex((c) => heldForTriage(c) && !triagedLeft(c));
   // The failure step does not go on with the triage of a car that conflicts with the default branch, so nothing waits for its end.
   const stop = conflict >= 0 && held >= conflict ? -1 : held;
   for (const [idx, car] of stack.entries()) {
@@ -537,13 +538,10 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
       ctx.log(`  ${car.branch}: ${text}`);
       return await rebuildFrom(ctx, train, idx, car.base, { text, cause: "left" }, rebuild);
     }
-    if (idx === conflict && heldForTriage(car)) break;
     if (!gone.length) continue;
     // An unstarted moved car with a triage task that lost one PR is the start step's: its triage may have taken the PR out of the queue.
     if (car.moved && car.fixTask !== null && car.state === "checking" && !car.pr && gone.length === 1) continue;
     const text = `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue`;
-    // Its triage's end is not read yet: the PR it took out comes back.
-    if (await inTriage(ctx, car, gone)) continue;
     if (stop >= 0 && !(await triageMoved(ctx, stack[stop]!))) {
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
       return train;
@@ -812,15 +810,13 @@ const readOf = (tips: ReadonlyMap<number, CarCiReading | Error>): Map<number, Ca
 
 /**
  * The cars that keep the landing at the cars below them: one with a PR held out of the queue only by a merge pause
- * (outside.ts pausedCars), and one a member left. A PR its car's triage took out has not left: the landing ends
- * the triage (failure.ts endTriages).
+ * (outside.ts pausedCars), and one a member left. A triage that runs keeps nothing: the landing ends it (failure.ts endTriages).
  */
-async function heldCars(ctx: PassCtx, train: Train): Promise<Set<number>> {
+function heldCars(ctx: PassCtx, train: Train): Set<number> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
   const out = pausedCars(ctx, train);
   for (const c of stackOf(train)) {
-    const left = leftOf(ctx, queued, c);
-    if (left.length && !await inTriage(ctx, c, left)) out.add(c.id);
+    if (leftOf(ctx, queued, c).length) out.add(c.id);
   }
   return out;
 }

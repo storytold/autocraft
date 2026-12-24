@@ -9,7 +9,7 @@
 // write for those that change); the invariants of the rows the steps left as they were are checked on what the page read, those of
 // the others on one read at the end. A sweep's round trips do not grow with its items, only with its pages.
 import type { Db } from "../db/index.ts";
-import { askedByPerson, STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
+import { goesBesideQuestion, STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, Reduced, State, Wait, WaitKind } from "./contract.ts";
 import type { Task, TaskRun } from "../task/contract.ts";
 import type { Question } from "./contract.ts";
@@ -421,7 +421,7 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
   // workflow, open in any state but parked, merged or closed, so it counts for neither. While a pushing task a person asked for
   // is live, the item works or waits beside its one open question (src/item/next.ts besideQuestion).
   const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
-  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && pushing.some(askedByPerson);
+  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && pushing.some(goesBesideQuestion);
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
   if (row.state !== "asking" && open.length && !beside) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 

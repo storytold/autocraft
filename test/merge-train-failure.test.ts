@@ -16,7 +16,7 @@ import { loadBatchMembership, saveMainFailures, savePrHeadFailures } from "../sr
 import type { buildCar } from "../src/merge/train/build.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
 import { carBaseline } from "../src/merge/train/redmain.ts";
-import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, splitParts, startLayers, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
+import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, settleGreen, splitParts, startLayers, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { movedOnTop, prSlots, rebuildFrom, rebuildUnder, reusePrs } from "../src/merge/train/outside.ts";
 import { repinFailed, startPending } from "../src/merge/train/pass.ts";
 import { repinFailedText } from "../src/merge/train/repin.ts";
@@ -266,6 +266,32 @@ test("an ejection that did not remove the failure sends the PR back to the queue
     assert.ok(w.started.some((s) => s.splitOf === rebuilt!.id), "the rebuilt car is handled as having no culprit");
   } finally {
     await db.close();
+  }
+});
+
+test("a rebuilt car that goes in red under a green one settles its ejection as held only when it fails another way than before it", async () => {
+  for (const [fails, outcome] of [["test a", null], ["test b", "held"]] as const) {
+    const db = await migrated();
+    try {
+      const [parent, upper] = await openBurst(db, [
+        { repo: REPO, base: "main1", tip: "tipP", below: null, root: "main1", members: [member(1), member(2)], state: "open" },
+        { repo: REPO, base: "tipP", tip: "tipQ", below: null, root: "main1", members: [member(3)], state: "open" },
+      ], AT, "test");
+      await updateCars(db, REPO, [parent!, upper!].map((c) => ({ id: c.id, at: AT, set: { state: "failed" as const } })));
+      await recordEjections(db, [{ repo: REPO, number: 2, head: "head2", car: parent!.id, at: AT, source: "model", reason: "named by the model" }]);
+      const [low, top] = await openBurst(db, [
+        { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], parentId: parent!.id, state: "open" },
+        { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(3)], parentId: upper!.id, state: "open" },
+      ], AT, "test");
+      const w = worldOf(db, [waiting(1), waiting(3)]);
+      w.failing.set("tipP", [{ id: "test a", check: "ci" }]);
+      w.failing.set("tipA", [{ id: fails, check: "ci" }]);
+      const readings = new Map([[low!.id, failed()], [top!.id, { ...failed(), state: "green" as const, first: null }]]);
+      await settleGreen(w.ctx, await loadTrain(db, REPO), readings, new Set([top!.id]), { newFailuresOf: (ctx, _t, car) => ctx.ci.failing(car) });
+      assert.deepEqual((await loadEjections(db, REPO)).map((r) => [r.number, r.outcome]), [[2, outcome]], fails);
+    } finally {
+      await db.close();
+    }
   }
 });
 

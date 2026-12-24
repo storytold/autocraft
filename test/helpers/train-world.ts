@@ -105,6 +105,8 @@ function outside(green: boolean, calls: Calls, o: Pick<PassOptions, "silent" | "
       if (of >= 0 && !o.back && [...(o.heads?.values() ?? [])].includes(args[of + 1]!)) return { code: 1, stdout: "", stderr: "" };
       if (args.includes("push") && o.pushFails?.(args[args.length - 1]!)) return { code: 1, stdout: "", stderr: "the remote end hung up unexpectedly" };
       if (args.includes("push")) calls.writes.push(`push ${args[args.length - 1]}`);
+      // The commit before a tip's last merge.
+      if (args.includes("rev-parse") && args[args.length - 1]!.endsWith("^1")) return ok("b".repeat(40));
       return ok("");
     }
     const path = args[1] ?? "";

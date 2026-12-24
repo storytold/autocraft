@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, goesBesideQuestion, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -68,7 +68,7 @@ function pacedHold(f: Facts, n: Next): Next {
 function common(f: Facts): Next | null {
   if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}${f.row.updateFirst?.why ? `: ${f.row.updateFirst.why}` : ""}` };
   // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing. Any other open
-  // question whose cause holds stops AutoCraft's own work; a person's pushing work goes on beside it (besideQuestion).
+  // question whose cause holds stops AutoCraft's own work; a person's pushing work and a car's triage go on beside it (besideQuestion).
   const asking = f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f) ? f.question : null;
   if (asking) {
     const beside = besideQuestion(f, asking);
@@ -149,7 +149,7 @@ function requestNext(f: Facts, request: TaskSpec): Next {
 
 /**
  * What an item whose open question's cause holds does (check 3). A person's command is no blocker to wait on: their live pushing
- * task goes on through the checks after it ("live": the mirror's lag, then liveDecision), and with no pushing task live their
+ * task, like the triage of the PR's merge car, goes on through the checks after it ("live": the mirror's lag, then liveDecision), and with no pushing task live their
  * first request starts now when nothing holds it (the mirror's lag, the items it waits for, the update it was asked after). After
  * a person's push the question is asked again at the new head when its cause still holds (pushedAgain); a cause keyed to the old
  * head no longer holds (causeHolds). Anything else, AutoCraft's own work above all, stays `asking` until the answer.
@@ -157,7 +157,7 @@ function requestNext(f: Facts, request: TaskSpec): Next {
 function besideQuestion(f: Facts, q: Question): Next | "live" {
   const asking: Next = { type: "done", state: "asking", why: `Question ${q.id} (${q.kind}) is open and its cause holds` };
   const pushing = f.live.pushing;
-  if (pushing && askedByPerson(pushing.task)) return "live";
+  if (pushing && goesBesideQuestion(pushing.task)) return "live";
   // Only a pushing request starts beside the question (a read-only one leaves it to be withdrawn, keptBeside), and only when
   // no claimed or queued read-only task, or merge call, of the item is live: without a question liveDecision runs first.
   if (!pushing && !mirrorLags(f) && !liveDecision(f)) {
@@ -186,15 +186,15 @@ function pushedAgain(f: PrFacts, q: Question): Next | null {
 
 /**
  * Whether the open question stays beside this next() result although the item does not ask (src/item/reduce.ts, I4): its cause
- * holds and a person's pushing work goes on beside it, live or started now (besideQuestion).
+ * holds and a person's pushing work, or the triage of the PR's merge car, goes on beside it, live or started now (besideQuestion).
  */
 export function keptBeside(f: Facts, n: Next): boolean {
   const q = f.question;
   if (!q || q.state !== "open" || proposalOf(q)) return false;
   if (!(n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"))) return false;
   const pushing = f.live.pushing;
-  const person = pushing ? askedByPerson(pushing.task) : n.type === "start-task" && n.task.pushes && askedByPerson(n.task);
-  return person && causeHolds(q, f);
+  const goesOn = pushing ? goesBesideQuestion(pushing.task) : n.type === "start-task" && n.task.pushes && goesBesideQuestion(n.task);
+  return goesOn && causeHolds(q, f);
 }
 
 /**
@@ -349,6 +349,30 @@ function noChangeFix(f: PrFacts, change: NonNullable<PrFacts["redMainChange"]>):
     `The red-main PR's CI does not fail its targets: its CI fix starts from the default branch's failures at ${short(at)} (${checks.join(", ")})`);
 }
 
+/**
+ * 18c, asked before every other check. The PR's car failed with no culprit in its log, and the train asked its triage on this PR
+ * (MergeFacts.carFix): a ci-fix of the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head
+ * onto the commit before its merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the
+ * approval and the accepted head stay, and so does the PR's place in the queue and the car (src/item/riding.ts placeHolds). The car's
+ * other PRs wait for it, so it goes before the PR's own work, whatever that waits for: an open question stays open beside it, a review
+ * runs on, and an AutoCraft task that pushes gives way (reduce.ts `needs-car-fix`). Null: nothing is asked, the approved version has no
+ * place in that car, or nothing can start now (a person's task runs, a head the mirror lacks, a pause); the train then goes on with no
+ * triage (src/merge/train/failure.ts askCarFix).
+ */
+export function carTriage(f: PrFacts): Next | null {
+  const { carFix, batch, inFlight } = f.merge;
+  const head = f.github.head;
+  if (!carFix || batch?.id !== carFix.car || batch.head !== head || queuedHead(f.row) !== head || !placeHolds(f, head)) return null;
+  if (f.live.pushing || inFlight || mirrorLags(f)) return null;
+  const checks = [...new Set(carFix.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+  const trigger: TaskTrigger = {
+    failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip,
+    carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base, ...(carFix.prs ? { prs: carFix.prs } : {}) },
+  };
+  const n = start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} failed with no pull request named in its log: a model triages the failure on the car`);
+  return n.type === "start-task" && n.hold !== "harness" && n.hold.kind === "paused" ? null : n;
+}
+
 /** Design 2.7: the first check that applies decides. */
 export function nextPr(f: PrFacts): Next {
   const gh = f.github;
@@ -362,6 +386,8 @@ export function nextPr(f: PrFacts): Next {
   // Only a car keeps the approved version after a push (MergeFacts.batch `keeps`): before it is in one, AutoCraft starts no push of its
   // own. A change a person asks for has ended the place.
   const fixesLater = placed && !(inCar && f.merge.batch?.keeps);
+  const triage = carTriage(f);
+  if (triage) return triage;
   // A PR AutoCraft carries (ItemRow.carry) waits while the carrying PR is opened and this one closed; its work goes on there. The
   // wait ends when the carry does: this PR closed, a new head, a hold, backlog or release, or the writer's `carry-ended` (the carry
   // refused or failed), each of which re-runs this step. Without a person's start or approval it carries nothing.
@@ -529,21 +555,6 @@ export function nextPr(f: PrFacts): Next {
   const rides = f.github.checksHead === undefined && (inCar || (placed && own?.open === true));
   if (own && !rides) return late ? { ...own.next, why: `${late.why}; ${own.next.why}` } : own.next;
   const sent = own?.next.type === "wait" ? own.next.effects : [];
-  // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
-  // the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head onto the commit before its
-  // merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the approval and the accepted
-  // head stay. Once a ci-fix of the car was started, the PR waits in the merge queue again and the train acts on its verdict.
-  const carFix = f.merge.carFix;
-  if (carFix && f.merge.batch?.id === carFix.car) {
-    const held = reviewHold(f);
-    if (held) return held;
-    const checks = [...new Set(carFix.failing.flatMap((t) => (t.check ? [t.check] : [])))];
-    const trigger: TaskTrigger = {
-      failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip,
-      carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base, ...(carFix.prs ? { prs: carFix.prs } : {}) },
-    };
-    return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} failed with no pull request named in its log: a model triages the failure on the car`);
-  }
   // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
   // to fix, with its merge approval kept, and the head joins no car again. It ends with a new head; a ci-fix that finds the failure
   // is not the PR's, or a person's yes on its failed-twice question, sets the ejection aside (reduce.ts); or a carry takes the PR.

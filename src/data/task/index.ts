@@ -72,6 +72,14 @@ export async function loadTask(db: Db, id: number): Promise<Task | null> {
   return r ? taskOf(r as TaskDbRow) : null;
 }
 
+/** The tasks `ids` that exist, by id. 1 statement. */
+export async function loadTasks(db: Db, ids: readonly number[]): Promise<Map<number, Task>> {
+  if (!ids.length) return new Map();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("id", "in", [...ids]), { label: "task.loadTasks" });
+  return new Map(rows.map((r) => taskOf(r as TaskDbRow)).map((t) => [t.id, t]));
+}
+
 /** The repo's merge train car triages (ci-fix with TaskTrigger.carFix) done at or after `since`, oldest first. */
 export async function carTriagesDone(db: Db, repo: string, since: string): Promise<Task[]> {
   const q = queryDb(db);
