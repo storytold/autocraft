@@ -30,7 +30,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { targetsOf } from "./redmain.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { acceptOutside, conflictAt, endHeldWait, handleOutside, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { acceptOutside, conflictAt, endHeldWait, handleOutside, headNow, isOutsidePush, liveCars, mergeUnchecked, prSlots, reusePrs, outsideCap, outsideSettle, pausedCars, withOutsidePush, rebuildFrom, rebuildOnHead, rebuildUnder, stackOf, startCars, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { defaultBranch, endedCarPrs, firstReads, lastReads, PUBLISH_FAILED_NOTE, publishReads, repinnedTips, resolvingNow, type PassReads } from "./reads.ts";
 import { anyWaitsBehind, behindLiveResolutions, carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf, type ResolutionAsks } from "./resolve.ts";
 import { advanceRepin, carSideHook, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -125,12 +125,13 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const { seen, history }: PassReads["series"] = dryRun ? { seen: null, history: [] } : reads.series;
   // A release reads every head again and tries every car of one again: marks another code version noted are forgotten.
   const marks: TrainMarks = reads.marks.version === codeVersion() ? reads.marks : { version: codeVersion(), unreadable: {}, single: {} };
-  const mainHead = await d.mainHead(repo, branch);
+  const headRead = await d.mainHead(repo, branch);
   const queue = [...queued];
   // Whether the repo's rules require up-to-date branches (outside.ts strictOf). AutoCraft's own merge check is the freshness gate
   // wherever it is on, whatever the rules read showed; a read that throws keeps the stricter landing.
   const upToDate = (await mergeCheckOn(db, repo)) || !ci.upToDate || await ci.upToDate(repo).catch(() => true);
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, ...(o.applied ? { applied: o.applied } : {}), ...(o.kept ? { kept: o.kept } : {}), log, dryRun, gone, upToDate, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.judged?.size ? { judged: o.judged } : {}), riding, ...(o.lane !== undefined ? { lane: o.lane } : {}), reads, marks };
+  const mainHead = await headNow(ctx, before.main, headRead);
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);

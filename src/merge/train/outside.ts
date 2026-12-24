@@ -76,6 +76,28 @@ const short = (sha: string): string => sha.slice(0, 7);
 /** The cars the train built, bottom first. Cars from before the train (no burst) are left to the pass, which supersedes them. */
 export const stackOf = (train: Train): Car[] => train.cars.filter((c) => c.burstId !== null);
 
+/** How long after a landing GitHub may still give a default branch head from before it. An older head after that is a rewind. */
+const STALE_HEAD_MS = 10 * 60_000;
+
+/**
+ * The default branch's head by what GitHub just gave (`read`): an ancestor of the train's own last landing (`main`), read within
+ * STALE_HEAD_MS of it, is an answer from before that landing, so the head is the landing's commit. Null when GitHub gave none, or when
+ * git cannot tell the two apart yet: the pass waits.
+ */
+export async function headNow(ctx: PassCtx, main: MainMark | null | undefined, read: string | null): Promise<string | null> {
+  if (!read || main?.by !== "train" || read === main.sha || ctx.now.getTime() - Date.parse(main.at) > STALE_HEAD_MS) return read;
+  try {
+    if (!(await ctx.git.hasCommit(main.sha)) && !(await ctx.git.fetchCommit(ownerOf(ctx.repo), ghNameOf(ctx.repo), main.sha))) return null;
+    // The landing's history is whole in the clone: a head it lacks is no part of it.
+    if (!(await ctx.git.hasCommit(read)) || (await ctx.git.git(["merge-base", "--is-ancestor", read, main.sha])).code !== 0) return read;
+  } catch (e) {
+    ctx.log(`merge ${ctx.repo}: the default branch head ${short(read)} could not be compared with the train's landing: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
+    return null;
+  }
+  ctx.log(`merge ${ctx.repo}: GitHub gave the default branch head ${short(read)} from before the train's landing at ${short(main.sha)}; the landing's is used`);
+  return main.sha;
+}
+
 /**
  * Whether `mainHead` is an outside push: not the head the train accepted, and not the tip of one of its own cars (a landing whose
  * mark was not written yet; land.ts `landedAlready` records it). On first sight of the repo the head is recorded as accepted and is
