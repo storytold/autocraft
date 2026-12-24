@@ -280,7 +280,8 @@ export type RebuildOptions = {
   /**
    * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'
    * boundaries are not kept. Their PRs left in the queue and every other queued PR in no car (none with `keepWaiting`) are packed
-   * as waiting PRs (order.ts orderLayers as on a quiet close: layers of the car size within the runs left),
+   * as waiting PRs (order.ts orderLayers as on a hold close: a bottom car of at most the layer target and one car with the rest,
+   * within the runs left, or more cars when there are more integration PRs to reuse),
    * and every rebuilt car but the one on top (`onTop`, whose parent is the old car its PRs come from) names the first old car as its
    * parent, so the ejections made from it are settled by the rebuilt cars.
    */
@@ -484,7 +485,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       const free = ctx.params.runs - running - (o.onTop?.members.length ? 1 : 0);
       // As many cars as there are PRs to reuse, so none of them is left spare while PRs are there to run on it.
       const atLeast = slots.length - (o.onTop?.members.length ? 1 : 0);
-      const packed = fresh.length && (free >= 1 || !o.onTop?.members.length) ? orderLayers(fresh, { on: "quiet", layer: ctx.params.layer, freeSlots: free, atLeast }) : [];
+      const packed = fresh.length && (free >= 1 || !o.onTop?.members.length) ? orderLayers(fresh, { on: "hold", layer: ctx.params.layer, freeSlots: free, atLeast }) : [];
       const inPack = new Set(packed.flat().map((w) => w.item.number));
       for (const l of layers) {
         for (const m of l.members) if (!inPack.has(m.number)) await leave(m, l.parent, "the rebuild's cars had no room for it; it waits for the next car");

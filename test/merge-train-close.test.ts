@@ -133,10 +133,33 @@ test("slots go out in rank order: a risky PR ranked first takes the only slot an
   assert.deepEqual(numbers(two), [[2, 3], [1]], "a risky PR past the last slot stays in the queue");
 });
 
-test("a hold close packs the other PRs in one layer under the risky ones", () => {
+test("a hold close cuts a bottom layer of at most the layer target off a large queue and packs the rest in one layer, under the risky PRs", () => {
   const clean = Array.from({ length: 40 }, (_, i) => pr(i + 1, 0));
   const layers = orderLayers([...clean.slice(0, 20), risky(pr(99, 0)), ...clean.slice(20)], { on: "hold", layer: 14, freeSlots: 4 });
-  assert.deepEqual(numbers(layers), [clean.map((w) => w.item.number), [99]]);
+  assert.equal(layers.length, 3, "two layers of the other PRs, though a slot is left, and the risky one");
+  assert.ok(layers[0]!.length <= 14, "the bottom layer is within the target");
+  assert.deepEqual(numbers(layers).slice(0, 2).flat(), clean.map((w) => w.item.number), "every other PR is packed, in rank order");
+  assert.deepEqual(numbers(layers)[2], [99]);
+});
+
+test("with more risky PRs than slots, a large queue still splits: the lowest-ranked risky PR waits and the highest-ranked rides", () => {
+  const others = Array.from({ length: 120 }, (_, i) => pr(i + 1, 0, { resolved: i % 10 === 0 }));
+  const queue = [risky(pr(201, 0)), ...others.slice(0, 50), ...[202, 203, 204, 205, 206, 207].map((n) => risky(pr(n, 0))), ...others.slice(50)];
+  for (const on of ["hold", "quiet"] as const) {
+    for (const freeSlots of [3, 6]) {
+      const layers = orderLayers(queue, { on, layer: 40, freeSlots });
+      const packed = layers.filter((l) => !l[0]!.alone), alone = layers.filter((l) => l[0]!.alone);
+      const name = `${on}, ${freeSlots} slots`;
+      assert.equal(layers.length, freeSlots, `${name}: every slot is used`);
+      assert.ok(packed.length === 2 && packed[0]!.length <= 40, `${name}: the bottom layer is within the target`);
+      assert.equal(packed.flat().length, others.length, `${name}: every other PR is packed`);
+      assert.ok(packed[0]!.every((w) => w.resolution === null), `${name}: resolved PRs are together in the last layer`);
+      assert.deepEqual(numbers(alone).flat(), [201, 202, 203, 204].slice(0, freeSlots - 2), `${name}: the risky PRs that ride are the highest ranked`);
+    }
+  }
+  const reuse = orderLayers(others, { on: "hold", layer: 20, freeSlots: 4, atLeast: 4 });
+  assert.equal(reuse.length, 4, "a rebuild fills as many cars as it has integration PRs to reuse");
+  assert.ok(reuse[0]!.length <= 20, "and its bottom layer is within the target too");
 });
 
 test("cars that keep failing to publish back off for a bounded series, then wait for a change since the last failure", () => {

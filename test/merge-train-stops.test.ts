@@ -51,9 +51,16 @@ test("a landing leaves a PR another running job works, and keeps no lease of the
   await w.db.close();
 });
 
-test("a push that fails among the starts of a rebuild's cars leaves its car to the next pass; the others start and every write is recorded", async () => {
+/** A car a PR left, whose rebuild makes three cars: the two layers of a large queue and a PR whose review left a file unread. */
+async function manyCarsWorld(): Promise<World> {
   const w = await carWorld(31);
   await leaveQueue(w.db, 31);
+  await w.db.prepare("UPDATE tasks SET result = ? WHERE repo = 'app' AND number = 30").run(JSON.stringify({ uncovered: ["src/large.ts"] }));
+  return w;
+}
+
+test("a push that fails among the starts of a rebuild's cars leaves its car to the next pass; the others start and every write is recorded", async () => {
+  const w = await manyCarsWorld();
   const { calls } = await asJob(w.db, () => onePass(w.db, { green: false, pushFails: (ref) => ref.endsWith("-2") }));
   const cars = (await loadTrain(w.db, "app")).cars;
   assert.ok(cars.length > 2);
@@ -67,8 +74,7 @@ test("a push that fails among the starts of a rebuild's cars leaves its car to t
 });
 
 test("once GitHub's secondary limit refuses the first integration PR of a rebuild, its other PRs are not asked for", async () => {
-  const w = await carWorld(31);
-  await leaveQueue(w.db, 31);
+  const w = await manyCarsWorld();
   const { calls } = await asJob(w.db, () => onePass(w.db, { green: false, createFails: "HTTP 403: You have exceeded a secondary rate limit" }));
   assert.ok((await loadTrain(w.db, "app")).cars.filter((c) => c.pr === null).length > 1, "more than one car needs a PR of its own");
   assert.equal(calls.writes.filter((x) => x === "pr create").length, 1);

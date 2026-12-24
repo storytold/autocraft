@@ -268,7 +268,10 @@ export type QueueWait = CloseWait | { kind: "unreadable"; until?: string; why: s
 /** A car in flight as the close rule sees it. */
 export type InFlight = { car: number; startedAt: string; /** Expected CI time left (C minus time run, at least 0). */ leftMs: number };
 
-/** What closed the car: no approval for the quiet time, or the oldest PR reached the hold limit. Only a quiet close splits evenly. */
+/**
+ * What closed the car: no approval for the quiet time, or the oldest PR reached the hold limit. Many PRs split into two layers on a hold
+ * close, and into as many as the free slots allow on a quiet one (order.ts orderLayers).
+ */
 export type CloseOn = "quiet" | "hold";
 
 /** The close rule's answer. `wait: null` only when nothing waits. `layers`: stacked cars bottom first, each non-empty. */

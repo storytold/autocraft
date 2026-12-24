@@ -7,7 +7,8 @@
 //    ends first);
 // 3. with cars in flight: the last car started at least C / K ago (else `pace`), and the value test passes (else `value`).
 // The hold limit bounds only step 2: with cars in flight a lone PR may still wait for company or for the newest run to end, which
-// the value test ends by itself as that run's time left falls.
+// the value test ends by itself as that run's time left falls. What closed the car also says how many layers a burst splits into
+// (order.ts): two on the hold limit, more on quiet time.
 import { orderLayers } from "./order.ts";
 import type { CloseDecision, CloseOn, InFlight, Params, Waiting } from "./types.ts";
 
