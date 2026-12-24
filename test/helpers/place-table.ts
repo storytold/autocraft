@@ -6,7 +6,7 @@ import { savePermissions } from "../../src/data/access/index.ts";
 import { loadItemRow, openQuestion, saveSensitive } from "../../src/data/item/index.ts";
 import { loadTrain, savePrHeadFailures } from "../../src/data/merge/index.ts";
 import { saveGates } from "../../src/data/mirror/index.ts";
-import { insertRun, insertTask, saveOutsideRead } from "../../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, saveOutsideRead } from "../../src/data/task/index.ts";
 import { AUTO_RULE, type ItemEvent, type ItemKey, type ItemRow } from "../../src/item/contract.ts";
 import { forgetFactsCaches, installFactsDeps } from "../../src/item/facts.ts";
 import { recheckItem, reduceItem } from "../../src/item/reduce.ts";
@@ -33,7 +33,8 @@ const content = new Map<number, Awaited<ReturnType<SensitiveRead>>>();
 export async function placeWorld(n: number, cars = 1): Promise<{ w: World; prs: Pr[] }> {
   forget();
   const w = await carWorld(n + 1, cars);
-  installFactsDeps({ sensitive: async (_repo, number) => content.get(number) ?? [] });
+  // Every push is on top of the head before it.
+  installFactsDeps({ sensitive: async (_repo, number) => content.get(number) ?? [], startsUnder: async (_repo, _number, _head, starts) => new Set(starts) });
   return { w, prs: Array.from({ length: n }, (_, i) => ({ w, item: { repo: "app", number: i + 2 }, head: headOf(i + 2) })) };
 }
 
@@ -83,14 +84,20 @@ export async function moved(c: Pr, own: boolean): Promise<void> {
   await send(c, { kind: "head-moved", head, own, pusher: null });
 }
 
-/** A task of AutoCraft's on the PR that a runner took. */
-export async function running(c: Pr, kind: TaskSpec["kind"], scope: string | null = null, trigger: object = {}): Promise<{ taskId: number; runId: number }> {
+/** A task of AutoCraft's on the PR at `head` that a runner took. */
+export async function running(c: Pr, kind: TaskSpec["kind"], scope: string | null = null, trigger: object = {}, head = c.head): Promise<{ taskId: number; runId: number }> {
   const { w, item } = c;
-  const task = await insertTask(w.db, { item, kind, scope, pushes: kind !== "review" && scope !== "read-only", instruction: null, trigger, requestedBy: null, headAtStart: c.head } as TaskSpec, at(0));
+  const task = await insertTask(w.db, { item, kind, scope, pushes: kind !== "review" && scope !== "read-only", instruction: null, trigger, requestedBy: null, headAtStart: head } as TaskSpec, at(0));
   await sql(w, "UPDATE tasks SET state = 'running' WHERE id = ?", task.id);
   const run = await insertRun(w.db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
   await send(c, { kind: "run-claimed", taskId: task.id, runId: run.id, runner: "maint" }, 0);
   return { taskId: task.id, runId: run.id };
+}
+/** Review `r` ends with a part that stops the automatic rule. */
+async function findsStop(c: Pr, r: { taskId: number; runId: number }): Promise<void> {
+  await endRun(c.w.db, r.runId, { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Drops the last row", detail: "x", blocking: true, class: "regression", stop: "regression", file: "a.rs", line: 1 }] } }, { at: at(2) });
+  await send(c, { kind: "run-ended", ...r }, 2);
+  assert.deepEqual((await row(c)).parts.map((p) => [p.stop, p.taskId]), [["regression", r.taskId]]);
 }
 const runs = (what: string, kind: TaskSpec["kind"], scope: string | null = null, trigger: object = {}): Case => ({ what, stays: true, act: (c) => running(c, kind, scope, trigger) });
 
@@ -128,7 +135,9 @@ export const TABLE: Record<Kind, Case[]> = {
   "head-moved": [
     { what: "the author pushes", stays: true, alone: "leaves", moves: true, act: (c) => moved(c, false) },
     { what: "AutoCraft's own fix is pushed", stays: true, alone: "leaves", moves: true, act: (c) => moved(c, true) },
-    { what: "the author pushes, and then a review finds a part that stops the automatic rule", stays: false, moves: true, act: async (c) => { await byRule(c); await moved(c, false); await parts(c, part("listed", { stop: "regression", class: "regression" })); await recheckItem(c.w.db, c.item, at(1), "recheck"); } },
+    { what: "the author pushes, with a part that stops the automatic rule from a review whose head is not known", stays: false, moves: true, act: async (c) => { await byRule(c); await moved(c, false); await parts(c, part("listed", { stop: "regression", class: "regression" })); await recheckItem(c.w.db, c.item, at(1), "recheck"); } },
+    { what: "the author pushes, and then a review of the approved version finds a part that stops the automatic rule", stays: false, moves: true, act: async (c) => { await byRule(c); const r = await running(c, "review", "full"); await moved(c, false); await findsStop(c, r); } },
+    { what: "the author pushes, and then a review of the newer commits finds a part that stops the automatic rule", stays: true, alone: "leaves", moves: true, act: async (c) => { await byRule(c); await moved(c, false); await findsStop(c, await running(c, "review", "full", {}, newOf(c.item.number))); } },
   ],
   "checks-changed": [
     { what: "the PR's own CI turns red", stays: true, alone: "leaves", act: (c) => ownCi(c, "failure", [{ name: "test", state: "failure" }]) },

@@ -157,6 +157,8 @@ export type Part = {
    * stops it, and next() asks before the merge (Cause rule `regression`) while the part is neither fixed, dropped nor accepted.
    */
   stop?: StopClass;
+  /** The head of the review that found its stop; absent when not known. While that is a commit newer than the version that rides in a car, the stop is not that version's (src/item/riding.ts placeHolds). */
+  stopAt?: string;
   /**
    * A person merged it as is in answer to the question its stop asked: it no longer stops the merge, and is filed at the merge.
    * `reason`: the written reason that merge gave, when the fresh check of the part confirmed it (Part.verify).

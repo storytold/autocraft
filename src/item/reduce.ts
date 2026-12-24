@@ -17,7 +17,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, carTriage, causeHolds, contentUnread, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, carTriage, causeHolds, contentUnread, failedTwiceAsk, isChat, keptBeside, mergePauseOf, next, outsideReadEffect, stopParts } from "./next.ts";
 import { answersQuestion, applyCommands, approverUnreadOn, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, placeHolds, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
@@ -1911,7 +1911,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     addedKeys.set(k, n);
     partOf.set(i, n);
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
-    const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };
+    const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...stopFound(row, task, f), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
     const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
     added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
@@ -1920,10 +1920,22 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   if (promote.size) row.parts = row.parts.map((p, i) => {
     const finding = promote.get(i);
     if (!finding) return p;
-    return row.approved !== null ? promoted(p, row.approved, task, finding) : escalated(p, finding);
+    const stop = stopFound(row, task, finding, p);
+    return row.approved !== null ? promoted(p, row.approved, task, finding, stop) : escalated(p, finding, stop);
   });
   if (added.length) row.parts = [...row.parts, ...added];
   return partOf;
+}
+
+/**
+ * The stop that `finding` of review `task` gives a part, with the head it was read at. Part `p`, which has a stop already, keeps the head
+ * of that one when the review read commits newer than the version that rides in a car: they do not say that the version is without it.
+ */
+function stopFound(row: ItemRow, task: Task, finding: Pick<NonNullable<TaskResult["findings"]>[number], "stop">, p?: Part): Pick<Part, "stop" | "stopAt"> {
+  if (!finding.stop) return {};
+  const at = task.headAtStart;
+  if (p && stopParts([p]).length && at !== null && row.mergeRiding?.newer.includes(at)) return { stop: finding.stop };
+  return { stop: finding.stop, stopAt: at ?? undefined };
 }
 
 /** The part each finding of a review became or names, by the finding's place in TaskResult.findings (addFindings). */
@@ -1934,9 +1946,9 @@ type PartOf = ReadonlyMap<number, number>;
  * the part keeps what the stronger finding says (blocking, class, stop) and stays as it is otherwise, so the approval plans it
  * (planBlockersAtApproval). Placement, accepted, fixed and dropped parts and parts a fresh check is deciding are not reopened. Pure.
  */
-function escalated(p: Part, finding: NonNullable<TaskResult["findings"]>[number]): Part {
+function escalated(p: Part, finding: NonNullable<TaskResult["findings"]>[number], stop: Pick<Part, "stop" | "stopAt">): Part {
   if (p.placement || p.accepted || p.verify || p.state === "dropped" || p.state === "fixed") return p;
-  return { ...p, blocking: true, ...(finding.class && { class: finding.class }), ...(finding.stop && { stop: finding.stop }) };
+  return { ...p, blocking: true, ...(finding.class && { class: finding.class }), ...stop };
 }
 
 /**
@@ -1946,12 +1958,12 @@ function escalated(p: Part, finding: NonNullable<TaskResult["findings"]>[number]
  * Preserve the review's class and stop before deciding whether its blocker can be planned. Placement, accepted parts and
  * parts a fresh check is deciding are not reopened here. Pure.
  */
-function promoted(p: Part, approval: By, task: Task, finding: NonNullable<TaskResult["findings"]>[number]): Part {
+function promoted(p: Part, approval: By, task: Task, finding: NonNullable<TaskResult["findings"]>[number], stop: Pick<Part, "stop" | "stopAt">): Part {
   if (p.placement || p.accepted || p.verify) return p;
   const wasFixed = p.state === "fixed";
   if (wasFixed && (task.headAtStart === null || p.fixedAt !== task.headAtStart || (p.checkFailed ?? 0) >= 2)) return p;
   const { fixedAt: _fixedAt, recommended: _recommended, ...rest } = p;
-  const blocker = { ...rest, state: "listed" as const, blocking: true, ...(finding.class && { class: finding.class }), ...(finding.stop && { stop: finding.stop }) };
+  const blocker = { ...rest, state: "listed" as const, blocking: true, ...(finding.class && { class: finding.class }), ...stop };
   return plannable(blocker, approval)
     ? { ...blocker, state: "planned", ...(wasFixed && { checkFailed: (p.checkFailed ?? 0) + 1 }) }
     : blocker;

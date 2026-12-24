@@ -21,8 +21,8 @@ const NEWER_MAX = 50;
  * - its approver known to have no write access any more (a failed read says nothing);
  * - a writer's changes-requested review;
  * - an item a person said it waits for that has not merged;
- * - on the automatic rule's approval, content at that head, or a part a review of the PR found, that the rule leaves to a person, also
- *   after a push (a part does not say at which head it was found);
+ * - on the automatic rule's approval, content at that head, or a part a review found, that the rule leaves to a person: after a push,
+ *   not a part found on the newer commits (Part.stopAt), but one found at a head that is not known;
  * - the train itself: it ejected that head, found that it does not merge, or a rule on GitHub that only a person can clear refused its
  *   landing.
  * A change of the PR a person asks for at that head ends it too, which the step that takes the command in knows (PersonAsk).
@@ -34,7 +34,8 @@ export function placeHolds(f: PrFacts, head: string): boolean {
   if (row.parked || row.goal !== "merge" || !row.approved || !merge.approverCanWrite || merge.changesRequested) return false;
   if ((f.links?.waitsOn ?? []).some((l) => l.hold && l.state !== "merged")) return false;
   const rule = row.approved.login === AUTO_RULE;
-  if (rule && (f.sensitiveBarred?.includes(head) || stopParts(row.parts).length)) return false;
+  const newer = gh.head === head ? [] : [gh.head, ...row.mergeRiding?.newer ?? []];
+  if (rule && (f.sensitiveBarred?.includes(head) || stopParts(row.parts).some((p) => !p.stopAt || !newer.includes(p.stopAt)))) return false;
   if (gh.head !== head) return true;
   const content = rule ? sensitiveSays(f, true) : null;
   if (Array.isArray(content) && content.length) return false;
