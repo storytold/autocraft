@@ -151,12 +151,18 @@ function fakeCi() {
 type W = Awaited<ReturnType<typeof world>>;
 
 /** Two stacked open cars: car 1 holds PR 1 on `main`, car 2 holds PR 2 on car 1's tip. */
-async function twoCars(w: W) {
+/** `workflow`: the PRs that change ci.yml. */
+async function twoCars(w: W, workflow: readonly number[] = []) {
   const m0 = await w.commit("base");
   await w.pushMain(m0);
   await saveMainMark(w.db, REPO, { sha: m0, by: "train", at: T0 });
-  const pr1 = await w.commit("pr 1", m0);
-  const pr2 = await w.commit("pr 2", m0);
+  const pr = async (n: number): Promise<string> => {
+    if (!workflow.includes(n)) return await w.commit(`pr ${n}`, m0);
+    const blob = (await w.git.must(["hash-object", "-w", "--stdin"], { input: `on: push # ${n}\n` })).trim();
+    return await w.git.mergeCommit((await w.git.must(["mktree"], { input: `100644 blob ${blob}\tci.yml\n` })).trim(), [m0], `pr ${n}`, { name: "t", email: "t@example.test" }, "1700000000 +0000");
+  };
+  const pr1 = await pr(1);
+  const pr2 = await pr(2);
   const c1 = await w.commit("Merge #1", m0, pr1);
   const c2 = await w.commit("Merge #2", c1, pr2);
   const [a, b] = await openBurst(w.db, [
@@ -608,9 +614,9 @@ test("an answer GitHub does not give at a landing ends no car: what was read lan
 });
 
 /** Lands both of twoCars at each of `minutes`, with every push refused with `stderr` until `lifted`: what became of it. */
-async function refusedPushes(minutes: readonly number[], stderr: (l: Awaited<ReturnType<typeof twoCars>>) => string, lifted = Infinity) {
+async function refusedPushes(minutes: readonly number[], stderr: (l: Awaited<ReturnType<typeof twoCars>>) => string, lifted = Infinity, workflow: readonly number[] = []) {
   const w = await world();
-  const l = await twoCars(w);
+  const l = await twoCars(w, workflow);
   const marks: PassCtx["marks"] = { version: null, unreadable: {}, single: {} };
   const events: MergeEvent[] = [];
   let at = 0;
@@ -643,6 +649,10 @@ test("a refused landing takes out only the PR whose own commit GitHub names, and
   const refusal = (sha: string) => `remote: error: GH013: Repository rule violations found\nremote: - Commits must have verified signatures.\nremote:   Found 1 violation:\nremote:   ${sha}`;
   assert.deepEqual((await refusedPushes([0], (l) => refusal(l.heads.get(2)!))).out, [2]);
   assert.deepEqual((await refusedPushes([0], (l) => refusal(l.c1))).out, []);
+  // A workflow file the app may not write is the fault of the PR that changes it, when only one does.
+  const workflow = () => "! [remote rejected] main -> main (refusing to allow a GitHub App to create or update workflow `ci.yml` without `workflows` permission)";
+  assert.deepEqual((await refusedPushes([0], workflow, Infinity, [2])).out, [2]);
+  assert.deepEqual((await refusedPushes([0], workflow, Infinity, [1, 2])).out, []);
 });
 
 test("a landing the day's merge limit has no room for lets the highest green car below it that fits land", async () => {

@@ -2,13 +2,15 @@
 // a fake GitHub.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { loadTrain } from "../src/data/merge/index.ts";
-import { insertTask } from "../src/data/task/index.ts";
+import { loadTrain, saveTrainMarks } from "../src/data/merge/index.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
+import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { forgetFactsCaches, installFactsDeps } from "../src/item/facts.ts";
 import { reduceItem } from "../src/item/reduce.ts";
 import { CAR_FIX_NOTE } from "../src/merge/train/ci.ts";
 import { forgetTold } from "../src/merge/train/pass.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
+import { firstReads } from "../src/merge/train/reads.ts";
 import { CAR_PUBLISH_TRIES } from "../src/stages/registry.ts";
 import { asJob } from "./budgets/budget.ts";
 import { carWorld, headOf, leaveQueue, onePass, PASS_AT, rideOn, TIP, type PassOptions } from "./helpers/train-world.ts";
@@ -49,6 +51,12 @@ test("a landing killed before its push leaves its cars as they are, and the next
   const events = await pass(w);
   assert.deepEqual(kinds(events, "left-car"), []);
   assert.deepEqual(kinds(events, "merged"), [1, 2, 3]);
+});
+
+test("a landing that throws at its push puts its PRs back in the queue in the same pass", async () => {
+  const w = await carWorld(3, 2);
+  await assert.rejects(pass(w, { pushFails: (ref) => { if (ref.includes("refs/heads/main")) throw new Error("out of time"); return false; } }));
+  assert.deepEqual((await w.rows("SELECT number FROM item_state WHERE merge_head IS NOT NULL ORDER BY number")).map((r) => Number(r.number)), [1, 2, 3]);
 });
 
 test("a landing killed after its push is recorded by the next pass, also when the default branch moved on since", async () => {
@@ -107,6 +115,46 @@ test("a merge pause of every PR ends no car: one that failed or that a PR left w
       if (all) assert.deepEqual(cars.map((c) => c.id), before, what);
       else assert.deepEqual([await numbers(w), cars.map((c) => c.state)], [[[2], [3]], ["open", "checking"]], what);
     }
+  }
+});
+
+/** The automatic rule's approved version of PR 1 rides in car 1 after a push, which a switch turned off holds, and with it the PRs `others`. */
+async function switchOff(w: World, others: readonly number[]): Promise<void> {
+  await rideOn(w.db, 1, AUTO_RULE);
+  await w.db.prepare("UPDATE item_state SET approved_by = ?, started_by = ? WHERE number = 1").run(AUTO_RULE, AUTO_RULE);
+  for (const n of others) await pause(w, n);
+  await w.db.prepare("UPDATE tracked_repos SET merge_on = 0 WHERE name = 'app'").run();
+}
+
+test("a triage's verdict waits while a merge pause holds every PR, and is carried out once it lifts", async () => {
+  const w = await carWorld(2);
+  const at = PASS_AT.toISOString();
+  const task = await insertTask(w.db, { item: { repo: "app", number: 2 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: 1, tip: TIP, base: "b".repeat(40), prs: [1, 2] } }, requestedBy: null, headAtStart: headOf(2) }, T0);
+  await moveTask(w.db, task.id, ["queued"], { state: "done", at, outcome: "nothing-to-do", result: { summary: "x", carTriage: { verdict: "culprits", culprits: [1], why: "#1 breaks the build", ran: null } } });
+  await switchOff(w, [2]);
+  const moved = { heads: new Map([[1, "f".repeat(40)]]), green: false };
+  assert.deepEqual(kinds(await pass(w, moved), "ejected"), []);
+  assert.deepEqual(await numbers(w), [[1, 2]]);
+  await w.db.prepare("UPDATE tracked_repos SET merge_on = 1 WHERE name = 'app'").run();
+  assert.deepEqual(kinds(await pass(w, moved), "ejected"), [1]);
+});
+
+test("the time a red car waits under a green one while a merge pause holds every PR does not count toward its hold", async () => {
+  for (const paused of [true, false]) {
+    const w = await carWorld(3, 3);
+    // Car 1 is red after its rerun, under car 2, which is green; it began to wait long ago.
+    await w.db.prepare("UPDATE merge_batches SET ci_reruns = 1 WHERE id = 1").run();
+    const { marks } = await firstReads(w.db, "app", PASS_AT);
+    await saveTrainMarks(w.db, "app", { ...marks, shield: { 1: "2020-01-01T00:00:00.000Z" } }, PASS_AT.toISOString());
+    const red = { red: true, redTips: new Set(["0".padEnd(40, "c")]) };
+    if (paused) {
+      for (const n of [1, 2, 3]) await pause(w, n);
+      assert.deepEqual(kinds(await pass(w, red), "ejected"), []);
+      for (const n of [1, 3]) await w.db.prepare("UPDATE item_state SET merge_paused = NULL, merge_head = ?, merge_mode = 'batch', merge_queued_at = ? WHERE number = ?").run(headOf(n), T0, n);
+    } else {
+      await pause(w, 2);
+    }
+    assert.deepEqual(kinds(await pass(w, red), "ejected"), paused ? [] : [1], `paused before: ${paused}`);
   }
 });
 

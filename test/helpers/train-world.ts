@@ -68,9 +68,9 @@ export async function lockfileDone(db: World["db"], tip: string): Promise<void> 
   await db.prepare("UPDATE merge_car_repins SET state = 'done', commit_sha = ?").run(tip);
 }
 
-/** PR `n`, in car 1, was pushed to: its approved version rides there, out of the queue. */
-export async function rideOn(db: World["db"], n: number): Promise<void> {
-  const ride = { car: 1, head: headOf(n), at: T0, approved: { login: "maint", at: T0, via: "github" }, since: T0, settled: [], outside: null, newer: [], listed: [], asked: [], fullReview: false };
+/** PR `n`, in car 1, was pushed to: its approved version rides there, out of the queue, on `login`'s approval. */
+export async function rideOn(db: World["db"], n: number, login = "maint"): Promise<void> {
+  const ride = { car: 1, head: headOf(n), at: T0, approved: { login, at: T0, via: "github" }, since: T0, settled: [], outside: null, newer: [], listed: [], asked: [], fullReview: false };
   await db.prepare("UPDATE item_state SET merge_riding = ?, merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = ?").run(JSON.stringify(ride), n);
 }
 
