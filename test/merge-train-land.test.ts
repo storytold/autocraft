@@ -10,7 +10,7 @@ import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
-import { loadCars, loadOutsideHistory, loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
+import { loadCars, loadOutsideHistory, loadOutsideSeen, loadTrain, loadTrainMarks, openBurst, recordEjections, saveMainMark, saveOutsideSeen, saveTrainMarks, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
 import { savePermissions } from "../src/data/access/index.ts";
 import { insertSession, insertTask, moveTask } from "../src/data/task/index.ts";
 import { runQueue } from "../src/merge/adapter.ts";
@@ -647,6 +647,26 @@ test("reviews GitHub never gives are judged by the mirror's last ones once enoug
   }
 });
 
+test("a review reading of an earlier pass only completes a landing with a member still to read, and a change request the mirror took in since wins over it", async () => {
+  const asked: string[] = [];
+  const readsOf = (pass: number, n: number): boolean => asked.some((x) => x.startsWith(`${pass} `) && x.includes(`pr${n}:`));
+  const noted = (fault: (q: string, pass: number) => unknown) => (q: string, pass: number): unknown => { if (reviewRead(q)) asked.push(`${pass} ${q}`); return fault(q, pass); };
+  const changed = await landingWith(noted((q, pass) => (pass === 1 && reviewRead(q) && q.includes("pr1:") ? down() : undefined)));
+  assert.equal(await changed.pass(), changed.m0);
+  await saveGates(changed.w.db, [gateRow(REPO, 2, [{ login: "dana", state: "CHANGES_REQUESTED", at: "2026-12-01T10:00:30.000Z" }], "2026-12-01T10:00:40.000Z")]);
+  await changed.pass(1);
+  assert.deepEqual([changed.left(), readsOf(2, 1), readsOf(2, 2)], [[2], true, false]);
+  await changed.w.db.close();
+
+  asked.length = 0;
+  // PR 2's reviews are never read, and the landing of the car below it stops at its head in the first pass.
+  const lower = await landingWith(noted((q, pass) => ((reviewRead(q) && q.includes("pr2:")) || (pass === 1 && headRead(q) && !q.includes("pr2:")) ? down() : undefined)));
+  assert.equal(await lower.pass(), lower.m0);
+  assert.equal(await lower.pass(1), lower.c1);
+  assert.ok(readsOf(2, 1), "nothing of the lower car is left to read, so its landing reads it again");
+  await lower.w.db.close();
+});
+
 test("a landing of 250 PRs takes far fewer queries than PRs, and one after a failed read asks only for what is missing", async () => {
   const w = await world();
   const m0 = await w.commit("base");
@@ -715,10 +735,10 @@ async function approvedCars(answer: (login: string) => AppPermission) {
     return a;
   };
   /** A pass `minutes` after the approvals. */
-  const pass = async (minutes = 0, green?: ReadonlySet<number>) => {
+  const pass = async (minutes = 0, green?: ReadonlySet<number>, main = two.m0) => {
     const ctx = ctxOf(w, two.waiting, two.heads, fakeCi().ci, events);
     const train = await loadTrain(w.db, REPO);
-    await land({ ...ctx, now: new Date(Date.parse(T0) + minutes * 60_000), deps: { ...ctx.deps, permission } }, train, planLanding(train, new Set([two.cars[1]!.id]), two.m0), green);
+    await land({ ...ctx, now: new Date(Date.parse(T0) + minutes * 60_000), deps: { ...ctx.deps, permission } }, train, planLanding(train, new Set([two.cars[1]!.id]), main), green);
   };
   const left = () => events.flatMap((e) => (e.kind === "left-car" ? [{ number: e.item.number, reason: e.reason }] : []));
   return { w, ...two, events, pass, left };
@@ -754,6 +774,7 @@ test("the approver's write access is read right before the landing: one who lost
 test("an outage that hides several approvers' access holds the landing until the third counted failure, asks nobody and counts once however often the lane passes", async () => {
   for (const answer of [FAILED, { kind: "unavailable" }] as AppPermission[]) {
     const c = await approvedCars(() => answer);
+    await savePermissions(c.w.db, ["mira", "dana"].map((login) => ({ login, repo: REPO, permission: "write" as const, checkedAt: "2026-11-01T00:00:00.000Z" })));
     for (const minute of [0, 0, 1, 2, 6, 7]) await c.pass(minute);
     assert.deepEqual(c.left(), [], "passes in one outage window count one failure");
     assert.equal(await c.w.remoteMain(), c.m0, "nothing landed yet");
@@ -779,6 +800,20 @@ test("an outage that hides several approvers' access holds the landing until the
     }
     await c.w.db.close();
   }
+});
+
+test("an approver whose access was never read lands nothing, however many reads fail: the PR keeps its place, and its green car lands once a read works", async () => {
+  let answer: AppPermission = FAILED;
+  const c = await approvedCars((login) => (login === "dana" ? answer : { kind: "ok", permission: "write" }));
+  const green = new Set(c.cars.map((x) => x.id));
+  for (const minute of [0, 6, 12, 18]) await c.pass(minute, green);
+  assert.deepEqual([c.left(), await c.w.remoteMain()], [[], c.c1], "the car below lands meanwhile");
+  answer = { kind: "ok", permission: "write" };
+  const train = await loadTrain(c.w.db, REPO);
+  assert.deepEqual(train.cars.map((x) => x.id), [c.cars[1]!.id]);
+  await c.pass(24, green, c.c1);
+  assert.deepEqual([c.left(), await c.w.remoteMain()], [[], c.c2]);
+  await c.w.db.close();
 });
 
 test("a maintainer's merge command ends the wait for an approver whose access can never be read, and approves in their own name", async () => {
@@ -2126,6 +2161,21 @@ test("the highest green car lands with a red car below it, before that one's fai
     assert.deepEqual((await cars()).map((c) => c.prs), red ? [[4]] : [], `${name}: then the car above has its turn`);
     await w.db.close();
   }
+});
+
+test("a red car waits a bounded time for a green car above it whose landing does not go through, counted from when it first did", async () => {
+  const { w, one, car, pass } = await conflictWorld();
+  const two = await car([3], one.tip, one.id);
+  await updateCars(w.db, REPO, [{ id: one.id, at: T0, set: { firstFailedAt: T0 } }]);
+  // Every landing is refused, and a switch turned off is not in the queue the pass read.
+  await w.db.prepare("UPDATE tracked_repos SET merge_on = 0 WHERE name = ?").run(REPO);
+  const handled = async (): Promise<boolean> => { await pass([1, 3], [two.id], [one.id]); return (await loadTrain(w.db, REPO)).cars.find((c) => c.id === one.id)?.summary != null; };
+  assert.equal(await handled(), false, "it failed long ago, but the green car holds it only now");
+  const marks = await loadTrainMarks(w.db, REPO);
+  assert.deepEqual(Object.keys(marks.shield ?? {}), [String(one.id)]);
+  await saveTrainMarks(w.db, REPO, { ...marks, shield: { [one.id]: T0 } }, T0);
+  assert.equal(await handled(), true);
+  await w.db.close();
 });
 
 test("while the repo's rules cannot be read and were not before, no car is rebuilt, landed or judged", async () => {

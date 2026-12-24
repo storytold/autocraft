@@ -580,6 +580,8 @@ export type TrainMarks = {
   asked?: Record<string, { times: number; at: string; refused?: true }>;
   refused?: { tip: string; times: number; at: string };
   unreadMembers?: Record<string, { head: string; times: number; since: string }>;
+  /** Since when each car that is not green is left as it is for a green car above it, by car id (pass.ts shieldedCars). */
+  shield?: Record<string, string>;
 };
 
 /** The repo's train marks (empty when none are stored). 1 statement. */

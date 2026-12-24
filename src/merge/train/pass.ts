@@ -132,6 +132,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // for every process), a pass over a train with cars rebuilds and lands nothing.
   const kept = reads.marks.rules;
   if (kept) marks.rules = kept;
+  if (reads.marks.shield) marks.shield = reads.marks.shield;
   if (kept && !recalledRequired(repo)) rememberRequired(repo, 0, new Set(kept.names), kept.strict, kept.workflows, false);
   const rules = (await mergeCheckOn(db, repo)) || !ci.upToDate ? true : await ci.upToDate(repo).catch((e: unknown) => { if (e instanceof JobEndedError) throw e; return null; });
   const known = recalledRequired(repo);
@@ -264,7 +265,7 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     // 3. Cars a member left (it is no longer queued at its car head); cars whose CI did not start; what each car left waits for.
     train = await leftQueue(ctx, train, rebuild);
     train = await startPending(ctx, train, rebuild);
-    const shielded = shieldedCars(ctx, train, green, landing);
+    const shielded = await shieldedCars(ctx, train, green);
     const read = await judgeCars(ctx, train, tips, head, rebuild, landing ? shielded : undefined);
     train = read.train;
     asks = read.asks;
@@ -823,13 +824,21 @@ function heldCars(ctx: PassCtx, train: Train): Set<number> {
 
 /**
  * The cars at and below the highest green one still in the train. They are to land with it, so nothing rebuilds or ends one of them for
- * its own CI. When no landing could be tried (`tried`: a merge pause holds a PR there), a red one waits for that at most redHoldMs from its first failed job.
+ * its own CI. A car that is not green waits so at most redHoldMs from the first pass it did (TrainMarks `shield`), whatever keeps the
+ * green car from landing: a merge pause, or landings that do not go through. Past that none is left so.
  */
-function shieldedCars(ctx: PassCtx, train: Train, green: ReadonlySet<number>, tried: boolean): Set<number> {
+async function shieldedCars(ctx: PassCtx, train: Train, green: ReadonlySet<number>): Promise<Set<number>> {
   const stack = stackOf(train);
   const below = stack.slice(0, stack.findLastIndex((c) => green.has(c.id)) + 1);
-  const late = (c: Car): boolean => !green.has(c.id) && c.firstFailedAt !== null && ctx.now.getTime() >= Date.parse(c.firstFailedAt) + redHoldMs(ctx.params.ciMs);
-  return new Set(!tried && below.some(late) ? [] : below.map((c) => c.id));
+  const had = ctx.marks?.shield ?? {}, now = ctx.now.toISOString();
+  const shield = Object.fromEntries(below.filter((c) => !green.has(c.id)).map((c) => [c.id, had[c.id] ?? now]));
+  if (ctx.marks && JSON.stringify(shield) !== JSON.stringify(had)) {
+    if (Object.keys(shield).length) ctx.marks.shield = shield;
+    else delete ctx.marks.shield;
+    await saveMarks(ctx);
+  }
+  const late = Object.values(shield).some((since) => ctx.now.getTime() >= Date.parse(since) + redHoldMs(ctx.params.ciMs));
+  return new Set(late ? [] : below.map((c) => c.id));
 }
 
 /**

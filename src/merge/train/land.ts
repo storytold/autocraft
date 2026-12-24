@@ -43,7 +43,7 @@ import { t } from "../../i18n/index.ts";
 import { landingTree, mayStay, mergedByHand, mergedInMirror, movedOffHead } from "./by-hand.ts";
 import { heldForTriage } from "./ci.ts";
 import { haveTip } from "./commits.ts";
-import { keepReadings, keptReadings, lastKnown, readMembers } from "./live-reads.ts";
+import { keepReadings, keptReadings, lastKnown, readMembers, reviewsOf } from "./live-reads.ts";
 import { carMembers, ridesIn } from "./riding.ts";
 import { acceptOutside, conflictAt, headNow, pausedMembers, rebuildUnder, stackOf, strictOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
@@ -633,9 +633,9 @@ const writeChecks = async (db: Db, logins: Iterable<string>, repo: string, permi
 
 /**
  * What GitHub says of a member's reviews right before the push: `out`, why it leaves; `unread`, that they could not be read, so its car
- * waits for the next pass; else `ok`.
+ * waits for the next pass; else `ok`, with the time they were read, null for reviews from an earlier pass or the mirror.
  */
-type LiveReading = "ok" | { out: string } | { unread: string };
+type LiveReading = { ok: string | null } | { out: string } | { unread: string };
 
 /**
  * The live reads of the members' reviews, with the reviewer's own later instructions on the item from the queue, and of other
@@ -668,7 +668,7 @@ async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember
     const reviews = known?.reviews ?? writerReviews(got!.pr.latestOpinionatedReviews?.nodes ?? []);
     if (got) reads.gates.push(gateRow(repo, m.number, reviews, reads.at));
     const by = heldBy(reviews, instructed.get(m.number) ?? new Map());
-    out.set(m.number, by.length ? { out: heldReason(by) } : "ok");
+    out.set(m.number, by.length ? { out: heldReason(by) } : { ok: got?.at ?? null });
     if (by.length || !got || ctx.riding?.get(m.number)?.head === m.head || (got.pr.headRefOid && got.pr.headRefOid !== m.head)) continue;
     // Each reading's own time: a reading taken since the pass started would replace one stamped with the pass's (outsideReadRows).
     found.push({ m, at: got.at, pr: got.pr });
@@ -691,7 +691,7 @@ async function liveReads(ctx: PassCtx, members: readonly (CarMember & LandMember
     if (!mirror) { out.set(m.number, { unread: "its reviews could not be read" }); continue; }
     const by = heldBy(mirror, instructed.get(m.number) ?? new Map());
     ctx.log(`  ${repo}#${m.number}: its reviews could not be read landing after landing; ${by.length ? "the last reviews read hold it" : "it lands on the last reviews read"}`);
-    out.set(m.number, by.length ? { out: heldReason(by) } : "ok");
+    out.set(m.number, by.length ? { out: heldReason(by) } : { ok: null });
   }
   return out;
 }
@@ -701,25 +701,30 @@ const instructedOf = (ctx: PassCtx) => new Map([...ctx.queue, ...(ctx.riding?.va
 
 /**
  * What stands against landing `members`, from their live reads (`seen`) and the items as they are now. A member leaves when a writer's
- * review holds it, when its approval is gone, or when its approver, as the item has them now, has no write access to the repo any more
+ * review holds it, one of the mirror's that is newer than the live read too, when its approval is gone, or when its approver, as the item has them now, has no write access to the repo any more
  * (writeChecks). One whose approver's access could not be read holds its car, until APPROVER_READ_FAILURES reads in a row failed,
- * counted once per APPROVER_READ_WINDOW_MS: then it lands on the last stored check, unless that says no. A read GitHub's rate limit held
+ * counted once per APPROVER_READ_WINDOW_MS: then the last stored check decides, and with none it goes on waiting. A read GitHub's rate limit held
  * back counts no failure. The automatic merge rule's approval has no approver. A version that rides after a push is judged with the
  * approval it was given (mergeRowAt).
  */
 async function landBlocks(ctx: PassCtx, members: readonly (CarMember & LandMember)[], seen: ReadonlyMap<number, LiveReading>): Promise<LandBlocks> {
   const { db, repo } = ctx;
   const b: LandBlocks = { out: new Map(), unread: new Map() };
+  const instructed = instructedOf(ctx);
   const keys = members.map((m) => ({ repo, number: m.number }));
   // The approvers as the pass read its queue, checked in the wave that reads the items; one the item names now and it did not is checked after it.
-  const approvers = [...ctx.queue, ...(ctx.riding?.values() ?? [])].flatMap((w) => (w.approver && seen.get(w.item.number) === "ok" ? [w.approver] : []));
+  const approvers = [...ctx.queue, ...(ctx.riding?.values() ?? [])].flatMap((w) => (w.approver && "ok" in (seen.get(w.item.number) ?? {}) ? [w.approver] : []));
   const [rows, gates, checks] = await db.together(() => Promise.all([loadItemRows(db, keys), loadGates(db, keys), writeChecks(db, approvers, repo, ctx.deps.permission)]));
   const rowOf = (m: CarMember & LandMember): ItemRow | undefined => { const row = rows.get(itemId({ repo, number: m.number })); return mergeRowAt(row, m.head, m.car) ?? row; };
   for (const m of members) {
     const r = seen.get(m.number)!;
-    if (r === "ok") continue;
     if ("out" in r) b.out.set(m.number, r.out);
-    else b.unread.set(m.number, r.unread);
+    else if ("unread" in r) b.unread.set(m.number, r.unread);
+    else {
+      const gate = gates.get(`${repo}#${m.number}`);
+      const by = r.ok === null || (gate?.read_at && Date.parse(gate.read_at) > Date.parse(r.ok)) ? heldBy(reviewsOf(gate?.reviews) ?? [], instructed.get(m.number) ?? new Map()) : [];
+      if (by.length) b.out.set(m.number, heldReason(by));
+    }
   }
 
   const left = members.filter((m) => !b.out.has(m.number) && !b.unread.has(m.number));
@@ -752,8 +757,9 @@ async function landBlocks(ctx: PassCtx, members: readonly (CarMember & LandMembe
       if (f.counted) counted.push({ number: m.number, failures: f.failures });
       failures = f.failures;
     }
-    if (failures < APPROVER_READ_FAILURES) b.unread.set(m.number, `the write access of its approver ${login} could not be read`);
-    else if (lastAnswer(last, "act") === "no") b.out.set(m.number, lost);
+    const answer = lastAnswer(last, "act");
+    if (failures < APPROVER_READ_FAILURES || answer === "unknown") b.unread.set(m.number, `the write access of its approver ${login} could not be read`);
+    else if (answer === "no") b.out.set(m.number, lost);
     else ctx.log(`  ${repo}#${m.number}: it lands on the last check of its approver's write access, after ${failures} failed reads in a row`);
   }
   await saveApproverReads(db, repo, { failed: counted, read, at: ctx.now.toISOString() });

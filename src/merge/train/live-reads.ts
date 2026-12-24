@@ -32,7 +32,8 @@ export const readMembers = (ctx: PassCtx, numbers: readonly number[]): Promise<P
 /** A member's writer reviews and open outside findings as the tables hold them. */
 export type StoredReading = { reviews: WriterReview[]; open: OutsideRef[] };
 
-const reviewsOf = (json: string | null | undefined): WriterReview[] | null => {
+/** The reviews a gate row holds (review_gates.reviews); null when it could not hold them whole, or has none. */
+export const reviewsOf = (json: string | null | undefined): WriterReview[] | null => {
   try {
     const v = JSON.parse(json ?? "null") as unknown;
     return Array.isArray(v) ? (v as WriterReview[]) : null;
@@ -43,7 +44,8 @@ const reviewsOf = (json: string | null | undefined): WriterReview[] | null => {
 
 /**
  * The members a landing read at most LANDING_KEEP_MS ago at the heads they land at, as the tables hold them now. One with a review,
- * comment or reply since then is not among them: it is read again. A version that rides after a push is always read.
+ * comment or reply since then is not among them: it is read again. A version that rides after a push is always read. The readings of an
+ * earlier pass only complete a landing with a member still to read: when they are all it needs, it reads those members again.
  */
 export async function keptReadings(ctx: PassCtx, members: readonly LandMember[], own: (login: string) => boolean): Promise<Map<number, StoredReading>> {
   const out = new Map<number, StoredReading>();
@@ -61,6 +63,7 @@ export async function keptReadings(ctx: PassCtx, members: readonly LandMember[],
     if (!reviews || !o?.open || !o.at || o.head !== m.head || Date.parse(o.at) < Date.parse(read[m.number]!.at)) continue;
     if (newerActivity(o, own, m.head, [], ctx.now.toISOString()) === undefined) out.set(m.number, { reviews, open: o.open });
   }
+  if (out.size === members.length) for (const n of [...out.keys()]) if (Date.parse(read[n]!.at) < ctx.now.getTime()) out.delete(n);
   return out;
 }
 
