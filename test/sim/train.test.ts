@@ -158,9 +158,10 @@ test("a car whose tip stays missing from the git cache is rebuilt on its base at
   assert.deepEqual(core, ["merged", "merged"]);
 });
 
-test("a landing GitHub's repository rules refuse is pushed three times: then its PRs ask a person with the rule's text and no later pass pushes it again", async () => {
+test("a landing GitHub's repository rules refuse keeps its car and its PRs' places, asks no PR's person, and health names the rule", async () => {
   const pushes: string[] = [];
-  let questions: { number: number; kind: string; text: string }[] = [];
+  let questions = 0, cars = 0;
+  let warned: string[] = [];
   const { real, core } = await run(null, async (s) => {
     s.github.pushMain = async (_repo, expected, tip) => {
       pushes.push(tip);
@@ -179,13 +180,15 @@ test("a landing GitHub's repository rules refuse is pushed three times: then its
     await s.github.mainMoves(REPO);
   }, { pass: runTrainPass, after: async (db) => {
     const q = queryDb(db);
-    questions = (await q.all(q.k.selectFrom("questions").select(["number", "kind", "text"]).where("repo", "=", REPO).where("state", "=", "open"))).map((r) => ({ number: Number(r.number), kind: r.kind, text: r.text }));
+    questions = (await q.all(q.k.selectFrom("questions").select("number").where("repo", "=", REPO).where("state", "=", "open"))).length;
+    cars = (await loadTrain(db, REPO)).cars.length;
+    warned = (await computeChecks(db, Date.parse(START))).filter((c) => c.id.startsWith("train-refused:")).map((c) => c.text);
   } });
   assert.deepEqual([...real.unknown.keys()], []);
-  assert.deepEqual([pushes.length, new Set(pushes).size], [3, 1], "the refused push is not made again once a person was asked");
-  assert.deepEqual(core, ["asking", "asking"]);
-  assert.equal(questions.length, 2);
-  for (const x of questions) assert.ok(x.kind === "cannot" && x.text.includes("approval from someone other than the last pusher"), x.text);
+  assert.ok(pushes.length > 3 && new Set(pushes).size === 1, `the same tip is pushed again after each wait: ${pushes.length} times`);
+  assert.deepEqual([core, questions, cars], [["waiting", "waiting"], 0, 1]);
+  assert.equal(warned.length, 1);
+  assert.match(warned[0]!, /approval from someone other than the last pusher/);
 });
 
 test("a car whose tip is missing under a running car is built again in place: the car above keeps its PR and both land", async () => {
