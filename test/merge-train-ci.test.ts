@@ -40,6 +40,8 @@ function fakeGh(tips: Record<string, Tip>, required: string[] = [], prs: Record<
     const path = args[1] ?? "";
     if (path.includes("/rules/branches/")) return ok([{ type: "required_status_checks", parameters: { required_status_checks: required.map((context) => ({ context })) } }]);
     if (path.includes("/protection/")) return { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };
+    if (/\/branches\/[^/]+$/.test(path)) return ok({});
+    if (/^repos\/[^/]+\/[^/]+$/.test(path)) return ok(true);
     const pr = /\/pulls\/(\d+)$/.exec(path);
     if (pr) return ok(prs[Number(pr[1])] ?? { mergeable: null });
     const runs = /actions\/runs\?head_sha=([0-9a-f]{40})/.exec(path);
@@ -679,4 +681,53 @@ test("a repo requires up-to-date branches by a strict ruleset or strict classic 
   t += 60 * 60_000;
   await ci.upToDate!("classic");
   assert.deepEqual([[...recalledRequired("classic")!.names!], recalledRequired("classic")!.full], [["test"], false]);
+});
+
+test("no tip counts as green while a read of the required checks failed and none before was full", async () => {
+  const tip = sha("a"), green: Tip = { runs: [run(1, "completed", "success")], checks: [check("lint", "completed", "success")] };
+  const cases: [string, (path: string) => boolean, string][] = [
+    ["rules unread", (p) => p.includes("/rules/branches/"), "HTTP 502: Bad Gateway"],
+    ["protection unread", (p) => p.includes("/branches/main") && !p.includes("/rules/"), "HTTP 502: Bad Gateway"],
+    ["login refused", (p) => p.includes("/rules/branches/"), "HTTP 401: Bad credentials"],
+  ];
+  for (const [what, fails, stderr] of cases) {
+    const { db, deps } = await setup({ [tip]: green });
+    const name = what.replace(" ", "-");
+    await putRepos(db, { name, visibility: "public", default_branch: "main" });
+    let down = true, t = Date.parse(NOW);
+    const ci = githubCarCi(db, { ...deps, now: () => new Date(t), exec: async (cmd, args) => (down && fails(args[1] ?? "") ? { code: 1, stdout: "", stderr } : await deps.exec(cmd, args)) });
+    const [car] = await openBurst(db, [{ repo: name, base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+    const reads = async () => {
+      const r = (await ci.readAll!([(await loadCars(db, [car!.id])).get(car!.id)!])).get(car!.id)!, one = await ci.tipGreen(name, tip);
+      return [r instanceof Error ? r.message : r.state, one.green ? "green" : one.pending ? "pending" : one.why];
+    };
+    assert.deepEqual(await reads(), ["pending", "pending"], what);
+    down = false;
+    assert.deepEqual(await reads(), ["green", "green"], `${what}: read`);
+    down = true;
+    t += 60 * 60_000;
+    assert.deepEqual(await reads(), ["green", "green"], `${what}: the reading before serves`);
+    await db.close();
+  }
+});
+
+test("a pending check classic protection requires holds the tip however long, also when the app may not read the protection", async () => {
+  const tip = sha("a"), old = new Date(Date.parse(NOW) - CAR_OTHER_CHECK_MS).toISOString();
+  const { db, deps } = await setup({ [tip]: { runs: [run(1, "completed", "success")], checks: [check("lint", "completed", "success")], statuses: [{ context: "external", state: "pending", created_at: old, updated_at: old }] } });
+  const cases: [string, object, string][] = [
+    ["named", { enforcement_level: "everyone", contexts: ["external"], checks: [{ context: "external", app_id: 1 }] }, "pending"],
+    ["unnamed", { enforcement_level: "everyone" }, "pending"],
+    ["another", { enforcement_level: "everyone", contexts: ["lint"] }, "green"],
+    ["none", { enforcement_level: "off", contexts: [] }, "green"],
+  ];
+  for (const [name, summary, state] of cases) {
+    await putRepos(db, { name, visibility: "public", default_branch: "main" });
+    const ci = githubCarCi(db, { ...deps, exec: async (cmd, args) => {
+      const path = args[1] ?? "";
+      if (path.includes("/protection/")) return { code: 1, stdout: "", stderr: "HTTP 403: Resource not accessible by integration" };
+      return path.endsWith("/branches/main") && !path.includes("/rules/") ? { code: 0, stdout: JSON.stringify(summary), stderr: "" } : await deps.exec(cmd, args);
+    } });
+    const r = await ci.tipGreen(name, tip);
+    assert.equal(r.green ? "green" : r.pending ? "pending" : r.why, state, name);
+  }
 });

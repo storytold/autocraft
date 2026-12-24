@@ -27,7 +27,7 @@ import { freshWorker, JOB_WORKER_FRESH_MS, parseDbSites, RUNNER_CRASH_LIMIT, top
 import { loadHealthFacts, loadTakerRows, PATHS_LONG_WINDOW_MS, PATHS_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
-import { itemId, type Wait } from "./item/contract.ts";
+import { itemId, mergeRowAt, runsAs, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { hhmm, nodeTroubleText } from "./build/lost-nodes.ts";
 import { BACKSTOP_MS, pollRunState, SYNC_RESERVE } from "./mirror.ts";
@@ -913,6 +913,41 @@ async function trainRefusedCheck({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /**
+ * A landing that waits for its approver's write access, which GitHub goes on not answering for and which was never read before
+ * (src/merge/train/land.ts landBlocks): nothing bounds that wait, so a person sees the PR here. One entry per PR; gone once a read works
+ * or another maintainer approves the merge.
+ */
+async function trainApproverCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadApproversUnread }, { APPROVER_READ_FAILURES }, { loadItemRows }, { loadPermissions, permKey }, { approverUnreadOf }, { lastAnswer }] = await Promise.all([
+    import("./data/mirror/index.ts"), import("./merge/writer-reviews.ts"), import("./data/item/index.ts"), import("./data/access/index.ts"), import("./item/facts.ts"), import("./permissions/model.ts"),
+  ]);
+  const none = [ok("train-approvers", "/merge-train", { group: "steps" })];
+  const gates = await loadApproversUnread(db, APPROVER_READ_FAILURES);
+  if (!gates.length) return none;
+  const items = await loadItemRows(db, gates.map((g) => ({ repo: g.repo, number: Number(g.number) })));
+  const waiting = gates.flatMap((gate) => {
+    const at = { repo: gate.repo, number: Number(gate.number) }, row = items.get(itemId(at));
+    // The version that lands: the queued one, or the one that rides in its car after a push, with the approval it was given.
+    const lands = row?.mergeQueued ? row : row?.mergeRiding ? mergeRowAt(row, row.mergeRiding.head, row.mergeRiding.car) : null;
+    const login = lands && runsAs(lands);
+    return lands && login ? [{ ...at, gate, lands, login }] : [];
+  });
+  if (!waiting.length) return none;
+  const known = await loadPermissions(db, waiting);
+  const out = waiting.flatMap(({ repo, number, gate, lands, login }): Check[] => {
+    const perm = known.get(permKey(login, repo));
+    const unread = lastAnswer(perm, "act") === "unknown" ? approverUnreadOf(gate, lands, perm) : null;
+    return unread ? [{
+      id: `train-approver:${repo}:${number}`, state: "warn", group: "steps", repo, since: unread.at, to: itemPath(repo, number),
+      text: `The landing of ${repo}#${number} waits: the write access of its approver ${login} was never read, and the last ${unread.failures} reads in a row failed. Check whether GitHub still knows that account; another maintainer's merge command on the pull request approves it in their own name`,
+      brief: "A landing waits for its approver's access",
+    }] : [];
+  });
+  return out.length ? out : none;
+}
+
+/**
  * The job workers (src/jobworker/main.ts, src/data/jobs/workers.ts): warns while job_host is `workers` and jobs are queued but no worker
  * has beat within JOB_WORKER_FRESH_MS; when a fresh worker's event-loop delay or memory has stayed over its limit for
  * THRESHOLDS.jobWorkerOverMs; and when a dispatched job has waited THRESHOLDS.jobWorkerVersionWaitMs while no fresh worker reads its
@@ -1140,7 +1175,7 @@ async function serviceTokenSweepCheck({ nowMs, f }: CheckCtx): Promise<Check[]> 
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, trainRefusedCheck, trainSilentCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, trainRefusedCheck, trainApproverCheck, trainSilentCheck, pathQueueChecks, laneChecks, pathTripsChecks, jobTripsChecks, webhookFailuresCheck, newItemLatencyCheck, serviceTokenSweepCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

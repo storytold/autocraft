@@ -83,6 +83,7 @@ const TABLE: Record<Kind, Case[]> = {
   "head-moved": [
     { what: "the author pushes", stays: true, alone: false, head: NEW, act: (w) => moved(w, false) },
     { what: "AutoCraft's own fix is pushed", stays: true, alone: false, head: NEW, act: (w) => moved(w, true) },
+    { what: "the author pushes, and then a review finds a part that stops the automatic rule", stays: false, head: NEW, act: async (w) => { await byRule(w); await moved(w, false); await parts(w, part("listed", { stop: "regression", class: "regression" })); await recheckItem(w.db, PR, at(1), "recheck"); } },
   ],
   "checks-changed": [
     { what: "the PR's own CI turns red", stays: true, alone: false, act: (w) => ownCi(w, "failure", [{ name: "test", state: "failure" }]) },
@@ -275,6 +276,24 @@ test("a push to a PR whose car holds a resolution of its conflict leaves the app
     assert.ok(writes.some((x) => x.startsWith(`push ${TIP}:`)));
     assert.equal((await row(w)).mergeLanded?.head, HEAD);
     assert.equal((await w.rows("SELECT id FROM tasks WHERE number = 1 AND scope = 'post-merge'")).length, 1);
+    await w.db.close();
+  }
+});
+
+test("a PR GitHub shows as a draft at the landing leaves its car and the queue, at the approved head and after a push", async () => {
+  for (const head of [HEAD, NEW]) {
+    const w = await carWorld(2);
+    if (head === NEW) await moved(w, false);
+    const events: MergeEvent[] = [];
+    const { calls } = await asJob(w.db, () => onePass(w.db, {
+      green: true, heads: new Map([[1, head]]), drafts: new Set([1]),
+      apply: async (e) => { events.push(e); await reduceItem(w.db, { item: e.item, at: at(5), kind: "merge-event", event: e }); },
+    }));
+    assert.ok(!calls.writes.some((x) => x.startsWith(`push ${TIP}:`)), head);
+    assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1], head);
+    await recheckItem(w.db, PR, at(6), "recheck");
+    const { mergeQueued, mergeRiding } = await row(w);
+    assert.deepEqual([mergeQueued ?? null, mergeRiding ?? null], [null, null], head);
     await w.db.close();
   }
 });

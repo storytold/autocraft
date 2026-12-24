@@ -93,7 +93,7 @@ export async function keepReadings(ctx: PassCtx, readings: ReadonlyMap<number, {
 
 /**
  * The writers' reviews the mirror last held of `members`, whose live reads keep failing. A member is left out, so it stays unread, when
- * the mirror holds none it could read whole, or shows a review newer than them.
+ * the mirror holds none it could read whole, or shows a review newer than their own reading: the one of outside findings holds no reviews.
  */
 export async function lastKnown(ctx: PassCtx, members: readonly LandMember[], own: (login: string) => boolean): Promise<Map<number, WriterReview[]>> {
   const out = new Map<number, WriterReview[]>();
@@ -103,8 +103,7 @@ export async function lastKnown(ctx: PassCtx, members: readonly LandMember[], ow
   for (const m of members) {
     const gate = gates.get(`${ctx.repo}#${m.number}`), o = outside.get(itemId({ repo: ctx.repo, number: m.number })) ?? null;
     const reviews = reviewsOf(gate?.reviews);
-    const at = [gate?.read_at, o?.at].flatMap((x) => (x ? [x] : [])).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null;
-    if (reviews && newerActivity(o && { ...o, at }, own, m.head, [], ctx.now.toISOString()) === undefined) out.set(m.number, reviews);
+    if (reviews && newerActivity(o && { ...o, at: gate?.read_at ?? null }, own, m.head, [], ctx.now.toISOString()) === undefined) out.set(m.number, reviews);
   }
   return out;
 }

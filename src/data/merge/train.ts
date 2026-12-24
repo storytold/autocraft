@@ -585,7 +585,7 @@ export type TrainMarks = {
   single: Record<string, { head: string; main: string; at: string }>;
   merges?: { head: string; tip: string; conflict?: string };
   unread?: Record<string, { since: string; at: string }>;
-  rules?: { names: string[]; strict: boolean; workflows: boolean };
+  rules?: { names: string[]; strict: boolean; workflows: boolean; hidden?: true };
   read?: Record<string, { head: string; at: string }>;
   asked?: Record<string, { times: number; at: string; refused?: true }>;
   refused?: { tip: string; times: number; at: string };

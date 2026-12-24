@@ -137,10 +137,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const kept = reads.marks.rules;
   if (kept) marks.rules = kept;
   if (reads.marks.shield) marks.shield = reads.marks.shield;
-  if (kept && !recalledRequired(repo)) rememberRequired(repo, 0, new Set(kept.names), kept.strict, kept.workflows, false);
+  if (kept && (recalledRequired(repo)?.unknown ?? true)) rememberRequired(repo, 0, new Set(kept.names), kept.strict, kept.workflows, false, { kept: true, hidden: !!kept.hidden });
   const rules = (await mergeCheckOn(db, repo)) || !ci.upToDate ? true : await ci.upToDate(repo).catch((e: unknown) => { if (e instanceof JobEndedError) throw e; return null; });
   const known = recalledRequired(repo);
-  const newRules = known?.full && known.names && known.strict !== null && known.workflows !== null ? { names: [...known.names].sort(), strict: known.strict, workflows: known.workflows } : null;
+  const newRules = known?.full && known.names && known.strict !== null && known.workflows !== null ? { names: [...known.names].sort(), strict: known.strict, workflows: known.workflows, ...(known.hidden ? { hidden: true as const } : {}) } : null;
   // Stored in the wave of the pass's last reads.
   const saveRules = !!newRules && JSON.stringify(newRules) !== JSON.stringify(kept);
   if (newRules) marks.rules = newRules;

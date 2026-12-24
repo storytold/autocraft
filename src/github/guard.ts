@@ -152,10 +152,10 @@ export async function guardBotFiling(db: Db, repo: string): Promise<GuardedFilin
 
 /**
  * A live read that the PR is open at `head`, or why not. With `limits`, a read GitHub's rate limit held back throws instead of
- * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit. With `onMove`, a PR open at another head
- * passes, unless it is a draft now, and `onMove` is told that head.
+ * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit. `merge`: the PR itself is to be merged, so a
+ * draft is refused at any head; with its `onMove`, a PR open at another head passes, and `onMove` is told that head.
  */
-async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false, onMove?: (now: string) => void): Promise<Refused | null> {
+async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false, merge?: { onMove?: ((now: string) => void) | undefined }): Promise<Refused | null> {
   const name = `${ref.repo}#${ref.number}`;
   let read: LiveRead | null;
   try {
@@ -167,7 +167,8 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
   if (read.state !== "OPEN") return { refused: `${name}: no longer open on GitHub (${read.state.toLowerCase()})`, ...(read.state === "MERGED" ? { mergedHead: read.head } : {}) };
-  if (read.head !== head && onMove && !read.draft) { onMove(read.head); return null; }
+  if (merge && read.draft) return { refused: `${name}: a draft on GitHub` };
+  if (read.head !== head && merge?.onMove) { merge.onMove(read.head); return null; }
   return read.head === head ? null : { refused: `${name}: ${what} moved from ${short(head)} to ${short(read.head)}` };
 }
 
@@ -271,7 +272,7 @@ async function queuedMerges(db: Db, repo: string, members: readonly LandMember[]
   }
   const moved = new Map<number, string>();
   for (const m of passed) {
-    const refused = await liveAt({ repo, number: m.number }, m.head, read, "head", true, m.car === undefined ? undefined : (now) => moved.set(m.number, now));
+    const refused = await liveAt({ repo, number: m.number }, m.head, read, "head", true, { onMove: m.car === undefined ? undefined : (now) => moved.set(m.number, now) });
     // The item core learns of a push the mirror does not show yet; it knows the push of a version that rides already.
     if (read !== live && refused?.code !== UNREAD && (refused || (moved.has(m.number) && !m.rides))) await live(repo, m.number).catch(() => null);
     if (refused) return { ...refused, number: m.number };

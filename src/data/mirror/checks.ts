@@ -210,6 +210,12 @@ export async function loadGates(db: Db, keys: KeySource): Promise<Map<RefKey, Ga
   return out;
 }
 
+/** The gate rows whose landings could not read their approver's write access at least `failures` times in a row. */
+export async function loadApproversUnread(db: Db, failures: number): Promise<Gate[]> {
+  const q = queryDb(db);
+  return await q.all(q.k.selectFrom("review_gates").select(GATE_COLUMNS).where("approver_failures", ">=", failures).orderBy("repo").orderBy("number"), { label: "mirror.loadApproversUnread" }) as Gate[];
+}
+
 /** loadGates' statement for one chunk of keys. */
 export const gatesQuery = (db: Db, keys: KeySource): AnyQ => (joinKeys(db, queryDb(db).k.selectFrom("review_gates as g"), keys, "g") as AnyQ).select(GATE_COLUMNS.map((c) => `g.${c}`) as never);
 
