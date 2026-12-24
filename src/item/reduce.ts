@@ -3063,6 +3063,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (moved && gaveUp && original.wait?.kind === "github" && original.wait.detail.what === "deps") {
       notes.push(`the dependency pins at ${gaveUp.head.slice(0, 7)} could not be read (${gaveUp.fails} tries): it goes on with the pins CI built`);
     }
+    if (placed && !paused && moved && n.type !== "merge") notes.push(`the approved version ${placed.head.slice(0, 7)} keeps its place in the merge train`);
     if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
     if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
     if (unfiled.length) notes.push(`not filed as issues: ${unfiled.join(", ")}`);

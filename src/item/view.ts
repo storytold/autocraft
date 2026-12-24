@@ -20,7 +20,7 @@ import { t } from "../i18n/index.ts";
 import { queueOf, type MergeQueue } from "../merge/adapter.ts";
 import { loadItems, type ItemOf } from "../data/mirror/index.ts";
 import { editedBody } from "../github/edited-body.ts";
-import { delayed, headline, publicLine, stateSaid, yesText } from "./line.ts";
+import { delayed, headline, publicLine, stateSaid, yesText, ridesLine } from "./line.ts";
 
 /** The task a row shows: a running one first, the pushing one before read-only ones, else the oldest queued. */
 function shownTask(tasks: Task[]): Task | null {
@@ -320,6 +320,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
   const yes = question?.recommendation ?? [];
+  const rides = ridesOf(row);
   const said = stateSaid(row, { question, task, runner: o.runner, held: o.held ?? null });
   const last = planRevisions(o.planTasks ?? []).at(-1) ?? null;
   const current = currentPlan(o.planTasks ?? []);
@@ -331,7 +332,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     kind: row.kind,
     state: row.state,
     label: labelOf(row),
-    line: said.line,
+    line: rides.rides ? `${said.line} ${ridesLine(rides.rides)}` : said.line,
     headline: headline(said),
     public: publicLine(said),
     delayed: row.state === "waiting" && row.wait ? delayed(row.wait, o.now, o.ciMedianMs) : false,
@@ -354,7 +355,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     } : null,
     parts: shownParts(row.parts, open, o.description ?? null),
     ...(row.outsideLeft && { outsideLeft: row.outsideLeft }),
-    ...ridesOf(row),
+    ...rides,
     ...(row.mergeLanded && { landed: { head: row.mergeLanded.head, sha: row.mergeLanded.sha, at: row.mergeLanded.at } }),
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,

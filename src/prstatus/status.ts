@@ -1,6 +1,7 @@
 // The status comment of a started item, rendered from view() (design 7.3, 8.3): one comment per item, edited when its
 // `line` changes. Pure; the write is in write.ts. A change of the place in the merge queue past QUEUE_EXACT does not change
 // the line, so a merge or a new batch edits only the items near the front.
+import { ridesLine } from "../item/line.ts";
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
@@ -250,10 +251,6 @@ function queueLine(q: NonNullable<View["queue"]>): string {
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge train.", { place: q.place }) : t("In the merge train.");
 }
-
-/** The approved version that keeps its place in the merge train while other work on the PR goes on (View.rides). */
-export const ridesLine = (r: NonNullable<View["rides"]>): string =>
-  (r.car ? t("The approved version at {head} stays in its merge car.", { head: r.head.slice(0, 7) }) : t("The approved version at {head} stays in the merge train.", { head: r.head.slice(0, 7) }));
 
 /** The approved version of the PR that a merge car landed while the PR's newer commits did not (View.landed). */
 function landedLine(l: NonNullable<View["landed"]>, state: View["state"]): string {

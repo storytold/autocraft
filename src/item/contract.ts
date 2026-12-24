@@ -313,9 +313,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
  * are not read yet; the same poll reads them. `what: "sensitive"`: the automatic merge rule's sensitive-content check of `head` could
- * not be read from GitHub yet (PrFacts.sensitive); every step of the item reads it again, the sweep's at the latest. With `until`, the PR
- * keeps its place in the merge queue or its car while it waits (ItemRow.mergePaused), and the time-due re-check (waitsDue) re-plans the
- * item then: at the next read, or when the place ends (SENSITIVE_HOLD_MS). `what: "carry"`: AutoCraft opens the pull request that carries this one
+ * not be read from GitHub yet (PrFacts.sensitive); every step of the item reads it again, the sweep's at the latest. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it, and `takeoverAt`, when
  * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue); with `proof`, the

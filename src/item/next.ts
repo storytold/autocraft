@@ -2307,7 +2307,7 @@ function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next
  * One read of an approved PR's open outside findings at each new head, and one at the same head for review activity newer than the
  * stored reading (ReviewFacts.outside `newer`, src/task/outside.ts): the outside-read effect reads them live and stores the reading,
  * which re-plans the item (ItemEvent `outside-read`), so fresh ones start their fix-up before the merge, or while the PR
- * waits in its car (judgesOnly). Sent beside whatever next() decides; nothing waits on it. Without newer activity it is null once a reading is stored at the
+ * waits in its car. Sent beside whatever next() decides; nothing waits on it. Without newer activity it is null once a reading is stored at the
  * head, a failed one too, and at a head AutoCraft's own update or conflict-merge task pushed (`updated`): the fix-up's listing and
  * the landing read again. Pure.
  */
