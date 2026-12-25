@@ -10,7 +10,7 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceRows, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, REPLY_CHANNEL, STOPPED_STREAK, WorkspaceRows, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
@@ -260,6 +260,10 @@ describe("workspace relay", async () => {
       },
     };
     const waiting = awaitCall(db, s.id, { workspace: () => fake });
+    // The relay polls as when it does not hear its wake: on Postgres it would read again only after SAFETY_POLL_MS, half the
+    // test's time, since the job writes nothing until both reads have failed.
+    const listen = db.listen.bind(db);
+    t.mock.method(db, "listen", ((channel, fn, o) => (channel === REPLY_CHANNEL ? null : listen(channel, fn, o))) as typeof db.listen);
     const fresh = db.fresh.bind(db);
     let failures = 0;
     t.mock.method(db, "fresh", (async <T>(fn: () => Promise<T>): Promise<T> => {

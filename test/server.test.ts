@@ -82,6 +82,9 @@ class Client {
   jar = new Map<string, string>();
   async req(method: string, path: string, opts: { json?: Record<string, string>; html?: boolean; headers?: Record<string, string> } = {}): Promise<Response> {
     const headers: Record<string, string> = {
+      // A connection per request: the server closes an idle one after 5 s, so on a machine that stalls this process that
+      // long, a request sent on a reused connection is reset (ECONNRESET).
+      connection: "close",
       ...opts.headers,
       cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; "),
       accept: opts.html === false ? "application/json" : "text/html",

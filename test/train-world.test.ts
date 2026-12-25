@@ -578,8 +578,11 @@ test("a resolution that the item core had made on the default branch is used in 
   assert.deepEqual([value(await resolutions(one!)).length, value(await resolutions(two!)).length, fetches], [1, 1, 1], "one fetch brings those of all entries");
 });
 
-test("a job runs in one of the processes: another one waits for it, reads its result from the rows, and takes over when it dies", async () => {
+test("a job runs in one of the processes: another one waits for it, reads its result from the rows, and takes over when it dies", async (t) => {
   const s = await setup();
+  // The hold lasts by a clock the test moves, so a machine that delays a renewal does not let it lapse.
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
   await saveSettings(s.reach.db, [{ key: REPO_SETTINGS.mergeEngine.name, repo: "app", value: "new" }], "test");
   await setEngine(s.reach.db, "app", "new", NOW);
   const job: Job = { key: "k", requestedAt: Date.now(), kind: "build", input: { on: s.base, sync: null, entries: [], probe: null, resolutions: [] }, result: null };
@@ -598,7 +601,16 @@ test("a job runs in one of the processes: another one waits for it, reads its re
   const [one, two] = [process(() => new Promise((done) => { end = done; })), process(async () => known([{ is: "job", key: "k", result }]))];
   const result = { tip: { sha: s.base, tree: "t" }, base: { sha: s.base, tree: "t" }, sync: null, pin: null, placed: [], contained: [], conflicts: [] };
   const { ended } = await one();
-  const woken = await Promise.race([ended.then(() => "ended"), later(1500).then(() => "runs")]);
+  let woken = "runs";
+  void ended.then(() => { woken = "ended"; });
+  // Almost at the end of the first hold, it is renewed; past that end, the other process looks.
+  clock += 900;
+  const renewed = async () => (await rows()).waits.find((wait) => wait.what === "job:k")!.nextAt >= clock + 1000;
+  for (let looks = 1; !await renewed(); looks++) {
+    assert.ok(looks < 500, "the hold is renewed");
+    await later(20);
+  }
+  clock += 600;
   await two();
   assert.deepEqual([woken, started], ["runs", 1], "it is held for as long as it runs");
   end(unknown("killed"));

@@ -69,13 +69,16 @@ test("a build killed on the way answers unknown, and the next one goes on from w
   assert.deepEqual(built, value(await build(fresh.train, fresh.input, fresh.entries, help)));
 });
 
-test("a pass that the pins ask for has its own time, whatever the pass before it used", async () => {
+test("a pass that the pins ask for has its own time, whatever the pass before it used", async (t) => {
   const c = await clone(apart);
   const ms = 3_000;
   let passes = 0;
+  // The clock moves only when the pins use up the first pass's time, so a slow machine's git uses none of the second's.
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
   const pins: BuildHelp["pins"] = async () => {
     if (++passes > 1) return { is: "none" };
-    await new Promise((next) => setTimeout(next, ms));
+    clock += ms;
     return { is: "conflict", entries: [c.entries[0]!.id] };
   };
   const built = value(await build(c.train, c.input, c.entries, { ...help, pins }, ms));

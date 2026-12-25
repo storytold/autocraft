@@ -292,7 +292,8 @@ test("writes queued on a job's one connection all commit, however long the queue
     }));
     const failed = (await Promise.allSettled(writes)).filter((r) => r.status === "rejected").map((r) => String((r as PromiseRejectedResult).reason));
     assert.deepEqual(failed, [], "no write gives up waiting for the connection");
-    assert.equal(await count(db), writes.length);
+    // Counted on a connection with the usual limits: the short ones here are for the queued writes.
+    assert.equal(await count(await t.open()), writes.length);
   } finally {
     await db.close();
     await t.close();
