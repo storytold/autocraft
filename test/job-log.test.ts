@@ -111,3 +111,35 @@ test("a run that gave its job up stores its last lines while the next run copies
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("retrying a failed final copy keeps a different disk's tail and does not duplicate a newer run on this disk", async (t) => {
+  const dir = mkdtempSync(join(SCRATCH, "job-log-"));
+  const db = await connectDb(join(dir, "jobs.db"));
+  try {
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+    const a = new JobLogs(), b = new JobLogs();
+    const first = JobLogCopy.open(id, join(dir, "a.log"), 1);
+    const second = JobLogCopy.open(id, join(dir, "b.log"), 2, true);
+    appendFileSync(first.path, "first\n");
+    appendFileSync(second.path, "second\n");
+    const run = db.run.bind(db);
+    let unavailable = true;
+    t.mock.method(db, "run", async (q: Parameters<typeof db.run>[0]) => {
+      if (unavailable && /^insert into "job_log_chunks"/i.test(q.compile().sql)) throw new Error("temporary failure");
+      return await run(q);
+    });
+    await assert.rejects(a.finish(db, first), /temporary failure/);
+    await assert.rejects(b.finish(db, second), /temporary failure/);
+    unavailable = false;
+    appendFileSync(second.path, "third");
+    await new JobLogs().finish(db, JobLogCopy.open(id, second.path, 3, true));
+    await b.retryFinal(db, assert.fail);
+    await a.retryFinal(db, assert.fail);
+    assert.equal((await storedLogTail(db, id, 4096))?.log, "first\nsecond\nthird");
+    assert.ok(!a.hasPending && !b.hasPending);
+  } finally {
+    t.mock.restoreAll();
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

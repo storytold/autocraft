@@ -198,13 +198,59 @@ function writeCopied(logPath: string, offset: number): void {
  */
 export class JobLogs {
   #queue: Promise<void> = Promise.resolve();
+  // A failed last write has no running job left to bring the file back on the next pass.
+  readonly #pending = new Map<string, JobLogCopy>();
+
+  get hasPending(): boolean {
+    return this.#pending.size > 0;
+  }
+
+  /** Retry each file separately: one failed row in a batch need not reject the whole copy. */
+  retryFinal(db: Db, log: (line: string) => void): Promise<void> {
+    return this.#enqueue(async () => {
+      for (const [path, c] of this.#pending) {
+        try {
+          // A different process may already have resumed on this disk and advanced the file.
+          // A run on a different disk has its own file and must not suppress this tail.
+          if (c.resuming || readCopied(path) <= c.offset) await this.#copy(db, [c], true);
+          this.#pending.delete(path);
+        } catch (err) {
+          log(`job ${c.job}: log still not stored: ${(err as Error).message}`);
+        }
+      }
+    });
+  }
 
   /**
    * Copies the new lines of `copies` in one INSERT (and, for the jobs past the cap, one DELETE), after the copies queued
    * before it. `final` copies everything now, partial last lines too, whatever the time since the last copy.
    */
   copy(db: Db, copies: JobLogCopy[], final = false): Promise<void> {
-    const run = this.#queue.then(() => this.#copy(db, copies, final));
+    return this.#enqueue(async () => {
+      // A later run on this file takes over all uncopied bytes from the sidecar offset.
+      if (this.#pending.size) for (const c of copies) {
+        const previous = this.#pending.get(c.path);
+        if (previous && previous.epoch < c.epoch) this.#pending.delete(c.path);
+      }
+      await this.#copy(db, copies, final);
+    });
+  }
+
+  /** A host releases the process slot even if its last log write needs another pass. */
+  finish(db: Db, c: JobLogCopy): Promise<void> {
+    return this.#enqueue(async () => {
+      try {
+        await this.#copy(db, [c], true);
+        this.#pending.delete(c.path);
+      } catch (err) {
+        this.#pending.set(c.path, c);
+        throw err;
+      }
+    });
+  }
+
+  #enqueue(fn: () => Promise<void>): Promise<void> {
+    const run = this.#queue.then(fn);
     this.#queue = run.catch(() => { /* the caller sees the failure; the next copy reads the lines again */ });
     return run;
   }

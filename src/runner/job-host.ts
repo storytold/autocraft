@@ -165,6 +165,7 @@ export class JobHost {
 
   /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
   async copyRunningLogs(): Promise<void> {
+    if (this.logs.hasPending) await this.logs.retryFinal(this.db, this.o.log);
     await section("logs", () => this.logs.copy(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
   }
 
@@ -264,7 +265,7 @@ export class JobHost {
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
-          .then(() => this.logs.copy(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
+          .then(() => this.logs.finish(this.db, logCopy).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
           .finally(() => {
             this.running.delete(id);
             resolve();
@@ -411,6 +412,7 @@ export class JobHost {
     await this.recordEnds();
     await this.pool?.close();
     await this.recordEnds();
+    await this.logs.retryFinal(this.db, this.o.log);
     this.stopRenewing();
   }
 }
