@@ -164,14 +164,17 @@ function untilCars(start: Snapshot): Action & { do: "cars" } {
   }
   return assert.fail("no car was made");
 }
-/** The same, and on until every entry rides: the first change of the line, and the line as it is then. */
+/** The same, and on until every entry rides: the first change of the line, which alone replaces cars, and the line as it is then. */
 function untilAllRide(start: Snapshot): { first: Action & { do: "cars" }; line: Car[] } {
-  let s = start, first: (Action & { do: "cars" }) | undefined;
+  let s = start, first: (Action & { do: "cars" }) | undefined, replaced = 0;
   for (let i = 0; i < 12; i++) {
     const acts = step(s);
     first ??= acts.find((act) => act.do === "cars");
+    replaced += pick(acts, "cars").filter(({ retire }) => s.cars.some((one) => one.kind === "train" && retire.some((gone) => gone.car === one.id))).length;
     s = finishJobs(apply(s, acts));
-    if (first && !s.entries.some((one) => one.state === "waiting")) return { first, line: s.cars.filter((one) => one.kind === "train") };
+    if (!first || s.entries.some((one) => one.state === "waiting")) continue;
+    assert.equal(replaced, 1);
+    return { first, line: s.cars.filter((one) => one.kind === "train") };
   }
   return assert.fail("an entry still waits");
 }
@@ -227,6 +230,36 @@ test("a conflict takes an entry out only when nothing can resolve it", () => {
   assert.deepEqual(outs(step(s(false, false))), [[2, "conflict"]]);
   assert.deepEqual(pick(step(s(false, null)), "job").map(({ job }) => job.kind), ["resolution"]);
   assert.deepEqual(pick(step(s(false, true)), "job").flatMap(({ job }) => (job.kind === "build" ? [job.input.resolutions] : [])), [["k"]]);
+});
+
+test("a conflict met beside an entry that is gone takes nobody out and holds nobody up; met without it, it counts", () => {
+  for (const personOnly of [true, false]) {
+    const build = (key: string, on: string, entries: number[], result: Partial<Built>): Job => ({
+      kind: "build", key, requestedAt: NOW, input: { on, sync: null, entries, probe: null, resolutions: [], max: 1000 },
+      result: { tip: commit(key), base: commit(on), sync: null, pin: null, placed: [], contained: [], conflicts: [], ...result },
+    });
+    const conflicts = [{ entry: 4, key: "k", personOnly }];
+    const failed = { kind: "resolution", key: jobKey({ kind: "resolution", input: { entry: 4, key: "k" } }), requestedAt: NOW, input: { entry: 4, key: "k" }, result: { resolved: false, why: "both rewrote it" } } as const;
+    const s = oneCar(2, ["runs"], { jobs: [build("late", "car1", [3, 4], { placed: [3], conflicts }), ...(personOnly ? [] : [failed])] });
+    s.entries.push(entry(3, { state: "out", carId: null }), entry(4, { state: "waiting", carId: null }));
+    s.prs[4] = known(read(4));
+    // It rode, and waits again because a car below is replaced.
+    const rides = structuredClone(s);
+    Object.assign(rides.entries[3]!, { state: "riding", carId: "1.2" });
+    rides.cars.push(car("1.2", [4], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+    rides.tips.push(tip("car2", check("test", "runs")));
+    rides.prs[2] = known(read(2, { state: "closed" }));
+    assert.deepEqual(untilAllRide(rides).line.map((one) => one.members), [[1], [4]]);
+    const asked = (acts: Action[]) => pick(acts, "job").flatMap(({ job }) => (job.kind === "build" ? [[job.input.on, job.input.entries]] : []));
+    assert.deepEqual([outs(step(s)), asked(step(s))], [[], [["car1", [4]]]]);
+    // Of a commit that is gone nothing counts either.
+    const old = structuredClone(s);
+    old.jobs[0] = build("late", "gone", [4], { conflicts });
+    assert.deepEqual(outs(step(old)), []);
+    const met = structuredClone(s);
+    met.jobs.push(build("again", "car1", [4], { conflicts }));
+    assert.deepEqual(outs(step(met)), [[4, "conflict"]]);
+  }
 });
 
 test("nothing else on a PR touches its car: a push, older change requests, a newer approval on top, an unknown", () => {

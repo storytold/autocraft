@@ -11,7 +11,7 @@ import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
-  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, yes, type Placed, type View,
+  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedBuilds, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -46,7 +46,12 @@ function takeOut(v: View): boolean {
       v.acts.push({ do: "landed outside", entry: entry.id, why: "its approved commit is in the default branch" });
       continue;
     }
-    const exit = (read && exitOf(entry, read, v.s.train.branch)) ?? unresolvable(v, entry) ?? named(v, entry);
+    const exit = read && exitOf(entry, read, v.s.train.branch);
+    if (exit) putOut(v, entry, exit);
+  }
+  const met = stillMet(v, usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null));
+  for (const entry of v.s.entries.filter((one) => isLive(one) && !v.leaving.has(one.id))) {
+    const exit = unresolvable(v, entry, met) ?? named(v, entry);
     if (exit) putOut(v, entry, exit);
   }
   return false;
@@ -59,12 +64,12 @@ function putOut(v: View, entry: Entry, exit: Exit): void {
   tell(v, `out:${entry.id}`, entry.pr, `Taken out of the merge train (${exit.reason}): ${exit.evidence}\n${back}`, exit.evidence);
 }
 
-function unresolvable(v: View, entry: Entry): Exit | null {
+function unresolvable(v: View, entry: Entry, met: Built["conflicts"]): Exit | null {
   if (entry.state !== "waiting") return null;
-  for (const job of v.s.jobs) {
-    if (job.kind === "resolution" && job.input.entry === entry.id && job.result?.resolved === false) return conflictExit(job.result.why);
-    if (job.kind === "build" && job.result?.conflicts.some((one) => one.entry === entry.id && one.personOnly))
-      return conflictExit("it conflicts in a file that only a person may write");
+  for (const { key, personOnly } of met.filter((one) => one.entry === entry.id)) {
+    if (personOnly) return conflictExit("it conflicts in a file that only a person may write");
+    for (const job of v.s.jobs)
+      if (job.kind === "resolution" && job.input.entry === entry.id && job.input.key === key && job.result?.resolved === false) return conflictExit(job.result.why);
   }
   return null;
 }
@@ -412,7 +417,8 @@ function formCar(v: View): boolean {
   const alone = sync !== null && headFirst(v, v.line);
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
-  const ready = entries.filter((entry) => mayRide(v, entry, on)).toSorted((a, b) => a.seq - b.seq);
+  const met = stillMet(v, jobs.flatMap((job) => (job.kind === "build" && job.input.on === on && job.result ? [job.result] : [])));
+  const ready = entries.filter((entry) => mayRide(v, entry, met)).toSorted((a, b) => a.seq - b.seq);
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
     if (job.kind !== "build" || job.input.on !== on || job.input.probe !== null || (alone && job.input.entries.length)) continue;
@@ -432,21 +438,26 @@ function formCar(v: View): boolean {
 
 const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(v, id)?.state === "waiting" && !v.leaving.has(id));
 
-function mayRide(v: View, entry: Entry, on: string): boolean {
+function mayRide(v: View, entry: Entry, met: Built["conflicts"]): boolean {
   if (entry.state !== "waiting" || v.leaving.has(entry.id) || !readOf(v, entry.id)) return false;
-  return conflictsOf(v, [entry.id], on).every((met) => resolutionOf(v.s.jobs, met) !== null);
+  return met.every((one) => one.entry !== entry.id || resolutionOf(v.s.jobs, one) !== null);
 }
 
-/** The conflicts that builds met with these entries, each once: on one commit, or on any. */
-function conflictsOf(v: View, entries: number[], on: string | null): Built["conflicts"] {
-  const own = new Set(entries), met = new Map<string, Built["conflicts"][number]>();
-  for (const job of v.s.jobs) {
-    if (job.kind !== "build" || (on !== null && job.input.on !== on)) continue;
-    for (const conflict of job.result?.conflicts ?? []) if (own.has(conflict.entry)) met.set(`${conflict.entry}:${conflict.key}`, conflict);
-  }
-  return [...met.values()];
+/**
+ * The conflicts of these builds, each once. A build that placed an entry which is gone since does not count: its conflicts may be with that
+ * one, and the next build, which is without it, meets those that are not.
+ */
+function stillMet(v: View, builds: Built[]): Built["conflicts"] {
+  const live = new Set(v.s.entries.flatMap((entry) => (isLive(entry) && !v.leaving.has(entry.id) ? [entry.id] : [])));
+  return eachOnce(builds.filter((built) => built.placed.every((id) => live.has(id))).flatMap((built) => built.conflicts));
 }
-const resolutionsFor = (v: View, entries: number[]) => [...new Set(conflictsOf(v, entries, null).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
+const eachOnce = (conflicts: Built["conflicts"]) => [...new Map(conflicts.map((one) => [`${one.entry}:${one.key}:${one.personOnly}`, one])).values()];
+
+/** The resolutions of the conflicts that builds met with these entries, on any commit. */
+function resolutionsFor(v: View, entries: number[]): string[] {
+  const own = new Set(entries), all = v.s.jobs.flatMap((job) => (job.kind === "build" ? (job.result?.conflicts ?? []) : []));
+  return [...new Set(eachOnce(all.filter((one) => own.has(one.entry))).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
+}
 
 /** Give cars a pull request, lowest first, while fewer than the allowed runs are in progress. Probes do not count. */
 function startRuns(v: View): void {
