@@ -225,9 +225,14 @@ test("a conflict that two bases left without a resolution gets no further sessio
   // Another base has a wait of its own.
   w.waits[0]!.firstAt++;
   assert.deepEqual(await heard(), []);
-  const open = async (state: Entry["state"]) => actOf({ reach: t.reach }).perform([], { ...w.rows(bases[2]!), entries: [{ id: 1, state } as Entry], jobs: [], unsent: [tell.row] }, Date.now(), () => {});
-  assert.deepEqual([await open("waiting"), await open("riding")], [[], [{ is: "sent", key: tell.row.key }]]);
   await w.rides(t.commit("main\n", bases[2]));
+});
+
+test("the notice about a conflict without a session left stays while its entry rides, since its car may be retired, and closes once the entry has landed or is out", async () => {
+  const t = await setup(1), w = waiting(t), notice = { key: "sessions:1:k", pr: null, body: "", sentAt: null };
+  const did = (state: Entry["state"]) => actOf({ reach: t.reach }).perform([], { ...w.rows(t.main), entries: [{ id: 1, state } as Entry], unsent: [notice] }, Date.now(), () => {});
+  const closed = [{ is: "sent", key: notice.key }];
+  assert.deepEqual([await did("waiting"), await did("riding"), await did("landed"), await did("out")], [[], [], closed, closed]);
 });
 
 test("a base that takes no resolution is told once, and a session whose work it refused counts as one of the conflict's two", async () => {
