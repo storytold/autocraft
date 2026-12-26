@@ -12,6 +12,25 @@ const ESCAPES: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r:
 
 class Fail extends Error {}
 
+const DEC = "(?:0|[1-9](?:_?[0-9])*)";
+const INTEGER = new RegExp(`^(?:[+-]?${DEC}|0x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$`);
+const FLOAT = new RegExp(`^(?:[+-]?(?:inf|nan)|[+-]?${DEC}(?:\\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*))$`);
+const DATE = "(?:[0-9]{4})-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])";
+const TIME = "(?:[01][0-9]|2[0-3]):[0-5][0-9](?::(?:[0-5][0-9]|60)(?:\\.[0-9]+)?)?";
+const DATETIME = new RegExp(`^(?:${DATE}(?:[Tt ]${TIME}(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?|${TIME})$`);
+/** A date the format matched still needs a real calendar day: February has 29 days only in a leap year. */
+const realDate = (raw: string): boolean => {
+  const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(raw);
+  if (!m) return true;
+  const year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+  const feb = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28;
+  return day <= (month === 2 ? feb : [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]);
+};
+/** A number or date-time as TOML spells it; the reader keeps these as text but refuses text that is none of them. */
+const isScalar = (raw: string): boolean => INTEGER.test(raw) || FLOAT.test(raw) || (DATETIME.test(raw) && realDate(raw));
+/** Control characters other than tab are not allowed in a string or a comment (newlines only where the string form takes them). */
+const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f]/;
+
 export function parseToml(text: string): TomlResult {
   let i = 0;
   const s = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
@@ -24,7 +43,7 @@ export function parseToml(text: string): TomlResult {
   const inlineOrValue = new Set<unknown>();
 
   const ws = () => { while (s[i] === " " || s[i] === "\t") i++; };
-  const comment = () => { if (s[i] === "#") while (i < s.length && s[i] !== "\n") i++; };
+  const comment = () => { if (s[i] === "#") { const from = i; while (i < s.length && s[i] !== "\n") i++; if (CONTROL.test(s.slice(from, i))) fail("control character in comment"); } };
   /** Whitespace, comments and newlines (inside arrays and inline tables). */
   const blank = () => { for (;;) { ws(); comment(); if (s[i] === "\n") { i++; continue; } return; } };
   const endOfLine = () => { ws(); comment(); if (i < s.length && s[i] !== "\n") fail("expected end of line"); };
@@ -66,6 +85,7 @@ export function parseToml(text: string): TomlResult {
         if (v === undefined) fail("bad escape");
         out += v; i += 2; continue;
       }
+      if (CONTROL.test(c) && !(multi && c === "\n")) fail("control character in string");
       out += c; i++;
     }
   }
@@ -74,9 +94,11 @@ export function parseToml(text: string): TomlResult {
     const close = multi ? "'''" : "'";
     let j = s.indexOf(close, i);
     if (j < 0) fail("unclosed string");
-    if (multi) while (s[j + 3] === "'" && j + 3 - i < s.length) j++;
+    // Up to two quotes may end the content right before the closing three.
+    if (multi) { let extra = 0; while (s[j + 3] === "'" && extra < 2) { j++; extra++; } }
     const out = s.slice(i, j);
     if (!multi && out.includes("\n")) fail("newline in string");
+    if (CONTROL.test(multi ? out.replaceAll("\n", "") : out)) fail("control character in string");
     i = j + close.length;
     return out;
   }
@@ -135,7 +157,7 @@ export function parseToml(text: string): TomlResult {
         i++; ws();
         assign(t, k, value(), true);
         blank();
-        if (s[i] === ",") { i++; continue; }
+        if (s[i] === ",") { i++; blank(); if (s[i] === "}") { i++; inlineOrValue.add(t); return t; } continue; }
         if (s[i] === "}") { i++; inlineOrValue.add(t); return t; }
         fail("expected , or } in inline table");
       }
@@ -148,7 +170,7 @@ export function parseToml(text: string): TomlResult {
     if (!raw) fail("expected a value");
     if (raw === "true") return true;
     if (raw === "false") return false;
-    if (!/^[-+0-9.a-zA-Z_:]+$/.test(raw.replace(" ", ""))) fail("bad value");
+    if (!isScalar(raw)) fail("bad value");
     return raw;
   }
 
