@@ -134,7 +134,11 @@ function headFirst(v: View, line: Placed[]): boolean {
   return top?.behind.is === "known" && top.behind.value === "content" && no(top.conflict) && line.every(({ car }) => car.members.length > 0) && waitsOnHead(v, line);
 }
 
-/** The same cars without what went out, in one transaction once all of them are built. After a second loss the bottom is halved. */
+/**
+ * The same cars without what went out, in one transaction once the lowest with members is built. The members of those that are not built yet
+ * wait, and formCar takes the build that is asked for here. While paused it makes no car, so the line is replaced as a whole. After a second
+ * loss the bottom is halved.
+ */
 function replace(v: View, from: number, cause: "conflict" | "member out", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
   const below = v.line[from - 1]?.car;
@@ -157,20 +161,24 @@ function replace(v: View, from: number, cause: "conflict" | "member out", why: s
     for (const group of groups) group.sync = null;
     groups.unshift({ members: [], sync: head, replaces: first.id });
   }
-  const cars = onHead && !below ? buildLine(v, groups, head ?? "", null) : buildLine(v, groups, first.on, first.parent);
+  const [on, parent] = onHead && !below ? [head ?? "", null] : [first.on, first.parent];
+  const cars = buildLine(v, groups, on, parent, !v.s.train.paused);
   if (!cars) return;
   relink(v, old, cars, cause, from === 0 ? 1 : 0, why);
 }
 
-/** The cars of these groups, one on the other. Null while a build is missing: it is asked for, lowest first. */
-function buildLine(v: View, groups: Group[], start: string, parent: string | null): Car[] | null {
+/**
+ * The cars of these groups, one on the other. A build that is missing is asked for, lowest first. Until it is there the result is null or,
+ * with `part`, the cars below it once one of them has members.
+ */
+function buildLine(v: View, groups: Group[], start: string, parent: string | null, part = false): Car[] | null {
   const cars: Car[] = [];
   let on = start;
   for (const { members, sync, replaces, again } of groups) {
     if (!members.length && !sync) continue;
     const input = { on, sync, entries: members, probe: null, resolutions: resolutionsFor(v, members), ...(again === undefined ? {} : { again }) };
     const built = build(v, input, `successor of car ${replaces}`);
-    if (!built) return null;
+    if (!built) return part && cars.some((car) => car.members.length) ? cars : null;
     if (!built.placed.length && !built.sync) continue;
     cars.push(newCar(v, built, on, cars.at(-1)?.id ?? parent, replaces));
     on = built.tip.sha;
