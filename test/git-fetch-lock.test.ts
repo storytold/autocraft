@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -69,19 +69,23 @@ test("fetches into a cold clone wait until the first one has set its refs, then 
   let first = true, warm = false, early = 0, running = 0, most = 0, fetches = 0;
   let packed!: () => void, finish!: () => void, both!: () => void;
   const packHere = new Promise<void>((ok) => (packed = ok)), mayFinish = new Promise<void>((ok) => (finish = ok)), together = new Promise<void>((ok) => (both = ok));
+  const refs = join(root, "app", "refs", "x"), commands = new Set<string>();
   const exec: Exec = async (_cmd, all) => {
     const args = all.slice(HARDENING.length);
+    commands.add(args[0]!);
     if (args[0] === "cat-file") return { code: 1, stdout: "", stderr: "" };
-    if (args[0] === "for-each-ref") return { code: 0, stdout: warm ? "aaaa commit\trefs/x/a\n" : "", stderr: "" };
     if (args[0] !== "fetch") return { code: 0, stdout: "", stderr: "" };
     fetches++;
     if (first) {
       first = false;
       mkdirSync(packs, { recursive: true });
-      // As git does: the pack is in place before the refs are set.
+      mkdirSync(refs, { recursive: true });
+      // As git does: the pack is in place before the refs are set, and a ref is written to its lock file first.
       writeFileSync(join(packs, "pack-1.pack"), "");
+      writeFileSync(join(refs, "a.lock"), `${"a".repeat(40)}\n`);
       packed();
       await mayFinish;
+      renameSync(join(refs, "a.lock"), join(refs, "a"));
       warm = true;
     } else {
       if (!warm) early++;
@@ -103,6 +107,17 @@ test("fetches into a cold clone wait until the first one has set its refs, then 
   assert.equal(early, 0, "no other fetch starts before the refs are set");
   assert.equal(most, 2, "once the clone is warm the waiting fetches do not queue behind each other");
   assert.equal(fetches, 3);
+  assert.deepEqual([...commands].sort(), ["cat-file", "fetch"], "looking whether the clone is warm starts no git process");
+});
+
+test("a clone whose refs are all packed is warm: its fetches run side by side", async () => {
+  const { stats, clone } = fakeRemote(new Map([["refs/heads/main", "b".repeat(40)]]));
+  const { dir } = clone();
+  mkdirSync(join(dir, "objects", "pack"), { recursive: true });
+  writeFileSync(join(dir, "objects", "pack", "pack-1.pack"), "");
+  writeFileSync(join(dir, "packed-refs"), `# pack-refs with: peeled fully-peeled sorted\n${"a".repeat(40)} refs/batch/main\n`);
+  await Promise.all([clone().fetchBase("org", "app", "main"), clone().fetchBase("org", "app", "main")]);
+  assert.equal(stats.most, 2);
 });
 
 test("a clone left behind by a killed git is completed and its leftover lock files cleared, while a live lock is kept", async () => {
