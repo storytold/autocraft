@@ -448,7 +448,7 @@ export type ChangeContext = {
 };
 
 type Side = string | null | "unreadable";
-type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[] };
+type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[]; /** Some parent has several merge bases with the base, of which `mergeBases` has one. */ manyBases?: boolean };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
 
@@ -555,14 +555,15 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
     // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
     const bases = await Promise.all(parents.map(async (q) => {
-      const r = await tree.git(["merge-base", input.base, q]);
-      const sha = r.stdout.trim();
-      return r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+      const r = await tree.git(["merge-base", "--all", input.base, q]);
+      const [sha = "", ...more] = r.stdout.trim().split("\n");
+      return { sha: r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null, many: more.length > 0 };
     }));
     for (const p of new Set(input.diff.flatMap((f) => [f.from, f.path]).filter((x): x is string => !!x && (RUST_FILE.test(x) || TEST_PATH.test(x)))))
       rust.set(p, {
         base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))),
-        mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
+        mergeBases: await Promise.all(bases.map(({ sha }) => (sha === null ? "unreadable" as const : side(sha, p)))),
+        manyBases: bases.some((b) => b.many),
       });
   }
   const manifests = await sidesOf(MANIFEST);
@@ -657,7 +658,7 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   const mergedMods = new Map<string, Set<string>[]>();
   /** Whether a conflict resolution leaves the module `target` as the merge has it: git's conflict regions share attribute lines between modules, so the hunk alone shows a change where there is none. */
   const asMerged = (path: string, target: string | null): boolean => {
-    if (input.task.kind !== "conflict" || !target?.startsWith("mod ") || !parents.length) return false;
+    if (input.task.kind !== "conflict" || !target?.startsWith("mod ") || !parents.length || ctx.rust.get(path)?.manyBases) return false;
     const src = (w: Whole): string => w.files.get(path) ?? "";
     if (!mergedMods.has(path)) mergedMods.set(path, parents.map((p, i) => (commit && base && p && forks[i] ? mergedTestMods(src(commit), src(base), src(p), src(forks[i])) : new Set())));
     return mergedMods.get(path)!.every((mods) => mods.has(target.slice(4)));

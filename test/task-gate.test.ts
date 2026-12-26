@@ -237,10 +237,10 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   const lib = (...mods: string[]) => ["pub mod page;", ...mods, "pub fn last() {}", ""].join("\n");
   const under = (name: string, cfg = "test") => `#[cfg(${cfg})]\nmod ${name};`;
   type Sides = { ours: string; theirs: string; fork: string; result: string };
-  const refusals = async (s: Sides, patch: string, kind: TaskKind = "conflict") => {
+  const refusals = async (s: Sides, patch: string, kind: TaskKind = "conflict", bases = [FORK]) => {
     const at: Record<string, string> = { [BASE]: s.ours, [MAIN]: s.theirs, [FORK]: s.fork, [PUSHED]: s.result };
     const reader: TreeReader = {
-      git: async (args) => args[0] === "merge-base" ? { code: 0, stdout: `${FORK}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" },
+      git: async (args) => args[0] === "merge-base" ? { code: 0, stdout: `${bases.join("\n")}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" },
       file: async (sha, path) => (path === "src/lib.rs" ? { ok: true, content: at[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
     };
     const i: GateInput = { ...input(taskOf(kind), [{ path: "src/lib.rs", status: "modified", patch }]), parents: [MAIN] };
@@ -297,6 +297,9 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   // Two tests of one name that swap their attributes.
   const pair = (first: string, second: string) => [`#[cfg(${first})]\n#[test]\nfn t() { one(); }`, `#[cfg(${second})]\n#[test]\nfn t() { two(); }`];
   await wide(pair("unix", "windows"), pair("windows", "unix"));
+  // Two match arms of one pattern under an attribute, whose guards or bodies swap.
+  const arms = (first: string, second: string) => [`fn pick(e: E) {\n    match e {\n        #[cfg(test)]\n        E::A { x } if x < 0 => ${first},\n        E::A { x } if x > 0 => ${second},\n        _ => none(),\n    }\n}`];
+  await wide(arms("none()", "save(x)"), arms("save(x)", "none()"));
   // An item one side deleted, brought back without its attribute.
   await wide(["#[cfg(unix)]\npub struct Product;"], ["pub struct Product;"], []);
   // A test module that moves into an arm of a macro, or into a macro that drops it.
@@ -304,6 +307,8 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   // An item with its own attribute that moves between two blocks of one name, of which one is under an attribute.
   const step = '#[cfg(any(test, feature = "sim"))]\npub fn step() {}', inImpl = (inner: string) => `impl Keys {\n${inner}\n}`;
   await wide([inImpl(step), `#[cfg(test)]\n${inImpl("")}`], [inImpl(""), `#[cfg(test)]\n${inImpl(step)}`]);
+  // Two merge bases: what a side added or removed cannot be told.
+  assert.ok((await refusals(swapped, swaps, "conflict", [FORK, "f".repeat(40)])).some((d) => d.includes("mod a_tests")));
   // A name declared twice, whose attributes cannot be told apart, and a task that resolves no conflict.
   const twice = `mod unix {\n    mod a_tests;\n}`;
   await refused({ ...swapped, ours: lib(twice, a), result: lib(twice, b, a) }, shared("b_tests", "a_tests"), "mod a_tests");

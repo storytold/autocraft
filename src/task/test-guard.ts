@@ -379,8 +379,8 @@ export function mergedTestMods(now: string, ours: string, theirs: string, fork: 
         open.pop();
         up.seg = pair(up.seg, pair(id(t), b.all));
         if (t === "p:}") Object.assign(up, { name: 0, guard: false });
-        // In a macro's body, and before what goes on with it (`else`, an operator), a block does not end the statement.
-        if (t === "p:}" && !up.macro && /^(p:#$|i:(?!(else|as)$))/.test(code[i + 1]?.t ?? "")) endSeg(up);
+        // In a macro's body, and before what goes on with it (`else`, a match guard, the `in` of a loop, an operator), a block does not end the statement.
+        if (t === "p:}" && !up.macro && /^(p:#$|i:(?!(else|as|if|in|where)$))/.test(code[i + 1]?.t ?? "")) endSeg(up);
       } else {
         b.seg = pair(b.seg, id(t));
         const next = t === "p:;" || t === "p:,";
