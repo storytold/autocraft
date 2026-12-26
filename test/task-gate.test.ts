@@ -298,6 +298,17 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   for (const [had, has] of [[inBoth(t, hiddenT), inBoth(hiddenT, t)], [[t, w.replace(t, "")], [w]]] as const) {
     await refused({ ours: lib(a, ...had), theirs: lib(b, ...had), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
   }
+  // A test that leaves a module under an attribute.
+  const wide = (had: string[], has: string[], theirs = had) => refused({ ours: lib(a, ...had), theirs: lib(b, ...theirs), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
+  await wide([w], [t, w.replace(t, "")]);
+  // Product code that moves into a module only tests compile.
+  const product = "pub fn product() {}", hiddenMod = (inner: string) => `#[cfg(test)]\nmod hidden {\n${inner}\n}`;
+  await wide([product, hiddenMod("")], [hiddenMod(product)]);
+  // Two tests of one name that swap their attributes.
+  const pair = (first: string, second: string) => [`#[cfg(${first})]\n#[test]\nfn t() { one(); }`, `#[cfg(${second})]\n#[test]\nfn t() { two(); }`];
+  await wide(pair("unix", "windows"), pair("windows", "unix"));
+  // An item one side deleted, brought back without its attribute.
+  await wide(["#[cfg(unix)]\npub struct Product;"], ["pub struct Product;"], []);
   // A name declared twice, whose attributes cannot be told apart, and a task that resolves no conflict.
   const twice = `mod unix {\n    mod a_tests;\n}`;
   await refused({ ...swapped, ours: lib(twice, a), result: lib(twice, b, a) }, shared("b_tests", "a_tests"), "mod a_tests");

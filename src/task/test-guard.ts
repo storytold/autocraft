@@ -299,13 +299,16 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
   return out;
 }
 
+/** The entry of a declaration without configuration attributes that a resolution may adapt or drop: in a block under plain `cfg(test)`, or in one that is no module, impl or trait. */
+export const LOOSE = "~";
+
 /**
  * The items of a file by path: its enclosing blocks (`mod x`, a function's name, an impl's header) and its own name, joined by line
- * ends. A function is its name and a module `mod <name>`; any other item is `~` and its first tokens, there only when it has a
- * configuration attribute; a file's or block's inner configuration attributes are `#!`. `guards`: the configuration attributes of
- * each declaration of that path ("" for none), sorted. `shut`: a block around one of them has one other than `cfg(test)`.
+ * ends. A function is its name and a module `mod <name>`; any other item, statement or field is `~` and its first tokens; a file's
+ * or block's inner configuration attributes are `#!`. Each declaration of a path has one entry, in file order: the configuration
+ * attributes other than `cfg(test)` of the blocks around it and then its own, or with none of these LOOSE or "".
  */
-export type RustItems = Map<string, { guards: string[]; shut: boolean }>;
+export type RustItems = Map<string, string[]>;
 
 /** The path part of the block that opens after `head`; null for one that is no item (a match, a loop). */
 function blockPart(head: Code): string | null {
@@ -316,7 +319,7 @@ function blockPart(head: Code): string | null {
   return name === null ? null : kind === "fn" ? name : `${kind} ${name}`;
 }
 
-/** The name of the item at `i` that is no function or module; null for a `use`, which the compiler checks and merges often join. */
+/** The name of what starts at `i`; null for a function or module, and for a `use`, which the compiler checks and merges often join. */
 function otherItem(code: Code, i: number): string | null {
   if (code[i]?.t === "i:pub") i = code[i + 1]?.t === "p:(" ? closing(code, i + 1) + 1 : i + 1;
   if (code[i]?.t === "i:use") return null;
@@ -327,36 +330,50 @@ function otherItem(code: Code, i: number): string | null {
     if (t === "p:{" || t === "p:;") break;
     if (!impl && (t === "p:=" || t === "p:(" || t === "p:," || t === "p:}" || (t === "p::" && code[j + 1]?.t !== "~:"))) break;
   }
-  return `~${code.slice(i, j).map((x) => x.t).join(" ")}`;
+  const name = code.slice(i, j).map((x) => x.t);
+  return !impl && (name.includes("i:fn") || name.includes("i:mod")) ? null : `~${name.join(" ")}`;
 }
 
 function rustItems(code: Code, attrs: HunkAttr[]): RustItems {
   const out: RustItems = new Map();
   const at = new Map(attrs.map((a) => [a.start, a]));
   const shuts = (body: string): boolean => body !== "i:cfg p:( i:test p:)";
-  /** The open brackets: `head` starts the item being read in it, `own` holds that item's configuration attributes so far. */
-  const open: { part: string | null; shut: boolean; head: number; own: string[] }[] = [{ part: null, shut: false, head: 0, own: [] }];
+  /**
+   * The open brackets: `under` holds the attributes other than `cfg(test)` around what is in it, `loose` whether an item without
+   * any is LOOSE, `head` starts the item being read, and `own` holds that item's configuration attributes so far.
+   */
+  type Block = { part: string | null; brace: boolean; under: string[]; loose: boolean; head: number; own: string[] };
+  const open: Block[] = [{ part: null, brace: true, under: [], loose: false, head: 0, own: [] }];
   const add = (name: string, own: string[]): void => {
-    const path = [...open.flatMap((b) => b.part ?? []), name].join("\n"), was = out.get(path);
-    out.set(path, { guards: [...was?.guards ?? [], own.toSorted().join("\n")].toSorted(), shut: (was?.shut ?? false) || open.some((b) => b.shut) });
+    const path = [...open.flatMap((b) => b.part ?? []), name].join("\n"), b = open[open.length - 1]!;
+    out.set(path, [...out.get(path) ?? [], [...b.under, ...own.toSorted()].join("\n") || (b.loose ? LOOSE : "")]);
   };
   for (let i = 0; i < code.length; i++) {
     const b = open[open.length - 1]!, t = code[i]!.t, a = at.get(i);
     if (a) {
-      // Not right after the item's start or another attribute of it: the next field, variant or arm, which no `;` or `}` parts.
+      // Not right after the item's start or another attribute of it: the next variant or arm, which no `;` or `}` parts.
       if (b.head !== i) b.own = [];
-      if (gates(a) && a.inner) { add("#!", [a.body]); b.shut ||= shuts(a.body); }
-      else if (gates(a)) b.own.push(a.body);
+      if (gates(a) && a.inner) {
+        add("#!", [a.body]);
+        if (shuts(a.body)) b.under = [...b.under, a.body];
+        else b.loose = true;
+      } else if (gates(a)) b.own.push(a.body);
       b.head = a.end;
       i = a.end - 1;
-      const other = !a.inner && b.own.length && a.fn === null && a.mod === null && !at.has(a.end) ? otherItem(code, a.end) : null;
+      continue;
+    }
+    if (b.head === i && (b.brace || b.own.length) && !CLOSE.has(t) && t !== "p:;") {
+      const other = otherItem(code, i);
       if (other !== null) add(other, b.own);
-    } else if (OPEN.has(t)) {
-      open.push({ part: t === "p:{" ? blockPart(code.slice(b.head, i)) : null, shut: t === "p:{" && b.own.some(shuts), head: i + 1, own: [] });
+    }
+    if (OPEN.has(t)) {
+      const brace = t === "p:{", part = brace ? blockPart(code.slice(b.head, i)) : null, own = brace ? b.own : [];
+      const loose = b.loose || !/^(mod |trait |i:impl )/.test(part ?? "") || own.some((x) => !shuts(x));
+      open.push({ part, brace, under: [...b.under, ...own.filter(shuts)], loose, head: i + 1, own: [] });
     } else if (CLOSE.has(t) && open.length > 1) {
       open.pop();
       if (t === "p:}") Object.assign(open[open.length - 1]!, { head: i + 1, own: [] });
-    } else if (t === "p:;") Object.assign(b, { head: i + 1, own: [] });
+    } else if (t === "p:;" || (t === "p:," && /^(struct|enum) /.test(b.part ?? ""))) Object.assign(b, { head: i + 1, own: [] });
     else if (t === "i:fn" || t === "i:mod") {
       const name = ident(code[i + 1]?.t);
       if (name !== null) add(t === "i:fn" ? name : `mod ${name}`, b.own);
@@ -374,7 +391,7 @@ export type RustTests = {
   bodies: Map<string, string[]>;
   /** The configuration attributes on test code, `<attribute tokens>@<test function or mod name>`, or `@` with none shown. */
   cfgs: string[];
-  /** The items of the file and their own configuration attributes (rustItems). */
+  /** The items of the file and the configuration attributes they are under (rustItems). */
   items: RustItems;
 };
 
