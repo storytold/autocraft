@@ -600,10 +600,10 @@ export function testLosses(diff: GateInput["diff"]): { files: string[]; cfgs: { 
 }
 
 /** The tests a side holds over every file of ChangeContext.rust; null when a file there could not be read. */
-type Whole = { files: Map<string, string>; tests: Map<string, number>; mods: Map<string, number>; bodies: Map<string, string[]>; cfgs: Map<string, string[]> };
+type Whole = { files: Map<string, string>; tests: Map<string, number>; mods: Map<string, number>; bodies: Map<string, string[]>; cfgs: Map<string, string[]>; items: Map<string, RustTests["items"]> };
 
 function wholeAt(rust: Map<string, FileSides>, pick: (s: FileSides) => Side): Whole | null {
-  const w: Whole = { files: new Map(), tests: new Map(), mods: new Map(), bodies: new Map(), cfgs: new Map() };
+  const w: Whole = { files: new Map(), tests: new Map(), mods: new Map(), bodies: new Map(), cfgs: new Map(), items: new Map() };
   for (const [path, sides] of rust) {
     const src = pick(sides);
     if (src === "unreadable") return null;
@@ -615,6 +615,7 @@ function wholeAt(rust: Map<string, FileSides>, pick: (s: FileSides) => Side): Wh
     for (const n of t.mods) w.mods.set(n, (w.mods.get(n) ?? 0) + 1);
     for (const [n, b] of t.bodies) w.bodies.set(n, [...w.bodies.get(n) ?? [], ...b]);
     w.cfgs.set(path, t.cfgs);
+    w.items.set(path, t.items);
   }
   return w;
 }
@@ -627,6 +628,7 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
+ * A conflict resolution also loses no test configuration on an item it leaves as one side of the merge has it (asOneSide).
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -653,11 +655,34 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   };
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
+  /**
+   * Whether a conflict resolution leaves the function or module `target` with the configuration attributes it has on one side of
+   * the merge: git's conflict regions share attribute lines between items, so the hunk alone shows a change where there is none.
+   * Not when that undoes the other side's change (the side kept is as the merge base was), when the item has no such attribute
+   * after the resolution, or when a side declares the name more than once. The hunk's count of equal attributes can name one item
+   * for a line another lost, so every other item of the file that a side guards has to pass too.
+   */
+  const asOneSide = (path: string, target: string | null): boolean => {
+    if (input.task.kind !== "conflict" || target === null || !parents.length || !commit || !base) return false;
+    const items = commit.items.get(path);
+    if (!items?.get(target)) return false;
+    return parents.every((p, i) => {
+      const fork = forks[i];
+      if (!p || !fork) return false;
+      return [...items].every(([name, now]) => {
+        const [ours, theirs, was] = [base, p, fork].map((w) => w.items.get(path)?.get(name));
+        if (name !== target && !ours && !theirs) return true;
+        if ([now, ours, theirs, was].includes(null)) return name !== target;
+        const took = (side: typeof ours, other: typeof ours): boolean => now === side && (other === undefined || other === side || side !== was);
+        return took(ours, theirs) || took(theirs, ours);
+      });
+    });
+  };
   return {
     test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
     mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
     cfg: (c: { path: string; target: string | null }): boolean =>
-      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)),
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)) && !asOneSide(c.path, c.target),
     file: (path: string): boolean => {
       if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
       const was = base?.files.get(path);

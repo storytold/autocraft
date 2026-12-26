@@ -308,6 +308,11 @@ export type RustTests = {
   bodies: Map<string, string[]>;
   /** The configuration attributes on test code, `<attribute tokens>@<test function or mod name>`, or `@` with none shown. */
   cfgs: string[];
+  /**
+   * Every function (by name) and module (`mod <name>`) the file declares, with all its own configuration attributes, "" for none;
+   * null for a name declared more than once, whose attributes cannot be told apart.
+   */
+  items: Map<string, string | null>;
 };
 
 /** The tests of a whole Rust file. `testFile`: as in rustAttrChange. */
@@ -322,6 +327,14 @@ export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTest
     .map((a) => `${a.body}@${a.fn ?? (a.mod !== null ? `mod ${a.mod}` : "")}`);
   const bodies = new Map<string, string[]>();
   const code = sideTokens(lines);
+  const items = new Map<string, string | null>();
+  for (let i = 0; i + 1 < code.length; i++) {
+    const kind = ident(code[i]!.t), name = ident(code[i + 1]!.t);
+    if ((kind !== "fn" && kind !== "mod") || name === null) continue;
+    const item = kind === "fn" ? name : `mod ${name}`;
+    const own = attrs.filter((a) => gates(a) && (kind === "fn" ? a.fn : a.mod) === name).map((a) => a.body).toSorted().join("\n");
+    items.set(item, items.has(item) ? null : own);
+  }
   for (let i = 0; i + 1 < code.length; i++) {
     const name = ident(code[i + 1]!.t);
     if (ident(code[i]!.t) !== "fn" || name === null || !named.has(name)) continue;
@@ -332,7 +345,7 @@ export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTest
     bodies.set(name, [...bodies.get(name) ?? [], code.slice(i + 2, close + 1).map((x) => x.t).join(" ")]);
     i = close;
   }
-  return { tests, mods, bodies, cfgs };
+  return { tests, mods, bodies, cfgs, items };
 }
 
 /** JavaScript and TypeScript sources, whose added lines the gate reads for silenced type checks and lints (nodeSilencing). */
