@@ -1,6 +1,7 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
+import { neededOn } from "./attempts.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
@@ -10,7 +11,7 @@ import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
-  proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
+  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -99,7 +100,7 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
   let reading = v.line[found]?.reading ?? null;
   if (found < 0 && tip?.checks.is === "known" && testsOwnCode(tip)) {
     const baseline = excused(v.s.tips, v.line.slice(0, at + 1).map(({ car }) => car), v.s.train);
-    reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now), v.summaries);
+    reading = readChecks(tip.checks.value, null, neededOn(tip, v.s.train), baseline, v.now, logsGivenUp(v.s, tip.sha, v.now), v.summaries);
   }
   const same = reading?.ended ? reading.failed.filter((failed) => failuresIn(failed.signature).some((one) => open.includes(one))) : [];
   return same.some((failed) => {
@@ -425,17 +426,19 @@ const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(
 
 function mayRide(v: View, entry: Entry, on: string): boolean {
   if (entry.state !== "waiting" || v.leaving.has(entry.id) || !readOf(v, entry.id)) return false;
-  return conflictsOf(v, [entry.id], on).every((key) => isResolved(v, key));
+  return conflictsOf(v, [entry.id], on).every((met) => resolutionOf(v.s.jobs, met) !== null);
 }
 
-/** The conflicts that builds met with these entries: on one commit, or on any. */
-function conflictsOf(v: View, entries: number[], on: string | null): string[] {
-  const builds = v.s.jobs.flatMap((job) => (job.kind === "build" && (on === null || job.input.on === on) && job.result ? [job.result] : []));
-  const met = builds.flatMap((built) => built.conflicts).filter((conflict) => entries.includes(conflict.entry));
-  return [...new Set(met.map((conflict) => conflict.key))].toSorted();
+/** The conflicts that builds met with these entries, each once: on one commit, or on any. */
+function conflictsOf(v: View, entries: number[], on: string | null): Built["conflicts"] {
+  const own = new Set(entries), met = new Map<string, Built["conflicts"][number]>();
+  for (const job of v.s.jobs) {
+    if (job.kind !== "build" || (on !== null && job.input.on !== on)) continue;
+    for (const conflict of job.result?.conflicts ?? []) if (own.has(conflict.entry)) met.set(`${conflict.entry}:${conflict.key}`, conflict);
+  }
+  return [...met.values()];
 }
-const isResolved = (v: View, key: string) => v.s.jobs.some((job) => job.kind === "resolution" && job.input.key === key && job.result?.resolved);
-const resolutionsFor = (v: View, entries: number[]) => conflictsOf(v, entries, null).filter((key) => isResolved(v, key));
+const resolutionsFor = (v: View, entries: number[]) => [...new Set(conflictsOf(v, entries, null).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
 
 /** Give cars a pull request, lowest first, while fewer than the allowed runs are in progress. Probes do not count. */
 function startRuns(v: View): void {

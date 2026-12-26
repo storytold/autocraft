@@ -12,7 +12,7 @@ import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
-import type { Act, Result } from "../src/train/io.ts";
+import type { Act, Result, Rows } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
 import { toldOf } from "../src/train/told.ts";
 import type { Action, Answer, Built, Car, Check, PrRead } from "../src/train/types.ts";
@@ -358,6 +358,10 @@ test("no engine but the old one runs a repo without the operator's list of check
   await assert.rejects(setMergeEngine(w.db, "app", "new", "ola", async () => parts), /no list of checks/);
   await setExpected(w.db, "app", '[{"name":"test","app":"github-actions","usualMs":600000},{"name":"win / test","app":"github-actions","usualMs":600000,"maySkip":true}]', "ola");
   assert.match(await expectedText(w.db, "app"), /win \/ test .*may be skipped/);
+  const withPaths = (paths: unknown) => setExpected(w.db, "app", JSON.stringify([{ name: "test", app: "github-actions", usualMs: 600000, paths }]), "ola");
+  for (const paths of [["docs/**", "!docs/a.md"], ["/docs/**"], [], "docs/**"]) await assert.rejects(withPaths(paths), /no ! pattern/);
+  await withPaths(["docs/**"]);
+  assert.deepEqual((await load(w.db, "app", Date.parse(T0)))!.train.expected.map(({ paths }) => paths), [["docs/**"]]);
   const set = (merges: Answer<boolean>) => setMergeEngine(w.db, "app", "new", "ola", async () => parts, async () => merges);
   await assert.rejects(set(known(false)), /does not allow merge commits/);
   await assert.rejects(set({ is: "unknown", why: "HTTP 502" }), /could not be read/);
@@ -502,6 +506,36 @@ async function acting() {
   const reach = { db: w.db, querier: {}, git: {}, log: () => {} } as unknown as Reach;
   return { w, rows, reach };
 }
+
+test("a conflict is worked on while its base is in use, and again when it is met again; its entry keeps its place and rides on a base without it", async () => {
+  const w = await setup([1], "new"), { gh, parts } = outside(), asked: string[] = [];
+  const reach = { db: w.db, querier: {}, git: {}, log: () => {} } as unknown as Reach;
+  const met: Record<string, string> = { main0: "one", main1: "other", main2: "one" };
+  let head = "main0";
+  const act: Act = {
+    async perform(actions, rows, now, wake) {
+      const isAsk = (a: Action) => a.do === "job" && a.job.kind === "resolution";
+      const did = (await parts.act.perform(actions.filter((a) => !isAsk(a)), rows, now, wake)).map((one): Result => {
+        const result = one.is === "job" ? (one.result as Built) : null, key = met[result?.base.sha ?? ""];
+        return result && key ? { ...one, result: { ...result, tip: result.base, placed: [], conflicts: result.placed.map((entry) => ({ entry, key, personOnly: false })) } } as Result : one;
+      });
+      const own = actOf({ reach, work: async (_, __, job) => { if (job.kind === "resolution") asked.push(job.input.key); return new Promise<Done>(() => {}); } });
+      return [...did, ...await own.perform(actions.filter(isAsk), { ...rows, unsent: [] }, now, wake)];
+    },
+  };
+  const world = { read: async (rows: Rows, now: number) => ({ ...await parts.world.read(rows, now), head: known({ sha: head, tree: `tree-${head}` }) }) };
+  const at = async (sha: string) => {
+    head = sha;
+    const told = await passes(w, { ...parts, act, world }, gh, 5);
+    const waits = await w.db.prepare("SELECT what FROM train_waits WHERE what LIKE 'job:%'").all();
+    return [waits.length, told.map((event) => event.kind), await w.db.prepare("SELECT id, state FROM train_entries").all()];
+  };
+  const waiting = [1, [], [{ id: 1, state: "waiting" }]];
+  assert.deepEqual([await at("main0"), await at("main1"), await at("main2")], [waiting, waiting, waiting]);
+  assert.deepEqual(asked, ["one", "other", "one"]);
+  const [waits, , entries] = await at("main3");
+  assert.deepEqual([waits, entries, asked.length], [0, [{ id: 1, state: "landed" }], 3]);
+});
 
 test("what a job came to is kept and the job held until it is written, also when the pass that began it was cut", async (t) => {
   const { w, rows, reach } = await acting();

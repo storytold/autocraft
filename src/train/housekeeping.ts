@@ -1,11 +1,11 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
-import type { Answer, Job, Tip } from "./types.ts";
+import type { Answer, Job, Tip, Wait } from "./types.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
-import { overdue, shouldTell } from "./retry.ts";
+import { hasNoSessionLeft, isBaseRefused, isMissing, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
-  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, type View,
+  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedBuilds, type View,
 } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
@@ -17,11 +17,14 @@ export function keepHouse(v: View, isStale: (at: number) => boolean): void {
   tellOfStandstill(v);
 }
 
-/** A red car without a known reason, while nothing runs, nothing is waited for and nothing is done: no rule has a next step for it. */
+/**
+ * A red car without a known reason, while nothing runs, nothing is waited for and nothing is done: no rule has a next step for it. An
+ * open conflict of a waiting entry is no such step: its resolution only lets the entry into a later car.
+ */
 function tellOfStandstill(v: View): void {
   const answered = v.acts.flatMap((act) => (act.do === "answered" ? [act.wait] : []));
-  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what))
-    || v.s.jobs.some((job) => !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
+  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:"))
+    || v.s.jobs.some((job) => job.kind !== "resolution" && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
   const at = v.line.findIndex((_, i) => unexplained(v, i));
   const sha = v.line[at]?.car.tip.sha;
   if (goesOn || !sha || v.s.train.paused) return;
@@ -41,13 +44,10 @@ function askForAnswers(v: View): void {
   for (const { car, tip, reading } of v.line)
     for (const failed of reading?.failed ?? [])
       if (isForModel(failed) && testsOwnCode(tip)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
-  for (const job of v.s.jobs) {
-    if (job.kind !== "build") continue;
-    for (const { entry, key, personOnly } of job.result?.conflicts ?? []) {
-      if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
-      const input = { entry, key };
-      ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
-    }
+  for (const { entry, key, personOnly } of usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null).flatMap((built) => built.conflicts)) {
+    if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
+    const failed = misfit(v.s.jobs, { entry, key }), input = { entry, key, ...(failed ? { after: failed.key } : {}) };
+    ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
   }
 }
 
@@ -168,18 +168,40 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
 
 const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind", "lacked", "still"];
 
+/** Once for a conflict, whichever bases met it and for whichever reason no session works on it. */
+function tellOfConflict(v: View, wait: Wait): void {
+  const job = v.s.jobs.find(({ key }) => wait.what === `job:${key}`), entry = job?.kind === "resolution" ? entryOf(v, job.input.entry) : undefined;
+  if (job?.kind !== "resolution" || entry?.state !== "waiting" || v.leaving.has(entry.id)) return;
+  const refused = isBaseRefused(wait), conflict = job.input.key.slice(0, 10);
+  const why = refused ? `the commit it met that on takes no resolution. No more sessions are started for this conflict (${conflict}) on that commit.`
+    : `${SESSIONS} sessions did not resolve that for good. No more are started for this conflict (${conflict}).`;
+  const body = `#${entry.pr} (${entry.sha.slice(0, 7)}) conflicts with what comes before it in the merge train, and ${why} The PR keeps its place and is tried again on each later base.`;
+  tell(v, `sessions:${entry.id}:${job.input.key}`, null, body, refused ? "its base takes no resolution" : "its sessions are used up");
+}
+
+/** At once: the check had three times its usual time to appear, and only a person can help, unless a car above lands it. */
+function tellOfMissing(v: View, wait: Wait): boolean {
+  const sha = v.line.find(({ car, reading }) => wait.what === `rerun:${car.tip.sha}` && reading?.stuck.length)?.car.tip.sha;
+  if (!sha) return false;
+  const why = refusedForGood(v.s, wait.what);
+  tell(v, `wait:${wait.what}:${wait.firstAt}`, null, `The merge train's commit ${sha.slice(0, 7)} cannot land by itself: ${why}`, "nothing can start the check", wait.what);
+  return true;
+}
+
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
 function keepWaits(v: View, isStale: (at: number) => boolean): void {
   const unknown = unknowns(v);
   for (const [what, why] of unknown) if (mayTry(v, what)) v.acts.push({ do: "wait", wait: what, why });
   for (const wait of v.s.waits) {
+    if (hasNoSessionLeft(wait) || isBaseRefused(wait)) tellOfConflict(v, wait);
     if (v.acts.some((act) => "wait" in act && act.wait === wait.what)) continue;
     const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
     // Of a probe that nothing can start a person hears from the rule that reads it.
     const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
     // The default branch's run takes its time, and the train goes on without it.
-    if (open === false || !shouldTell(wait, v.now) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
+    if (open !== false && wait.toldAt === null && isMissing(wait) && tellOfMissing(v, wait)) continue;
+    if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();
     const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;

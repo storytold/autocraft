@@ -95,9 +95,9 @@ function newTips(rows: Rows, outside: Outside): Result[] {
   const stored = new Map(rows.tips.map((t) => [t.sha, t]));
   const newer = <T>(now: Answer<T>, was: Answer<T> | undefined): Answer<T> => (now.is === "known" || was?.is !== "known" ? now : was);
   return outside.tips.flatMap((t) => {
-    const was = stored.get(t.sha);
-    const tip: Tip = { sha: t.sha, tree: t.tree, pull: newer(t.pull, was?.pull), checks: newer(t.checks, was?.checks), conflict: newer(t.conflict, was?.conflict), behind: newer(t.behind, was?.behind) };
-    const said = (x: Tip | undefined) => x && JSON.stringify([x.pull, x.checks, x.conflict, x.behind]);
+    const was = stored.get(t.sha), touches = t.touches ?? was?.touches;
+    const tip: Tip = { sha: t.sha, tree: t.tree, pull: newer(t.pull, was?.pull), checks: newer(t.checks, was?.checks), conflict: newer(t.conflict, was?.conflict), behind: newer(t.behind, was?.behind), ...(touches && { touches }) };
+    const said = (x: Tip | undefined) => x && JSON.stringify([x.pull, x.checks, x.conflict, x.behind, x.touches]);
     return said(tip) === said(was) ? [] : [{ is: "tip", tip } as const];
   });
 }

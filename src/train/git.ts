@@ -71,6 +71,16 @@ export class TrainGit {
     }
   }
 
+  /** The files that `sha` changes since it left the history of `head`, as the pull request of `sha` shows them. A renamed file has both names. */
+  async changed(head: string, sha: string): Promise<Answer<string[]>> {
+    try {
+      for (const answer of (await this.have([head, sha])).values()) if (answer.is !== "known") return answer;
+      return known((await this.git.must(["diff", "--name-only", "--no-renames", "-z", `${head}...${sha}`])).split("\0").filter(Boolean));
+    } catch (error) {
+      return unknown(error);
+    }
+  }
+
   /** Which of `shas` are in the history of `sha`, with one walk. All must be in the clone. */
   async containedIn(sha: string, shas: readonly string[]): Promise<Set<string>> {
     if (!shas.length) return new Set();

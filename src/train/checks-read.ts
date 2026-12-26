@@ -58,7 +58,7 @@ export function attemptsOf(runs: readonly CheckRun[], kindOf: (suite: number) =>
   });
 }
 
-export type WorkflowRun = { id: number; status: string; head_sha: string; event: string; created_at: string; path?: string; workflow_id?: number; check_suite_id?: number; run_attempt?: number };
+export type WorkflowRun = { id: number; status: string; conclusion?: string | null; head_sha: string; event: string; created_at: string; path?: string; workflow_id?: number; check_suite_id?: number; run_attempt?: number };
 export const runsOf = (reach: Reach, sha: string): Promise<Answer<WorkflowRun[]>> => apiAll<WorkflowRun>(reach, repoPath(reach, `actions/runs?head_sha=${sha}`), "workflow_runs");
 /** The path of a run's workflow file. GitHub may add the ref it was read at. */
 export const fileOf = (run: WorkflowRun): string | undefined => run.path?.split("@")[0];

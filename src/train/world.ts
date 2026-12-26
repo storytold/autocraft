@@ -1,8 +1,9 @@
 // Reads what only the outside knows: the default branch, the state of each commit of the train, the PRs. Never throws: what could not be
 // read completely, or is older than what we know, is unknown.
+import { anyPathFits } from "../core/path-globs.ts";
 import { api, graph, repoPath, type Reach } from "./ask.ts";
 import { readChecks, type Statuses } from "./checks-read.ts";
-import { callerOf, finished } from "./attempts.ts";
+import { callerOf, finished, neededOn, samePaths } from "./attempts.ts";
 import { readChecks as readingOf } from "./checks.ts";
 import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
@@ -132,8 +133,22 @@ function passesOver(rows: Rows, now: number): boolean {
   return cars.some((car) => {
     const tip = rows.tips.find(({ sha }) => sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return false;
-    return readingOf(tip.checks.value, tip.pull.value, train, excused(rows.tips, upTo(car), train), now, () => false).over.length > 0;
+    return readingOf(tip.checks.value, tip.pull.value, neededOn(tip, train), excused(rows.tips, upTo(car), train), now, () => false).over.length > 0;
   });
+}
+
+/**
+ * Whether a car changes files that only some checks are for (see Tip). A "no" stands. A "yes" is read again once the default branch has
+ * moved: a car below may have landed what fitted, and then GitHub does not start the check for a pull request opened after that.
+ */
+async function touchesOf({ git }: Reach, tip: Tip, rows: Rows, head: Answer<Commit>): Promise<Tip["touches"]> {
+  if (!rows.cars.some((car) => car.kind === "train" && car.tip.sha === tip.sha)) return tip.touches;
+  const lists = rows.train.expected.flatMap(({ paths }) => (paths ? [paths] : [])).filter((paths, at, all) => all.findIndex((one) => samePaths(one, paths)) === at);
+  const had = lists.flatMap((paths) => tip.touches?.find((one) => samePaths(one.paths, paths)) ?? []);
+  if (head.is !== "known" || (had.length === lists.length && had.every((one) => !one.any || one.head === head.value.sha))) return had;
+  const files = await git.changed(head.value.sha, tip.sha);
+  if (files.is !== "known") return had;
+  return lists.map((paths) => had.find((one) => !one.any && samePaths(one.paths, paths)) ?? { paths, head: head.value.sha, any: anyPathFits(paths, files.value) });
 }
 
 async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: number): Promise<Tip[]> {
@@ -155,14 +170,15 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: num
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const probe = await runOfProbe(reach, rows, tip);
     const found: Found = probe ? { pull: probe, clashes: false } : pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>, rows.train.branch);
-    const [now, state] = await Promise.all([
+    const [now, state, touches] = await Promise.all([
       readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted),
       head.is === "known" ? against(reach, tip, head.value.sha, found.clashes) : { conflict: head, behind: head },
+      touchesOf(reach, tip, rows, head),
     ]);
     const pull = await withLacked(reach, tip, found, state.behind, rows.train.branch);
     // A run that has ended keeps its result, also while GitHub does not answer.
     const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
-    return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state }];
+    return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state, ...(touches?.length && { touches }) }];
   })));
   return tips.map((tip) => read.get(tip.sha) ?? tip);
 }

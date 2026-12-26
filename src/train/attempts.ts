@@ -1,5 +1,5 @@
 // The attempts of an expected check, and when a skipped job counts as passed.
-import type { Attempt, Check, Failure, Train } from "./types.ts";
+import type { Attempt, Check, Failure, Tip, Train } from "./types.ts";
 
 type Want = Train["expected"][number];
 const MIN_MS = 60_000;
@@ -91,16 +91,33 @@ export function attemptsFor(checks: Check[], want: Want): Attempt[] {
 }
 
 /**
- * Whether the check was skipped because this commit does not need it. A job is also skipped behind one that broke. Once that one has
- * passed in a rerun the skip is out of date, and GitHub starts or skips the job again: until then the answer is "not yet".
+ * Whether the check was skipped because this commit does not need it. A job is also skipped behind one that broke, but never before that
+ * one ended: a skip that is clearly older than every break of the checks that are still broken has nothing to do with them. Once the
+ * broken one has passed in a rerun the skip is out of date, and GitHub starts or skips the job again: until then the answer is "not yet".
  */
 export function skipCounts(checks: Check[], want: Want, now: number): "yes" | "not yet" | "no" {
   const skip = attemptsFor(checks, want).at(-1);
   if (!want.maySkip || skip?.state !== "skipped") return "no";
   const others = checks.filter((check) => check.app === want.app);
-  if (others.some(({ attempts }) => broke(attempts.findLast(finished)))) return "no";
-  const before = (attempt: Attempt) => (attempt.endedAt ?? 0) <= (skip.endedAt ?? now) + MIN_MS;
-  const repaired = others.filter(({ attempts }) => attempts.some((attempt) => broke(attempt) && before(attempt)));
+  const before = (at: number | null) => (at ?? 0) <= (skip.endedAt ?? now) + MIN_MS;
+  const broken = others.filter(({ attempts }) => broke(attempts.findLast(finished)));
+  // Cancelling a run skips its waiting jobs at once, while the running ones may take minutes to end.
+  if (broken.some(({ attempts }) => attempts.some((one) => broke(one) && before(one.state === "cancelled" ? one.startedAt : one.endedAt)))) return "no";
+  // The skip may be that of an earlier run, and the one behind this break is not listed yet.
+  if (broken.some(({ attempts }) => now - (attempts.findLast(finished)?.endedAt ?? now) < MIN_MS)) return "not yet";
+  const repaired = others.filter(({ attempts }) => attempts.some((attempt) => broke(attempt) && before(attempt.endedAt)));
   const since = Math.max(...repaired.map(({ attempts }) => attempts.at(-1)?.endedAt ?? now));
   return now - since < FOLLOWS_MS && since > (skip.endedAt ?? 0) ? "not yet" : "yes";
+}
+
+export const samePaths = (a: readonly string[], b: readonly string[]): boolean => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * The train with the checks that this commit needs. One with `paths` is not needed when the car is known to change no file that fits and
+ * the commit has no check of that name: one that is there is judged like any other. A car that would need none at all needs them all.
+ */
+export function neededOn(tip: Tip, train: Train): Train {
+  const has = (name: string) => tip.checks.is !== "known" || tip.checks.value.some((check) => check.name === name);
+  const expected = train.expected.filter(({ name, paths }) => !paths || has(name) || tip.touches?.find((one) => samePaths(one.paths, paths))?.any !== false);
+  return expected.length ? { ...train, expected } : train;
 }

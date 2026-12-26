@@ -13,13 +13,15 @@ import type { Reach } from "../src/train/ask.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { addResolution } from "../src/data/landing/index.ts";
 import { loadOwnIntegration } from "../src/data/merge/index.ts";
-import { admit, load, setEngine, store } from "../src/data/train/index.ts";
+import { admit, claimWaits, jobWait, load, setEngine, store } from "../src/data/train/index.ts";
 import { idlePrs } from "../src/item/auto-rule.ts";
 import { planLabels } from "../src/labels/plan.ts";
 import { slugOf } from "../src/owners.ts";
 import { build, type BuildHelp } from "../src/train/build.ts";
 import { known, TrainGit, unknown } from "../src/train/git.ts";
 import { TrainWrites } from "../src/train/github.ts";
+import { decide } from "../src/train/decide.ts";
+import { anyPathFits } from "../src/core/path-globs.ts";
 import { mergeCommitsAllowed } from "../src/train/parts.ts";
 import { attemptsOf } from "../src/train/checks-read.ts";
 import { carBranch, type Rows } from "../src/train/io.ts";
@@ -55,7 +57,7 @@ async function setup() {
     at(["fast-import", "--quiet", "--force"], `commit ${ref}\ncommitter A <a@example.com> ${1_700_000_000 + ++mark} +0000\n${data(`c${mark}`)}${parent ? `from ${parent}\n` : ""}${Object.entries(files).map(([path, text]) => `M 100644 inline ${path}\n${data(text)}`).join("")}\n`);
     return at(["rev-parse", ref]);
   };
-  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number; event?: string; path?: string; check_suite_id?: number; created_at?: string }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
+  const github = { pulls: [] as Pull[], runs: [] as Run[], calls: [] as string[], log: "", older: null as string | null, workflows: [] as { id: number; status: string; head_sha: string; run_attempt: number; conclusion?: string; event?: string; path?: string; check_suite_id?: number; created_at?: string }[], reopened: 0, break: (_what: string): ExecResult | "lost" | null => null };
   const main = () => at(["rev-parse", "refs/heads/main"]);
   const answer = (args: string[]): ExecResult => {
     const what = args.join(" ");
@@ -295,14 +297,17 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await new TrainWrites(s.reach, { ...rows, cars: [] }).rerun(rerun)).is, "known", "a commit whose car is retired runs again");
   assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha, "its branch is pushed again first");
   assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --failed/.test(what)).length, 1);
-  // A check that never appears: all workflows run again once, and then nothing helps.
+  // A check that never appears: only a workflow that did not succeed runs again, once, and then nothing helps.
   const start = { ...rerun, checks: [{ name: "lint", attempt: 0 }] };
-  s.github.workflows = [{ id: 5, status: "completed", head_sha: sha, run_attempt: 1 }];
+  const restarts = (run: number) => s.github.calls.filter((what) => what.startsWith(`gh run rerun ${run} --repo`)).length;
+  const ended = (id: number, conclusion: string) => ({ id, status: "completed", conclusion, head_sha: sha, run_attempt: 1 });
+  s.github.workflows = [ended(5, "success")];
+  assert.match(JSON.stringify(await writes.rerun(start)), /"refused","reason":"for good: .*lint.*paths.*merge expected/);
+  s.github.workflows.push(ended(6, "failure"));
   assert.equal((await writes.rerun(start)).is, "known");
-  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
-  s.github.workflows[0]!.run_attempt = 2;
+  s.github.workflows[1]!.run_attempt = 2;
   assert.match(JSON.stringify(await writes.rerun(start)), /"refused","reason":"for good: /);
-  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
+  assert.deepEqual([restarts(5), restarts(6)], [0, 1]);
   s.github.workflows = [];
   assert.equal((await writes.rerun(start)).is, "known", "GitHub started no workflow, so the PR is opened again");
   s.github.reopened = 1;
@@ -466,6 +471,48 @@ test("a probe is started by hand on its own branch, each workflow once, and is t
   assert.equal(starts(), asked);
 });
 
+test("a car lands without a check whose paths it does not touch, also once a car below has landed them, and else waits for it", async () => {
+  const s = await setup();
+  const approved = (id: number, files: Record<string, string>): Entry => ({ ...s.entry(id, files), approval: { by: "Mira", at: NOW, how: "person" } });
+  const paths = ["book/**", "*.md"];
+  const lands = async (rows: Rows, tips = rows.tips) => {
+    rows.train.expected = [{ name: "test", app: "github-actions", usualMs: 60_000 }, { name: "book", app: "github-actions", usualMs: 60_000, paths }];
+    const outside = await worldOf(s.reach).read({ ...rows, tips }, NOW);
+    return { tips: outside.tips, lands: decide({ ...rows, ...outside, train: { ...rows.train, strict: known(false) } }, NOW).some((act) => act.do === "merge") };
+  };
+  const ride = async (files: Record<string, string>, id: number) => {
+    const made = await s.ride([approved(id, files)]);
+    s.github.pulls.push({ number: 900 + id, ref: carBranch(made.sha), head: made.sha, state: "OPEN", base: s.base });
+    return made;
+  };
+  s.github.runs.push({ id: 5, name: "test", conclusion: "success", started: NOW });
+  assert.equal((await lands((await ride({ "src/book/b.txt": "b\n", "src/a.md": "a\n" }, 1)).rows)).lands, true);
+
+  const { rows, sha } = await ride({ "book/.toc": "b\n" }, 2);
+  s.github.break = (what) => (/^git diff/.test(what) ? no(1) : null);
+  const blind = await lands(rows);
+  assert.deepEqual([blind.lands, blind.tips.find((tip) => tip.sha === sha)!.touches], [false, undefined], "nobody knows what it changes");
+  s.github.break = () => null;
+  const read = await lands(rows);
+  assert.deepEqual([read.lands, read.tips.find((tip) => tip.sha === sha)!.touches!.map(({ any }) => any)], [false, [true]]);
+  // The car below lands what fitted.
+  const below = s.commit("refs/heads/below", { "book/.toc": "b\n" }, s.base), upper = s.commit("refs/heads/upper", { "c.txt": "c\n" }, below);
+  const tip = { sha: upper, tree: s.at(["rev-parse", `${upper}^{tree}`]) };
+  const above: Rows = { ...rows, tips: [{ ...rows.tips[0]!, ...tip }], cars: rows.cars.map((car) => ({ ...car, tip })) };
+  const touches = async () => (await worldOf(s.reach).read(above, NOW)).tips.find((one) => one.sha === upper)!.touches!.map(({ any }) => any);
+  assert.deepEqual(await touches(), [true]);
+  s.commit("refs/heads/main", {}, below);
+  assert.deepEqual(await touches(), [false]);
+});
+
+test("paths fit files as in a workflow's filter", () => {
+  const fit = (pattern: string, ...files: string[]) => files.map((file) => anyPathFits([pattern], [file]));
+  assert.deepEqual(fit("docs/**", "docs/a.md", "docs/.x/a", "docs", "a/docs/b"), [true, true, false, false]);
+  assert.deepEqual(fit("**/docs/**", "docs/a", "a/.b/docs/c", "adocs/c"), [true, true, false]);
+  assert.deepEqual(fit("*.md", "README.md", "a/README.md", "READMEXmd"), [true, false, false]);
+  assert.deepEqual(fit(".github/workflows/docs.yml", ".github/workflows/docs.yml", "a/.github/workflows/docs.yml"), [true, false]);
+});
+
 test("a car's PR tells what the default branch had at its opening that the car lacks, and keeps that answer", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
@@ -590,8 +637,9 @@ test("a resolution that the item core had made on the default branch is used in 
   assert.deepEqual([met.placed, met.conflicts.map((conflict) => conflict.entry)], [[1], [2]]);
   await addResolution(s.reach.db, { repo: "app", number: two!.pr, head: two!.sha }, { base: head, commit: s.commit("refs/heads/resolved", text([5, "main and two"]), head), remote: s.slug, branch: "resolved", taskId: 1, at: iso(NOW) });
 
-  const rows = { ...s.rowsOf([one!, two!]), jobs: [{ kind: "build" as const, key: "b", requestedAt: NOW, input, result: met }] };
+  const rows = { ...s.rowsOf([one!, two!]), seenHead: head, jobs: [{ kind: "build" as const, key: "b", requestedAt: NOW, input, result: met }] };
   const job = { kind: "resolution" as const, key: "r", requestedAt: NOW, input: { entry: 2, key: met.conflicts[0]!.key }, result: null };
+  await claimWaits(s.reach.db, "app", [{ what: jobWait("r"), until: NOW }], NOW, "none");
   assert.deepEqual(value(await resolve(s.reach, rows, job)), [{ is: "job", key: "r", result: { resolved: true, why: "resolved by a session" } }]);
   const car = value(await build(s.reach.git, input, [one!, two!], await helpFor(s.reach, [one!, two!], job)));
   assert.deepEqual([car.placed, car.conflicts], [[1, 2], []]);

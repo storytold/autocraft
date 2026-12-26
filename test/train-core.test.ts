@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
-import { FOR_GOOD, due, tried, unanswered } from "../src/train/retry.ts";
+import { FOR_GOOD, MISSING, due, tried, unanswered } from "../src/train/retry.ts";
 import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
 
 const MIN = 60_000;
@@ -886,6 +886,13 @@ test("a probe with a workflow that nothing can start is read for the others, and
   const asked = start("web", half("closed"), false, []);
   const input = { sha: "car1", signature: "web\nt1", check: "web" };
   asked.jobs = [{ kind: "diagnosis", key: jobKey({ kind: "diagnosis", input }), requestedAt: NOW - 10 * MIN, input, result: "verdict written" }];
+  // What a waiting entry conflicts with is no step for the red car.
+  const conflict = { entry: 2, key: "k" }, key = jobKey({ kind: "resolution", input: conflict });
+  const met: Built = { tip: commit("tried"), base: commit("main0"), sync: null, pin: null, placed: [], contained: [], conflicts: [{ ...conflict, personOnly: false }] };
+  asked.entries.push(entry(2, { state: "waiting", carId: null }));
+  asked.prs[2] = known(read(2));
+  asked.jobs.push({ kind: "build", key: "b", requestedAt: NOW - 5 * MIN, input: { on: "car1", sync: null, entries: [2], probe: null, resolutions: [] }, result: met }, { kind: "resolution", key, requestedAt: NOW - 5 * MIN, input: conflict, result: null });
+  asked.waits = [...asked.waits, { what: `job:${key}`, firstAt: NOW - 5 * MIN, tries: 0, nextAt: NOW + MIN, toldAt: null, last: null }];
   assert.deepEqual(pick(step(asked), "tell").map((act) => act.row.key), ["standstill:car1"]);
   // Nothing at all could be started: it stays while a car stands on its commit.
   const none = { ...tip("probe", [], { tree: "tree-main0" }), pull: known(null) };
@@ -1011,6 +1018,66 @@ test("a check that only some cars run passes when its job is skipped, unless a j
   const pick_ = (...ago: number[]) => { const one = tip("", check("pick", "setup", "ok")); endedAgo(one, ...ago); return one.checks.is === "known" ? one.checks.value : []; };
   const old = (() => { const one = endedAgo(tip("", check("windows", "skipped")), 60); return one.checks.is === "known" ? one.checks.value : []; })();
   assert.deepEqual([lands([...green, ...old, ...pick_(61, 1)]), lands([...green, ...old, ...pick_(61, 30)]), lands([...green, ...old, ...pick_(40, 1)])], [false, true, true]);
+});
+
+test("a car that fails only as the default branch does lands when a job it does not need was skipped before anything broke", () => {
+  /** A check whose attempts ended so many minutes ago. */
+  const at = (name: string, runs: Run[], ...ago: number[]) => check(name, ...runs).map((one) => ({ ...one, attempts: one.attempts.map((attempt, i) => ({ ...attempt, startedAt: NOW - (ago[i]! + 9) * MIN, endedAt: NOW - ago[i]! * MIN })) }));
+  const lands = (...checks: Check[][]) => {
+    const s = oneCar(3, [], { tips: [probed(["t1"])] });
+    s.train.expected.push({ name: "windows / test 1/2", app: "ci", usualMs: 60 * MIN, maySkip: true });
+    s.tips = [tip("car1", checks.flat()), ...s.tips.slice(1)];
+    return landings(step(s)).length === 1;
+  };
+  const red = at("test", [["t1"], ["t1"]], 40, 20), skipped = (ago: number) => at("windows", ["skipped"], ago);
+  // The summary broke only because "test" did.
+  assert.equal(lands(red, skipped(60), at("tested / CI passed", ["build", "build"], 39, 19)), true);
+  assert.deepEqual([lands(red, skipped(40)), lands(red, skipped(30)), lands(red, skipped(20))], [false, false, false], "it may stand behind a run of the broken job");
+  assert.equal(lands(red, skipped(60), at("pick", ["setup"], 60)), false, "another job broke when it was skipped");
+  assert.equal(lands(red, skipped(60), at("pick", ["cancelled"], 55)), false, "the run may have been cancelled before the skip");
+  assert.equal(lands(at("test", [["t1"], ["t1"]], 40, 0), skipped(60)), false, "the skip behind the last break may not be listed yet");
+});
+
+test("a check with paths is not needed by a car known to change none of them, unless it is there or no other check would be left", () => {
+  const paths = ["book/**"], touches = [{ paths, head: "main0", any: false }];
+  const lands = (o: { more?: Partial<Tip>; checks?: Check[]; only?: boolean } = {}) => {
+    const s = oneCar(1, []);
+    s.train.expected = [...(o.only ? [] : s.train.expected), { name: "book", app: "ci", usualMs: 60 * MIN, paths }];
+    s.tips = [tip("car1", [...check("test", "ok"), ...(o.checks ?? [])], { touches, ...o.more })];
+    return landings(step(s)).length === 1;
+  };
+  assert.equal(lands(), true);
+  assert.equal(lands({ more: { touches: [{ ...touches[0]!, any: true }] } }), false);
+  assert.equal(lands({ more: { touches: [{ ...touches[0]!, paths: ["docs/**"] }] } }), false, "it was read for other paths");
+  assert.equal(lands({ more: { touches: undefined } }), false);
+  for (const run of ["runs", "cancelled", "skipped", ["t1"]] as Run[]) assert.equal(lands({ checks: check("book", run) }), false, String(run));
+  assert.equal(lands({ only: true }), false);
+});
+
+test("a car that lacks a check nothing can start is told of once and stays, and a car above that passes lands it", () => {
+  const refused: Wait = unanswered(tried(undefined, "rerun:car1", NOW - 5 * MIN), { is: "refused", text: `${MISSING}"book" did not start` }, NOW - 5 * MIN);
+  const opened = { pull: known({ number: 900, state: "open" as const, openedAt: NOW - 200 * MIN, lacked: known("nothing" as const) }) };
+  const stuck = (...runs: Run[]) => {
+    const s = oneCar(2, [], { waits: [{ ...refused, nextAt: NOW + MIN }] });
+    s.train.expected.push({ name: "book", app: "ci", usualMs: 60 * MIN });
+    s.tips = [tip("car1", check("test", ...runs), opened)];
+    return s;
+  };
+  const s = stuck("ok"), acts = step(s);
+  assert.deepEqual(acts.map((act) => act.do), ["tell"]);
+  assert.match(pick(acts, "tell")[0]!.row.body, /"book" did not start/);
+  assert.deepEqual(step(apply(s, acts)), []);
+  s.entries.push(entry(3, { carId: "1.2" }));
+  s.prs[3] = known(read(3));
+  s.cars.push(car("1.2", [3], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  s.tips.push(tip("car2", [...check("test", "ok"), ...check("book", "ok")]));
+  assert.deepEqual(landings(step(s)), ["1.2"]);
+  // The refusal is about the missing check only: one that failed once still has to fail again before anybody goes out for it.
+  const red = stuck(["t1"]);
+  red.tips.push(probed("ok"));
+  red.waits[0]!.nextAt = NOW;
+  const next = step(red);
+  assert.deepEqual([outs(next), pick(next, "rerun").map((act) => act.checks.map(({ name }) => name))], [[], [["test", "book"]]]);
 });
 
 test("a run that was skipped says nothing about a failure", () => {

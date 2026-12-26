@@ -70,6 +70,8 @@ export type Tip = Commit & {
   conflict: Answer<boolean>;
   /** What the default branch has that it lacks: nothing, only commits (merging changes no file), or content. */
   behind: Answer<"nothing" | "commits" | "content">;
+  /** For each list of `paths` in Train.expected: whether the car changes a file that fits, against the default branch when that was at `head`. None: not known. */
+  touches?: { paths: string[]; head: string; any: boolean }[];
 };
 
 /** One finding about one failure on one commit. Never edited. The judge writes the model's, also "unknown" when it cannot say. */
@@ -81,8 +83,8 @@ export type Verdict = {
 export type Train = {
   /** Goes up with every write, so a car made at a version has an id nobody else can make. */
   version: number; format: number; paused: boolean; losses: number; branch: string;
-  /** `depth`: runs at a time. `carSize`: entries of a new car at most. `maySkip`: a check that only some cars run. */
-  depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
+  /** `depth`: runs at a time. `carSize`: entries of a new car at most. `maySkip`: a check that only some cars run. `paths`: see neededOn. */
+  depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean; paths?: string[] }[]; strict: Answer<boolean>; dailyLimit: number | null;
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */
@@ -107,7 +109,8 @@ export type Built = {
 /** Work of a model, a sandbox or git, keyed by content. Results never change; an unknown leaves the job wanted. */
 export type Job = { key: string; requestedAt: number } & (
   | { kind: "build"; input: BuildInput; result: Built | null }
-  | { kind: "resolution"; input: { entry: number; key: string }; result: { resolved: boolean; why: string } | null }
+  /** `after`: the build that met the conflict again although it was given the resolution before. */
+  | { kind: "resolution"; input: { entry: number; key: string; after?: string }; result: { resolved: boolean; why: string } | null }
   | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
 );
 
