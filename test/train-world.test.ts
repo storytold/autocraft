@@ -13,7 +13,7 @@ import type { Reach } from "../src/train/ask.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { addResolution } from "../src/data/landing/index.ts";
 import { loadOwnIntegration } from "../src/data/merge/index.ts";
-import { admit, load, setEngine, store } from "../src/data/train/index.ts";
+import { admit, claimWaits, jobWait, load, setEngine, store } from "../src/data/train/index.ts";
 import { idlePrs } from "../src/item/auto-rule.ts";
 import { planLabels } from "../src/labels/plan.ts";
 import { slugOf } from "../src/owners.ts";
@@ -565,6 +565,7 @@ test("a resolution that the item core had made on the default branch is used in 
 
   const rows = { ...s.rowsOf([one!, two!]), jobs: [{ kind: "build" as const, key: "b", requestedAt: NOW, input, result: met }] };
   const job = { kind: "resolution" as const, key: "r", requestedAt: NOW, input: { entry: 2, key: met.conflicts[0]!.key }, result: null };
+  await claimWaits(s.reach.db, "app", [{ what: jobWait("r"), until: NOW }], NOW, "none");
   assert.deepEqual(value(await resolve(s.reach, rows, job)), [{ is: "job", key: "r", result: { resolved: true, why: "resolved by a session" } }]);
   const car = value(await build(s.reach.git, input, [one!, two!], await helpFor(s.reach, [one!, two!], job)));
   assert.deepEqual([car.placed, car.conflicts], [[1, 2], []]);

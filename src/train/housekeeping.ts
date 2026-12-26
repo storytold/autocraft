@@ -5,7 +5,7 @@ import { headAgrees } from "./landing.ts";
 import { overdue, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
-  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, type View,
+  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, openConflicts, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, type View,
 } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
@@ -17,11 +17,14 @@ export function keepHouse(v: View, isStale: (at: number) => boolean): void {
   tellOfStandstill(v);
 }
 
-/** A red car without a known reason, while nothing runs, nothing is waited for and nothing is done: no rule has a next step for it. */
+/**
+ * A red car without a known reason, while nothing runs, nothing is waited for and nothing is done: no rule has a next step for it. An
+ * open conflict of a waiting entry is no such step: its resolution only lets the entry into a later car.
+ */
 function tellOfStandstill(v: View): void {
   const answered = v.acts.flatMap((act) => (act.do === "answered" ? [act.wait] : []));
-  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what))
-    || v.s.jobs.some((job) => !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
+  const goesOn = v.acts.some((act) => act.do !== "answered" && act.do !== "tell") || v.s.waits.some(({ what }) => !answered.includes(what) && !what.startsWith("job:resolution:"))
+    || v.s.jobs.some((job) => job.kind !== "resolution" && !job.result && !overdue(job, v.now)) || ![...v.line, ...v.probes].every(runIsOver);
   const at = v.line.findIndex((_, i) => unexplained(v, i));
   const sha = v.line[at]?.car.tip.sha;
   if (goesOn || !sha || v.s.train.paused) return;
@@ -41,13 +44,10 @@ function askForAnswers(v: View): void {
   for (const { car, tip, reading } of v.line)
     for (const failed of reading?.failed ?? [])
       if (isForModel(failed) && testsOwnCode(tip)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
-  for (const job of v.s.jobs) {
-    if (job.kind !== "build") continue;
-    for (const { entry, key, personOnly } of job.result?.conflicts ?? []) {
-      if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
-      const input = { entry, key };
-      ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
-    }
+  for (const { entry, key, personOnly } of openConflicts(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null)) {
+    if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
+    const input = { entry, key };
+    ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
   }
 }
 

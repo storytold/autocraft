@@ -12,7 +12,7 @@ import { guardTrain } from "../src/github/guard.ts";
 import { rememberRequired } from "../src/merge/required-checks.ts";
 import { EngineRefused, engineAdapter, engineText, expectedText, mergeEngineOf, setExpected, setMergeEngine } from "../src/train/engine.ts";
 import type { Parts } from "../src/train/parts.ts";
-import type { Act, Result } from "../src/train/io.ts";
+import type { Act, Result, Rows } from "../src/train/io.ts";
 import { learned, withRequired, type Ran } from "../src/train/expected.ts";
 import { toldOf } from "../src/train/told.ts";
 import type { Action, Answer, Built, Car, Check, PrRead } from "../src/train/types.ts";
@@ -502,6 +502,36 @@ async function acting() {
   const reach = { db: w.db, querier: {}, git: {}, log: () => {} } as unknown as Reach;
   return { w, rows, reach };
 }
+
+test("a conflict is worked on while its base is in use, and again when it is met again; its entry keeps its place and rides on a base without it", async () => {
+  const w = await setup([1], "new"), { gh, parts } = outside(), asked: string[] = [];
+  const reach = { db: w.db, querier: {}, git: {}, log: () => {} } as unknown as Reach;
+  const met: Record<string, string> = { main0: "one", main1: "other", main2: "one" };
+  let head = "main0";
+  const act: Act = {
+    async perform(actions, rows, now, wake) {
+      const isAsk = (a: Action) => a.do === "job" && a.job.kind === "resolution";
+      const did = (await parts.act.perform(actions.filter((a) => !isAsk(a)), rows, now, wake)).map((one): Result => {
+        const result = one.is === "job" ? (one.result as Built) : null, key = met[result?.base.sha ?? ""];
+        return result && key ? { ...one, result: { ...result, tip: result.base, placed: [], conflicts: result.placed.map((entry) => ({ entry, key, personOnly: false })) } } as Result : one;
+      });
+      const own = actOf({ reach, work: async (_, __, job) => { if (job.kind === "resolution") asked.push(job.input.key); return new Promise<Done>(() => {}); } });
+      return [...did, ...await own.perform(actions.filter(isAsk), { ...rows, unsent: [] }, now, wake)];
+    },
+  };
+  const world = { read: async (rows: Rows, now: number) => ({ ...await parts.world.read(rows, now), head: known({ sha: head, tree: `tree-${head}` }) }) };
+  const at = async (sha: string) => {
+    head = sha;
+    const told = await passes(w, { ...parts, act, world }, gh, 5);
+    const waits = await w.db.prepare("SELECT what FROM train_waits WHERE what LIKE 'job:%'").all();
+    return [waits.length, told.map((event) => event.kind), await w.db.prepare("SELECT id, state FROM train_entries").all()];
+  };
+  const waiting = [1, [], [{ id: 1, state: "waiting" }]];
+  assert.deepEqual([await at("main0"), await at("main1"), await at("main2")], [waiting, waiting, waiting]);
+  assert.deepEqual(asked, ["one", "other", "one"]);
+  const [waits, , entries] = await at("main3");
+  assert.deepEqual([waits, entries, asked.length], [0, [{ id: 1, state: "landed" }], 3]);
+});
 
 test("what a job came to is kept and the job held until it is written, also when the pass that began it was cut", async (t) => {
   const { w, rows, reach } = await acting();

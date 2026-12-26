@@ -830,6 +830,13 @@ test("a probe with a workflow that nothing can start is read for the others, and
   const asked = start("web", half("closed"), false, []);
   const input = { sha: "car1", signature: "web\nt1", check: "web" };
   asked.jobs = [{ kind: "diagnosis", key: jobKey({ kind: "diagnosis", input }), requestedAt: NOW - 10 * MIN, input, result: "verdict written" }];
+  // What a waiting entry conflicts with is no step for the red car.
+  const conflict = { entry: 2, key: "k" }, key = jobKey({ kind: "resolution", input: conflict });
+  const met: Built = { tip: commit("tried"), base: commit("main0"), sync: null, pin: null, placed: [], contained: [], conflicts: [{ ...conflict, personOnly: false }] };
+  asked.entries.push(entry(2, { state: "waiting", carId: null }));
+  asked.prs[2] = known(read(2));
+  asked.jobs.push({ kind: "build", key: "b", requestedAt: NOW - 5 * MIN, input: { on: "car1", sync: null, entries: [2], probe: null, resolutions: [] }, result: met }, { kind: "resolution", key, requestedAt: NOW - 5 * MIN, input: conflict, result: null });
+  asked.waits = [...asked.waits, { what: `job:${key}`, firstAt: NOW - 5 * MIN, tries: 0, nextAt: NOW + MIN, toldAt: null, last: null }];
   assert.deepEqual(pick(step(asked), "tell").map((act) => act.row.key), ["standstill:car1"]);
   // Nothing at all could be started: it stays while a car stands on its commit.
   const none = { ...tip("probe", [], { tree: "tree-main0" }), pull: known(null) };

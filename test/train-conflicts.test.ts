@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { addResolution } from "../src/data/landing/index.ts";
 import { moveTask, tasksOf } from "../src/data/task/index.ts";
+import { claimWaits, jobWait } from "../src/data/train/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { testRedirect } from "../src/db/role.ts";
 import { exec } from "../src/github/git.ts";
@@ -63,11 +64,19 @@ async function setup(n: number) {
     return { reach: { db: own, git, log: () => {} } as unknown as Reach, kill: () => { dead = true; } };
   };
   const only = processOf();
+  const held = new Set<string>();
+  /** The waits that a step holds jobs by. */
+  const hold = async (...keys: string[]) => {
+    await claimWaits(db, "app", keys.map((key) => ({ what: jobWait(key), until: Date.now() })), Date.now(), "none");
+    for (const key of keys) held.add(key);
+  };
+  const keyOf = (pr: number, base: string) => `${base}@${head(pr)}`;
   const job = (pr: number, base: string, { reach } = only): Promise<string> => {
-    const key = `${base}@${head(pr)}`, requestedAt = Date.now() - 1;
+    const key = keyOf(pr, base), requestedAt = Date.now() - 1;
     jobs.push({ key: `build:${key}`, requestedAt, kind: "build", input: {}, result: { tip: { sha: base }, conflicts: [{ entry: pr, key }] } } as unknown as Job);
     const rows = { repo: "app", entries, jobs } as unknown as Rows;
-    return resolve(reach, rows, { key: `resolution:${key}`, requestedAt, kind: "resolution", input: { entry: pr, key }, result: null } as never, EVERY).then((done) => JSON.stringify(done));
+    const start = () => resolve(reach, rows, { key: `resolution:${key}`, requestedAt, kind: "resolution", input: { entry: pr, key }, result: null } as never, EVERY);
+    return (held.has(`resolution:${key}`) ? start() : hold(`resolution:${key}`).then(start)).then((done) => JSON.stringify(done));
   };
   const sessions = async (pr: number) => (await tasksOf(db, { repo: "app", number: pr })).filter((task) => task.kind === "conflict");
   const until = async <T>(what: string, read: () => Promise<T | undefined | false>): Promise<T> => {
@@ -79,7 +88,7 @@ async function setup(n: number) {
     await addResolution(db, { repo: "app", number: pr, head: head(pr) }, { base: task.trigger.base!, commit: commit(`pr ${pr} on ${task.trigger.base}\n`, task.trigger.base!), taskId: task.id, at: new Date().toISOString() });
     await moveTask(db, task.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "pushed", result: { summary: "resolved" } });
   };
-  return { db, git, main, head, car, commit, reach: only.reach, job, processOf, sessions, until, end };
+  return { db, git, main, head, car, commit, reach: only.reach, job, keyOf, hold, processOf, sessions, until, end };
 }
 
 test("a PR whose second conflict comes while its first session runs gets a second session, on the second base", async () => {
@@ -117,6 +126,17 @@ test("a process that dies between two rounds leaves the conflict to the next one
   assert.equal((await t.sessions(1)).length, 2);
 });
 
+test("a conflict that nobody waits for any more ends without an answer, and its session's work answers it when it is met again", async () => {
+  const t = await setup(1), base = t.car("one"), first = t.job(1, base);
+  const session = await t.until("the session", async () => (await t.sessions(1))[0]);
+  await t.db.prepare("DELETE FROM train_waits").run();
+  assert.deepEqual(JSON.parse(await first), { is: "known", value: [] });
+  await t.end(session, 1);
+  await t.hold(`resolution:${t.keyOf(1, base)}`);
+  assert.match(await t.job(1, base), /"resolved":true/);
+  assert.equal((await t.sessions(1)).length, 1);
+});
+
 test("a conflict whose sessions end without a resolution that fits goes to a person after two", async () => {
   const t = await setup(1), base = t.car("one");
   const done = t.job(1, base);
@@ -150,6 +170,7 @@ test("an entry whose PR has a newer commit asks for no session, and rides once a
   assert.equal((await built(taken)).conflicts.length, 1);
   const job = await asked("resolution", taken);
   jobs.push(job);
+  await t.hold(job.key);
   let answered = false;
   const waits = [resolve(t.reach, { repo: "app", entries: [one], jobs } as unknown as Rows, job, EVERY).then(() => { answered = true; }), t.job(2, taken)];
   // One round looks at both: PR 2, whose entry is its head, shows that it was made.
@@ -167,6 +188,8 @@ test("a round over many conflicts costs the database what a round over one does"
   const cost = async (n: number) => {
     const t = await setup(n), base = t.car("one");
     const all: Promise<string>[] = [];
+    // As in a step, the jobs all start at once.
+    await t.hold(...Array.from({ length: n }, (_, i) => `resolution:${t.keyOf(i + 1, base)}`));
     // Not the queries of this file, which wait for the sessions.
     let asked = 0;
     const stop = t.db.observe((e) => { if (e.kind === "query" && !e.site.includes("train-conflicts")) asked++; }, { sites: true });

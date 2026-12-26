@@ -8,6 +8,7 @@ import type { Result, Rows } from "./io.ts";
 import type { Done } from "./judge.ts";
 import { due } from "./retry.ts";
 import type { Job, Wait } from "./types.ts";
+import { openConflicts } from "./view.ts";
 
 /** The names of the jobs under way in this process. */
 export type Runs = Set<string>;
@@ -16,10 +17,11 @@ const HOLD_MS = 60_000;
 /** Tries to write results, with pauses that double from a 60th of the hold to half of it: two and a half minutes in all. */
 const WRITES = 10;
 
-/** Whether anybody still waits for a job: one about an entry or a car that is gone is not started again. */
-function wanted(rows: Rows, job: Job): boolean {
+/** Whether anybody still waits for a job: one about an entry, a car or a conflict that is gone is not started again, unless the conflict is met again. */
+function wantedIn(rows: Rows): (job: Job) => boolean {
+  const conflicts = new Set(openConflicts(rows, rows.seenHead).map(({ entry, key }) => `${entry} ${key}`));
   const live = (id: number) => rows.entries.some((entry) => entry.id === id && (entry.state === "waiting" || entry.state === "riding"));
-  return job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) : rows.cars.some((car) => car.tip.sha === job.input.sha);
+  return (job) => job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) && conflicts.has(`${job.input.entry} ${job.input.key}`) : rows.cars.some((car) => car.tip.sha === job.input.sha);
 }
 
 /** What the jobs of a repo share: one hold and one write of results, so that what they cost the database does not grow with their number. */
@@ -42,11 +44,11 @@ export class Running {
 
   /** The jobs that are wanted, due and not under way in this process, and the results that end the waits of those nobody wants. */
   due(rows: Rows, asked: readonly Job[], waits: ReadonlyMap<string, Wait>, now: number): { ready: Job[]; over: Result[] } {
-    const stored = new Set(rows.jobs.map((job) => job.key));
+    const stored = new Set(rows.jobs.map((job) => job.key)), wanted = wantedIn(rows);
     const open = [...rows.jobs, ...asked.filter((job) => !stored.has(job.key))].filter((job) => !job.result);
     return {
-      ready: open.filter((job) => wanted(rows, job) && !this.runs.has(nameOf(rows.repo, job)) && due(waits.get(jobWait(job.key)), now)),
-      over: open.filter((job) => !wanted(rows, job) && waits.has(jobWait(job.key))).map((job) => ({ is: "wait", wait: jobWait(job.key), answer: known(null) })),
+      ready: open.filter((job) => wanted(job) && !this.runs.has(nameOf(rows.repo, job)) && due(waits.get(jobWait(job.key)), now)),
+      over: open.filter((job) => !wanted(job) && waits.has(jobWait(job.key))).map((job) => ({ is: "wait", wait: jobWait(job.key), answer: known(null) })),
     };
   }
 

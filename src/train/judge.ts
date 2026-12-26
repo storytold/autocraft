@@ -2,7 +2,7 @@
 // conflict task. An answer that does not fit the question is no answer.
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
-import { loadBlames } from "../data/train/index.ts";
+import { loadBlames, waitedFor } from "../data/train/index.ts";
 import { tasksOfAll } from "../data/task/index.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
 import type { ItemEvent } from "../item/contract.ts";
@@ -206,7 +206,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
   const item = (one: Conflict) => ({ repo, number: one.entry.pr });
   // The sessions are read first: the resolution of one that is seen ended is then among those read after it.
   const prs = [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()];
-  const [tasks, stored, mirrored] = await db.together(() => Promise.all([tasksOfAll(db, prs), conflictRows(reach, all.map((one) => one.entry)), loadItems(db, prs, "pr")]));
+  const [tasks, stored, mirrored, wanted] = await db.together(() => Promise.all([tasksOfAll(db, prs), conflictRows(reach, all.map((one) => one.entry)), loadItems(db, prs, "pr"), waitedFor(db, repo, all.map((one) => one.key))]));
   const resolutions = resolutionsOf(reach, all.map((one) => one.entry), stored);
   const asks = new Map<number, ItemEvent>();
   const merger = new Merger(reach.git.git.dir, reach.git.command);
@@ -218,6 +218,8 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
   if (asks.size) await emitTogether(db, [...asks.values()]);
 
   async function look(one: Conflict): Promise<void> {
+    // Ended without an answer, the job stays open: it is worked on again when a later build meets the conflict.
+    if (!wanted.has(one.key)) return end(one, known([]));
     if (!one.base) return end(one, unknown("the build that met the conflict is gone"));
     const fits = await resolvedOnto(reach, merger, one.entry, one.base, resolutions).catch(unknown);
     if (fits.is !== "known") return end(one, fits);
@@ -233,7 +235,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
     // A session works on the PR's head. The commit of an entry that is another one waits for a base it merges onto.
     const head = mirrored.get(refKey(repo, one.entry.pr))?.head_oid;
     if (head && head !== one.entry.sha) return;
-    // The core takes an event once by its key, so asking again changes nothing until another session has ended.
-    if (!live) asks.set(one.entry.pr, { item: item(one), at: new Date().toISOString(), key: `train-resolution:${one.key}:${sessions.at(-1)?.id ?? "none"}`, kind: "merge-event", event: { kind: "needs-resolution", item: item(one), head: one.entry.sha, base: one.base } });
+    // The core takes an event once by its key, so asking again changes nothing until another session has ended or a later build meets the conflict.
+    if (!live) asks.set(one.entry.pr, { item: item(one), at: new Date().toISOString(), key: `train-resolution:${one.key}:${one.base}:${sessions.at(-1)?.id ?? "none"}`, kind: "merge-event", event: { kind: "needs-resolution", item: item(one), head: one.entry.sha, base: one.base } });
   }
 }

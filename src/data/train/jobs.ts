@@ -33,6 +33,13 @@ export async function holdJobs(db: Db, repo: string, held: ReadonlyMap<string, n
   return new Set(mine!.rows.map((row) => String(row.what).slice(JOB.length)));
 }
 
+/** Those of these jobs that have their wait still: a step ends the wait of a job that nobody wants any more. 1 statement. */
+export async function waitedFor(db: Db, repo: string, keys: readonly string[]): Promise<Set<string>> {
+  const q = queryDb(db);
+  const rows = await q.all((q.k as any).selectFrom("train_waits").select("what").where("repo", "=", repo).where("what", "in", keys.map(jobWait)), { label: "train.waited-for" });
+  return new Set(rows.map((row: any) => String(row.what).slice(JOB.length)));
+}
+
 /** Writes what a job came to, whichever step runs beside it. The first result stands. False: other steps were first each time, so its tries are not written. */
 export async function keepResults(db: Db, repo: string, results: readonly Result[], now: () => number): Promise<boolean> {
   // A step that writes in between makes this one read the rows again; what the work came to is written also when none of the tries is first.

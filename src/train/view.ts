@@ -1,6 +1,6 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
-import type { Action, Answer, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
+import type { Action, Answer, Built, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
 import { baselineOf, provenBy, readChecks, sameFailure, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
 import { FOR_GOOD, due, isLong } from "./retry.ts";
 
@@ -22,6 +22,15 @@ export type View = {
 /** The key a job of this content has, in any process. */
 export function jobKey(job: { kind: Job["kind"]; input: object }): string {
   return `${job.kind}:${createHash("sha256").update(JSON.stringify(job.input)).digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * The conflicts that matter now: those that builds met on the default branch's head, or on a commit of the line. A waiting entry is tried
+ * again on every new commit, so what it conflicted with on one that is gone says nothing any more.
+ */
+export function openConflicts({ jobs, cars }: Pick<Snapshot, "jobs" | "cars">, head: string | null): Built["conflicts"] {
+  const ground = new Set([head, ...cars.filter((car) => car.kind === "train").flatMap((car) => [car.on, car.tip.sha])]);
+  return jobs.flatMap((job) => (job.kind === "build" && ground.has(job.input.on) ? (job.result?.conflicts ?? []) : []));
 }
 
 export function look(s: Snapshot, now: number): View {
