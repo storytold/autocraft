@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { addResolution } from "../src/data/landing/index.ts";
-import { moveTask, tasksOf } from "../src/data/task/index.ts";
+import { insertRun, moveTask, noteRun, tasksOf } from "../src/data/task/index.ts";
 import { claimWaits, jobWait } from "../src/data/train/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import { testRedirect } from "../src/db/role.ts";
@@ -84,12 +84,17 @@ async function setup(n: number) {
     for (const stop = Date.now() + 20_000; Date.now() < stop; await new Promise((next) => setTimeout(next, EVERY))) { const got = await read(); if (got) return got; }
     throw new Error(`not seen: ${what}`);
   };
+  /** The model is asked for the task's work. */
+  const ask = async (task: { id: number }) => {
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: new Date().toISOString() });
+    await noteRun(db, run.id, { callId: `${task.id}` });
+  };
   /** A session ends with its merge onto its base. */
   const end = async (task: { id: number; trigger: { base?: string | null } }, pr: number) => {
     await addResolution(db, { repo: "app", number: pr, head: head(pr) }, { base: task.trigger.base!, commit: commit(`pr ${pr} on ${task.trigger.base}\n`, task.trigger.base!), taskId: task.id, at: new Date().toISOString() });
     await moveTask(db, task.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "pushed", result: { summary: "resolved" } });
   };
-  return { db, git, main, head, car, commit, reach: only.reach, job, keyOf, hold, processOf, sessions, until, end };
+  return { db, git, main, head, car, commit, reach: only.reach, job, keyOf, hold, processOf, sessions, until, ask, end };
 }
 
 test("a PR whose second conflict comes while its first session runs gets a second session, on the second base", async () => {
@@ -205,7 +210,8 @@ test("a conflict that two bases left without a resolution gets no further sessio
     if (!job) w.jobs.push(job = await w.asked("resolution", base));
     const { done } = await w.start(job, base), session = await t.until(`session ${i + 1}`, async () => (await t.sessions(1))[i]);
     assert.equal(session.trigger.base, base);
-    // Each base but the last goes out of use before its session ends. The first session finds its base gone, which is no try.
+    // Each base but the last goes out of use before its task ends. The first finds its base gone before the model is asked, which is no try.
+    if (i > 0) await t.ask(session);
     if (i < 2) { await t.db.prepare("DELETE FROM train_waits").run(); await done; }
     await moveTask(t.db, session.id, ["queued", "running"], { ...nothing, ...(i === 0 ? { result: { summary: "gone", carBase: { base, why: "gone", detail: "" } } } : {}), at: new Date().toISOString() });
     last = await done;
@@ -222,6 +228,40 @@ test("a conflict that two bases left without a resolution gets no further sessio
   const open = async (state: Entry["state"]) => actOf({ reach: t.reach }).perform([], { ...w.rows(bases[2]!), entries: [{ id: 1, state } as Entry], jobs: [], unsent: [tell.row] }, Date.now(), () => {});
   assert.deepEqual([await open("waiting"), await open("riding")], [[], [{ is: "sent", key: tell.row.key }]]);
   await w.rides(t.commit("main\n", bases[2]));
+});
+
+test("a base that takes no resolution is told once, and a session whose work it refused counts as one of the conflict's two", async () => {
+  const t = await setup(1), w = waiting(t), told: string[] = [];
+  let job: Awaited<ReturnType<typeof w.asked<"resolution">>> | undefined, seen = 0;
+  /** The conflict is met on a new base, and its next `n` tasks end there with the base refused. */
+  const meet = async (n: number, why: "gone" | "unbuildable") => {
+    const base = t.car("one");
+    await w.built(base);
+    if (!job) w.jobs.push(job = await w.asked("resolution", base));
+    const { done } = await w.start(job, base);
+    for (let i = 0; i < n; i++) {
+      const task = await t.until(`task ${seen + 1}`, async () => (await t.sessions(1))[seen]);
+      seen++;
+      if (why === "unbuildable") await t.ask(task);
+      // The base goes out of use before its only session ends.
+      if (n === 1) { await t.db.prepare("DELETE FROM train_waits").run(); await done; }
+      await moveTask(t.db, task.id, ["queued", "running"], { ...nothing, result: { summary: why, carBase: { base, why, detail: "too large" } }, at: new Date().toISOString() });
+    }
+    const said = await done;
+    if (said.is === "refused") w.waits.splice(0, 1, w.old(job, said));
+    for (const act of await w.decided(base)) {
+      assert.notEqual(act.do, "out");
+      if (act.do === "tell") { told.push(act.row.body); w.told.push(act.row.key); }
+    }
+  };
+  await meet(2, "gone");
+  assert.equal(told.length, 1);
+  assert.match(told[0]!, /takes no resolution/);
+  await meet(1, "unbuildable");
+  await meet(1, "unbuildable");
+  await meet(0, "unbuildable");
+  assert.match(JSON.stringify(w.waits[0]!.last), /no session is left/);
+  assert.deepEqual([(await t.sessions(1)).length, told.length], [4, 1]);
 });
 
 test("a resolution with which a build met the conflict again counts no more: another session is asked for, and its work goes into the next build", async () => {

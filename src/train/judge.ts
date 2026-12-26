@@ -3,7 +3,7 @@
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
 import { jobWait, loadBlames, waitedFor } from "../data/train/index.ts";
-import { tasksOfAll } from "../data/task/index.ts";
+import { askedSessions, tasksOfAll } from "../data/task/index.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
 import type { ItemEvent } from "../item/contract.ts";
 import { emitTogether } from "../item/events.ts";
@@ -20,7 +20,7 @@ import type { Result, Rows } from "./io.ts";
 import { failedSteps, readFailure, type CheckRun } from "./logs.ts";
 import { Merger } from "./merge-tree.ts";
 import { LOCK_KEY, lockReason, pinOnlyOf, pinsOf } from "./pins.ts";
-import { isNotAsked, NO_SESSION_LEFT, NOT_ASKED, SESSIONS } from "./retry.ts";
+import { BASE_REFUSED, NO_SESSION_LEFT, NOT_ASKED, SESSIONS } from "./retry.ts";
 import type { Answer, Built, Entry, Job, Verdict } from "./types.ts";
 import { usedBuilds } from "./view.ts";
 
@@ -164,9 +164,9 @@ async function resolvedOnto(reach: Reach, merger: Merger, entry: Entry, base: st
 
 /**
  * A conflict whose resolution a job waits for. `base`: the tip of the newest build in use that met it, `bases`: of all that did.
- * `requestedAt`: when it was first asked for. `newer`: only a resolution made since then counts, when a build did not get on with those before. `noted`: its wait says that nobody is asked.
+ * `requestedAt`: when it was first asked for. `newer`: only a resolution made since then counts, when a build did not get on with those before. `noted`: what its wait last said.
  */
-type Conflict = { key: string; entry: Entry; base: string | null; bases: Set<string>; requestedAt: number; newer: number; noted: boolean; stop: number; end: (done: Done) => void };
+type Conflict = { key: string; entry: Entry; base: string | null; bases: Set<string>; requestedAt: number; newer: number; noted: string; stop: number; end: (done: Done) => void };
 /** The conflicts of a repo that this process waits for. One loop asks for all of them, so that what it reads does not grow with them. */
 type Waiting = { all: Set<Conflict>; running: boolean; hurry: () => void };
 const waiting = new WeakMap<Reach["db"], Map<string, Waiting>>();
@@ -180,7 +180,7 @@ export async function resolve(reach: Reach, rows: Rows, { key, input, requestedA
   const met = (built: Built | null) => built?.conflicts.some((one) => one.entry === entry.id && one.key === input.key) ? [built.tip.sha] : [];
   const base = usedBuilds(rows, rows.seenHead).flatMap(met).at(-1) ?? null, bases = new Set(rows.jobs.flatMap((job) => (job.kind === "build" ? met(job.result) : [])));
   const first = Math.min(requestedAt, ...rows.jobs.flatMap((job) => (job.kind === "resolution" && job.input.entry === entry.id && job.input.key === input.key ? [job.requestedAt] : [])));
-  const noted = rows.waits.some((wait) => wait.what === jobWait(key) && isNotAsked(wait));
+  const last = rows.waits.find((wait) => wait.what === jobWait(key))?.last, noted = last?.is === "refused" ? last.text : "";
   const repos = waiting.get(reach.db) ?? waiting.set(reach.db, new Map()).get(reach.db)!;
   const here = repos.get(rows.repo) ?? repos.set(rows.repo, { all: new Set(), running: false, hurry: () => {} }).get(rows.repo)!;
   return new Promise((end) => {
@@ -212,7 +212,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
   const item = (one: Conflict) => ({ repo, number: one.entry.pr });
   // The sessions are read first: the resolution of one that is seen ended is then among those read after it.
   const prs = [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()];
-  const [tasks, stored, mirrored, wanted] = await db.together(() => Promise.all([tasksOfAll(db, prs), conflictRows(reach, all.map((one) => one.entry)), loadItems(db, prs, "pr"), waitedFor(db, repo, all.map((one) => one.key))]));
+  const [tasks, asked, stored, mirrored, wanted] = await db.together(() => Promise.all([tasksOfAll(db, prs), askedSessions(db, prs, "conflict"), conflictRows(reach, all.map((one) => one.entry)), loadItems(db, prs, "pr"), waitedFor(db, repo, all.map((one) => one.key))]));
   const resolutions = resolutionsOf(reach, all.map((one) => one.entry), stored);
   const asks = new Map<number, ItemEvent>();
   const merger = new Merger(reach.git.git.dir, reach.git.command);
@@ -236,17 +236,19 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
     // A PR has one session at a time. An ask while it works on another conflict is stored as refused without a resolution, and the
     // one it makes then counts as the answer to this conflict too. Of two conflicts that wait, the newer is asked for.
     const live = sessions.some((task) => task.state === "queued" || task.state === "running");
-    const tried = sessions.filter((task) => one.bases.has(task.trigger.base ?? "") && Date.parse(task.createdAt) >= one.requestedAt && task.outcome !== null && !task.result?.carBase);
-    const isHere = (task: (typeof sessions)[number]) => task.trigger.base === one.base, here = tried.filter(isHere).length;
+    const own = sessions.filter((task) => one.bases.has(task.trigger.base ?? "") && Date.parse(task.createdAt) >= one.requestedAt);
+    const isHere = (task: (typeof sessions)[number]) => task.trigger.base === one.base;
+    const here = own.filter((task) => isHere(task) && task.outcome !== null && !task.result?.carBase).length;
+    const tried = own.filter((task) => asked.has(task.id)).length;
     if (!live && here >= SESSIONS) return end(one, resolved(one.key, false, `${here} sessions could not resolve the conflict with the PRs before it.`));
     // A session works on the PR's head. The commit of an entry that is another one waits for a base it merges onto.
     const head = mirrored.get(refKey(repo, one.entry.pr))?.head_oid;
     const idle = head && head !== one.entry.sha ? `${NOT_ASKED}the PR has a newer commit` : live ? null
-      : tried.length >= SESSIONS ? `${NO_SESSION_LEFT}${tried.length} could not resolve the conflict`
+      : tried >= SESSIONS ? `${NO_SESSION_LEFT}${tried} could not resolve the conflict`
       // Another session would find the same.
-      : sessions.filter((task) => isHere(task) && task.result?.carBase).length >= SESSIONS ? `${NOT_ASKED}the base takes no resolution` : null;
+      : sessions.filter((task) => isHere(task) && task.result?.carBase).length >= SESSIONS ? BASE_REFUSED : null;
     // The wait says so at once, and then the job is held as any other: a resolution may still come.
-    if (idle) return one.noted && Date.now() < one.stop ? undefined : end(one, refused(idle));
+    if (idle) return one.noted.startsWith(idle) && Date.now() < one.stop ? undefined : end(one, refused(idle));
     if (Date.now() >= one.stop) return end(one, unknown("the session that resolves the conflict has not ended"));
     // The core takes an event once by its key, so asking again changes nothing until another session has ended or a later build meets the conflict.
     if (!live) asks.set(one.entry.pr, { item: item(one), at: new Date().toISOString(), key: `train-resolution:${one.key}:${one.base}:${sessions.at(-1)?.id ?? "none"}`, kind: "merge-event", event: { kind: "needs-resolution", item: item(one), head: one.entry.sha, base: one.base } });

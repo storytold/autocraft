@@ -6,16 +6,19 @@ export const FOR_GOOD = "for good: ";
 /**
  * Sessions for one conflict, whatever they ended with: none left a resolution that fits. When all were on the commit it is met on now,
  * the entry goes out and a person is asked; when some were on others, it waits for a commit it merges onto, without another session.
- * One that found that its base takes no resolution does not count.
+ * A task that ended before its session was asked, as one whose base is gone from GitHub, does not count towards those on other commits.
  */
 export const SESSIONS = 2;
 /** How a refusal begins when nobody was asked for an answer, so that a person does not hear of a wait for one. */
 export const NOT_ASKED = "not asked: ";
 /** The same for a conflict that has had all its sessions. */
 export const NO_SESSION_LEFT = `${NOT_ASKED}no session is left: `;
+/** The same for a conflict met on a commit that sessions cannot work on. A later commit may do. */
+export const BASE_REFUSED = `${NOT_ASKED}the base takes no resolution`;
 const refusedWith = (start: string) => ({ last }: Wait): boolean => last?.is === "refused" && last.text.startsWith(start);
 export const isNotAsked = refusedWith(NOT_ASKED);
 export const hasNoSessionLeft = refusedWith(NO_SESSION_LEFT);
+export const isBaseRefused = refusedWith(BASE_REFUSED);
 
 const FIRST_MS = 30_000;
 const LONGEST_MS = 10 * 60_000;

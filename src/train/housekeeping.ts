@@ -2,7 +2,7 @@
 import type { Answer, Job, Tip, Wait } from "./types.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
-import { hasNoSessionLeft, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
+import { hasNoSessionLeft, isBaseRefused, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
   ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedBuilds, type View,
@@ -168,12 +168,15 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
 
 const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind", "lacked", "still"];
 
-/** Once for a conflict, whichever bases met it. */
+/** Once for a conflict, whichever bases met it and for whichever reason no session works on it. */
 function tellOfConflict(v: View, wait: Wait): void {
   const job = v.s.jobs.find(({ key }) => wait.what === `job:${key}`), entry = job?.kind === "resolution" ? entryOf(v, job.input.entry) : undefined;
   if (job?.kind !== "resolution" || entry?.state !== "waiting" || v.leaving.has(entry.id)) return;
-  const body = `#${entry.pr} (${entry.sha.slice(0, 7)}) conflicts with what comes before it in the merge train, and ${SESSIONS} sessions did not resolve that for good. No more are started for this conflict (${job.input.key.slice(0, 10)}). The PR keeps its place and is tried again on each later base.`;
-  tell(v, `sessions:${entry.id}:${job.input.key}`, null, body, "its sessions are used up");
+  const refused = isBaseRefused(wait), conflict = job.input.key.slice(0, 10);
+  const why = refused ? `the commit it met that on takes no resolution. No more sessions are started for this conflict (${conflict}) on that commit.`
+    : `${SESSIONS} sessions did not resolve that for good. No more are started for this conflict (${conflict}).`;
+  const body = `#${entry.pr} (${entry.sha.slice(0, 7)}) conflicts with what comes before it in the merge train, and ${why} The PR keeps its place and is tried again on each later base.`;
+  tell(v, `sessions:${entry.id}:${job.input.key}`, null, body, refused ? "its base takes no resolution" : "its sessions are used up");
 }
 
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
@@ -181,7 +184,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
   const unknown = unknowns(v);
   for (const [what, why] of unknown) if (mayTry(v, what)) v.acts.push({ do: "wait", wait: what, why });
   for (const wait of v.s.waits) {
-    if (hasNoSessionLeft(wait)) tellOfConflict(v, wait);
+    if (hasNoSessionLeft(wait) || isBaseRefused(wait)) tellOfConflict(v, wait);
     if (v.acts.some((act) => "wait" in act && act.wait === wait.what)) continue;
     const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });
