@@ -8,7 +8,7 @@ import type { Result, Rows } from "./io.ts";
 import type { Done } from "./judge.ts";
 import { due } from "./retry.ts";
 import type { Job, Wait } from "./types.ts";
-import { openConflicts } from "./view.ts";
+import { usedBuilds } from "./view.ts";
 
 /** The names of the jobs under way in this process. */
 export type Runs = Set<string>;
@@ -19,7 +19,7 @@ const WRITES = 10;
 
 /** Whether anybody still waits for a job: one about an entry, a car or a conflict that is gone is not started again, unless the conflict is met again. */
 function wantedIn(rows: Rows): (job: Job) => boolean {
-  const conflicts = new Set(openConflicts(rows, rows.seenHead).map(({ entry, key }) => `${entry} ${key}`));
+  const conflicts = new Set(usedBuilds(rows, rows.seenHead).flatMap((built) => built.conflicts).map(({ entry, key }) => `${entry} ${key}`));
   const live = (id: number) => rows.entries.some((entry) => entry.id === id && (entry.state === "waiting" || entry.state === "riding"));
   return (job) => job.kind === "build" ? job.input.entries.every(live) : job.kind === "resolution" ? live(job.input.entry) && conflicts.has(`${job.input.entry} ${job.input.key}`) : rows.cars.some((car) => car.tip.sha === job.input.sha);
 }

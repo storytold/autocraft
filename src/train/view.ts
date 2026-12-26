@@ -25,13 +25,17 @@ export function jobKey(job: { kind: Job["kind"]; input: object }): string {
 }
 
 /**
- * The conflicts that matter now: those that builds met on the default branch's head, or on a commit of the line. A waiting entry is tried
+ * The builds whose conflicts matter now: those on the default branch's head, or on a commit of the line. A waiting entry is tried
  * again on every new commit, so what it conflicted with on one that is gone says nothing any more.
  */
-export function openConflicts({ jobs, cars }: Pick<Snapshot, "jobs" | "cars">, head: string | null): Built["conflicts"] {
+export function usedBuilds({ jobs, cars }: Pick<Snapshot, "jobs" | "cars">, head: string | null): Built[] {
   const ground = new Set([head, ...cars.filter((car) => car.kind === "train").flatMap((car) => [car.on, car.tip.sha])]);
-  return jobs.flatMap((job) => (job.kind === "build" && ground.has(job.input.on) ? (job.result?.conflicts ?? []) : []));
+  return jobs.flatMap((job) => (job.kind === "build" && job.result && ground.has(job.input.on) ? [job.result] : []));
 }
+
+/** The last build that was given the resolution of a conflict and met it all the same: what resolved it until then does not fit. */
+export const misfit = (jobs: readonly Job[], key: string): Job | undefined =>
+  jobs.findLast((job) => job.kind === "build" && job.input.resolutions.includes(key) && job.result?.conflicts.some((one) => one.key === key));
 
 export function look(s: Snapshot, now: number): View {
   const cars: Car[] = [];

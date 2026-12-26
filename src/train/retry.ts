@@ -3,6 +3,9 @@ import type { Entry, Job, Wait } from "./types.ts";
 
 /** How a refusal begins that no later try can change. Any other refusal may be over the next time. */
 export const FOR_GOOD = "for good: ";
+/** How a refusal begins when nobody was asked for an answer: a person hears nothing of such a wait. */
+export const NOT_ASKED = "not asked: ";
+export const isNotAsked = ({ last }: Wait): boolean => last?.is === "refused" && last.text.startsWith(NOT_ASKED);
 
 const FIRST_MS = 30_000;
 const LONGEST_MS = 10 * 60_000;

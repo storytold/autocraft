@@ -9,7 +9,7 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
+  DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, misfit, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
@@ -428,7 +428,10 @@ function conflictsOf(v: View, entries: number[], on: string | null): string[] {
   const met = builds.flatMap((built) => built.conflicts).filter((conflict) => entries.includes(conflict.entry));
   return [...new Set(met.map((conflict) => conflict.key))].toSorted();
 }
-const isResolved = (v: View, key: string) => v.s.jobs.some((job) => job.kind === "resolution" && job.input.key === key && job.result?.resolved);
+const isResolved = (v: View, key: string) => {
+  const since = misfit(v.s.jobs, key)?.requestedAt ?? -Infinity;
+  return v.s.jobs.some((job) => job.kind === "resolution" && job.input.key === key && job.result?.resolved && job.requestedAt > since);
+};
 const resolutionsFor = (v: View, entries: number[]) => conflictsOf(v, entries, null).filter((key) => isResolved(v, key));
 
 /** Give cars a pull request, lowest first, while fewer than the allowed runs are in progress. Probes do not count. */

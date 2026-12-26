@@ -107,7 +107,8 @@ export type Built = {
 /** Work of a model, a sandbox or git, keyed by content. Results never change; an unknown leaves the job wanted. */
 export type Job = { key: string; requestedAt: number } & (
   | { kind: "build"; input: BuildInput; result: Built | null }
-  | { kind: "resolution"; input: { entry: number; key: string }; result: { resolved: boolean; why: string } | null }
+  /** `after`: the build that met the conflict again although it was given the resolution before. */
+  | { kind: "resolution"; input: { entry: number; key: string; after?: string }; result: { resolved: boolean; why: string } | null }
   | { kind: "diagnosis"; input: { sha: string; signature: string; check: string }; result: "verdict written" | null }
 );
 

@@ -18,9 +18,10 @@ import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
 import { build } from "../src/train/build.ts";
 import { decide } from "../src/train/decide.ts";
-import { diagnose, helpFor, resolve } from "../src/train/judge.ts";
+import { actOf } from "../src/train/act.ts";
+import { diagnose, helpFor, resolve, type Done } from "../src/train/judge.ts";
 import type { CulpritAsk } from "../src/merge/train/culprit-ask.ts";
-import type { Action, Built, Entry, Job, Snapshot } from "../src/train/types.ts";
+import type { Action, Built, Entry, Job, Snapshot, Wait } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 const EVERY = 30;
@@ -73,8 +74,8 @@ async function setup(n: number) {
   const keyOf = (pr: number, base: string) => `${base}@${head(pr)}`;
   const job = (pr: number, base: string, { reach } = only): Promise<string> => {
     const key = keyOf(pr, base), requestedAt = Date.now() - 1;
-    jobs.push({ key: `build:${key}`, requestedAt, kind: "build", input: {}, result: { tip: { sha: base }, conflicts: [{ entry: pr, key }] } } as unknown as Job);
-    const rows = { repo: "app", entries, jobs } as unknown as Rows;
+    jobs.push({ key: `build:${key}`, requestedAt, kind: "build", input: { on: "main" }, result: { tip: { sha: base }, conflicts: [{ entry: pr, key }] } } as unknown as Job);
+    const rows = { repo: "app", entries, jobs, waits: [], cars: [], seenHead: "main" } as unknown as Rows;
     const start = () => resolve(reach, rows, { key: `resolution:${key}`, requestedAt, kind: "resolution", input: { entry: pr, key }, result: null } as never, EVERY);
     return (held.has(`resolution:${key}`) ? start() : hold(`resolution:${key}`).then(start)).then((done) => JSON.stringify(done));
   };
@@ -148,17 +149,19 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
   assert.equal((await t.sessions(1)).length, 2);
 });
 
-test("an entry whose PR has a newer commit asks for no session, and rides once a later base takes it without a conflict", async () => {
-  const t = await setup(2), taken = t.car("one"), given = t.commit("main\n", taken), now = Date.now();
-  await t.db.prepare("UPDATE items SET head_oid = ? WHERE number = 1").run("e".repeat(40));
-  const known = <T>(value: T) => ({ is: "known", value }) as const;
-  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: now - 3_600_000, approval: { by: "mira", at: now - 3_600_000, how: "person" }, needsPin: null, state: "waiting", carId: null, out: null, cleared: [] };
-  const jobs: Job[] = [];
-  const decided = async (on: string): Promise<Action[]> => decide({
-    train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [], strict: known(false), dailyLimit: null },
-    entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits: [], told: [], head: known({ sha: on, tree: await t.git.git.must(["rev-parse", `${on}^{tree}`]) }), rooted: known(true), landedToday: 0, leftovers: [],
-    prs: { 1: known({ at: now, state: "open", draft: false, base: "main", head: "e".repeat(40), hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) }) },
-  } as Snapshot, now);
+/** PR 1 as an entry that waits, and what decide and the builds make of it on a head of the default branch. */
+function waiting(t: Awaited<ReturnType<typeof setup>>) {
+  const known = <T>(value: T) => ({ is: "known", value }) as const, hour = Date.now() - 3_600_000;
+  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: hour, approval: { by: "mira", at: hour, how: "person" }, needsPin: null, state: "waiting", carId: null, out: null, cleared: [] };
+  const jobs: Job[] = [], waits: Wait[] = [];
+  const decided = async (on: string): Promise<Action[]> => {
+    const tree = await t.git.git.must(["rev-parse", `${on}^{tree}`]), now = Date.now();
+    return decide({
+      train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [], strict: known(false), dailyLimit: null },
+      entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told: [], head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
+      prs: { 1: known({ at: now, state: "open", draft: false, base: "main", head: t.head(1), hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) }) },
+    } as Snapshot, now);
+  };
   const asked = async <K extends Job["kind"]>(kind: K, on: string) => (await decided(on)).flatMap((act) => (act.do === "job" && act.job.kind === kind ? [act.job as Extract<Job, { kind: K }>] : []))[0]!;
   const built = async (on: string): Promise<Built> => {
     const job = await asked("build", on), result = await build(t.git, job.input, [one], await helpFor(t.reach, [one], job));
@@ -166,22 +169,70 @@ test("an entry whose PR has a newer commit asks for no session, and rides once a
     jobs.push({ ...job, result: result.value });
     return result.value;
   };
+  const rows = (on: string) => ({ repo: "app", entries: [one], jobs, waits, cars: [], seenHead: on, unsent: [], told: [], successes: [] }) as unknown as Rows;
+  const start = async (job: Extract<Job, { kind: "resolution" }>, on: string) => { await t.hold(job.key); return { done: resolve(t.reach, rows(on), job, EVERY) }; };
+  /** The wait of a job an hour after it was first asked for, with what the job came to. */
+  const old = (job: Job, done: Done): Wait => { assert.ok(done.is === "refused"); return { what: jobWait(job.key), firstAt: hour, tries: 1, nextAt: 0, toldAt: null, last: { is: "refused", text: done.reason } }; };
+  const rides = async (on: string) => {
+    assert.deepEqual((await built(on)).placed, [1]);
+    assert.deepEqual((await decided(on)).flatMap((act) => (act.do === "cars" ? act.insert.map((car) => [car.on, car.members]) : [])), [[on, [1]]]);
+  };
+  return { jobs, waits, decided, asked, built, rows, start, old, rides };
+}
+const nothing = { state: "done", outcome: "nothing-to-do", result: { summary: "nothing" } } as const;
 
-  assert.equal((await built(taken)).conflicts.length, 1);
-  const job = await asked("resolution", taken);
-  jobs.push(job);
-  await t.hold(job.key);
-  let answered = false;
-  const waits = [resolve(t.reach, { repo: "app", entries: [one], jobs } as unknown as Rows, job, EVERY).then(() => { answered = true; }), t.job(2, taken)];
-  // One round looks at both: PR 2, whose entry is its head, shows that it was made.
-  const session = await t.until("the session of the other", async () => (await t.sessions(2))[0]);
-  // The jobs go on until something resolves their conflicts, and would keep this process up.
-  close.unshift(async () => { await t.end({ id: 0, trigger: { base: taken } }, 1); await t.end(session, 2); await Promise.all(waits); });
-  await new Promise((next) => setTimeout(next, 3 * EVERY));
-  assert.deepEqual([answered, await t.db.prepare("SELECT line FROM item_events WHERE kind = 'merge-event' AND number = 1").all()], [false, []]);
+test("an entry whose PR has a newer commit asks for no session and nobody hears of its wait, and it rides once a later base takes it", async () => {
+  const t = await setup(1), taken = t.car("one"), w = waiting(t);
+  await t.db.prepare("UPDATE items SET head_oid = ? WHERE number = 1").run("e".repeat(40));
+  assert.equal((await w.built(taken)).conflicts.length, 1);
+  const job = await w.asked("resolution", taken);
+  w.jobs.push(job);
+  w.waits.push(w.old(job, await (await w.start(job, taken)).done));
+  assert.deepEqual(await t.db.prepare("SELECT line FROM item_events WHERE kind = 'merge-event' AND number = 1").all(), []);
+  assert.deepEqual((await w.decided(taken)).filter((act) => act.do === "tell" || act.do === "out"), []);
+  // A notice that was sent before closes.
+  const notice = { key: `wait:${jobWait(job.key)}:1`, pr: null, body: "", sentAt: null };
+  const did = await actOf({ reach: t.reach }).perform([], { ...w.rows(taken), jobs: [], unsent: [notice] }, Date.now(), () => {});
+  assert.deepEqual(did, [{ is: "sent", key: notice.key }]);
+  await w.rides(t.commit("main\n", taken));
+});
 
-  assert.deepEqual((await built(given)).placed, [1]);
-  assert.deepEqual((await decided(given)).flatMap((act) => (act.do === "cars" ? act.insert.map((car) => [car.on, car.members]) : [])), [[given, [1]]]);
+test("a conflict met on two bases gets no third session when one on each left nothing, and its entry waits for a base that takes it", async () => {
+  const t = await setup(1), w = waiting(t), bases = [t.car("one"), t.car("one")];
+  let last: Done | null = null, job: Awaited<ReturnType<typeof w.asked<"resolution">>> | undefined;
+  for (const [i, base] of bases.entries()) {
+    await w.built(base);
+    if (!job) w.jobs.push(job = await w.asked("resolution", base));
+    const { done } = await w.start(job, base), session = await t.until(`session ${i + 1}`, async () => (await t.sessions(1))[i]);
+    assert.equal(session.trigger.base, base);
+    // The first base goes out of use before its session ends.
+    if (i === 0) { await t.db.prepare("DELETE FROM train_waits").run(); await done; }
+    await moveTask(t.db, session.id, ["queued", "running"], { ...nothing, at: new Date().toISOString() });
+    last = await done;
+  }
+  w.waits.push(w.old(job!, last!));
+  assert.equal((await t.sessions(1)).length, 2);
+  assert.deepEqual((await w.decided(bases[1]!)).filter((act) => act.do === "tell" || act.do === "out"), []);
+  await w.rides(t.commit("main\n", bases[1]));
+});
+
+test("a resolution with which a build met the conflict again counts no more: another session is asked for, and its work goes into the next build", async () => {
+  const t = await setup(1), w = waiting(t), [one, two, three] = [t.car("one"), t.car("one"), t.car("one")];
+  const { key } = (await w.built(one)).conflicts[0]!, first = await w.asked("resolution", one);
+  await t.end({ id: 0, trigger: { base: one } }, 1);
+  assert.match(JSON.stringify(await (await w.start(first, one)).done), /"resolved":true/);
+  w.jobs.push({ ...first, result: { resolved: true, why: "" } });
+  const again = await w.asked("build", two), tip = { sha: two, tree: "" };
+  assert.deepEqual(again.input.resolutions, [key]);
+  w.jobs.push({ ...again, result: { tip, base: tip, sync: null, pin: null, placed: [], contained: [], conflicts: [{ entry: 1, key, personOnly: false }] } });
+  const next = await w.asked("resolution", two), { done } = await w.start(next, two);
+  const session = await t.until("the session", async () => (await t.sessions(1))[0]);
+  assert.equal(session.trigger.base, two);
+  await t.end(session, 1);
+  assert.match(JSON.stringify(await done), /"resolved":true/);
+  assert.deepEqual((await w.asked("build", three)).input.resolutions, []);
+  w.jobs.push({ ...next, result: { resolved: true, why: "" } });
+  assert.deepEqual((await w.asked("build", three)).input.resolutions, [key]);
 });
 
 test("a round over many conflicts costs the database what a round over one does", { skip: testRedirect() ? false : "round trips are counted on Postgres only" }, async () => {

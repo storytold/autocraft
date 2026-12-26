@@ -2,10 +2,10 @@
 import type { Answer, Job, Tip } from "./types.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
-import { overdue, shouldTell } from "./retry.ts";
+import { isNotAsked, overdue, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
-  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, openConflicts, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, type View,
+  ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedBuilds, type View,
 } from "./view.ts";
 
 /** `isStale` says of a place in the line whether only fresh reads keep that car from landing. */
@@ -44,9 +44,9 @@ function askForAnswers(v: View): void {
   for (const { car, tip, reading } of v.line)
     for (const failed of reading?.failed ?? [])
       if (isForModel(failed) && testsOwnCode(tip)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
-  for (const { entry, key, personOnly } of openConflicts(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null)) {
+  for (const { entry, key, personOnly } of usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null).flatMap((built) => built.conflicts)) {
     if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
-    const input = { entry, key };
+    const failed = misfit(v.s.jobs, key), input = { entry, key, ...(failed ? { after: failed.key } : {}) };
     ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
   }
 }
@@ -179,7 +179,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
     // Of a probe that nothing can start a person hears from the rule that reads it.
     const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
     // The default branch's run takes its time, and the train goes on without it.
-    if (open === false || !shouldTell(wait, v.now) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
+    if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();
     const body = `The merge train has waited for ${wait.what} since ${since}. Last answer: ${last}. It goes on trying.`;

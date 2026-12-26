@@ -11,7 +11,7 @@ import { TrainWrites } from "./github.ts";
 import type { Act, Result, Rows } from "./io.ts";
 import { diagnose, helpFor, resolve, type Done } from "./judge.ts";
 import { readPulls } from "./pulls.ts";
-import { due } from "./retry.ts";
+import { due, isNotAsked } from "./retry.ts";
 import { Running, type Runs } from "./running.ts";
 import type { Action, Answer, Entry, Job, OutboxRow } from "./types.ts";
 import { readHead } from "./world.ts";
@@ -54,11 +54,11 @@ export async function workOn(reach: Reach, rows: Rows, job: Job): Promise<Done> 
 
 /**
  * Whether a notice to the maintainers is over. The health page shows those that are not (src/data/train/health.ts): one about a wait until
- * the wait ends, one about a failure from outside on the day it names (it is told again the next day).
+ * the wait ends or nobody is asked for its answer, one about a failure from outside on the day it names (it is told again the next day).
  */
 function isOver(rows: Rows, row: OutboxRow, now: number): boolean {
   const wait = /^wait:(.+):\d+$/.exec(row.key)?.[1];
-  if (wait !== undefined) return !rows.waits.some((one) => one.what === wait);
+  if (wait !== undefined) return !rows.waits.some((one) => one.what === wait && !isNotAsked(one));
   const day = /^outside:(\d+):/.exec(row.key)?.[1];
   return day !== undefined && Math.floor(now / DAY_MS) > Number(day);
 }
