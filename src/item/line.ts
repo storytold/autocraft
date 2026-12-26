@@ -114,8 +114,15 @@ function carName(d: Extract<Wait, { kind: "ci" }>["detail"], capital = false): s
   return capital ? name[0]!.toUpperCase() + name.slice(1) : name;
 }
 
-/** Free text inside a headline: up to its first `;`, without parenthesised asides. */
-const plain = (s: string): string => s.split(";")[0]!.replace(/\s*\([^()]*\)/g, "");
+/** Free text inside a headline: up to its first `;`, without parenthesised asides (nested included). */
+function plain(s: string): string {
+  let cur = s.split(";")[0]!;
+  for (;;) {
+    const next = cur.replace(/\s*\([^()]*\)/g, "");
+    if (next === cur) return cur;
+    cur = next;
+  }
+}
 
 const sentence = (clause: string): string => `${clause.trim().replace(/[.:,]+$/, "")}.`;
 
