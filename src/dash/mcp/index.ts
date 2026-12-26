@@ -754,7 +754,7 @@ export const ACCESS_LIMIT_TOOLS = [
 export const DISCORD_TOOLS = [
   {
     name: "set_discord_channel",
-    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands), review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them), runner (members with an allowed role connect their own restricted Task Runner there with /autocraft runner; see set_discord_runner_roles), command (the operators' control panel is pinned there: repos needing attention, open decisions per maintainer, and per-repo break and AutoCraft switch controls) and alerts (the channel keeps one status board of the health checks that are not ok, and gets a post when a check starts failing and when it recovers; staff-visible, so no pings and no repo or error detail). A thread or forum post counts under its parent channel. Audited, with via mcp.",
+    description: "Operators only (Community Managers set the same switches from Discord with `/autocraft config channel`). Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands), review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them), runner (members with an allowed role connect their own restricted Task Runner there with /autocraft runner; see set_discord_runner_roles), command (the operators' control panel is pinned there: repos needing attention, open decisions per maintainer, and per-repo break and AutoCraft switch controls) and alerts (the channel keeps one status board of the health checks that are not ok, and gets a post when a check starts failing and when it recovers; staff-visible, so no pings and no repo or error detail). A thread or forum post counts under its parent channel. Audited, with via mcp.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["channel_id"],
       properties: {
@@ -770,7 +770,7 @@ export const DISCORD_TOOLS = [
   },
   {
     name: "set_discord_runner_roles",
-    description: "Operators only. Sets the Discord roles of a server that allow connecting a restricted Task Runner (a member's own Task Runner, which reviews only the pull requests and issues they post in a review channel), as the Discord page does: exactly the roles given; an empty list allows nobody. A member also needs to run the command in a runner channel (set_discord_channel runner) and a verified GitHub login. Audited, with via mcp.",
+    description: "Operators only (Community Managers set the same roles from Discord with `/autocraft config runner-role`). Sets the Discord roles of a server that allow connecting a restricted Task Runner (a member's own Task Runner, which reviews only the pull requests and issues they post in a review channel), as the Discord page does: exactly the roles given; an empty list allows nobody. A member also needs to run the command in a runner channel (set_discord_channel runner) and a verified GitHub login. Audited, with via mcp.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["guild_id", "role_ids"],
       properties: {

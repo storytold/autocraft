@@ -22,6 +22,7 @@ import { forgetLink } from "./links.ts";
 import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
 import { installRunnerCommands, watchRunnerMembers } from "./runner-connect.ts";
+import { installConfigCommands } from "./config-commands.ts";
 import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
 import { Alerts, installAlertCommands, type DmRest } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
@@ -135,6 +136,7 @@ export function installInteractions(ix: Interactions, d: InteractionDeps): void 
   installSearchCommands(ix, { db, keys, search });
   installAccountCommands(ix, { db, keys });
   installRunnerCommands(ix, { db, keys, baseUrl });
+  installConfigCommands(ix, { db, keys });
   installPanel(ix, db, installIssueNew(ix, { db, keys, search, log }));
   installAlertCommands(ix, d.alerts);
   installRolePanel(ix, { db, keys, rest: d.rest, log, baseUrl, ...(d.roleCheck && { check: d.roleCheck }) });

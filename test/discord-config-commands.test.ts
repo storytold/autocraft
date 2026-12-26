@@ -1,0 +1,182 @@
+// `/autocraft config ...`: a Discord member holding the Community Managers' role changes AutoCraft's Discord settings from Discord, each
+// change audited under the Discord user; anyone else is refused with one line and nothing changes. The operators' path still works.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { Interactions, type Interaction } from "../src/discord/interactions.ts";
+import { DiscordKeys } from "../src/discord/keys.ts";
+import { COMMUNITY_MANAGER_ROLE, installConfigCommands } from "../src/discord/config-commands.ts";
+import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
+import { loadRunnerRoles } from "../src/data/discord/index.ts";
+import { rowid } from "../src/db/kx.ts";
+import { putChannel } from "../src/dash/api/discord.ts";
+import { SCRATCH } from "./scratch.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+
+mkdirSync(SCRATCH, { recursive: true });
+const dir = mkdtempSync(join(SCRATCH, "discord-config-commands-"));
+const db = await connectDb(join(dir, "d.db"));
+const keys = new DiscordKeys("c".repeat(40));
+after(async () => {
+  await db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+class FakeRest implements DiscordRest {
+  edits: EditBody[] = [];
+  async createMessage(_c: string, _b: MessageBody) { return { id: "r" }; }
+  async startThread() { return { id: "t" }; }
+  async editMessage() {}
+  async deleteMessage() {}
+  async interactionCallback() {}
+  async editInteractionResponse(_a: string, _t: string, body: EditBody) { this.edits.push(body); }
+  async overwriteGuildCommands(_a: string, _g: string, _c: CommandDef[]) {}
+}
+
+const rest = new FakeRest();
+const ix = new Interactions(rest, (l) => assert.fail(l));
+const READ = async (owner: string, name: string) => ({ owner, name: name.toLowerCase(), private: false, hasIssues: true, archived: false });
+const MINT = async (): Promise<string> => { throw new Error("no app in tests"); };
+installConfigCommands(ix, { db, keys, filing: { read: READ, mint: MINT } });
+
+const MANAGER = "300000000000000010", MEMBER = "300000000000000011";
+const GUILD = "900000000000000301", DEV = "900000000000000302", GENERAL = "900000000000000303";
+let ids = 0;
+
+/** Runs `/autocraft config <sub>` as `user` in `channel`, holding `roles`; the reply's text. */
+const config = async (sub: string, user: string, o: { channel?: string; roles?: readonly string[]; options?: { name: string; type: number; value: unknown }[] } = {}): Promise<string> => {
+  const seen = rest.edits.length;
+  const i: Interaction = {
+    id: `i${++ids}`, token: "t", type: 2, application_id: "app1", guild_id: GUILD, channel_id: o.channel ?? DEV,
+    member: { user: { id: user }, roles: [...(o.roles ?? [])] },
+    data: { name: "autocraft", type: 1, options: [{ name: "config", type: 2, options: [{ name: sub, type: 1, options: o.options ?? [] }] }] },
+  };
+  ix.dispatch("INTERACTION_CREATE", i);
+  for (let k = 0; k < 1000 && rest.edits.length === seen; k++) await new Promise((r) => setTimeout(r, 5));
+  return rest.edits.at(-1)?.content ?? "";
+};
+const opt = (name: string, value: unknown, type = 3) => ({ name, type, value });
+const asManager = { roles: [COMMUNITY_MANAGER_ROLE] };
+
+/** The audit rows of the Discord settings (`discord-*`), oldest first: the actor, the action and the target. */
+const discordAudit = async () => (await db.all(db.k.selectFrom("audit").select(["login", "action", "target", "details"]).where("action", "like", "discord-%").orderBy(rowid("audit")))) as { login: string; action: string; target: string | null; details: string | null }[];
+
+before(async () => {
+  await db.run(db.k.insertInto("discord_channels").values([
+    { channel_id: DEV, guild_id: GUILD, guild_name: "G", name: "dev-testing", watched: 0, review: 0, parent_id: null },
+    { channel_id: GENERAL, guild_id: GUILD, guild_name: "G", name: "general", watched: 0, review: 0, parent_id: null },
+  ]));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "lumen" }).onConflict((oc) => oc.doNothing()));
+  await db.run(db.k.insertInto("main.repos").values({ name: "lumen", owner: "example-studio", default_branch: "main", visibility: "public" }).onConflict((oc) => oc.column("name").doUpdateSet({ visibility: "public" })));
+});
+
+test("a member without the Community Managers' role is refused on every subcommand and nothing changes", async () => {
+  const before = await discordAudit();
+  const cases: [string, { name: string; type: number; value: unknown }[]][] = [
+    ["channel", [opt("flag", "watch"), opt("state", "on")]],
+    ["channel-repo", [opt("repo", "lumen")]],
+    ["runner-role", [opt("role", "900000000000000001", 8), opt("state", "on")]],
+    ["react", [opt("state", "off")]],
+    ["contact", [opt("text", "hello")]],
+    ["role-panel", [opt("state", "on"), opt("role", "900000000000000001", 8)]],
+    ["filing", [opt("action", "add"), opt("repo", "example-studio/new")]],
+    ["offer", [opt("repo", "lumen"), opt("state", "off")]],
+  ];
+  for (const [sub, options] of cases) {
+    const said = await config(sub, MEMBER, { roles: ["900000000000000002"], options });
+    assert.match(said, /^Only Community Managers can change AutoCraft's Discord settings from Discord\. Nothing changed\./, sub);
+  }
+  const watched = await db.get(db.k.selectFrom("discord_channels").select("watched").where("channel_id", "=", DEV));
+  assert.equal(watched?.watched, 0);
+  assert.deepEqual(await discordAudit(), before, "a refusal writes no audit row");
+});
+
+test("a Community Manager switches each channel flag of the channel they run it in, each audited under the Discord user", async () => {
+  for (const flag of ["watch", "review", "command", "alerts"]) {
+    const said = await config("channel", MANAGER, { ...asManager, options: [opt("flag", flag), opt("state", "on")] });
+    assert.match(said, /is on for this channel/, `${flag}: ${said}`);
+  }
+  const row = await db.get(db.k.selectFrom("discord_channels").select(["watched", "review", "command", "alerts"]).where("channel_id", "=", DEV));
+  assert.equal(row?.watched, 1);
+  assert.equal(row?.review, 1);
+  assert.equal(row?.command, 1);
+  assert.equal(row?.alerts, 1);
+
+  const said = await config("channel", MANAGER, { ...asManager, options: [opt("flag", "watch"), opt("state", "off")] });
+  assert.match(said, /is off for this channel/);
+  assert.equal((await db.get(db.k.selectFrom("discord_channels").select("watched").where("channel_id", "=", DEV)))?.watched, 0);
+
+  const rows = (await discordAudit()).filter((r) => r.target === DEV);
+  const actions = rows.map((r) => r.action);
+  assert.ok(actions.includes("discord-watch") && actions.includes("discord-unwatch") && actions.includes("discord-review-channel") && actions.includes("discord-command-channel") && actions.includes("discord-alert-channel"), actions.join(","));
+  for (const r of rows) {
+    assert.match(r.login, /^discord:/, "the actor is the Discord user, never the user's id");
+    assert.doesNotMatch(r.login, new RegExp(MANAGER), "the audit holds no Discord id");
+    assert.match(r.details ?? "", /"via":"discord"/);
+  }
+});
+
+test("a channel the bot has not reported cannot be changed, and a runner switch change is audited", async () => {
+  const said = await config("channel", MANAGER, { ...asManager, channel: "900000000000000399", options: [opt("flag", "watch"), opt("state", "on")] });
+  assert.match(said, /has not reported this channel/);
+
+  await config("channel", MANAGER, { ...asManager, options: [opt("flag", "runner"), opt("state", "on")] });
+  assert.equal((await db.get(db.k.selectFrom("discord_channels").select("runner").where("channel_id", "=", DEV)))?.runner, 1);
+  await config("channel", MANAGER, { ...asManager, options: [opt("flag", "runner"), opt("state", "off")] });
+  assert.equal((await db.get(db.k.selectFrom("discord_channels").select("runner").where("channel_id", "=", DEV)))?.runner, 0);
+  assert.ok((await discordAudit()).some((r) => r.action === "discord-unrunner-channel" && r.target === DEV));
+});
+
+test("a Community Manager sets the roles that allow a Task Runner in the server, each change audited with the roles before and after", async () => {
+  const ROLE = "900000000000000100";
+  await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "on")] });
+  assert.deepEqual((await loadRunnerRoles(db, GUILD)).map((r) => r.roleId), [ROLE]);
+  const again = await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "on")] });
+  assert.match(again, /already on/);
+  await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "off")] });
+  assert.deepEqual(await loadRunnerRoles(db, GUILD), []);
+
+  const audits = (await discordAudit()).filter((r) => r.action === "discord-runner-roles");
+  assert.equal(audits.length, 2);
+  assert.match(audits[0]!.details ?? "", new RegExp(`"after":\\["${ROLE}"\\]`));
+  assert.match(audits[1]!.details ?? "", /"after":\[\]/);
+});
+
+test("reactions, the contact text, the contributor role panel and a channel's default repo are set from Discord and audited", async () => {
+  assert.match(await config("react", MANAGER, { ...asManager, options: [opt("state", "off")] }), /Reactions are off/);
+  assert.match(await config("react", MANAGER, { ...asManager, options: [opt("emoji", "not an emoji!!")] }), /must be a custom emoji name/);
+  assert.match(await config("react", MANAGER, { ...asManager, options: [opt("emoji", "bot")] }), /reaction emoji is bot/);
+
+  assert.match(await config("contact", MANAGER, { ...asManager, options: [opt("text", "community@example.test")] }), /saved/);
+
+  assert.match(await config("role-panel", MANAGER, { ...asManager, options: [opt("state", "on")] }), /Give the role/, "the panel needs its role");
+  assert.match(await config("role-panel", MANAGER, { ...asManager, options: [opt("state", "on"), opt("role", "900000000000000200", 8)] }), /posted in this channel/);
+  assert.match(await config("role-panel", MANAGER, { ...asManager, options: [opt("state", "off")] }), /is off/);
+
+  assert.match(await config("channel-repo", MANAGER, { ...asManager, options: [opt("repo", "lumen")] }), /default repo is .*lumen/);
+  assert.equal((await db.get(db.k.selectFrom("discord_channels").select("default_repo").where("channel_id", "=", DEV)))?.default_repo, "lumen");
+  assert.match(await config("channel-repo", MANAGER, { ...asManager, options: [opt("repo", "nobody-studio/unknown")] }), /not a public tracked repo/);
+  assert.match(await config("channel-repo", MANAGER, { ...asManager, options: [] }), /no default repo now/);
+
+  const actions = (await discordAudit()).map((r) => r.action);
+  for (const a of ["discord-react-off", "discord-react-emoji", "discord-contact", "discord-role-panel", "discord-default-repo"]) assert.ok(actions.includes(a), a);
+});
+
+test("a Community Manager files into and offers repos from Discord, and the bot's repo select follows", async () => {
+  assert.match(await config("filing", MANAGER, { ...asManager, options: [opt("action", "add"), opt("repo", "example-studio/sketchpad")] }), /sketchpad/);
+  assert.match(await config("filing", MANAGER, { ...asManager, options: [opt("action", "remove"), opt("repo", "example-studio/sketchpad")] }), /no longer a filing-only repo/);
+  assert.match(await config("filing", MANAGER, { ...asManager, options: [opt("action", "remove"), opt("repo", "example-studio/sketchpad")] }), /not a filing-only repo/);
+
+  assert.match(await config("offer", MANAGER, { ...asManager, options: [opt("repo", "lumen"), opt("state", "off")] }), /no longer offers .*lumen/);
+  assert.match(await config("offer", MANAGER, { ...asManager, options: [opt("repo", "nobody/unknown"), opt("state", "on")] }), /not a public tracked repo/);
+  const actions = (await discordAudit()).map((r) => r.action);
+  assert.ok(actions.includes("discord-filing-add") && actions.includes("discord-filing-remove"), actions.join(","));
+  assert.ok(actions.some((a) => a.startsWith("discord-offer-")), actions.join(","));
+});
+
+test("the operators' path still changes a channel and audits the operator, not the Discord user", async () => {
+  await putChannel(db, { user: { login: "op", role: "operator" }, json: { channelId: GENERAL, watched: true } } as never);
+  const row = await db.get(db.k.selectFrom("audit").select(["login", "action", "target"]).where("action", "=", "discord-watch").where("target", "=", GENERAL));
+  assert.equal(row?.login, "op");
+});
