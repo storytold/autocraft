@@ -24,10 +24,15 @@ export function packVanished(r: ExecResult): boolean {
   return r.signal === "SIGBUS" || /packfile \S+ cannot be accessed|stale file handle|(?:unable|could not) (?:to )?open \S+\.(?:pack|idx)\b/i.test(r.stderr);
 }
 
-/** Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. */
+/**
+ * Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. A pack with a .keep file
+ * does not count: git removes that file once the fetch that brought the pack has set its refs, and before that another fetch
+ * has nothing to negotiate from and downloads the whole history again.
+ */
 async function warmClone(dir: string): Promise<boolean> {
   try {
-    return (await readdir(join(dir, "objects", "pack"))).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
+    const names = new Set(await readdir(join(dir, "objects", "pack")));
+    return [...names].some((n) => n.endsWith(".pack") && !n.startsWith("tmp_") && !names.has(n.replace(/\.pack$/, ".keep")));
   } catch {
     return false;
   }
@@ -146,9 +151,10 @@ export class Git {
   /**
    * A fetch that names a commit the clone already has is skipped. Into a warm clone (one that holds a pack) fetches run at
    * once, side by side: each brings only the little it lacks, and git takes them in parallel. Into a cold clone a fetch runs
-   * under the clone's fetch lock (fetch-lock.ts), so the first one downloads the history and the others negotiate from it;
-   * once the lock is held, a fetch that is no longer needed is skipped (the same fetch started after this one was asked
-   * for, or the commit is here now), and what an interrupted fetch left is cleared first.
+   * under the clone's fetch lock (fetch-lock.ts), so the first one downloads the history and the others negotiate from it:
+   * they wait as long as that download may take, and go on side by side once it made the clone warm. After the wait, a fetch
+   * that is no longer needed is skipped (the same fetch started after this one was asked for, or the commit is here now);
+   * under the lock, what an interrupted fetch left is cleared first.
    */
   private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
@@ -162,7 +168,7 @@ export class Git {
       const r = await go();
       if (r.code === 0) await noteFetched(record, key, started);
       return r;
-    });
+    }, { maxWaitMs: NETWORK_GIT_TIMEOUT_MS, needless: () => warmClone(this.dir) });
   }
 
   /**

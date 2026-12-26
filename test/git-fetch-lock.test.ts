@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -62,6 +62,48 @@ test("a fetch asked for after an identical one started is not skipped: it brings
   assert.equal(before, "b".repeat(40));
   assert.equal(after, "c".repeat(40));
   assert.equal(stats.fetches, 2);
+});
+
+test("fetches into a cold clone wait until the first one has set its refs, then run side by side", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fetch-lock-")), packs = join(root, "app", "objects", "pack");
+  let first = true, warm = false, early = 0, running = 0, most = 0, fetches = 0;
+  let packed!: () => void, finish!: () => void, both!: () => void;
+  const packHere = new Promise<void>((ok) => (packed = ok)), mayFinish = new Promise<void>((ok) => (finish = ok)), together = new Promise<void>((ok) => (both = ok));
+  const exec: Exec = async (_cmd, all) => {
+    const args = all.slice(HARDENING.length);
+    if (args[0] === "cat-file") return { code: 1, stdout: "", stderr: "" };
+    if (args[0] !== "fetch") return { code: 0, stdout: "", stderr: "" };
+    fetches++;
+    if (first) {
+      first = false;
+      mkdirSync(packs, { recursive: true });
+      // As git does: the pack is in place with a .keep file while the fetch checks it and sets the refs.
+      writeFileSync(join(packs, "pack-1.keep"), "fetch-pack 1 on host");
+      writeFileSync(join(packs, "pack-1.pack"), "");
+      packed();
+      await mayFinish;
+      warm = true;
+      unlinkSync(join(packs, "pack-1.keep"));
+    } else {
+      if (!warm) early++;
+      most = Math.max(most, ++running);
+      if (running === 2) both();
+      await together;
+      running--;
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const fetch = (c: string) => new Git(exec, root, "app").git(["fetch", "url", `+${c.repeat(40)}:refs/x/${c}`]);
+  const one = fetch("a");
+  await packHere;
+  const rest = [fetch("b"), fetch("c")];
+  // Several looks of the waiting fetches at the clone.
+  await new Promise((ok) => setTimeout(ok, 1_000));
+  finish();
+  await Promise.all([one, ...rest]);
+  assert.equal(early, 0, "no other fetch starts before the refs are set");
+  assert.equal(most, 2, "once the clone is warm the waiting fetches do not queue behind each other");
+  assert.equal(fetches, 3);
 });
 
 test("a clone left behind by a killed git is completed and its leftover lock files cleared, while a live lock is kept", async () => {
