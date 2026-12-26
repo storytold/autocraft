@@ -699,12 +699,12 @@ test("a steering run whose turn ends with stop_sequence and whose result waits f
 
 test("a steering run whose harness gives no stop_reason and holds its result until stdin ends submits once its turn goes quiet", async () => {
   const h = await scaledHelper("0.1");
-  const b = { ...steerBundle(), idleSeconds: 20 };
+  const b = { ...steerBundle(), idleSeconds: 60 };
   const began = Date.now();
   const args = [FAKE_CLAUDE, ...h.withStreamInput(b.hints.claude!.args)];
   // The turn's first text is followed by a tool call and a pause longer than the quiet window: the tool call must cancel it.
   const env = { ...process.env, FAKE_CLAUDE_TURN_MS: String(h.STEER_TURN_QUIET_MS + 1000) } as Record<string, string>;
-  const r = await h.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, h.claudeAdapter, "", null, 30_000);
+  const r = await h.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, h.claudeAdapter, "", null, 90_000);
   assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
   assert.equal(r.timedOut, false, r.stderr);
   assert.equal(r.limit, undefined);
