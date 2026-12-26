@@ -422,10 +422,14 @@ function mayRide(v: View, entry: Entry, on: string): boolean {
   return conflictsOf(v, [entry.id], on).every((met) => resolutionOf(v.s.jobs, met) !== null);
 }
 
-/** The conflicts that builds met with these entries: on one commit, or on any. */
+/** The conflicts that builds met with these entries, each once: on one commit, or on any. */
 function conflictsOf(v: View, entries: number[], on: string | null): Built["conflicts"] {
-  const builds = v.s.jobs.flatMap((job) => (job.kind === "build" && (on === null || job.input.on === on) && job.result ? [job.result] : []));
-  return builds.flatMap((built) => built.conflicts).filter((conflict) => entries.includes(conflict.entry));
+  const own = new Set(entries), met = new Map<string, Built["conflicts"][number]>();
+  for (const job of v.s.jobs) {
+    if (job.kind !== "build" || (on !== null && job.input.on !== on)) continue;
+    for (const conflict of job.result?.conflicts ?? []) if (own.has(conflict.entry)) met.set(`${conflict.entry}:${conflict.key}`, conflict);
+  }
+  return [...met.values()];
 }
 const resolutionsFor = (v: View, entries: number[]) => [...new Set(conflictsOf(v, entries, null).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
 

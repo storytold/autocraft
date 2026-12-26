@@ -45,7 +45,8 @@ const nameOf = ({ key, input }: Resolving) => (input.after === undefined ? input
 /** The last build that was given a resolution of the conflict and met it all the same: what resolved it until then does not fit. */
 export function misfit(jobs: readonly Job[], met: Met): Job | undefined {
   const names = resolving(jobs, met).map(nameOf);
-  return jobs.findLast((job) => job.kind === "build" && job.result?.conflicts.some(isOf(met)) && names.some((name) => job.input.resolutions.includes(name)));
+  if (!names.length) return undefined;
+  return jobs.findLast((job) => job.kind === "build" && names.some((name) => job.input.resolutions.includes(name)) && job.result?.conflicts.some(isOf(met)));
 }
 
 /** The name of the resolution that stands for the conflict. Null: none does. */
