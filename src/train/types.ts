@@ -70,6 +70,11 @@ export type Tip = Commit & {
   conflict: Answer<boolean>;
   /** What the default branch has that it lacks: nothing, only commits (merging changes no file), or content. */
   behind: Answer<"nothing" | "commits" | "content">;
+  /**
+   * The workflow files that have a run on this commit, whether or not the run has a job. Read only when every run has ended and a check
+   * that may be skipped has not appeared.
+   */
+  started?: string[];
 };
 
 /** One finding about one failure on one commit. Never edited. The judge writes the model's, also "unknown" when it cannot say. */
@@ -83,6 +88,8 @@ export type Train = {
   version: number; format: number; paused: boolean; losses: number; branch: string;
   /** `depth`: runs at a time. `carSize`: entries of a new car at most. `maySkip`: a check that only some cars run. */
   depth: number; carSize: number; expected: { name: string; app: string; usualMs: number; maySkip?: boolean }[]; strict: Answer<boolean>; dailyLimit: number | null;
+  /** The workflow files that were seen to run each expected check, by its name. Missing or empty: no run has shown one. */
+  workflows?: Record<string, string[]>;
 };
 
 /** One thing we wait on from outside. Every try updates it by the retry rule; `last` is null until the try was answered. */

@@ -3,7 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { AUTO_RULE, laterApproval, type ItemRow } from "../../item/contract.ts";
-import { learned, type Expected, type Ran } from "../../train/expected.ts";
+import { learned, workflowsSeen, type Expected, type Ran } from "../../train/expected.ts";
 import type { Rows } from "../../train/io.ts";
 import { PERSON_ONLY } from "../../train/told.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
@@ -16,6 +16,8 @@ import { countMerges } from "../merge/index.ts";
 export const FORMAT = 1;
 /** The landings a list of checks is proposed from. */
 const LANDINGS = 5;
+/** The ended cars that tell which workflows run a check. */
+const SHOWING = 5;
 const DAY_MS = 24 * 60 * 60_000;
 const NOT_READ: Answer<never> = { is: "unknown", why: "not read yet" };
 const LIVE_CAR = ["testing", "landing"], LIVE_ENTRY = ["waiting", "riding"];
@@ -116,14 +118,22 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const counted = limit?.resetAt && limit.resetAt > day ? await countMerges(db, { since: limit.resetAt }) : landed;
   const automaticOff = !guard?.merge;
   const stored = new Map<string, Tip>(tips.map((r) => [r.sha, { sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) }]));
-  const expected: Expected = { checks: config.repo(repo).mergeExpected, required: st?.checks ? json<Expected>(st.checks).required : null };
+  const before = st?.checks ? json<Expected>(st.checks) : null;
+  const listed = { checks: config.repo(repo).mergeExpected, required: before?.required ?? null };
+  // What no step has seen and no commit here shows, older cars may: asked once for each check, since what comes of it is stored.
+  const names = [...listed.checks.map((c) => c.name), ...(listed.required ?? [])], shown = workflowsSeen(names, [...stored.values()], before?.workflows);
+  const unseen = names.filter((name) => !shown[name]);
+  const older = unseen.length ? await all(k.selectFrom("train_cars as c").innerJoin("train_tips as t", (j: any) => j.onRef("t.repo", "=", "c.repo").onRef("t.sha", "=", "c.tip_sha")).select("t.answers")
+    .where("c.repo", "=", repo).where("c.ended_at", "is not", null).where((eb: any) => eb.or(unseen.map((name) => eb("t.answers", "like", `%"name":${JSON.stringify(name)}%`)))).orderBy("c.ended_at", "desc").limit(SHOWING), "workflows") : [];
+  const workflows = { ...shown, ...workflowsSeen(unseen, older.map((r) => json<Pick<Tip, "checks">>(r.answers)), Object.fromEntries(unseen.map((name) => [name, []]))) };
+  const expected: Expected = { ...listed, workflows };
   const train: Train = {
     version: Number(st?.version ?? 0), format: FORMAT, losses: Number(st?.losses ?? 0), branch: repos[0]?.default_branch ?? "main",
     // The pipeline off is a pause: nothing lands, and nobody goes out for it.
     paused: !!st?.violation || !guard?.pipelineOn,
     // Two runs in flight (design section 12); whether branches must be up to date is GitHub's to say (src/train/loop.ts).
     // PRs that pass alone can break each other, and each such pair costs its car a run: the more PRs, the more pairs.
-    depth: 2, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
+    depth: 2, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null, workflows,
   };
   // The commits the live cars stand on count too, also before anything was read of them.
   for (const { sha, tree } of lines.flatMap((c) => [c.tip, c.base, ...(c.sync ? [c.sync] : [])]))

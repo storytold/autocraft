@@ -2,7 +2,7 @@
 import type { Answer, Job, Tip, Wait } from "./types.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
-import { hasNoSessionLeft, isBaseRefused, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
+import { hasNoSessionLeft, isBaseRefused, isMissing, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
   ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedBuilds, type View,
@@ -179,6 +179,15 @@ function tellOfConflict(v: View, wait: Wait): void {
   tell(v, `sessions:${entry.id}:${job.input.key}`, null, body, refused ? "its base takes no resolution" : "its sessions are used up");
 }
 
+/** At once: the check had three times its usual time to appear, and only a person can help, unless a car above lands it. */
+function tellOfMissing(v: View, wait: Wait): boolean {
+  const sha = v.line.find(({ car, reading }) => wait.what === `rerun:${car.tip.sha}` && reading?.stuck.length)?.car.tip.sha;
+  if (!sha) return false;
+  const why = refusedForGood(v.s, wait.what);
+  tell(v, `wait:${wait.what}:${wait.firstAt}`, null, `The merge train's commit ${sha.slice(0, 7)} cannot land by itself: ${why}`, "nothing can start the check", wait.what);
+  return true;
+}
+
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
 function keepWaits(v: View, isStale: (at: number) => boolean): void {
   const unknown = unknowns(v);
@@ -191,6 +200,7 @@ function keepWaits(v: View, isStale: (at: number) => boolean): void {
     // Of a probe that nothing can start a person hears from the rule that reads it.
     const isProbe = v.probes.some(({ car }) => wait.what === `open:${car.tip.sha}`);
     // The default branch's run takes its time, and the train goes on without it.
+    if (open !== false && wait.toldAt === null && isMissing(wait) && tellOfMissing(v, wait)) continue;
     if (open === false || !shouldTell(wait, v.now) || isNotAsked(wait) || wait.what.startsWith("still:") || (isProbe && refusedForGood(v.s, wait.what) !== null)) continue;
     const last = wait.last?.text ?? unknown.get(wait.what) ?? "none";
     const since = new Date(wait.firstAt).toISOString();

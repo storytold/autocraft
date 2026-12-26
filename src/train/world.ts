@@ -1,8 +1,8 @@
 // Reads what only the outside knows: the default branch, the state of each commit of the train, the PRs. Never throws: what could not be
 // read completely, or is older than what we know, is unknown.
 import { api, graph, repoPath, type Reach } from "./ask.ts";
-import { readChecks, type Statuses } from "./checks-read.ts";
-import { callerOf, finished } from "./attempts.ts";
+import { fileOf, readChecks, runsOf, type Statuses } from "./checks-read.ts";
+import { callerOf, finished, missingOptional, neededOn } from "./attempts.ts";
 import { readChecks as readingOf } from "./checks.ts";
 import { withRequired } from "./expected.ts";
 import { known, unknown } from "./git.ts";
@@ -15,6 +15,8 @@ import { excused } from "./view.ts";
 const READ_AGAIN_MS = 10 * 60_000;
 /** GitHub's copies may lag behind its own webhook. */
 const LAG_MS = 30_000;
+/** How long GitHub may take to start the workflows of a pull request that was opened. */
+const STARTS_MS = 5 * 60_000;
 
 type PullNode = { number: number; state: string; createdAt: string; headRefOid: string; isCrossRepository: boolean; mergeable: string; baseRefName: string; baseRefOid: string; timelineItems: { nodes: unknown[] }; turns: { nodes: unknown[] } };
 type Pulls = { nodes?: (PullNode | null)[] };
@@ -132,8 +134,23 @@ function passesOver(rows: Rows, now: number): boolean {
   return cars.some((car) => {
     const tip = rows.tips.find(({ sha }) => sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return false;
-    return readingOf(tip.checks.value, tip.pull.value, train, excused(rows.tips, upTo(car), train), now, () => false).over.length > 0;
+    return readingOf(tip.checks.value, tip.pull.value, neededOn(tip, train), excused(rows.tips, upTo(car), train), now, () => false).over.length > 0;
   });
+}
+
+/**
+ * The workflows that GitHub started for a car's commit (see Tip). The checks do not tell: a run may have no job yet, or never get one.
+ * Asked once for the same checks. Undefined: nobody needs it, a run goes on, or it could not be read.
+ */
+async function startedOn(reach: Reach, tip: Tip, checks: Tip["checks"], pull: Tip["pull"], rows: Rows, now: number): Promise<string[] | undefined> {
+  if (checks.is !== "known" || !missingOptional(checks.value, rows.train).length) return undefined;
+  if (tip.started && tip.checks.is === "known" && JSON.stringify(tip.checks.value) === JSON.stringify(checks.value)) return tip.started;
+  // A probe's workflows are started one by one, and what one lacks at its end is started again.
+  if (pull.is !== "known" || !pull.value?.number || pull.value.state !== "open" || now - pull.value.openedAt < STARTS_MS) return undefined;
+  const runs = await runsOf(reach, tip.sha);
+  if (runs.is !== "known") return undefined;
+  const files = runs.value.flatMap((run) => (run.status === "completed" && run.head_sha === tip.sha ? fileOf(run) ?? [] : []));
+  return files.length && files.length === runs.value.length ? [...new Set(files)].toSorted() : undefined;
 }
 
 async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: number): Promise<Tip[]> {
@@ -155,14 +172,15 @@ async function readTips(reach: Reach, rows: Rows, head: Answer<Commit>, now: num
   const read = new Map(await Promise.all(open.map(async (tip): Promise<[string, Tip]> => {
     const probe = await runOfProbe(reach, rows, tip);
     const found: Found = probe ? { pull: probe, clashes: false } : pullOf(tip, said.get(`p${tip.sha}`) as Answer<Pulls>, rows.train.branch);
-    const [now, state] = await Promise.all([
+    const [got, state] = await Promise.all([
       readChecks(reach, tip, said.get(`s${tip.sha}`) as Answer<Statuses>, wanted),
       head.is === "known" ? against(reach, tip, head.value.sha, found.clashes) : { conflict: head, behind: head },
     ]);
     const pull = await withLacked(reach, tip, found, state.behind, rows.train.branch);
     // A run that has ended keeps its result, also while GitHub does not answer.
-    const checks = now.is !== "known" && hasEnded(tip) ? tip.checks : now;
-    return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state }];
+    const checks = got.is !== "known" && hasEnded(tip) ? tip.checks : got;
+    const started = await startedOn(reach, tip, checks, pull, rows, now);
+    return [tip.sha, { sha: tip.sha, tree: tip.tree, pull, checks, ...state, ...(started && { started }) }];
   })));
   return tips.map((tip) => read.get(tip.sha) ?? tip);
 }

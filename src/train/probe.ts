@@ -4,6 +4,7 @@ import type { GuardedRepo } from "../github/guard.ts";
 import { beginInGroup, ghStartTrainRun, plannedWrite, type Writer } from "../github/write.ts";
 import { saidNo, type Reach } from "./ask.ts";
 import { fileOf, runsOf } from "./checks-read.ts";
+import { workflowsSeen } from "./expected.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
 import { FOR_GOOD } from "./retry.ts";
@@ -18,9 +19,8 @@ export const isProbe = (rows: Rows, sha: string): boolean => rows.cars.some((car
 
 /** The workflow files that run the expected checks, as the runs of the train's commits show them. */
 function workflowsOf(rows: Rows): string[] {
-  const names = new Set(rows.train.expected.map((check) => check.name).concat(rows.expected.checks.map((check) => check.name)));
-  const checks = rows.tips.flatMap((tip) => (tip.checks.is === "known" ? tip.checks.value : []));
-  return [...new Set(checks.flatMap((check) => (names.has(check.name) && check.workflow ? [check.workflow] : [])))].toSorted();
+  const names = [...rows.train.expected, ...rows.expected.checks].map((check) => check.name);
+  return [...new Set(Object.values(workflowsSeen(names, rows.tips)).flat())].toSorted();
 }
 
 /** Starts each workflow that has no run on the probe yet. Null: all have one. */

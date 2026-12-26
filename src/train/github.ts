@@ -13,11 +13,11 @@ import { slugOf } from "../owners.ts";
 import { graph, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { finished } from "./attempts.ts";
-import { readAttempts, runsOf } from "./checks-read.ts";
+import { fileOf, readAttempts, runsOf, type WorkflowRun } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
 import { isProbe, startProbe } from "./probe.ts";
-import { FOR_GOOD } from "./retry.ts";
+import { FOR_GOOD, MISSING } from "./retry.ts";
 import { helpFor } from "./judge.ts";
 import type { Action, Answer, Entry, OutboxRow } from "./types.ts";
 import { readHead } from "./world.ts";
@@ -327,11 +327,10 @@ export class TrainWrites {
     if (grant.is !== "known") return grant;
     const read = runs.value;
     const again = new Set<number>(), hung = new Set<number>();
-    const never: string[] = [];
-    let missing = false;
+    const never: string[] = [], missing: string[] = [];
     for (const { name, attempt } of checks) {
       const last = (read.find((check) => check.name === name && check.app === "github-actions") ?? read.find((check) => check.name === name))?.attempts.at(-1);
-      if (!last) { missing = true; continue; }
+      if (!last) { missing.push(name); continue; }
       if (last.attempt.n !== attempt) continue;
       const run = Number(/\/actions\/runs\/(\d+)/.exec(last.run.details_url ?? "")?.[1]);
       if (!run) { never.push(name); continue; }
@@ -343,25 +342,32 @@ export class TrainWrites {
     }
     const result = await ghRerunRuns(this.w, grant.value, this.reach.exec, { repo, head: sha, runIds: [...again] });
     if (result.code !== 0 || result.signal) return this.said(result);
-    if (missing && !again.size) return (isProbe(this.rows, sha) ? await this.startProbe(sha, wait) : null) ?? this.start(sha, grant.value);
-    return never.length && !again.size ? refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here`) : known(null);
+    if (again.size) return known(null);
+    const started = missing.length ? (isProbe(this.rows, sha) ? await this.startProbe(sha, wait) : null) ?? await this.start(sha, missing, grant.value) : known(null);
+    if (!never.length || started.is === "unknown") return started;
+    // This one is about checks that failed, so what it says of them must not be taken for the refusal of a missing one.
+    const also = started.is === "refused" ? `; ${started.reason.replace(FOR_GOOD, "")}` : "";
+    return refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here${also}`);
   }
 
   /**
-   * Starts a check that never appeared, once: its workflows again, or, when GitHub started none, the PR closed and opened again. GitHub
-   * itself says whether that was done before: by the attempts of the runs, and by the PR's history.
+   * Starts checks that never appeared, once: the workflows that run them again, each only when it has a run here, or, when GitHub started
+   * none at all, the PR closed and opened again. No other workflow is started: its jobs have their results, and none of them is this check.
+   * GitHub itself says whether that was done before: by the attempts of the runs, and by the PR's history.
    */
-  private async start(sha: string, grant: GuardedRepo): Promise<Answer<null>> {
+  private async start(sha: string, missing: string[], grant: GuardedRepo): Promise<Answer<null>> {
     const { repo } = this.rows;
     const runs = await runsOf(this.reach, sha);
     if (runs.is !== "known") return runs;
     const here = runs.value.filter((run) => run.head_sha === sha);
     if (here.some((run) => run.status !== "completed")) return unknown("its workflows still run");
-    const once = here.filter((run) => (run.run_attempt ?? 1) === 1);
-    if (here.length && !once.length) return refused(`${FOR_GOOD}the check did not appear when all workflows ran again`);
-    const rerun = await ghRerunRuns(this.w, grant, this.reach.exec, { repo, head: sha, runIds: once.map(({ id }) => id), all: true });
-    if (rerun.code !== 0 || rerun.signal) return this.said(rerun);
-    if (here.length) return known(null);
+    if (here.length) {
+      const own = here.filter((run) => missing.some((name) => this.workflowsOf(name).includes(fileOf(run) ?? "")));
+      const once = own.filter((run) => (run.run_attempt ?? 1) === 1);
+      if (once.length) return this.said(await ghRerunRuns(this.w, grant, this.reach.exec, { repo, head: sha, runIds: once.map(({ id }) => id), all: true }));
+      const why = missing.flatMap((name) => this.whyMissing(name, own) ?? []);
+      return why.length ? refused(`${MISSING}${why.join(" ")}`) : unknown("the workflows of the missing checks did not start, and these may be skipped");
+    }
     const pulls = await this.pulls(sha);
     if (pulls.is !== "known") return pulls;
     const own = pulls.value.filter((pull) => this.isOnDefault(pull));
@@ -372,12 +378,26 @@ export class TrainWrites {
     if (past.is !== "known") return past;
     const reopened = past.value.timelineItems?.nodes;
     if (!Array.isArray(reopened)) return unknown("GitHub's answer has no history of the PR");
-    if (reopened.length) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
+    if (reopened.length) return refused(`${MISSING}GitHub started no workflow, also when the PR was opened again`);
     for (const state of ["closed", "open"] as const) {
       const result = await ghTrainPrState(this.w, grant, this.reach.exec, { repo, number, state });
       if (state === "open" && (result.code !== 0 || result.signal)) return this.said(result);
     }
     return known(null);
+  }
+
+  private workflowsOf(name: string): string[] {
+    return this.rows.train.workflows?.[name] ?? [];
+  }
+
+  /** Why nothing here can start this check, and what a person can do. `own`: the runs of the missing checks' workflows. Null: it may be skipped, as the next read of the checks finds. */
+  private whyMissing(name: string, own: WorkflowRun[]): string | null {
+    const { repo, train } = this.rows, want = train.expected.find((one) => one.name === name), files = this.workflowsOf(name);
+    if (want && want.app !== "github-actions") return `"${name}" is no job of GitHub Actions, so it cannot be started from here.`;
+    if (own.some((run) => files.includes(fileOf(run) ?? ""))) return `"${name}" did not appear when its workflow ran again.`;
+    if (want?.maySkip) return files.length ? null : `"${name}" may be skipped, but no run has shown yet which workflow it belongs to, so nobody can tell whether that did not start.`;
+    const what = files.length ? `its workflow (${files.map((file) => file.split("/").at(-1)).join(", ")}) did not start for this car` : "no workflow that is known to run it started for this car";
+    return `"${name}": ${what}. If only some cars need it, an operator can mark it as one that may be skipped ("maySkip": true in merge expected --repo ${repo} set).`;
   }
 
   private async cancelRuns(sha: string, only: number[] | null): Promise<Answer<null>> {

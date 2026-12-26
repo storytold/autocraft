@@ -1,5 +1,5 @@
 // The attempts of an expected check, and when a skipped job counts as passed.
-import type { Attempt, Check, Failure, Train } from "./types.ts";
+import type { Attempt, Check, Failure, Tip, Train } from "./types.ts";
 
 type Want = Train["expected"][number];
 const MIN_MS = 60_000;
@@ -103,4 +103,21 @@ export function skipCounts(checks: Check[], want: Want, now: number): "yes" | "n
   const repaired = others.filter(({ attempts }) => attempts.some((attempt) => broke(attempt) && before(attempt)));
   const since = Math.max(...repaired.map(({ attempts }) => attempts.at(-1)?.endedAt ?? now));
   return now - since < FOLLOWS_MS && since > (skip.endedAt ?? 0) ? "not yet" : "yes";
+}
+
+/** The missing checks of a commit whose jobs have all ended that only some cars run, and whose workflow is known. */
+export function missingOptional(checks: Check[], train: Train): Want[] {
+  if (!checks.length || checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)))) return [];
+  return train.expected.filter((want) => want.maySkip && train.workflows?.[want.name]?.length && !attemptsFor(checks, want).length);
+}
+
+/**
+ * The train with the checks that count for this commit. One that may be skipped does not when GitHub did not start its workflow here, as
+ * for a path filter that no changed file fits: then nothing reports it. A workflow that has a run without that job still owes it.
+ */
+export function neededOn(tip: Tip, train: Train): Train {
+  const { checks, started } = tip;
+  if (checks.is !== "known" || !started?.length) return train;
+  const left = missingOptional(checks.value, train).filter(({ name }) => !train.workflows![name]!.some((file) => started.includes(file)));
+  return left.length ? { ...train, expected: train.expected.filter((want) => !left.includes(want)) } : train;
 }

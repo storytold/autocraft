@@ -295,9 +295,14 @@ test("writes whose answers were lost are found done: one branch, one PR, one mer
   assert.equal((await new TrainWrites(s.reach, { ...rows, cars: [] }).rerun(rerun)).is, "known", "a commit whose car is retired runs again");
   assert.equal(s.at(["rev-parse", `refs/heads/${carBranch(sha)}`]), sha, "its branch is pushed again first");
   assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --failed/.test(what)).length, 1);
-  // A check that never appears: all workflows run again once, and then nothing helps.
+  // A check that never appears: its workflow runs again once, and then nothing helps.
   const start = { ...rerun, checks: [{ name: "lint", attempt: 0 }] };
-  s.github.workflows = [{ id: 5, status: "completed", head_sha: sha, run_attempt: 1 }];
+  rows.train.workflows = { lint: [".github/workflows/ci.yml"], book: [".github/workflows/book.yml"] };
+  s.github.workflows = [{ id: 5, status: "completed", head_sha: sha, run_attempt: 1, path: ".github/workflows/ci.yml" }];
+  // What passed is not restarted for a check whose workflow did not start here, or that no workflow is known to run.
+  for (const [name, why] of [["book", /for good: .*\"book\\": its workflow \(book\.yml\) did not start for this car\..*merge expected/], ["other", /for good: .*\"other\\": no workflow that is known/]] as const)
+    assert.match(JSON.stringify(await writes.rerun({ ...rerun, checks: [{ name, attempt: 0 }] })), why);
+  assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 0);
   assert.equal((await writes.rerun(start)).is, "known");
   assert.equal(s.github.calls.filter((what) => /^gh run rerun 5 --repo/.test(what)).length, 1);
   s.github.workflows[0]!.run_attempt = 2;
@@ -464,6 +469,28 @@ test("a probe is started by hand on its own branch, each workflow once, and is t
   const asked = starts();
   assert.equal((await new TrainWrites(s.reach, { ...docs, waits }).open(open)).is, "refused");
   assert.equal(starts(), asked);
+});
+
+test("the workflows GitHub started for a car are read once all have ended, when a check is missing that may be skipped", async () => {
+  const s = await setup();
+  const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" })]);
+  const [ci, docs] = [".github/workflows/ci.yml", ".github/workflows/docs.yml"];
+  rows.train.expected.push({ name: "book", app: "github-actions", usualMs: 60_000, maySkip: true });
+  rows.train.workflows = { test: [ci], book: [docs] };
+  s.github.pulls.push({ number: 900, ref: carBranch(sha), head: sha, state: "OPEN", base: s.base });
+  s.github.runs.push({ id: 5, name: "test", conclusion: "success", started: NOW });
+  const run = (id: number, path: string, status: string) => ({ id, status, head_sha: sha, run_attempt: 1, event: "pull_request", path, check_suite_id: 1 });
+  s.github.workflows = [run(5, ci, "completed"), run(6, docs, "queued")];
+  const read = async (from: Rows, at = NOW + 10 * 60_000) => (await worldOf(s.reach).read(from, at)).tips[0]!;
+  assert.equal((await read(rows)).started, undefined, "a run without a job yet may still bring the check");
+  s.github.workflows.pop();
+  assert.equal((await read(rows, NOW + 60_000)).started, undefined, "GitHub may still start one");
+  const tip = await read(rows);
+  assert.deepEqual(tip.started, [ci]);
+  const asked = () => s.github.calls.filter((what) => what.includes(`actions/runs?head_sha=${sha}`)).length;
+  const before = asked();
+  assert.deepEqual((await read({ ...rows, tips: [tip] })).started, [ci]);
+  assert.equal(asked(), before, "the same checks, so the same runs");
 });
 
 test("a car's PR tells what the default branch had at its opening that the car lacks, and keeps that answer", async () => {

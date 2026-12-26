@@ -7,7 +7,7 @@ import { wakeMergeLane } from "../data/merge/index.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
 import { decide } from "./decide.ts";
 import { landingBar } from "./eligible.ts";
-import { withRequired, type Expected } from "./expected.ts";
+import { withRequired, workflowsSeen, type Expected } from "./expected.ts";
 import type { Outside, Result, Rows } from "./io.ts";
 import type { Parts } from "./parts.ts";
 import { toldOf } from "./told.ts";
@@ -83,9 +83,11 @@ export async function look(db: Db, rows: Rows, o: Pick<Parts, "world" | "strict"
   // The rules are read with whether they want branches up to date. Until they were read once, no list is whole, so nothing passes.
   const names = recalledRequired(rows.repo)?.names ?? rows.expected.required;
   const required = names && [...names].toSorted();
-  const expected: Expected = { ...rows.expected, required, checks: required ? withRequired(rows.expected.checks, required, outside.tips) : rows.expected.checks };
+  const checks = required ? withRequired(rows.expected.checks, required, outside.tips) : rows.expected.checks;
+  const workflows = workflowsSeen(checks.map(({ name }) => name), outside.tips, rows.expected.workflows);
+  const expected: Expected = { ...rows.expected, required, checks, workflows };
   const { entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, train } = rows;
-  return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? expected.checks : [] }, entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
+  return { outside, expected, snapshot: { train: { ...train, strict, expected: required ? checks : [], workflows }, entries, culprits, cars, verdicts, jobs, waits, told, landedToday, leftovers, ...outside } };
 }
 
 const knownReads = (prs: Outside["prs"]): Record<number, PrRead> => Object.fromEntries(Object.entries(prs).flatMap(([id, a]) => (a.is === "known" ? [[Number(id), a.value]] : [])));
@@ -96,8 +98,10 @@ function newTips(rows: Rows, outside: Outside): Result[] {
   const newer = <T>(now: Answer<T>, was: Answer<T> | undefined): Answer<T> => (now.is === "known" || was?.is !== "known" ? now : was);
   return outside.tips.flatMap((t) => {
     const was = stored.get(t.sha);
-    const tip: Tip = { sha: t.sha, tree: t.tree, pull: newer(t.pull, was?.pull), checks: newer(t.checks, was?.checks), conflict: newer(t.conflict, was?.conflict), behind: newer(t.behind, was?.behind) };
-    const said = (x: Tip | undefined) => x && JSON.stringify([x.pull, x.checks, x.conflict, x.behind]);
+    // It belongs to the checks it was read with.
+    const { started } = t.checks.is === "known" || !was ? t : was;
+    const tip: Tip = { sha: t.sha, tree: t.tree, pull: newer(t.pull, was?.pull), checks: newer(t.checks, was?.checks), conflict: newer(t.conflict, was?.conflict), behind: newer(t.behind, was?.behind), ...(started && { started }) };
+    const said = (x: Tip | undefined) => x && JSON.stringify([x.pull, x.checks, x.conflict, x.behind, x.started]);
     return said(tip) === said(was) ? [] : [{ is: "tip", tip } as const];
   });
 }

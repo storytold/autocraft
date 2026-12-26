@@ -372,6 +372,22 @@ test("no engine but the old one runs a repo without the operator's list of check
   assert.deepEqual(withRequired(all, ["gate"], []).map((c) => c.name), ["test", "new", "gate"]);
 });
 
+test("the workflow of a check that no car in flight ran is known from an older car, and stays known", async () => {
+  const w = await setup([1], "new");
+  const { gh, parts } = outside();
+  const name = "mdBook build / gate (ubuntu-24.04)", workflow = ".github/workflows/book.yml";
+  await setExpected(w.db, "app", JSON.stringify([{ name: "test", app: "github-actions", usualMs: 10 * MIN }, { name, app: "github-actions", usualMs: 10 * MIN, maySkip: true }]), "ola");
+  const no = { is: "unknown", why: "" } as const;
+  const checks = known([{ name, app: "github-actions", attempts: [{ n: 1, state: "success", startedAt: 1, endedAt: 2, failure: null }], workflow }]);
+  await w.db.prepare("INSERT INTO train_tips (repo, sha, tree, answers) VALUES ('app', 'old', 'tree-old', ?)").run(JSON.stringify({ pull: no, checks, conflict: no, behind: no }));
+  await w.db.prepare("INSERT INTO train_cars (repo, id, kind, parent, members, tip_sha, tip_tree, built_on, base_sha, base_tree, created_at, state, ended_at) VALUES ('app', '0.1', 'train', '', '[]', 'old', 'tree-old', 'm', 'm', 'tm', 1, 'landed', 2)").run();
+  const seen = async () => (await load(w.db, "app", gh.now))!.train.workflows?.[name];
+  assert.deepEqual(await seen(), [workflow]);
+  await passes(w, parts, gh, 2);
+  await w.db.prepare("DELETE FROM train_cars WHERE id = '0.1'").run();
+  assert.deepEqual(await seen(), [workflow]);
+});
+
 test("the health page says when the cars of the old train hold the switch up, and only then", async () => {
   const w = await setup([1], "old");
   const since = Date.parse(T0), switching = async () => (await loadTrainHealth(w.db, since + 20 * MIN)).find((t) => t.repo === "app")?.switching ?? null;

@@ -1,6 +1,7 @@
 // The rules of the merge train: from what one step knows to what it does. Pure: no clock, no I/O, no randomness.
 // Each rule acts only on known facts. What is unknown is collected in one place (housekeeping) and becomes a wait.
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
+import { neededOn } from "./attempts.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
 import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
@@ -99,7 +100,7 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
   let reading = v.line[found]?.reading ?? null;
   if (found < 0 && tip?.checks.is === "known" && testsOwnCode(tip)) {
     const baseline = excused(v.s.tips, v.line.slice(0, at + 1).map(({ car }) => car), v.s.train);
-    reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now), v.summaries);
+    reading = readChecks(tip.checks.value, null, neededOn(tip, v.s.train), baseline, v.now, logsGivenUp(v.s, tip.sha, v.now), v.summaries);
   }
   const same = reading?.ended ? reading.failed.filter((failed) => failuresIn(failed.signature).some((one) => open.includes(one))) : [];
   return same.some((failed) => {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
-import { FOR_GOOD, due, tried, unanswered } from "../src/train/retry.ts";
+import { FOR_GOOD, MISSING, due, tried, unanswered } from "../src/train/retry.ts";
 import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
 
 const MIN = 60_000;
@@ -1001,6 +1001,51 @@ test("a check that only some cars run passes when its job is skipped, unless a j
   const pick_ = (...ago: number[]) => { const one = tip("", check("pick", "setup", "ok")); endedAgo(one, ...ago); return one.checks.is === "known" ? one.checks.value : []; };
   const old = (() => { const one = endedAgo(tip("", check("windows", "skipped")), 60); return one.checks.is === "known" ? one.checks.value : []; })();
   assert.deepEqual([lands([...green, ...old, ...pick_(61, 1)]), lands([...green, ...old, ...pick_(61, 30)]), lands([...green, ...old, ...pick_(40, 1)])], [false, true, true]);
+});
+
+test("a check that only some cars run is not needed where GitHub did not start its workflow, and is needed in any other case", () => {
+  const book = "mdBook build / gate", CI = "ci.yml", BOOK = "book.yml";
+  const lands = (o: { maySkip?: boolean; runs?: string[]; known?: string[]; checks?: Check[] } = {}) => {
+    const s = oneCar(1, []);
+    s.train.expected.push({ name: book, app: "ci", usualMs: 60 * MIN, ...(o.maySkip === false ? {} : { maySkip: true }) });
+    s.train.workflows = { test: [CI], [book]: o.known ?? [BOOK] };
+    s.tips = [tip("car1", o.checks ?? check("test", "ok"), { started: o.runs ?? [CI] })];
+    return landings(step(s)).length === 1;
+  };
+  assert.equal(lands(), true);
+  assert.equal(lands({ maySkip: false }), false, "every car needs it");
+  assert.equal(lands({ runs: [BOOK, CI] }), false, "its workflow has a run without the job");
+  assert.equal(lands({ known: [] }), false, "nobody knows its workflow");
+  assert.equal(lands({ runs: [] }), false, "the runs were not read");
+  for (const other of ["runs", "cancelled", ["t1"]] as Run[]) assert.equal(lands({ checks: check("test", other) }), false, `another check: ${String(other)}`);
+  assert.equal(lands({ checks: [...check("test", "ok"), ...check("lint", "runs")] }), false, "a job goes on that may come before it");
+  assert.equal(lands({ checks: [...check("test", "ok"), ...check(book, "cancelled")] }), false);
+});
+
+test("a car that lacks a check nothing can start is told of once and stays, and a car above that passes lands it", () => {
+  const refused: Wait = unanswered(tried(undefined, "rerun:car1", NOW - 5 * MIN), { is: "refused", text: `${MISSING}"book" did not start` }, NOW - 5 * MIN);
+  const opened = { pull: known({ number: 900, state: "open" as const, openedAt: NOW - 200 * MIN, lacked: known("nothing" as const) }) };
+  const stuck = (...runs: Run[]) => {
+    const s = oneCar(2, [], { waits: [{ ...refused, nextAt: NOW + MIN }] });
+    s.train.expected.push({ name: "book", app: "ci", usualMs: 60 * MIN });
+    s.tips = [tip("car1", check("test", ...runs), opened)];
+    return s;
+  };
+  const s = stuck("ok"), acts = step(s);
+  assert.deepEqual(acts.map((act) => act.do), ["tell"]);
+  assert.match(pick(acts, "tell")[0]!.row.body, /"book" did not start/);
+  assert.deepEqual(step(apply(s, acts)), []);
+  s.entries.push(entry(3, { carId: "1.2" }));
+  s.prs[3] = known(read(3));
+  s.cars.push(car("1.2", [3], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+  s.tips.push(tip("car2", [...check("test", "ok"), ...check("book", "ok")]));
+  assert.deepEqual(landings(step(s)), ["1.2"]);
+  // The refusal is about the missing check only: one that failed once still has to fail again before anybody goes out for it.
+  const red = stuck(["t1"]);
+  red.tips.push(probed("ok"));
+  red.waits[0]!.nextAt = NOW;
+  const next = step(red);
+  assert.deepEqual([outs(next), pick(next, "rerun").map((act) => act.checks.map(({ name }) => name))], [[], [["test", "book"]]]);
 });
 
 test("a run that was skipped says nothing about a failure", () => {

@@ -171,7 +171,7 @@ export async function expectedText(db: Db, repo: string, propose = false): Promi
   const { checks, required } = rows.expected;
   return [
     checks.length ? `${checks.length} checks` : "no list is set, so the new merge engine cannot run the repo",
-    ...checks.map((c) => `  ${c.name} (${c.app || "commit status"}, about ${Math.round(c.usualMs / 60_000)} min${c.maySkip ? ", may be skipped" : ""})${required?.includes(c.name) ? ", required by GitHub's rules" : ""}`),
+    ...checks.map((c) => `  ${c.name} (${c.app || "commit status"}, about ${Math.round(c.usualMs / 60_000)} min${c.maySkip ? `, may be skipped (${rows.expected.workflows?.[c.name]?.join(", ") || "no run has shown its workflow yet"})` : ""})${required?.includes(c.name) ? ", required by GitHub's rules" : ""}`),
     ...(required?.filter((name) => !checks.some((c) => c.name === name)) ?? []).map((name) => `  ${name}: added, GitHub's rules require it`),
     ...(required ? [] : ["GitHub's rules are not read yet: the first step of the new engine reads them"]),
   ].join("\n");
