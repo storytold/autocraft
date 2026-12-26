@@ -33,9 +33,25 @@ export function usedBuilds({ jobs, cars }: Pick<Snapshot, "jobs" | "cars">, head
   return jobs.flatMap((job) => (job.kind === "build" && job.result && ground.has(job.input.on) ? [job.result] : []));
 }
 
-/** The last build that was given the resolution of a conflict and met it all the same: what resolved it until then does not fit. */
-export const misfit = (jobs: readonly Job[], key: string): Job | undefined =>
-  jobs.findLast((job) => job.kind === "build" && job.input.resolutions.includes(key) && job.result?.conflicts.some((one) => one.key === key));
+type Met = { entry: number; key: string };
+type Resolving = Extract<Job, { kind: "resolution" }>;
+const isOf = ({ entry, key }: Met) => (one: Met) => one.entry === entry && one.key === key;
+const resolving = (jobs: readonly Job[], met: Met) => jobs.filter((job): job is Resolving => job.kind === "resolution" && isOf(met)(job.input) && job.result?.resolved === true);
+/** The name of a resolution in a build's input. One that came after a misfit has its own, or the same build would not be made again with it. */
+const nameOf = ({ key, input }: Resolving) => (input.after === undefined ? input.key : key);
+
+/** The last build that was given a resolution of the conflict and met it all the same: what resolved it until then does not fit. */
+export function misfit(jobs: readonly Job[], met: Met): Job | undefined {
+  const names = resolving(jobs, met).map(nameOf);
+  return jobs.findLast((job) => job.kind === "build" && job.result?.conflicts.some(isOf(met)) && names.some((name) => job.input.resolutions.includes(name)));
+}
+
+/** The name of the resolution that stands for the conflict. Null: none does. */
+export function resolutionOf(jobs: readonly Job[], met: Met): string | null {
+  const since = misfit(jobs, met)?.requestedAt ?? -Infinity;
+  const last = resolving(jobs, met).findLast((job) => job.requestedAt > since);
+  return last ? nameOf(last) : null;
+}
 
 export function look(s: Snapshot, now: number): View {
   const cars: Car[] = [];

@@ -1,8 +1,8 @@
 // What goes on beside the rules: questions for the model, runs that hang, branches nobody needs, and the waits.
-import type { Answer, Job, Tip } from "./types.ts";
+import type { Answer, Job, Tip, Wait } from "./types.ts";
 import { rerunOf, testsOwnCode, type Failed } from "./checks.ts";
 import { headAgrees } from "./landing.ts";
-import { isNotAsked, overdue, shouldTell } from "./retry.ts";
+import { hasNoSessionLeft, isNotAsked, overdue, SESSIONS, shouldTell } from "./retry.ts";
 import { unexplained } from "./search.ts";
 import {
   ask, baseTrees, causes, entryOf, isLive, jobKey, logsGivenUp, logWait, mayTry, misfit, pullOf, readOf, refusedForGood, rerun, runIsOver, tell, usedBuilds, type View,
@@ -46,7 +46,7 @@ function askForAnswers(v: View): void {
       if (isForModel(failed) && testsOwnCode(tip)) ask(v, diagnosis(v, car.tip.sha, failed), `${failed.check} failed on ${car.tip.sha}`);
   for (const { entry, key, personOnly } of usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null).flatMap((built) => built.conflicts)) {
     if (personOnly || !isLive(entryOf(v, entry)) || v.leaving.has(entry)) continue;
-    const failed = misfit(v.s.jobs, key), input = { entry, key, ...(failed ? { after: failed.key } : {}) };
+    const failed = misfit(v.s.jobs, { entry, key }), input = { entry, key, ...(failed ? { after: failed.key } : {}) };
     ask(v, { key: jobKey({ kind: "resolution", input }), requestedAt: v.now, kind: "resolution", input, result: null }, `entry ${entry} conflicts`);
   }
 }
@@ -168,11 +168,20 @@ function stillOpen(v: View, what: string, isStale: (at: number) => boolean): boo
 
 const READS = ["head", "rooted", "strict", "pr", "commit", "newer", "checks", "log", "pull", "conflict", "behind", "lacked", "still"];
 
+/** Once for a conflict, whichever bases met it. */
+function tellOfConflict(v: View, wait: Wait): void {
+  const job = v.s.jobs.find(({ key }) => wait.what === `job:${key}`), entry = job?.kind === "resolution" ? entryOf(v, job.input.entry) : undefined;
+  if (job?.kind !== "resolution" || entry?.state !== "waiting" || v.leaving.has(entry.id)) return;
+  const body = `#${entry.pr} (${entry.sha.slice(0, 7)}) conflicts with what comes before it in the merge train, and ${SESSIONS} sessions did not resolve that for good. No more are started for this conflict (${job.input.key.slice(0, 10)}). The PR keeps its place and is tried again on each later base.`;
+  tell(v, `sessions:${entry.id}:${job.input.key}`, null, body, "its sessions are used up");
+}
+
 /** Record a try on each unknown, close the waits that were answered, and tell a person once about the long ones. */
 function keepWaits(v: View, isStale: (at: number) => boolean): void {
   const unknown = unknowns(v);
   for (const [what, why] of unknown) if (mayTry(v, what)) v.acts.push({ do: "wait", wait: what, why });
   for (const wait of v.s.waits) {
+    if (hasNoSessionLeft(wait)) tellOfConflict(v, wait);
     if (v.acts.some((act) => "wait" in act && act.wait === wait.what)) continue;
     const open = READS.includes(wait.what.split(":")[0] ?? "") ? unknown.has(wait.what) : stillOpen(v, wait.what, isStale);
     if (open === false) v.acts.push({ do: "answered", wait: wait.what, why: "it is known, done, or no longer needed" });

@@ -3,9 +3,19 @@ import type { Entry, Job, Wait } from "./types.ts";
 
 /** How a refusal begins that no later try can change. Any other refusal may be over the next time. */
 export const FOR_GOOD = "for good: ";
-/** How a refusal begins when nobody was asked for an answer: a person hears nothing of such a wait. */
+/**
+ * Sessions for one conflict, whatever they ended with: none left a resolution that fits. When all were on the commit it is met on now,
+ * the entry goes out and a person is asked; when some were on others, it waits for a commit it merges onto, without another session.
+ * One that found that its base takes no resolution does not count.
+ */
+export const SESSIONS = 2;
+/** How a refusal begins when nobody was asked for an answer, so that a person does not hear of a wait for one. */
 export const NOT_ASKED = "not asked: ";
-export const isNotAsked = ({ last }: Wait): boolean => last?.is === "refused" && last.text.startsWith(NOT_ASKED);
+/** The same for a conflict that has had all its sessions. */
+export const NO_SESSION_LEFT = `${NOT_ASKED}no session is left: `;
+const refusedWith = (start: string) => ({ last }: Wait): boolean => last?.is === "refused" && last.text.startsWith(start);
+export const isNotAsked = refusedWith(NOT_ASKED);
+export const hasNoSessionLeft = refusedWith(NO_SESSION_LEFT);
 
 const FIRST_MS = 30_000;
 const LONGEST_MS = 10 * 60_000;

@@ -9,8 +9,8 @@ import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
-  DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, misfit, nextId, no, proof, pullOf,
-  proofOn, readOf, refusedForGood, rerun, riders, runIsOver, tell, under, yes, type Placed, type View,
+  DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
+  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -419,20 +419,15 @@ const stillWait = (v: View, entries: number[]) => entries.every((id) => entryOf(
 
 function mayRide(v: View, entry: Entry, on: string): boolean {
   if (entry.state !== "waiting" || v.leaving.has(entry.id) || !readOf(v, entry.id)) return false;
-  return conflictsOf(v, [entry.id], on).every((key) => isResolved(v, key));
+  return conflictsOf(v, [entry.id], on).every((met) => resolutionOf(v.s.jobs, met) !== null);
 }
 
 /** The conflicts that builds met with these entries: on one commit, or on any. */
-function conflictsOf(v: View, entries: number[], on: string | null): string[] {
+function conflictsOf(v: View, entries: number[], on: string | null): Built["conflicts"] {
   const builds = v.s.jobs.flatMap((job) => (job.kind === "build" && (on === null || job.input.on === on) && job.result ? [job.result] : []));
-  const met = builds.flatMap((built) => built.conflicts).filter((conflict) => entries.includes(conflict.entry));
-  return [...new Set(met.map((conflict) => conflict.key))].toSorted();
+  return builds.flatMap((built) => built.conflicts).filter((conflict) => entries.includes(conflict.entry));
 }
-const isResolved = (v: View, key: string) => {
-  const since = misfit(v.s.jobs, key)?.requestedAt ?? -Infinity;
-  return v.s.jobs.some((job) => job.kind === "resolution" && job.input.key === key && job.result?.resolved && job.requestedAt > since);
-};
-const resolutionsFor = (v: View, entries: number[]) => conflictsOf(v, entries, null).filter((key) => isResolved(v, key));
+const resolutionsFor = (v: View, entries: number[]) => [...new Set(conflictsOf(v, entries, null).flatMap((met) => resolutionOf(v.s.jobs, met) ?? []))].toSorted();
 
 /** Give cars a pull request, lowest first, while fewer than the allowed runs are in progress. Probes do not count. */
 function startRuns(v: View): void {

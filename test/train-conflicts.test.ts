@@ -153,12 +153,12 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
 function waiting(t: Awaited<ReturnType<typeof setup>>) {
   const known = <T>(value: T) => ({ is: "known", value }) as const, hour = Date.now() - 3_600_000;
   const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: hour, approval: { by: "mira", at: hour, how: "person" }, needsPin: null, state: "waiting", carId: null, out: null, cleared: [] };
-  const jobs: Job[] = [], waits: Wait[] = [];
+  const jobs: Job[] = [], waits: Wait[] = [], told: string[] = [];
   const decided = async (on: string): Promise<Action[]> => {
     const tree = await t.git.git.must(["rev-parse", `${on}^{tree}`]), now = Date.now();
     return decide({
       train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [], strict: known(false), dailyLimit: null },
-      entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told: [], head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
+      entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told, head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
       prs: { 1: known({ at: now, state: "open", draft: false, base: "main", head: t.head(1), hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) }) },
     } as Snapshot, now);
   };
@@ -177,7 +177,7 @@ function waiting(t: Awaited<ReturnType<typeof setup>>) {
     assert.deepEqual((await built(on)).placed, [1]);
     assert.deepEqual((await decided(on)).flatMap((act) => (act.do === "cars" ? act.insert.map((car) => [car.on, car.members]) : [])), [[on, [1]]]);
   };
-  return { jobs, waits, decided, asked, built, rows, start, old, rides };
+  return { jobs, waits, told, decided, asked, built, rows, start, old, rides };
 }
 const nothing = { state: "done", outcome: "nothing-to-do", result: { summary: "nothing" } } as const;
 
@@ -197,23 +197,31 @@ test("an entry whose PR has a newer commit asks for no session and nobody hears 
   await w.rides(t.commit("main\n", taken));
 });
 
-test("a conflict met on two bases gets no third session when one on each left nothing, and its entry waits for a base that takes it", async () => {
-  const t = await setup(1), w = waiting(t), bases = [t.car("one"), t.car("one")];
+test("a conflict that two bases left without a resolution gets no further session: maintainers hear it once, and its entry waits for a base that takes it", async () => {
+  const t = await setup(1), w = waiting(t), bases = [t.car("one"), t.car("one"), t.car("one")];
   let last: Done | null = null, job: Awaited<ReturnType<typeof w.asked<"resolution">>> | undefined;
   for (const [i, base] of bases.entries()) {
     await w.built(base);
     if (!job) w.jobs.push(job = await w.asked("resolution", base));
     const { done } = await w.start(job, base), session = await t.until(`session ${i + 1}`, async () => (await t.sessions(1))[i]);
     assert.equal(session.trigger.base, base);
-    // The first base goes out of use before its session ends.
-    if (i === 0) { await t.db.prepare("DELETE FROM train_waits").run(); await done; }
-    await moveTask(t.db, session.id, ["queued", "running"], { ...nothing, at: new Date().toISOString() });
+    // Each base but the last goes out of use before its session ends. The first session finds its base gone, which is no try.
+    if (i < 2) { await t.db.prepare("DELETE FROM train_waits").run(); await done; }
+    await moveTask(t.db, session.id, ["queued", "running"], { ...nothing, ...(i === 0 ? { result: { summary: "gone", carBase: { base, why: "gone", detail: "" } } } : {}), at: new Date().toISOString() });
     last = await done;
   }
   w.waits.push(w.old(job!, last!));
-  assert.equal((await t.sessions(1)).length, 2);
-  assert.deepEqual((await w.decided(bases[1]!)).filter((act) => act.do === "tell" || act.do === "out"), []);
-  await w.rides(t.commit("main\n", bases[1]));
+  assert.equal((await t.sessions(1)).length, 3);
+  const heard = async () => (await w.decided(bases[2]!)).flatMap((act) => (act.do === "tell" || act.do === "out" ? [act] : []));
+  const [tell] = await heard();
+  assert.ok(tell?.do === "tell" && tell.row.pr === null && /No more are started/.test(tell.row.body));
+  w.told.push(tell.row.key);
+  // Another base has a wait of its own.
+  w.waits[0]!.firstAt++;
+  assert.deepEqual(await heard(), []);
+  const open = async (state: Entry["state"]) => actOf({ reach: t.reach }).perform([], { ...w.rows(bases[2]!), entries: [{ id: 1, state } as Entry], jobs: [], unsent: [tell.row] }, Date.now(), () => {});
+  assert.deepEqual([await open("waiting"), await open("riding")], [[], [{ is: "sent", key: tell.row.key }]]);
+  await w.rides(t.commit("main\n", bases[2]));
 });
 
 test("a resolution with which a build met the conflict again counts no more: another session is asked for, and its work goes into the next build", async () => {
@@ -223,8 +231,9 @@ test("a resolution with which a build met the conflict again counts no more: ano
   assert.match(JSON.stringify(await (await w.start(first, one)).done), /"resolved":true/);
   w.jobs.push({ ...first, result: { resolved: true, why: "" } });
   const again = await w.asked("build", two), tip = { sha: two, tree: "" };
+  const met: Built = { tip, base: tip, sync: null, pin: null, placed: [], contained: [], conflicts: [{ entry: 1, key, personOnly: false }] };
   assert.deepEqual(again.input.resolutions, [key]);
-  w.jobs.push({ ...again, result: { tip, base: tip, sync: null, pin: null, placed: [], contained: [], conflicts: [{ entry: 1, key, personOnly: false }] } });
+  w.jobs.push({ ...again, result: met });
   const next = await w.asked("resolution", two), { done } = await w.start(next, two);
   const session = await t.until("the session", async () => (await t.sessions(1))[0]);
   assert.equal(session.trigger.base, two);
@@ -232,7 +241,11 @@ test("a resolution with which a build met the conflict again counts no more: ano
   assert.match(JSON.stringify(await done), /"resolved":true/);
   assert.deepEqual((await w.asked("build", three)).input.resolutions, []);
   w.jobs.push({ ...next, result: { resolved: true, why: "" } });
-  assert.deepEqual((await w.asked("build", three)).input.resolutions, [key]);
+  // Also on the same base, where the build before had the same entries.
+  const [same, later] = [await w.asked("build", two), await w.asked("build", three)];
+  assert.deepEqual([same.key === again.key, same.input.resolutions, later.input.resolutions], [false, [next.key], [next.key]]);
+  w.jobs.push({ ...same, result: met });
+  assert.equal((await w.asked("resolution", two)).input.after, same.key);
 });
 
 test("a round over many conflicts costs the database what a round over one does", { skip: testRedirect() ? false : "round trips are counted on Postgres only" }, async () => {
