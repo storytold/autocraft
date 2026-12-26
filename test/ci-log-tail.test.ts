@@ -76,8 +76,9 @@ test("a hostile huge line above a cut tail is read in bounded time", () => {
   // Many unclosed `panicked at '` on one 520 KB line made the panic pattern rescan the line once per occurrence.
   const hostile = "panicked at '".repeat(40_000);
   const log = [`${stamp(0)} ##[group]Run cargo test`, `${stamp(1)} ${hostile}`, ...Array.from({ length: 200 }, (_, i) => `${stamp(i)} ${"summary line ".repeat(5)}`), `${stamp(2)} ##[error]Process completed with exit code 1.`].join("\n");
-  const started = Date.now();
+  // CPU time: a loaded machine's waits for a processor do not count.
+  const started = process.cpuUsage();
   const [step] = parseJobLog("test", log);
   assert.ok(step && step.tail.length <= STEP_TAIL);
-  assert.ok(Date.now() - started < 2000, "the read does not grow with the square of a line's length");
+  assert.ok(process.cpuUsage(started).user < 2_000_000, "the read does not grow with the square of a line's length");
 });

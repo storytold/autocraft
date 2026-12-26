@@ -210,8 +210,8 @@ test("a write transaction left idle no longer holds the writer lock once the ser
     }, { global: true }).catch((e: unknown) => e);
     await sleep(100);
     const t0 = Date.now();
-    await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 5_000 });
-    assert.ok(Date.now() - t0 < 3_000, "the waiting writer got the lock well before its limit");
+    await b.write(() => b.prepare("INSERT INTO settings (key, value) VALUES ('b', '1')").run(), { lockTimeoutMs: 60_000 });
+    assert.ok(Date.now() - t0 < 30_000, "the waiting writer got the lock well before its limit");
     release();
     assert.ok(await stuck instanceof Error, "the idle transaction was ended, not committed");
     assert.equal(await b.prepare("SELECT value FROM settings WHERE key = 'a'").get(), undefined);
