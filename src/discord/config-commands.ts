@@ -3,8 +3,9 @@
 // interaction carries the member's roles, so no Discord lookup is made. Anyone else gets one line, and nothing changes.
 //
 // Every change is audited under the actor `discord:<keyed hash of the user id>` (the hash the bot keeps for the user, never the id),
-// with the same audit kinds the operators' path writes, and details.via "discord" where the kind takes details. The operators' pages
-// and MCP tools stay as they are (src/dash/api/discord.ts). Replies are visible to the caller only.
+// with the same audit kinds the operators' path writes. details.via "discord" is set on the rows these handlers write with their own
+// details; the role panel, filing and offer rows are written by shared helpers that add no via, and their actor tells them apart.
+// The operators' pages and MCP tools stay as they are (src/dash/api/discord.ts). Replies are visible to the caller only.
 import type { Db } from "../db/index.ts";
 import { audit } from "./audit.ts";
 import type { Call, Interactions } from "./interactions.ts";
@@ -16,15 +17,14 @@ import { keyOrWritten, shownRepo } from "../owners.ts";
 import { loadRunnerRoles, markAlerts, markCommand, markReview, markRunner, markWatched, setDefaultRepo, setRunnerRoles } from "../data/discord/index.ts";
 import { removeUnqualified } from "../remote/restricted.ts";
 import { setReactEmoji, validReactEmoji } from "./react.ts";
-import { setRoleConfig, RoleConfigError } from "./role-panel.ts";
+import { COMMUNITY_MANAGER_ROLE, setRoleConfig, RoleConfigError } from "./role-panel.ts";
 import { plain } from "./reply.ts";
 import { addFilingRepo, FilingRepoError, removeFilingRepo, setOffered, type ReadRepo } from "./filing-repos.ts";
 
-/**
- * The Discord role of the Community Managers. Its members change AutoCraft's Discord settings from Discord. Fixed for every
- * deployment: a per-deployment setting would need a registry key, its settings page and its docs.
- */
-export const COMMUNITY_MANAGER_ROLE = "1559521790999662602";
+/** Discord's thread channel types: announcement, public and private threads. */
+const THREAD_TYPES = [10, 11, 12];
+/** Roles a server may allow to connect a Task Runner: the cap putRunnerRoles (src/dash/api/discord.ts) enforces too. */
+const RUNNER_ROLES_MAX = 50;
 
 /** `filing` is the GitHub reads a filing-only repo takes (src/discord/filing-repos.ts), the production ones when absent. */
 export type ConfigDeps = { db: Db; keys: DiscordKeys; filing?: { read?: ReadRepo; mint?: (owner: string, repo: string) => Promise<string> } };
@@ -50,7 +50,11 @@ const stateWord = (on: boolean): string => (on ? t("on") : t("off"));
 /** The actor the audit rows of a Discord user carry. */
 export const configActor = (keys: DiscordKeys, userId: string): string => `discord:${keys.hash("author", userId)}`;
 
-type Gate = { ok: true; actor: string; channelId: string | null; guildId: string | null } | { ok: false; line: string };
+/**
+ * `channelId` is the channel the switches act on: a thread's parent, which the bot's channel rows hold a thread under, when the payload
+ * names it. `thread` is set for any thread, so a thread the payload does not place is refused with the line to run it in the channel.
+ */
+type Gate = { ok: true; actor: string; channelId: string | null; guildId: string | null; thread: boolean } | { ok: false; line: string };
 
 /** Whether the caller may change the settings: a Discord user holding the Community Managers' role. */
 function gate(keys: DiscordKeys, call: Call): Gate {
@@ -58,10 +62,14 @@ function gate(keys: DiscordKeys, call: Call): Gate {
   if (!(call.interaction.member?.roles ?? []).includes(COMMUNITY_MANAGER_ROLE)) {
     return { ok: false, line: t("Only Community Managers can change AutoCraft's Discord settings from Discord. Nothing changed.") };
   }
-  return { ok: true, actor: configActor(keys, call.userId), channelId: call.interaction.channel_id ?? null, guildId: call.interaction.guild_id ?? null };
+  const ch = call.interaction.channel, thread = ch?.type !== undefined && THREAD_TYPES.includes(ch.type);
+  const channelId = thread ? (ch?.parent_id ?? null) : (call.interaction.channel_id ?? null);
+  return { ok: true, actor: configActor(keys, call.userId), channelId, guildId: call.interaction.guild_id ?? null, thread };
 }
 
 const NOT_REPORTED = (): string => t("The bot has not reported this channel, so its settings cannot change yet.");
+const IN_THREAD = (): string => t("Run it in the channel itself, not in a thread: this thread's channel is not known to the bot.");
+const CONTROL_PANEL_WARNING = (): string => t("The control panel shows tracked repos that need attention, maintainer logins and decision counts to everyone who can see this channel. Use a staff-only channel.");
 
 /** The channel switches of this channel: the mark, and its audit kind for each state. */
 const MARKS: Record<Exclude<Flag, "alerts">, { mark: (db: Db, channelId: string, on: boolean) => Promise<number>; on: string; off: string }> = {
@@ -137,15 +145,17 @@ export function installConfigCommands(ix: Interactions, deps: ConfigDeps): void 
     });
 
   config("channel", async (call, g) => {
-    if (!g.channelId) return t("Run it in a channel.");
+    if (!g.channelId) return g.thread ? IN_THREAD() : t("Run it in a channel.");
     const flag = call.option("flag") as Flag | undefined, on = call.option("state") === "on";
     if (!flag || !(FLAGS as readonly string[]).includes(flag)) return t("Choose a switch.");
     const refused = await setFlag(db, g.actor, g.channelId, flag, on);
-    return refused ?? t("{flag} is {state} for this channel.", { flag: flagLabel(flag), state: stateWord(on) });
+    if (refused) return refused;
+    const said = t("{flag} is {state} for this channel.", { flag: flagLabel(flag), state: stateWord(on) });
+    return flag === "command" && on ? `${said}\n${CONTROL_PANEL_WARNING()}` : said;
   }, def);
 
   config("channel-repo", async (call, g) => {
-    if (!g.channelId) return t("Run it in a channel.");
+    if (!g.channelId) return g.thread ? IN_THREAD() : t("Run it in a channel.");
     const written = call.option("repo")?.trim();
     const repo = written ? keyOrWritten(written) : null;
     if (repo !== null && !await isPublicRepo(db, repo)) return t("That is not a public tracked repo.");
@@ -159,16 +169,20 @@ export function installConfigCommands(ix: Interactions, deps: ConfigDeps): void 
   config("runner-role", async (call, g) => {
     const role = call.option("role"), on = call.option("state") === "on";
     if (!g.guildId || !role) return t("Choose a role.");
-    const before = (await loadRunnerRoles(db, g.guildId)).map((r) => r.roleId).sort();
-    const after = on ? [...new Set([...before, role])].sort() : before.filter((r) => r !== role);
-    if (before.join(",") === after.join(",")) return t("The role was already {state}.", { state: stateWord(on) });
-    await db.write(async () => {
+    // As the operators' path refuses it: the server's @everyone role (its id is the guild's) would let every member connect a runner.
+    if (role === g.guildId) return t("That is the server's @everyone role. Choose a role that only some members hold.");
+    // Read, check and write in one write, so two changes at once cannot drop each other's role or misstate the audit's before.
+    return await db.write(async () => {
+      const before = (await loadRunnerRoles(db, g.guildId!)).map((r) => r.roleId).sort();
+      const after = on ? [...new Set([...before, role])].sort() : before.filter((r) => r !== role);
+      if (before.join(",") === after.join(",")) return t("The role was already {state}.", { state: stateWord(on) });
+      if (after.length > RUNNER_ROLES_MAX) return t("A server may allow at most {max} roles to connect a Task Runner.", { max: RUNNER_ROLES_MAX });
       await setRunnerRoles(db, g.guildId!, after);
       // The restricted Task Runners whose member held none of the roles still allowed end.
       const runners = await removeUnqualified(db);
       await audit(db, g.actor, "discord-runner-roles", g.guildId!, { before, after, ...VIA, ...(runners.length ? { runners: runners.length } : {}) });
+      return on ? t("The role may now connect a Task Runner in this server.") : t("The role may no longer connect a Task Runner in this server.");
     });
-    return on ? t("The role may now connect a Task Runner in this server.") : t("The role may no longer connect a Task Runner in this server.");
   });
 
   config("react", async (call, g) => {
@@ -209,6 +223,8 @@ export function installConfigCommands(ix: Interactions, deps: ConfigDeps): void 
       return t("The contributor role panel is off.");
     }
     const role = call.option("role");
+    // A panel is a message in the channel it is run in; a thread has no row of its own for it to be posted under.
+    if (g.thread) return IN_THREAD();
     if (!g.channelId || !role) return t("Give the role the panel gives, and run it in the channel to post it in.");
     try {
       await setRoleConfig(db, g.actor, { channelId: g.channelId, roleId: role });

@@ -23,6 +23,13 @@ import { AppReadError, readEnv, trackedOwner } from "../github/read.ts";
 import { t } from "../i18n/index.ts";
 import type { Db } from "../db/index.ts";
 
+/**
+ * The Discord role of the Community Managers, who change AutoCraft's Discord settings from Discord (src/discord/config-commands.ts).
+ * Fixed for every deployment: a per-deployment setting would need a registry key, its settings page and its docs. It lives here so
+ * the contributor role panel can refuse it, on both paths: Verify would hand it to anyone with a merged pull request.
+ */
+export const COMMUNITY_MANAGER_ROLE = "1559521790999662602";
+
 export const ROLE_CHANNEL_KEY = "discord_role_channel";
 export const ROLE_ID_KEY = "discord_role_id";
 /** Where the runner keeps the posted panel (a bookkeeping setting: writing it wakes no page and no planner). */
@@ -77,6 +84,7 @@ export async function setRoleConfig(db: Db, actor: string, cfg: { channelId: str
   const ch = (await loadChannelGuilds(db, [channelId])).get(channelId);
   if (!ch) throw new RoleConfigError("the bot has not reported that channel");
   if (roleId === ch.guildId) throw new RoleConfigError("that is the server's @everyone role");
+  if (roleId === COMMUNITY_MANAGER_ROLE) throw new RoleConfigError("that is the Community Managers' role: Verify would give it to anyone with a merged pull request, and its members change AutoCraft's Discord settings");
   await db.write(async () => {
     await writeSetting(db, ROLE_CHANNEL_KEY, channelId);
     await writeSetting(db, ROLE_ID_KEY, roleId);

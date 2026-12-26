@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
-import { COMMUNITY_MANAGER_ROLE, installConfigCommands } from "../src/discord/config-commands.ts";
+import { installConfigCommands } from "../src/discord/config-commands.ts";
+import { COMMUNITY_MANAGER_ROLE, RoleConfigError, roleConfig, setRoleConfig } from "../src/discord/role-panel.ts";
 import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
-import { loadRunnerRoles } from "../src/data/discord/index.ts";
+import { loadRunnerRoles, setRunnerRoles } from "../src/data/discord/index.ts";
+import { addRestrictedRunner } from "../src/data/access/tokens.ts";
 import { rowid } from "../src/db/kx.ts";
 import { putChannel } from "../src/dash/api/discord.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -44,12 +46,16 @@ const MANAGER = "300000000000000010", MEMBER = "300000000000000011";
 const GUILD = "900000000000000301", DEV = "900000000000000302", GENERAL = "900000000000000303";
 let ids = 0;
 
-/** Runs `/autocraft config <sub>` as `user` in `channel`, holding `roles`; the reply's text. */
-const config = async (sub: string, user: string, o: { channel?: string; roles?: readonly string[]; options?: { name: string; type: number; value: unknown }[] } = {}): Promise<string> => {
+/**
+ * Runs `/autocraft config <sub>` as `user` in `channel`, holding `roles`; the reply's text. `member: null` sends no member at all;
+ * `thread` makes the channel a thread (`channel` its id) with that type and, when the payload names it, its parent.
+ */
+const config = async (sub: string, user: string, o: { channel?: string; roles?: readonly string[]; member?: Interaction["member"] | null; thread?: { type: number; parent_id?: string | null }; options?: { name: string; type: number; value: unknown }[] } = {}): Promise<string> => {
   const seen = rest.edits.length;
   const i: Interaction = {
     id: `i${++ids}`, token: "t", type: 2, application_id: "app1", guild_id: GUILD, channel_id: o.channel ?? DEV,
-    member: { user: { id: user }, roles: [...(o.roles ?? [])] },
+    ...(o.thread && { channel: { id: o.channel ?? DEV, ...o.thread } }),
+    ...(o.member !== null && { member: o.member ?? { user: { id: user }, roles: [...(o.roles ?? [])] } }),
     data: { name: "autocraft", type: 1, options: [{ name: "config", type: 2, options: [{ name: sub, type: 1, options: o.options ?? [] }] }] },
   };
   ix.dispatch("INTERACTION_CREATE", i);
@@ -102,6 +108,8 @@ test("a Community Manager switches each channel flag of the channel they run it 
   assert.equal(row?.review, 1);
   assert.equal(row?.command, 1);
   assert.equal(row?.alerts, 1);
+  // The control panel is read by everyone who can see its channel: the reply to turning it on says so.
+  assert.match(await config("channel", MANAGER, { ...asManager, options: [opt("flag", "command"), opt("state", "on")] }), /staff-only channel/);
 
   const said = await config("channel", MANAGER, { ...asManager, options: [opt("flag", "watch"), opt("state", "off")] });
   assert.match(said, /is off for this channel/);
@@ -179,4 +187,72 @@ test("the operators' path still changes a channel and audits the operator, not t
   await putChannel(db, { user: { login: "op", role: "operator" }, json: { channelId: GENERAL, watched: true } } as never);
   const row = await db.get(db.k.selectFrom("audit").select(["login", "action", "target"]).where("action", "=", "discord-watch").where("target", "=", GENERAL));
   assert.equal(row?.login, "op");
+});
+
+test("a payload with no member, or a member with no roles, is refused and nothing changes", async () => {
+  const before = await discordAudit();
+  // No member at all: no Discord user is known. A member with no roles: not a Community Manager.
+  const none = await config("channel", MEMBER, { member: null, options: [opt("flag", "watch"), opt("state", "on")] });
+  assert.match(none, /^This command needs a Discord user\.$/);
+  const noRoles = await config("channel", MEMBER, { member: { user: { id: MEMBER } }, options: [opt("flag", "watch"), opt("state", "on")] });
+  assert.match(noRoles, /^Only Community Managers can change AutoCraft's Discord settings from Discord\. Nothing changed\./);
+  assert.deepEqual(await discordAudit(), before, "a refusal writes no audit row");
+  assert.equal((await db.get(db.k.selectFrom("discord_channels").select("watched").where("channel_id", "=", DEV)))?.watched, 0);
+});
+
+test("runner-role refuses the server's @everyone role and a 51st role, and writes nothing", async () => {
+  const before = await discordAudit();
+  assert.match(await config("runner-role", MANAGER, { ...asManager, options: [opt("role", GUILD, 8), opt("state", "on")] }), /@everyone/);
+
+  const full = Array.from({ length: 50 }, (_, k) => `900000000000001${String(k).padStart(3, "0")}`);
+  await setRunnerRoles(db, GUILD, full);
+  assert.match(await config("runner-role", MANAGER, { ...asManager, options: [opt("role", "900000000000001999", 8), opt("state", "on")] }), /at most 50 roles/);
+  assert.deepEqual((await loadRunnerRoles(db, GUILD)).map((r) => r.roleId).sort(), [...full].sort(), "the fifty stay as they were");
+  assert.deepEqual(await discordAudit(), before, "refusals write no audit row");
+  await setRunnerRoles(db, GUILD, []);
+});
+
+test("turning off a runner channel or a runner role ends the restricted Task Runners that no longer qualify", async () => {
+  const ROLE = "900000000000000100";
+  const holder = keys.hash("author", MEMBER);
+  const held = { guild: GUILD, roles: [ROLE], userSealed: "sealed" };
+  const restrictedRows = async () => await db.all(db.k.selectFrom("main.mcp_tokens").select("id").where("restricted", "=", 1));
+
+  await config("channel", MANAGER, { ...asManager, options: [opt("flag", "runner"), opt("state", "on")] });
+  await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "on")] });
+  assert.equal(typeof await addRestrictedRunner(db, "olli", holder, held, "hash-role", null, Date.now()), "object");
+  assert.equal((await restrictedRows()).length, 1);
+
+  assert.match(await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "off")] }), /may no longer connect/);
+  assert.equal((await restrictedRows()).length, 0, "the runner whose member lost its only allowed role ends");
+  assert.ok((await discordAudit()).some((r) => r.action === "discord-runner-roles" && /"runners":1/.test(r.details ?? "")), "the change says how many ended");
+
+  await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "on")] });
+  assert.equal(typeof await addRestrictedRunner(db, "olli", holder, held, "hash-channel", null, Date.now()), "object");
+  assert.equal((await restrictedRows()).length, 1);
+  await config("channel", MANAGER, { ...asManager, options: [opt("flag", "runner"), opt("state", "off")] });
+  assert.equal((await restrictedRows()).length, 0, "turning off the last runner channel ends it");
+  assert.ok((await discordAudit()).some((r) => r.action === "discord-unrunner-channel" && /"runners":1/.test(r.details ?? "")));
+  await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "off")] });
+});
+
+test("the contributor role panel refuses the Community Managers' role on both paths, and writes nothing", async () => {
+  const said = await config("role-panel", MANAGER, { ...asManager, options: [opt("state", "on"), opt("role", COMMUNITY_MANAGER_ROLE, 8)] });
+  assert.match(said, /Community Managers' role: Verify would give it to anyone/);
+  await assert.rejects(setRoleConfig(db, "op", { channelId: DEV, roleId: COMMUNITY_MANAGER_ROLE }), RoleConfigError);
+  assert.equal(await roleConfig(db), null, "no panel is set");
+  assert.ok(!(await discordAudit()).some((r) => r.action === "discord-role-panel" && (r.details ?? "").includes(COMMUNITY_MANAGER_ROLE)));
+});
+
+test("a thread's switches count under its parent when the payload names it; a thread it does not name, and a panel in a thread, are refused", async () => {
+  const THREAD = "900000000000000310", ROLE = "900000000000000200";
+  assert.match(await config("channel", MANAGER, { ...asManager, channel: THREAD, thread: { type: 11, parent_id: DEV }, options: [opt("flag", "watch"), opt("state", "on")] }), /is on for this channel/);
+  assert.equal((await db.get(db.k.selectFrom("discord_channels").select("watched").where("channel_id", "=", DEV)))?.watched, 1, "the parent is the channel switched");
+  await config("channel", MANAGER, { ...asManager, channel: THREAD, thread: { type: 11, parent_id: DEV }, options: [opt("flag", "watch"), opt("state", "off")] });
+
+  const before = await discordAudit();
+  assert.match(await config("channel", MANAGER, { ...asManager, channel: THREAD, thread: { type: 11 }, options: [opt("flag", "watch"), opt("state", "on")] }), /not in a thread/);
+  assert.match(await config("channel-repo", MANAGER, { ...asManager, channel: THREAD, thread: { type: 12 }, options: [opt("repo", "lumen")] }), /not in a thread/);
+  assert.match(await config("role-panel", MANAGER, { ...asManager, channel: THREAD, thread: { type: 11, parent_id: DEV }, options: [opt("state", "on"), opt("role", ROLE, 8)] }), /not in a thread/);
+  assert.deepEqual(await discordAudit(), before, "refusals write no audit row");
 });
