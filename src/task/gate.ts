@@ -15,7 +15,7 @@ import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { slugOf } from "../owners.ts";
-import { NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
+import { mergedTestMods, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
 import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
@@ -448,7 +448,7 @@ export type ChangeContext = {
 };
 
 type Side = string | null | "unreadable";
-type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[] };
+type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[]; /** Some parent has several merge bases with the base, of which `mergeBases` has one. */ manyBases?: boolean };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
 
@@ -555,14 +555,15 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
     // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
     const bases = await Promise.all(parents.map(async (q) => {
-      const r = await tree.git(["merge-base", input.base, q]);
-      const sha = r.stdout.trim();
-      return r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+      const r = await tree.git(["merge-base", "--all", input.base, q]);
+      const [sha = "", ...more] = r.stdout.trim().split("\n");
+      return { sha: r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null, many: more.length > 0 };
     }));
     for (const p of new Set(input.diff.flatMap((f) => [f.from, f.path]).filter((x): x is string => !!x && (RUST_FILE.test(x) || TEST_PATH.test(x)))))
       rust.set(p, {
         base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))),
-        mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
+        mergeBases: await Promise.all(bases.map(({ sha }) => (sha === null ? "unreadable" as const : side(sha, p)))),
+        manyBases: bases.some((b) => b.many),
       });
   }
   const manifests = await sidesOf(MANIFEST);
@@ -627,6 +628,7 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
+ * A conflict resolution also loses no test configuration on a test module it leaves as the merge of both sides has it (asMerged).
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -653,11 +655,19 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   };
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
+  const mergedMods = new Map<string, Set<string>[]>();
+  /** Whether a conflict resolution leaves the module `target` as the merge has it: git's conflict regions share attribute lines between modules, so the hunk alone shows a change where there is none. */
+  const asMerged = (path: string, target: string | null): boolean => {
+    if (input.task.kind !== "conflict" || !target?.startsWith("mod ") || !parents.length || ctx.rust.get(path)?.manyBases) return false;
+    const src = (w: Whole): string => w.files.get(path) ?? "";
+    if (!mergedMods.has(path)) mergedMods.set(path, parents.map((p, i) => (commit && base && p && forks[i] ? mergedTestMods(src(commit), src(base), src(p), src(forks[i])) : new Set())));
+    return mergedMods.get(path)!.every((mods) => mods.has(target.slice(4)));
+  };
   return {
     test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
     mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
     cfg: (c: { path: string; target: string | null }): boolean =>
-      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)),
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)) && !asMerged(c.path, c.target),
     file: (path: string): boolean => {
       if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
       const was = base?.files.get(path);

@@ -232,6 +232,89 @@ test("a test the default branch removed, or a test renamed with its body, is not
   assert.ok((await deleted({ [BASE]: { ...withOwn, "tests/roundtrip.rs": src }, [PUSHED]: { ...withOwn, "src/lib.rs": `${own}// edited\n` } }, [gone, edit])).some((d) => d.includes("tests/roundtrip.rs")));
 });
 
+test("a conflict resolution may give a test module the cfg line one side has it under, and no other", async () => {
+  const MAIN = "d".repeat(40), FORK = "e".repeat(40);
+  const lib = (...mods: string[]) => ["pub mod page;", ...mods, "pub fn last() {}", ""].join("\n");
+  const under = (name: string, cfg = "test") => `#[cfg(${cfg})]\nmod ${name};`;
+  type Sides = { ours: string; theirs: string; fork: string; result: string };
+  const refusals = async (s: Sides, patch: string, kind: TaskKind = "conflict", bases = [FORK]) => {
+    const at: Record<string, string> = { [BASE]: s.ours, [MAIN]: s.theirs, [FORK]: s.fork, [PUSHED]: s.result };
+    const reader: TreeReader = {
+      git: async (args) => args[0] === "merge-base" ? { code: 0, stdout: `${bases.join("\n")}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" },
+      file: async (sha, path) => (path === "src/lib.rs" ? { ok: true, content: at[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
+    };
+    const i: GateInput = { ...input(taskOf(kind), [{ path: "src/lib.rs", status: "modified", patch }]), parents: [MAIN] };
+    return mechanical(i, await changeContext(reader, i)).map((p) => p.detail);
+  };
+  const [a, b] = [under("a_tests"), under("b_tests")];
+  const both: Sides = { ours: lib(a), theirs: lib(b), fork: lib(), result: lib(a, b) };
+  const swapped = { ...both, result: lib(b, a) };
+  // The shared attribute line above the markers: the added line falls on whichever module comes second.
+  const shared = (first: string, second: string, cfg = "test") => `@@ -1,8 +1,6 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n-mod a_tests;\n-=======\n-mod b_tests;\n->>>>>>> theirs\n+mod ${first};\n+#[cfg(${cfg})]\n+mod ${second};\n pub fn last() {}`;
+  assert.deepEqual(await refusals(both, shared("a_tests", "b_tests")), []);
+  assert.deepEqual(await refusals(swapped, shared("b_tests", "a_tests")), []);
+  // The attribute line inside the markers, on both sides.
+  const inside = "@@ -1,9 +1,6 @@\n pub mod page;\n-<<<<<<< ours\n #[cfg(test)]\n mod a_tests;\n-=======\n #[cfg(test)]\n mod b_tests;\n->>>>>>> theirs\n pub fn last() {}";
+  assert.deepEqual(await refusals(both, inside), []);
+  // A module all sides have as it is, which the diff shows under the added line.
+  const old = under("old_tests"), pushedDown = "@@ -1,7 +1,6 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n mod a_tests;\n-=======\n->>>>>>> theirs\n+#[cfg(test)]\n mod old_tests;\n pub fn last() {}";
+  assert.deepEqual(await refusals({ ours: lib(a, old), theirs: lib(old), fork: lib(old), result: lib(a, old) }, pushedDown), []);
+
+  const refused = async (s: Sides, patch: string, target: string, kind?: TaskKind) => {
+    const found = await refusals(s, patch, kind);
+    assert.ok(found.some((d) => d.includes("decides whether tests are compiled") && d.includes(target)), `${target}: ${JSON.stringify(found)}`);
+  };
+  // A condition neither side has, and an attribute on a module neither side has it on.
+  await refused({ ...swapped, result: lib(b, under("a_tests", "any()")) }, shared("b_tests", "a_tests", "any()"), "mod a_tests");
+  await refused({ ...swapped, result: lib(b, `#[cfg(any())]\n${a}`) }, shared("b_tests", "a_tests"), "mod a_tests");
+  const bare = lib("mod render;"), hidden = "@@ -1,3 +1,4 @@\n pub mod page;\n+#[cfg(test)]\n mod render;\n pub fn last() {}";
+  await refused({ ours: bare, theirs: bare, fork: bare, result: lib(under("render")) }, hidden, "mod render");
+  // The attribute dropped from a module both sides, or only the pull request, has under it.
+  const dropped = "@@ -1,4 +1,3 @@\n pub mod page;\n-#[cfg(test)]\n mod a_tests;\n pub fn last() {}";
+  for (const theirs of [lib(a), lib()]) await refused({ ours: lib(a), theirs, fork: theirs, result: lib("mod a_tests;") }, dropped, "mod a_tests");
+  // Two modules get their line, and a third loses its own: the hunk counts one added line, on a module that is right.
+  const lost = "@@ -1,10 +1,8 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n mod a_tests;\n-#[cfg(test)]\n mod c_tests;\n-=======\n+#[cfg(test)]\n mod b_tests;\n->>>>>>> theirs\n+#[cfg(test)]\n mod old_tests;\n pub fn last() {}";
+  await refused({ ours: lib(a, under("c_tests"), old), theirs: lib(b, old), fork: lib(old), result: lib(a, "mod c_tests;", b, old) }, lost, "mod old_tests");
+  // A module one side deleted brought back.
+  const padded = (first: string, last: string) => lib(first, "pub fn mid() {}", last);
+  await refused({ ours: padded(a, "mod o;"), theirs: padded("", "mod q;"), fork: padded(a, ""), result: padded(a, "mod o;\nmod q;") }, "@@ -1,2 +1,4 @@\n pub mod page;\n+#[cfg(test)]\n+mod a_tests;\n pub fn mid() {}", "mod a_tests");
+  // The whole file, or a product impl, put under an attribute; a bare test that swaps with its namesake in a module, or moves into
+  // a module under an attribute.
+  const t = "#[test]\nfn t() {}", hiddenT = `#[cfg(windows)]\n${t}`;
+  const swaps = shared("b_tests", "a_tests"), impl = "impl Keys {\n}", w = `#[cfg(windows)]\nmod w {\n${t}\n}`;
+  await refused({ ...swapped, result: `#![cfg(windows)]\n${swapped.result}` }, swaps, "mod a_tests");
+  await refused({ ours: lib(a, impl), theirs: lib(b, impl), fork: lib(impl), result: lib(b, a, `#[cfg(test)]\n${impl}`) }, swaps, "mod a_tests");
+  const inBoth = (outer: string, inner: string) => [outer, `mod y {\n${inner}\n}`];
+  for (const [had, has] of [[inBoth(t, hiddenT), inBoth(hiddenT, t)], [[t, w.replace(t, "")], [w]]] as const) {
+    await refused({ ours: lib(a, ...had), theirs: lib(b, ...had), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
+  }
+  // A test that leaves a module under an attribute.
+  const wide = (had: string[], has: string[], theirs = had) => refused({ ours: lib(a, ...had), theirs: lib(b, ...theirs), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
+  await wide([w], [t, w.replace(t, "")]);
+  // Product code that moves into a module only tests compile.
+  const product = "pub fn product() {}", hiddenMod = (inner: string) => `#[cfg(test)]\nmod hidden {\n${inner}\n}`;
+  await wide([product, hiddenMod("")], [hiddenMod(product)]);
+  // Two tests of one name that swap their attributes.
+  const pair = (first: string, second: string) => [`#[cfg(${first})]\n#[test]\nfn t() { one(); }`, `#[cfg(${second})]\n#[test]\nfn t() { two(); }`];
+  await wide(pair("unix", "windows"), pair("windows", "unix"));
+  // Two match arms of one pattern under an attribute, whose guards or bodies swap.
+  const arms = (first: string, second: string) => [`fn pick(e: E) {\n    match e {\n        #[cfg(test)]\n        E::A { x } if x < 0 => ${first},\n        E::A { x } if x > 0 => ${second},\n        _ => none(),\n    }\n}`];
+  await wide(arms("none()", "save(x)"), arms("save(x)", "none()"));
+  // An item one side deleted, brought back without its attribute.
+  await wide(["#[cfg(unix)]\npub struct Product;"], ["pub struct Product;"], []);
+  // A test module that moves into an arm of a macro, or into a macro that drops it.
+  for (const into of [(x: string) => `cfg_if! {\n    if #[cfg(any())] {\n    } else {\n${x}\n    }\n}`, (x: string) => `skip! {\n${x}\n}`]) await wide([old, into("")], [into(old)]);
+  // An item with its own attribute that moves between two blocks of one name, of which one is under an attribute.
+  const step = '#[cfg(any(test, feature = "sim"))]\npub fn step() {}', inImpl = (inner: string) => `impl Keys {\n${inner}\n}`;
+  await wide([inImpl(step), `#[cfg(test)]\n${inImpl("")}`], [inImpl(""), `#[cfg(test)]\n${inImpl(step)}`]);
+  // Two merge bases: what a side added or removed cannot be told.
+  assert.ok((await refusals(swapped, swaps, "conflict", [FORK, "f".repeat(40)])).some((d) => d.includes("mod a_tests")));
+  // A name declared twice, whose attributes cannot be told apart, and a task that resolves no conflict.
+  const twice = `mod unix {\n    mod a_tests;\n}`;
+  await refused({ ...swapped, ours: lib(twice, a), result: lib(twice, b, a) }, shared("b_tests", "a_tests"), "mod a_tests");
+  await refused(swapped, shared("b_tests", "a_tests"), "mod a_tests", "ci-fix");
+});
+
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
   const calls: string[] = [];
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
