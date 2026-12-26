@@ -242,12 +242,17 @@ export class Checker {
     const { world, entries, live, faults } = this.sim;
     const late = this.pending();
     if (late.length) this.fail("10 lands", `${late.length} entries are still ${late[0]!.state} ${(bound / HOUR).toFixed(1)} h after the last fault, first ${late[0]!.id} of PR ${late[0]!.pr}`);
+    const failedAt = (e: Entry) => Math.min(...[...(world.runs.get(e.out?.failure?.sha ?? "")?.jobs.values() ?? [])].flat().filter((a) => a.failure?.tests.length).map((a) => a.end));
     for (const e of this.wronged) {
       const again = [...entries.values()].some((o) => o.pr === e.pr && o.id > e.id);
       if (again || world.contains(world.head(), e.sha) || world.reasons(world.state(world.prs.get(e.pr)!), e).length) continue;
       // Known and accepted: another PR went out for the same failure, so it is gone and nothing can show who was innocent.
       const tests = (o: Entry) => entries.get(o.id)!.out?.failure?.signature.split("\n").slice(1) ?? [];
-      if ([...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared.push(e.pr);
+      // Accepted too: the default branch had the failure and was repaired before the run that showed it ended, and no run without the entry ever showed it.
+      const goneBefore = world.defects.some((d) => tests(e).includes(d.test) && world.main.some((m) => world.broken(m.commit.has).includes(d))
+        && world.main.some((m, i) => i > 0 && m.at < failedAt(e) && world.broken(world.main[i - 1]!.commit.has).includes(d) && !world.broken(m.commit.has).includes(d)));
+      const shown = [...world.runs.values()].some((run) => (run.has & world.get(e.sha).bit) === 0n && [...run.jobs.values()].flat().some((a) => a.failure?.tests.some((name) => tests(e).includes(name))));
+      if ((goneBefore && !shown) || [...entries.values()].some((o) => o.pr !== e.pr && tests(o).some((name) => tests(e).includes(name)))) this.neverCleared.push(e.pr);
       else this.fail("not cleared", `entry ${e.id} went out by a wrong verdict and never came back: ${e.sha}`);
     }
     // A default branch that was rewound lost commits by the hand of a person.
