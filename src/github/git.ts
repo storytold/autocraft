@@ -24,15 +24,10 @@ export function packVanished(r: ExecResult): boolean {
   return r.signal === "SIGBUS" || /packfile \S+ cannot be accessed|stale file handle|(?:unable|could not) (?:to )?open \S+\.(?:pack|idx)\b/i.test(r.stderr);
 }
 
-/**
- * Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. A pack with a .keep file
- * does not count: git removes that file once the fetch that brought the pack has set its refs, and before that another fetch
- * has nothing to negotiate from and downloads the whole history again.
- */
-async function warmClone(dir: string): Promise<boolean> {
+/** Whether the clone at `dir` holds at least one pack. */
+async function hasPack(dir: string): Promise<boolean> {
   try {
-    const names = new Set(await readdir(join(dir, "objects", "pack")));
-    return [...names].some((n) => n.endsWith(".pack") && !n.startsWith("tmp_") && !names.has(n.replace(/\.pack$/, ".keep")));
+    return (await readdir(join(dir, "objects", "pack"))).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
   } catch {
     return false;
   }
@@ -149,7 +144,7 @@ export class Git {
   }
 
   /**
-   * A fetch that names a commit the clone already has is skipped. Into a warm clone (one that holds a pack) fetches run at
+   * A fetch that names a commit the clone already has is skipped. Into a warm clone (one that holds a pack and a ref) fetches run at
    * once, side by side: each brings only the little it lacks, and git takes them in parallel. Into a cold clone a fetch runs
    * under the clone's fetch lock (fetch-lock.ts), so the first one downloads the history and the others negotiate from it:
    * they wait as long as that download may take, and go on side by side once it made the clone warm. After the wait, a fetch
@@ -159,7 +154,7 @@ export class Git {
   private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
     if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-    if (await warmClone(this.dir)) return await go();
+    if (await this.warm()) return await go();
     return withFileLock(join(this.dir, FETCH_LOCK), async (held) => {
       if (await fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
       // Unlocked, another fetch may be writing the temporary files the sweep would take for leftovers.
@@ -168,7 +163,15 @@ export class Git {
       const r = await go();
       if (r.code === 0) await noteFetched(record, key, started);
       return r;
-    }, { maxWaitMs: NETWORK_GIT_TIMEOUT_MS, needless: () => warmClone(this.dir) });
+    }, { maxWaitMs: NETWORK_GIT_TIMEOUT_MS, needless: () => this.warm() });
+  }
+
+  /**
+   * Whether a fetch into the clone brings only what it lacks. That takes a pack and a ref: a fetch puts its pack in place before
+   * it sets its refs, and without a ref the next one has nothing to negotiate from and downloads the whole history again.
+   */
+  private async warm(): Promise<boolean> {
+    return await hasPack(this.dir) && (await this.git(["for-each-ref", "--count=1"])).stdout !== "";
   }
 
   /**

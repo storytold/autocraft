@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -72,18 +72,17 @@ test("fetches into a cold clone wait until the first one has set its refs, then 
   const exec: Exec = async (_cmd, all) => {
     const args = all.slice(HARDENING.length);
     if (args[0] === "cat-file") return { code: 1, stdout: "", stderr: "" };
+    if (args[0] === "for-each-ref") return { code: 0, stdout: warm ? "aaaa commit\trefs/x/a\n" : "", stderr: "" };
     if (args[0] !== "fetch") return { code: 0, stdout: "", stderr: "" };
     fetches++;
     if (first) {
       first = false;
       mkdirSync(packs, { recursive: true });
-      // As git does: the pack is in place with a .keep file while the fetch checks it and sets the refs.
-      writeFileSync(join(packs, "pack-1.keep"), "fetch-pack 1 on host");
+      // As git does: the pack is in place before the refs are set.
       writeFileSync(join(packs, "pack-1.pack"), "");
       packed();
       await mayFinish;
       warm = true;
-      unlinkSync(join(packs, "pack-1.keep"));
     } else {
       if (!warm) early++;
       most = Math.max(most, ++running);
