@@ -117,11 +117,11 @@ function rustTokenSpans(src: string): { t: string; at: number }[] | null {
 type SideLine = { text: string; changed: boolean; line: number };
 /**
  * An attribute on one side of a hunk: `line` is the file line of its `#`, `fn` the function and `mod` the module it sits on when
- * the hunk shows it, `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
+ * the hunk shows it, `at` that item's `fn` or `mod` token (-1 for none), `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
  */
 type HunkAttr = {
   name: string; last: string; idents: Set<string>; inner: boolean; changed: boolean; line: number; text: string; fn: string | null; mod: string | null;
-  body: string; lints: string[];
+  at: number; body: string; lints: string[];
 };
 
 /** The two sides of each hunk of one file's patch (hunk bodies only; file headers are skipped). */
@@ -175,18 +175,18 @@ function sideAttrs(lines: SideLine[]): HunkAttr[] {
     let last = name;
     for (let k = 1; body[k]?.t === "p::" && body[k + 1]?.t === "~:"; k += 3) last = ident(body[k + 2]?.t) ?? last;
     const inner = code[i + 1]!.t === "p:!";
-    let fn: string | null = null, mod: string | null = null;
+    let fn: string | null = null, mod: string | null = null, at = -1;
     for (let j = end; !inner && j < code.length; j++) {
       const t = code[j]!.t;
       const skip = past(j);
       if (skip >= 0) { j = skip - 1; continue; }
-      if (ident(t) === "fn") { fn = ident(code[j + 1]?.t); break; }
-      if (ident(t) === "mod") { mod = ident(code[j + 1]?.t); break; }
+      if (ident(t) === "fn") { fn = ident(code[j + 1]?.t); at = j; break; }
+      if (ident(t) === "mod") { mod = ident(code[j + 1]?.t); at = j; break; }
       if (t === "p:;" || t === "p:{" || t === "p:}") break;
     }
     const from = code[i]!.line, to = code[Math.min(end, code.length) - 1]!.line;
     out.push({
-      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
+      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, at, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
       changed: lines.slice(from, to + 1).some((l) => l.changed), line: lines[from]!.line, text: lines[from]!.text.trim().slice(0, 160),
     });
   }
@@ -309,10 +309,10 @@ export type RustTests = {
   /** The configuration attributes on test code, `<attribute tokens>@<test function or mod name>`, or `@` with none shown. */
   cfgs: string[];
   /**
-   * Every function (by name) and module (`mod <name>`) the file declares, with all its own configuration attributes, "" for none;
-   * null for a name declared more than once, whose attributes cannot be told apart.
+   * Every function (by name) and module (`mod <name>`) the file declares, with the configuration attributes of each declaration of
+   * that name ("" for none), sorted.
    */
-  items: Map<string, string | null>;
+  items: Map<string, string[]>;
 };
 
 /** The tests of a whole Rust file. `testFile`: as in rustAttrChange. */
@@ -327,13 +327,14 @@ export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTest
     .map((a) => `${a.body}@${a.fn ?? (a.mod !== null ? `mod ${a.mod}` : "")}`);
   const bodies = new Map<string, string[]>();
   const code = sideTokens(lines);
-  const items = new Map<string, string | null>();
+  const guards = new Map<number, string[]>();
+  for (const a of attrs) if (gates(a) && a.at >= 0) guards.set(a.at, [...guards.get(a.at) ?? [], a.body]);
+  const items = new Map<string, string[]>();
   for (let i = 0; i + 1 < code.length; i++) {
     const kind = ident(code[i]!.t), name = ident(code[i + 1]!.t);
     if ((kind !== "fn" && kind !== "mod") || name === null) continue;
     const item = kind === "fn" ? name : `mod ${name}`;
-    const own = attrs.filter((a) => gates(a) && (kind === "fn" ? a.fn : a.mod) === name).map((a) => a.body).toSorted().join("\n");
-    items.set(item, items.has(item) ? null : own);
+    items.set(item, [...items.get(item) ?? [], (guards.get(i) ?? []).toSorted().join("\n")].toSorted());
   }
   for (let i = 0; i + 1 < code.length; i++) {
     const name = ident(code[i + 1]!.t);
