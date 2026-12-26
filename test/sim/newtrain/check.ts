@@ -92,10 +92,7 @@ export class Checker {
     this.outs[exit.reason] = (this.outs[exit.reason] ?? 0) + 1;
     if (!REASONS.includes(exit.reason) || !exit.evidence) this.fail("6 reason", `entry ${id} is out for "${exit.reason}", evidence "${exit.evidence}"`);
     if (!this.sim.live.has(id)) this.fail("5 final", `entry ${id} is ${entry.state} and goes out`);
-    // A commit that conflicts while a newer one of its PR is in the train ends as superseded.
-    const replaced = exit.reason === "superseded" && exit.evidence.includes("in the train in its place");
-    if (replaced && ![...entries.values()].some((one) => one.pr === entry.pr && one.id > id && this.sim.live.has(one.id))) this.fail("false exit", `entry ${id} is out for a newer one that is not in the train`);
-    if (exit.reason === "conflict" || replaced) {
+    if (exit.reason === "conflict") {
       const { has } = world.get(entry.sha);
       const built = [...this.sim.jobs.values()].flatMap((job) => (job.kind === "build" && job.result ? [world.get(job.result.tip.sha)] : []));
       const met = [...world.main.map((m) => m.commit), ...built].reduce((sum, c) => sum | c.has, 0n);

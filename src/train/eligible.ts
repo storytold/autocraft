@@ -33,11 +33,6 @@ export function conflictExit(why: string): Exit {
   return exit("conflict", why);
 }
 
-/** Reason 7 for a commit that conflicts: a newer commit of its PR is in the train too. */
-export function replacedExit(by: string, why: string): Exit {
-  return exit("superseded", `${by.slice(0, 7)} is in the train in its place: ${why}`);
-}
-
 /** Reason 9. */
 export function culpritExit(evidence: string, failure: NonNullable<Exit["failure"]>): Exit {
   return { reason: "culprit", evidence, failure };

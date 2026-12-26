@@ -61,10 +61,9 @@ export function toldOf(rows: Rows, actions: readonly Action[], reads: Record<num
         reason: evidence.split("\n").at(-1) ?? evidence, failing: failing(failure.signature),
       });
       else left(e, `${reason}: ${evidence}`);
-      // The core works on the head only. A session may not write such a file, so the core asks a person instead.
-      if (reason !== "conflict" || (reads[a.entry]?.head ?? e.sha) !== e.sha) continue;
-      if (PERSON_ONLY.test(evidence)) events.push({ kind: "refused", item: item(e), head: e.sha, reason: evidence, canClear: false });
-      else if (rows.seenHead) events.push({ kind: "needs-resolution", item: item(e), head: e.sha, base: rows.seenHead });
+      // A session may not write such a file, so the core asks a person instead.
+      if (reason === "conflict" && PERSON_ONLY.test(evidence)) events.push({ kind: "refused", item: item(e), head: e.sha, reason: evidence, canClear: false });
+      else if (reason === "conflict" && rows.seenHead) events.push({ kind: "needs-resolution", item: item(e), head: e.sha, base: rows.seenHead });
     } else if (a.do === "landed outside") {
       const e = entry.get(a.entry), read = reads[a.entry];
       if (e && read && read.state !== "merged" && read.head !== e.sha) {

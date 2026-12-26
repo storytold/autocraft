@@ -3,7 +3,7 @@
 import type { Action, BuildInput, Built, Car, Commit, Entry, Exit, RetireCause, Snapshot, Verdict } from "./types.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
-import { conflictExit, culpritExit, exitOf, mergedOutside, replacedExit } from "./eligible.ts";
+import { conflictExit, culpritExit, exitOf, mergedOutside } from "./eligible.ts";
 import { diagnosis, isForModel, keepHouse } from "./housekeeping.ts";
 import { finishLanding, headAgrees, land, mayLand } from "./landing.ts";
 import { overdue, settled } from "./retry.ts";
@@ -51,20 +51,11 @@ function takeOut(v: View): boolean {
   return false;
 }
 
-function putOut(v: View, entry: Entry, met: Exit): void {
+function putOut(v: View, entry: Entry, exit: Exit): void {
   v.leaving.add(entry.id);
-  const conflict = met.reason === "conflict";
-  const newer = conflict ? v.s.entries.find((one) => one.pr === entry.pr && one.id > entry.id && isLive(one) && !v.leaving.has(one.id)) : undefined;
-  const exit = newer ? replacedExit(newer.sha, met.evidence) : met;
   v.acts.push({ do: "out", entry: entry.id, exit, why: exit.evidence });
-  // The PR is still in the train: a comment that it was taken out would mislead.
-  if (newer) return;
-  const head = readOf(v, entry.id)?.head;
-  const older = conflict && head && head !== entry.sha;
-  const back = ["held", "closed", "draft"].includes(exit.reason) ? "It comes back when that ends."
-    : older ? `The newest commit, ${head.slice(0, 7)}, takes its place once it is approved and ready to merge.`
-    : conflict ? "It comes back when its conflict is resolved, or with a newer commit that is approved." : "A new approval brings it back.";
-  tell(v, `out:${entry.id}`, entry.pr, `Taken out of the merge train (${exit.reason})${older ? ` at the approved commit ${entry.sha.slice(0, 7)}` : ""}: ${exit.evidence}\n${back}`, exit.evidence);
+  const back = ["held", "closed", "draft"].includes(exit.reason) ? "It comes back when that ends." : "A new approval brings it back.";
+  tell(v, `out:${entry.id}`, entry.pr, `Taken out of the merge train (${exit.reason}): ${exit.evidence}\n${back}`, exit.evidence);
 }
 
 function unresolvable(v: View, entry: Entry): Exit | null {

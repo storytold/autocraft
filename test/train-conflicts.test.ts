@@ -15,9 +15,11 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { TrainGit } from "../src/train/git.ts";
 import type { Rows } from "../src/train/io.ts";
-import { diagnose, resolve } from "../src/train/judge.ts";
+import { build } from "../src/train/build.ts";
+import { decide } from "../src/train/decide.ts";
+import { diagnose, helpFor, resolve } from "../src/train/judge.ts";
 import type { CulpritAsk } from "../src/merge/train/culprit-ask.ts";
-import type { Entry, Job } from "../src/train/types.ts";
+import type { Action, Built, Entry, Job, Snapshot } from "../src/train/types.ts";
 import { T0, world, type World } from "./world-db.ts";
 
 const EVERY = 30;
@@ -77,7 +79,7 @@ async function setup(n: number) {
     await addResolution(db, { repo: "app", number: pr, head: head(pr) }, { base: task.trigger.base!, commit: commit(`pr ${pr} on ${task.trigger.base}\n`, task.trigger.base!), taskId: task.id, at: new Date().toISOString() });
     await moveTask(db, task.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "pushed", result: { summary: "resolved" } });
   };
-  return { db, git, main, head, car, job, processOf, sessions, until, end };
+  return { db, git, main, head, car, commit, reach: only.reach, job, processOf, sessions, until, end };
 }
 
 test("a PR whose second conflict comes while its first session runs gets a second session, on the second base", async () => {
@@ -126,22 +128,39 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
   assert.equal((await t.sessions(1)).length, 2);
 });
 
-test("a conflict of a version the pull request has moved on from gets an answer and no session", async () => {
-  const t = await setup(1), base = t.car("one");
+test("an entry whose PR has a newer commit asks for no session, and rides once a later base takes it without a conflict", async () => {
+  const t = await setup(2), taken = t.car("one"), given = t.commit("main\n", taken), now = Date.now();
   await t.db.prepare("UPDATE items SET head_oid = ? WHERE number = 1").run("e".repeat(40));
-  assert.match(await t.job(1, base), /"resolved":false.*only the newest commit/);
-  assert.equal((await t.sessions(1)).length, 0);
-});
+  const known = <T>(value: T) => ({ is: "known", value }) as const;
+  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: now - 3_600_000, approval: { by: "mira", at: now - 3_600_000, how: "person" }, needsPin: null, state: "waiting", carId: null, out: null, cleared: [] };
+  const jobs: Job[] = [];
+  const decided = async (on: string): Promise<Action[]> => decide({
+    train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [], strict: known(false), dailyLimit: null },
+    entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits: [], told: [], head: known({ sha: on, tree: await t.git.git.must(["rev-parse", `${on}^{tree}`]) }), rooted: known(true), landedToday: 0, leftovers: [],
+    prs: { 1: known({ at: now, state: "open", draft: false, base: "main", head: "e".repeat(40), hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) }) },
+  } as Snapshot, now);
+  const asked = async <K extends Job["kind"]>(kind: K, on: string) => (await decided(on)).flatMap((act) => (act.do === "job" && act.job.kind === kind ? [act.job as Extract<Job, { kind: K }>] : []))[0]!;
+  const built = async (on: string): Promise<Built> => {
+    const job = await asked("build", on), result = await build(t.git, job.input, [one], await helpFor(t.reach, [one], job));
+    assert.ok(result.is === "known");
+    jobs.push({ ...job, result: result.value });
+    return result.value;
+  };
 
-test("a conflict whose pull request waits for its author or for a maintainer's answer gets an answer and no further session", async () => {
-  const t = await setup(2), [one, two] = [t.car("one"), t.car("two")];
-  // The core asks the author of a fork, and the maintainers for the branch of a bot.
-  await t.db.prepare("UPDATE items SET author = 'robot[bot]' WHERE number = 2").run();
-  for (const pr of [1, 2]) await t.db.prepare("INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, result, tries, created_at, ended_at) VALUES ('app', ?, 'conflict', 1, ?, ?, 'done', 'failed', ?, 2, ?, ?)")
-    .run(pr, JSON.stringify({ batchResolve: true, base: one }), t.head(pr), JSON.stringify({ summary: "refused" }), T0, T0);
-  assert.match(await t.job(1, two), /"resolved":false.*its author was asked/);
-  assert.match(await t.job(2, two), /"resolved":false.*a question/);
-  for (const pr of [1, 2]) assert.equal((await t.sessions(pr)).length, 1);
+  assert.equal((await built(taken)).conflicts.length, 1);
+  const job = await asked("resolution", taken);
+  jobs.push(job);
+  let answered = false;
+  const waits = [resolve(t.reach, { repo: "app", entries: [one], jobs } as unknown as Rows, job, EVERY).then(() => { answered = true; }), t.job(2, taken)];
+  // One round looks at both: PR 2, whose entry is its head, shows that it was made.
+  const session = await t.until("the session of the other", async () => (await t.sessions(2))[0]);
+  // The jobs go on until something resolves their conflicts, and would keep this process up.
+  close.unshift(async () => { await t.end({ id: 0, trigger: { base: taken } }, 1); await t.end(session, 2); await Promise.all(waits); });
+  await new Promise((next) => setTimeout(next, 3 * EVERY));
+  assert.deepEqual([answered, await t.db.prepare("SELECT line FROM item_events WHERE kind = 'merge-event' AND number = 1").all()], [false, []]);
+
+  assert.deepEqual((await built(given)).placed, [1]);
+  assert.deepEqual((await decided(given)).flatMap((act) => (act.do === "cars" ? act.insert.map((car) => [car.on, car.members]) : [])), [[given, [1]]]);
 });
 
 test("a round over many conflicts costs the database what a round over one does", { skip: testRedirect() ? false : "round trips are counted on Postgres only" }, async () => {
