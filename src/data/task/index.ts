@@ -230,14 +230,14 @@ export async function tasksOfAll(db: Db, items: readonly ItemKey[]): Promise<Map
 
 /**
  * The items' tasks of `kind` whose model session was asked at least once (ids), whatever became of the task: a run of it noted a call.
- * The task alone does not say so, since a retry clears its session. A call that no Task Runner took (NO_ROOM) asked nobody. 1 statement.
+ * The task alone does not say so, since a retry clears its session. A call that no Task Runner took (NO_ROOM, GIVEN_BACK) asked nobody. 1 statement.
  */
 export async function askedSessions(db: Db, items: readonly ItemKey[], kind: TaskKind): Promise<Set<number>> {
   if (!items.length) return new Set();
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("task_runs as r", "r.task_id", "t.id").select("t.id").distinct()
     .where(kx.refIn(db, "t", items.map((i): [string, number] => [i.repo, i.number]))).where("t.kind", "=", kind).where("r.first_call_id", "is not", null)
-    .where((eb) => eb.or([eb("r.turns", ">", 0), eb("r.error", "is", null), eb("r.error", "not like", `${NO_ROOM}%`)])), { label: "task.askedSessions" });
+    .where((eb) => eb.or([eb("r.turns", ">", 0), eb("r.error", "is", null), eb.and([eb("r.error", "not like", `${NO_ROOM}%`), eb("r.error", "not like", `${GIVEN_BACK}%`)])])), { label: "task.askedSessions" });
   return new Set(rows.map((r) => Number(r.id)));
 }
 
