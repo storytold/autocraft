@@ -12,8 +12,9 @@ import { Interactions } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import type { DiscordRest, EditBody } from "../src/discord/rest.ts";
 import { createLinkCode, loginOf } from "../src/discord/links.ts";
-import { runRoleGrants, setRoleConfig, type RoleRest } from "../src/discord/role-panel.ts";
+import { COMMUNITY_MANAGER_ROLE, ROLE_ID_KEY, runRoleGrants, setRoleConfig, type RoleRest } from "../src/discord/role-panel.ts";
 import { saveChannels } from "../src/data/discord/index.ts";
+import { writeSetting } from "../src/data/control/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -134,4 +135,23 @@ test("every open request is carried out, not only the first page", async () => {
   }
   assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 25);
   assert.equal(granted.length, 25);
+});
+
+test("a role setting saved before the refusals existed is refused on the deferred grant too; an ordinary one still grants", async () => {
+  const logs: string[] = [];
+  const legacy = (roleId: string) => db.write(async () => { await writeSetting(db, ROLE_ID_KEY, roleId); });
+  await legacy(COMMUNITY_MANAGER_ROLE);
+  granted.length = 0;
+  const { cookie, githubUrl } = await throughDiscord();
+  const code = github.issueCode("merger", param(githubUrl, "code_challenge"), param(githubUrl, "redirect_uri"));
+  assert.equal((await go("GET", `/verify/callback?code=${code}&state=${param(githubUrl, "state")}`, cookie)).r.redirect, "/verify/done");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => logs.push(l), () => now), 1);
+  assert.deepEqual(granted, [], "nothing was granted");
+  assert.match(logs.join("\n"), /is not given/);
+  assert.deepEqual((await go("GET", "/verify/status", cookie)).r.json, { result: "unsafe-role" });
+
+  await legacy(ROLE);
+  await flowAs("merger");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 1);
+  assert.deepEqual(granted, [{ guild: GUILD, user: USER, role: ROLE }]);
 });
