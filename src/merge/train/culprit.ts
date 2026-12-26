@@ -11,7 +11,7 @@ import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
 import * as runners from "../../data/runners/index.ts";
 import type { Db } from "../../db/index.ts";
-import { failureLocations } from "../../core/failure-locations.ts";
+import { failureLocations, type Location } from "../../core/failure-locations.ts";
 import { claudeArgs, claudeParts, claudePromptOf, withoutTaskBudget } from "../../prompts/index.ts";
 import { peekCall } from "../../remote/calls.ts";
 import { callLevel } from "../../remote/level.ts";
@@ -74,11 +74,14 @@ export const modelCulpritCalls: CulpritCalls = {
   },
 };
 
-/** The log tails of a failure as one text, for the trace. */
-const tailsOf = (f: CiFailure): string => f.checks.flatMap((c) => c.steps.map((s) => s.tail)).join("\n");
+/** The first `max` locations a failure names, for the trace. Each step is read alone: what one says of a test is not of another's. */
+const locationsOf = (f: CiFailure, max: number): Location[] => {
+  const all = f.checks.flatMap((c) => c.steps.flatMap((s) => failureLocations(s.tail, max)));
+  return [...new Map(all.map((l) => [`${l.file}:${l.line}`, l])).values()].slice(0, max);
+};
 
 /** Whether the failure names a location, without which the trace reads no commit. */
-export const traceable = (f: CiFailure): boolean => failureLocations(tailsOf(f), 1).length > 0;
+export const traceable = (f: CiFailure): boolean => locationsOf(f, 1).length > 0;
 
 /**
  * The PRs the failure's locations trace to in red car `car` (no model): a blamed line in exactly one member's commits, or a located
@@ -86,7 +89,7 @@ export const traceable = (f: CiFailure): boolean => failureLocations(tailsOf(f),
  * a trace that broad is no trace. `gone`: commits that are nowhere any more (batch-blame.ts suspects). The one PR of a car of one is named when a location traces to it.
  */
 export async function traceCulprits(git: BatchGit, car: Car, failure: CiFailure, gone?: ReadonlySet<string>): Promise<Culprit[]> {
-  const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), failureLocations(tailsOf(failure), MAX_LOCATIONS), gone);
+  const found = await suspects(git, { base_sha: car.base, commit_sha: car.tip }, car.members.map((m) => ({ number: m.number, head_oid: m.head })), locationsOf(failure, MAX_LOCATIONS), gone);
   if (!found.size || (car.members.length > 1 && found.size >= car.members.length) || found.size > MAX_SUSPECTS) return [];
   return car.members.filter((m) => found.has(m.number)).map((m) => ({ number: m.number, head: m.head, car: car.id, source: "trace" as const, reason: found.get(m.number)! }));
 }

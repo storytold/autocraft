@@ -1,7 +1,7 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
 import type { Action, Answer, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
-import { baselineOf, provenBy, readChecks, sameFailure, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
+import { baselineOf, provenBy, readChecks, sameFailure, summariesOf, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
 import { FOR_GOOD, due, isLong } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
@@ -15,6 +15,8 @@ export type View = {
   leaving: Set<number>;
   /** Commits whose checks should run again, whether or not the wait for it is over. */
   reruns: Set<string>;
+  /** The expected checks that only say how others ended. */
+  summaries: Train["expected"];
   /** Counts the cars made in this step. */
   made: number;
 };
@@ -33,17 +35,18 @@ export function look(s: Snapshot, now: number): View {
     const below = next.id;
     next = train.find((car) => car.parent === below);
   }
+  const summaries = summariesOf(s.tips, s.train);
   const read = (car: Car, line: Car[]): Placed => {
     const tip = s.tips.find((one) => one.sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
     const baseline = excused(s.tips, testsOwnCode(tip) ? line : [], s.train);
-    const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now));
+    const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now), summaries);
     // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be.
     const final = refusedForGood(s, `rerun:${tip.sha}`) !== null;
     return { car, tip, reading: final ? { ...reading, failed: reading.failed.map((one) => ({ ...one, repeated: true, final })) } : reading };
   };
   return {
-    s, now, acts: [], leaving: new Set(), reruns: new Set(), made: 0,
+    s, now, acts: [], leaving: new Set(), reruns: new Set(), summaries, made: 0,
     line: cars.map((car, i) => read(car, cars.slice(0, i + 1))),
     probes: s.cars.filter((car) => car.kind === "probe").map((car) => read(car, [])),
   };

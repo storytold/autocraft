@@ -38,9 +38,10 @@ export function clearByRerun(v: View): void {
     const failure = culprit.out?.failure;
     const tip = v.s.tips.find((one) => one.sha === failure?.sha);
     if (failure?.source !== "model" || tip?.checks.is !== "known") continue;
-    const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now);
-    // While the commit is a car's, the rerun names what hangs. Later the clean-up cancels the run first.
-    if (again === "to start" || (again === "blocked" && !v.s.leftovers.includes(tip.sha)))
+    const again = rerunOf(failure.signature, tip.checks.value, v.s.train, v.now, v.summaries);
+    // While the commit is a car's, the rerun names what hangs, and nothing else that blocks it. Later the clean-up cancels the run first.
+    const hangs = v.line.some(({ car, reading }) => car.tip.sha === tip.sha && reading?.stuck.length);
+    if (again === "to start" || (again === "blocked" && hangs))
       rerun(v, tip.sha, failedOnce(failure.signature, tip.checks.value, v.s.train), "it may be flaky, and the entry it took out innocent");
     if (again !== "passed" || !lastIsOwn(failure.signature, tip, v.s.train)) continue;
     admitAgain(v, culprit, failure.signature, "the check it went out for passed when it ran again on the same commit");

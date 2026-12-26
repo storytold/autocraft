@@ -182,6 +182,33 @@ test("a complete read is known: the PR, the head, and each attempt of a check wi
   assert.deepEqual(broken(90, "/home/runner/work/x/x/"), broken(3, ""), "the same error reads the same on another line and machine");
 });
 
+test("a test that panicked and passed is no failure of the job; one that failed, or has no result, is", () => {
+  const E = "\u001b";
+  const nextest = (result: string, module: string, name: string) => `${E}[32;1m        ${result}${E}[0m [   0.335s] (301/366) ${E}[35;1mphotocraft-ui-egui${E}[0m ${E}[36m${module}${E}[0m${E}[36m::${E}[0m${E}[34;1m${name}${E}[0m`;
+  const panicked = (test: string) => `    thread '${test}' (13340) panicked at crates/ui-egui/src/dialogs/camera_raw_gpu.rs:270:9:\n    empty: the proxy has no pixels`;
+  const [gpu, points] = ["dialogs::camera_raw_gpu::gpu_tests", "tools::type_tool::traditional_points_tests"];
+  const tail = [
+    nextest("PASS", gpu, "off_by_refuses_an_empty_proxy"), panicked(`${gpu}::off_by_refuses_an_empty_proxy`),
+    "test health::tests::a_short_readback_is_refused - should panic ... ok", panicked("health::tests::a_short_readback_is_refused"),
+    // Two test binaries have a test of this name.
+    nextest("PASS", "tests", "it_opens"), nextest("FAIL", "tests", "it_opens"), panicked("tests::it_opens"),
+    nextest("FAIL", points, "a_typed_size_and_leading_store_traditional_points"), panicked(`${points}::a_typed_size_and_leading_store_traditional_points`),
+    panicked("tests::it_never_ended"),
+    "error: test run failed",
+  ].join("\n");
+  assert.deepEqual(failureOf("test", { steps: [{ job: "test", step: "Run tests", tail }] }).tests, ["tests::it_never_ended", "tests::it_opens", `${points}::a_typed_size_and_leading_store_traditional_points`]);
+
+  // Of one name in two binaries, the one that did not pass counts, whatever word nextest has for its end, also when it did not panic.
+  const line = (status: string, counter: string, binary: string, test: string) => `${status.padStart(12)} [   0.006s] ${counter} ${binary} ${test}`;
+  const failing = (...lines: string[]) => failureOf("test", { steps: [{ job: "test", step: "Run tests", tail: lines.join("\n") }] }).tests;
+  const base = line("FAIL", "(1/9)", "c", "tests::base_red");
+  assert.deepEqual(failing(base, line("SIGTERM", "(3/9)", "b", "tests::terms"), panicked("tests::terms"), line("PASS", "(6/9)", "a", "tests::terms")), ["tests::base_red", "tests::terms"]);
+  assert.deepEqual(failing(base, line("PASS", "(3/9)", "a", "tests::aborts"), line("TRY 1 ABRT", "(───)", "b", "tests::aborts"), panicked("tests::aborts"), line("TRY 2 ABRT", "(8/9)", "b", "tests::aborts"), panicked("tests::aborts")), ["tests::aborts", "tests::base_red"]);
+  // Without capture a test's output follows its START line, and the job may stop before the result.
+  assert.deepEqual(failing(base, line("PASS", "(3/9)", "a", "tests::same"), "       START             b tests::same", panicked("tests::same")), ["tests::base_red", "tests::same"]);
+  assert.deepEqual(failing(base, line("SIGTERM", "(3/9)", "b", "tests::terms"), line("TRY 1 FAIL", "(───)", "b", "tests::flaky"), line("TRY 2 PASS", "(4/9)", "b", "tests::flaky")), ["tests::base_red", "tests::terms"]);
+});
+
 test("a broken, short or old answer is unknown, and none makes the read throw", async () => {
   const s = await setup();
   const { rows, sha } = await s.ride([s.entry(1, { "b.txt": "b\n" }), s.entry(2, { "c.txt": "c\n" }, 404)]);

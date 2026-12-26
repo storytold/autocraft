@@ -99,7 +99,7 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
   let reading = v.line[found]?.reading ?? null;
   if (found < 0 && tip?.checks.is === "known" && testsOwnCode(tip)) {
     const baseline = excused(v.s.tips, v.line.slice(0, at + 1).map(({ car }) => car), v.s.train);
-    reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now));
+    reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now), v.summaries);
   }
   const same = reading?.ended ? reading.failed.filter((failed) => failuresIn(failed.signature).some((one) => open.includes(one))) : [];
   return same.some((failed) => {
@@ -213,10 +213,16 @@ function actOnRedCar(v: View): boolean {
       return own === false && !isBlocked(v, at);
     }
     if (!reading?.ended || !reading.failed.length) continue;
-    if (!reading.running && actOn(v, at, car)) return true;
+    // Only summaries go on: what the failures prove can be acted on, but not a rerun, which GitHub refuses beside a job that is queued.
+    if ((!reading.running || reading.summariesGo) && actOn(v, at, car)) return true;
     if (reading.unread.length || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached")) return false;
   }
   return false;
+}
+
+/** A rerun, unless only summaries go on in the car's run. */
+function rerunHere(v: View, at: number, car: Car, checks: Failed[], why: string): void {
+  if (!v.line[at]?.reading?.summariesGo) rerun(v, car.tip.sha, checks, why);
 }
 
 /** True when the line changes. */
@@ -235,7 +241,7 @@ function actOn(v: View, at: number, car: Car): boolean {
   // stopped early on a failure the base has too may run to its end next time, and then the car can land over it.
   const again = found.filter(({ failed, cause }) =>
     !failed.repeated || failed.stage === "setup" || (cause === "not reached" && failed.seen.length < FLAKY_TRIES) || (failed.inBase && triesAgain(failed)));
-  rerun(v, car.tip.sha, again.map(({ failed }) => failed), "a failure counts when it happens twice");
+  rerunHere(v, at, car, again.map(({ failed }) => failed), "a failure counts when it happens twice");
   for (const { failed, cause } of proven) {
     if (cause === "outside" || cause === "not reached") tellOutside(v, car, failed.signature, cause === "outside");
   }
@@ -300,7 +306,7 @@ function causeInside(v: View, at: number, car: Car, failed: Failed, all: Failed[
   const only = car.members.length === 1 ? entryOf(v, members[0] ?? 0) : undefined;
   // Out by elimination is out for good, so the failure must come back after the base was fine.
   if (own === "again" || (only && !failed.final && !failedSince(firstSeen(v, failed), v.s.tips, { ...codeUnder(v, at, car), tree: car.base.tree }, v.s.train)))
-    return rerun(v, car.tip.sha, all, "does it fail again, now that its base is fine?");
+    return rerunHere(v, at, car, all, "does it fail again, now that its base is fine?");
   if (only) {
     const reason = "It is the only PR of a car that failed twice, and the code under the car does not fail.";
     const found = { cause: "entry", source: "elimination", confidence: 1 } as const;

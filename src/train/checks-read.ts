@@ -1,9 +1,9 @@
 // Reads every attempt of every check on a commit.
 import { apiAll, repoPath, type Reach } from "./ask.ts";
-import { finished, isOnOwnMachine } from "./attempts.ts";
+import { finished, isOnOwnMachine, isWhole } from "./attempts.ts";
 import { known, unknown } from "./git.ts";
 import { readFailure, type CheckRun } from "./logs.ts";
-import type { Answer, Attempt, Check, Failure, Tip } from "./types.ts";
+import type { Answer, Attempt, Check, Tip } from "./types.ts";
 
 export type Statuses = { status: { contexts: { context: string; state: string; createdAt: string }[] } | null };
 
@@ -98,9 +98,6 @@ export async function readAttempts(reach: Reach, sha: string, had: readonly Chec
     return workflow ? { ...check, workflow } : check;
   }));
 }
-
-/** Whether everything was read that a failure without a name needs. */
-const isWhole = (failure: Failure) => failure.stage !== "build" || failure.tests.length > 0 || failure.repeats !== undefined;
 
 /** The checks of a commit, with what the logs of the failed `wanted` checks say. A log that was read once is not read again. */
 export async function readChecks(reach: Reach, tip: Tip, statuses: Answer<Statuses>, wanted: ReadonlySet<string>): Promise<Answer<Check[]>> {
