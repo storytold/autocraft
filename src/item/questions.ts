@@ -51,6 +51,17 @@ const sameLogin = (a: string, b: string): boolean => a.toLowerCase() === b.toLow
  * (`decision-autoassign-restored`) in the same write. Run by the sweep (src/item/sweep.ts). Returns the decisions it moved.
  */
 export async function restoreLapsedDecisions(db: Db, at: string): Promise<{ item: ItemKey; question: number; to: string[] }[]> {
+  return await applyLapsedRestores(db, await planLapsedRestores(db), at);
+}
+
+/** A decision to move back: the question as it was read, and the inbox it goes back to. */
+export type RestorePlan = { q: Question; to: string[] };
+
+/**
+ * The read half of restoreLapsedDecisions: the decisions to move back, as they are now. Writes nothing; applyLapsedRestores acts on
+ * this snapshot and moves only those still as they were read.
+ */
+export async function planLapsedRestores(db: Db): Promise<RestorePlan[]> {
   const [assignees, routed] = await db.together(() => Promise.all([decisionAssigneesOf(db), openQuestionsWithNormalInbox(db)]));
   const byId = new Map<number, Question>();
   for (const q of [...routed, ...await openQuestionsOfRepos(db, [...assignees.keys()])]) byId.set(q.id, q);
@@ -59,20 +70,28 @@ export async function restoreLapsedDecisions(db: Db, at: string): Promise<{ item
 
   const lapsed = await lapsedPairsOf(db, candidates.map((q) => ({ login: q.inbox[0]!, repo: q.item.repo })));
   const picked = candidates.filter((q) => lapsed.has(permKey(q.inbox[0]!, q.item.repo))).slice(0, RESTORE_PER_SWEEP);
-  const moves: { q: Question; to: string[] }[] = [];
+  const moves: RestorePlan[] = [];
   for (const q of picked) {
     // A decision opened before the normal inbox was kept: its normal inbox is worked out now (one read per such decision).
     const to = q.normalInbox ?? await inboxOf(db, q.item);
     if (to.length === 1 && sameLogin(to[0]!, q.inbox[0]!)) continue;
     moves.push({ q, to });
   }
-  if (!moves.length) return [];
+  return moves;
+}
 
+/**
+ * The write half of restoreLapsedDecisions: one write moves each planned decision whose question is still as it was read (open,
+ * same inbox and same normal inbox, moveOpenQuestion), and audits each move in the same write. A decision that was asked again,
+ * reassigned, or otherwise changed since it was read is left alone. Returns the decisions it moved.
+ */
+export async function applyLapsedRestores(db: Db, moves: readonly RestorePlan[], at: string): Promise<{ item: ItemKey; question: number; to: string[] }[]> {
+  if (!moves.length) return [];
   return await db.write(async () => {
     const out: { item: ItemKey; question: number; to: string[] }[] = [];
     const rows: Parameters<typeof addAudit>[1] = [];
     for (const { q, to } of moves) {
-      if (!(await moveOpenQuestion(db, q.id, q.inbox, to))) continue;
+      if (!(await moveOpenQuestion(db, q.id, q.inbox, to, q.normalInbox ?? null))) continue;
       const ref = `${q.item.repo}#${q.item.number}`;
       out.push({ item: q.item, question: q.id, to });
       rows.push({ login: AUTO_ASSIGN_ACTOR, action: AUTO_ASSIGN_RESTORED_AUDIT, target: ref, at, details: { item: ref, question: q.id, configured: q.inbox[0], to } });

@@ -978,12 +978,19 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
  * Sets an open question's inbox (who it is shown to) when it is still open and its inbox is `from`, as stored: the compare keeps a
  * reassignment that raced another from overwriting it. It also clears the normal inbox kept for a decision assignee (normal_inbox), so
  * a decision that has been moved by hand, or put back, is never restored again by the sweep. False when it did not move. Inside the
- * caller's write (reassignDecision, restoreLapsedDecisions).
+ * caller's write (reassignDecision, applyLapsedRestores).
+ *
+ * `fromNormal` is the normal inbox the caller read with the question: null when none was kept, an array when one was. When given, the
+ * move also requires the stored normal inbox to be that, so a question reassigned away and back (same inbox, normal inbox now cleared)
+ * is not moved by a read taken before the reassignment. Omitted, only the inbox is compared.
  */
-export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[]): Promise<boolean> {
+export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[], fromNormal?: readonly string[] | null): Promise<boolean> {
   const q = queryDb(db);
-  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox), normal_inbox: null })
-    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
+  let move = q.k.updateTable("main.questions").set({ inbox: json(inbox), normal_inbox: null })
+    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from));
+  if (fromNormal === null) move = move.where("normal_inbox", "is", null);
+  else if (fromNormal !== undefined) move = move.where("normal_inbox", "=", json(fromNormal));
+  return (await q.run(move)).changes === 1;
 }
 
 /** Open questions whose inbox names the login, oldest first. */

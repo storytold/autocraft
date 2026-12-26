@@ -12,7 +12,7 @@ import { queryDb } from "../src/db/query-db.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { AUTO_ASSIGN_RESTORED_AUDIT, decisionAssigneeOf, decisionAssigneesOf, lapsedAssigneesOf, setDecisionAssignee } from "../src/item/autoassign.ts";
 import type { Ask } from "../src/item/contract.ts";
-import { answer, ask, inboxOf, RESTORE_PER_SWEEP, restoreLapsedDecisions, withdraw } from "../src/item/questions.ts";
+import { answer, applyLapsedRestores, ask, inboxOf, planLapsedRestores, RESTORE_PER_SWEEP, restoreLapsedDecisions, withdraw } from "../src/item/questions.ts";
 import { reassignDecision } from "../src/item/reassign.ts";
 import { T0, world, type World } from "./world-db.ts";
 
@@ -316,4 +316,112 @@ test("the restore is audited under an action the audit log lists, so an operator
   const page = await auditLog(w.db, { user: { role: "operator", login: "root" }, query: new URLSearchParams(`action=${AUTO_ASSIGN_RESTORED_AUDIT}`) } as never);
   assert.ok(page.actions.includes(AUTO_ASSIGN_RESTORED_AUDIT), "the action is listed");
   assert.deepEqual(page.entries.map((e) => [e.action, e.target]), [[AUTO_ASSIGN_RESTORED_AUDIT, "app#1"]]);
+});
+
+// The restore reads what to move (planLapsedRestores), then writes (applyLapsedRestores). These run the change between the two,
+// in a fixed order, so each interleaving is the same on every run.
+
+test("a decision reassigned away and back between the read and the write is not put back to the normal inbox it had then", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const on = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann", "mia"]), AT));
+  await setPermission(w, { lee: "read" });
+  const plan = await planLapsedRestores(w.db);
+  assert.deepEqual(plan.map((p) => p.q.id), [on.id], "read while lee has lapsed: the decision is to go back");
+
+  // A maintainer moves it to mia, then back to lee, who may answer again: the same inbox, but no longer the one that was read.
+  const by = { login: "root", role: "operator", canWrite: async () => true };
+  await setPermission(w, { lee: "write" });
+  assert.equal((await w.db.write(() => reassignDecision(w.db, { item: ITEM, questionId: on.id, to: "mia", by, at: LATER }))).ok, true);
+  assert.equal((await w.db.write(() => reassignDecision(w.db, { item: ITEM, questionId: on.id, to: "lee", by, at: LATER }))).ok, true);
+  assert.deepEqual((await loadQuestion(w.db, on.id))?.inbox, ["lee"]);
+
+  assert.deepEqual(await w.db.write(() => applyLapsedRestores(w.db, plan, EVEN_LATER)), [], "the read is stale: nothing is moved");
+  assert.deepEqual((await loadQuestion(w.db, on.id))?.inbox, ["lee"], "the maintainer's assignment stands");
+});
+
+test("a decision re-asked between the read and the write is not moved; its copy is moved by a later sweep", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const on = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann", "mia"]), AT));
+  const other = await w.db.write(() => ask(w.db, { repo: "app", number: 2 }, askSpec(["ann", "mia"]), AT));
+  await setPermission(w, { lee: "read" });
+  const plan = await planLapsedRestores(w.db);
+  assert.deepEqual(plan.map((p) => p.q.id), [on.id, other.id]);
+
+  // As the reducer replaces it (pushedAgain): withdrawn, and asked again with the inbox and normal inbox it had.
+  await w.db.write(() => withdraw(w.db, on, "asked again", LATER));
+  const again = await w.db.write(() => ask(w.db, ITEM, { ...askSpec(["ann", "mia"]), inbox: on.inbox, keepInbox: true, normalInbox: on.normalInbox }, LATER));
+
+  // The other decision in the plan is unchanged, so it still moves; the stale one does not.
+  const moved = await w.db.write(() => applyLapsedRestores(w.db, plan, EVEN_LATER));
+  assert.deepEqual(moved.map((m) => m.question), [other.id], "only the unchanged decision moves");
+  assert.deepEqual((await loadQuestion(w.db, again.id))?.inbox, ["lee"], "the copy is left with lee for now");
+
+  const later = await w.db.write(() => restoreLapsedDecisions(w.db, EVEN_LATER));
+  assert.deepEqual(later.map((m) => [m.question, m.to]), [[again.id, ["ann", "mia"]]], "a later sweep moves the copy");
+});
+
+test("a decision given to someone else between the read and the write is not moved", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const on = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann", "mia"]), AT));
+  await setPermission(w, { lee: "read" });
+  const plan = await planLapsedRestores(w.db);
+
+  const by = { login: "root", role: "operator", canWrite: async () => true };
+  assert.equal((await w.db.write(() => reassignDecision(w.db, { item: ITEM, questionId: on.id, to: "mia", by, at: LATER }))).ok, true);
+  assert.deepEqual(await w.db.write(() => applyLapsedRestores(w.db, plan, EVEN_LATER)), [], "it is with mia now");
+  assert.deepEqual((await loadQuestion(w.db, on.id))?.inbox, ["mia"]);
+});
+
+test("clearing the setting between the read and the write still moves a decision the setting routed", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const on = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann", "mia"]), AT));
+  await setPermission(w, { lee: "read" });
+  const plan = await planLapsedRestores(w.db);
+
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", null));
+  const moved = await w.db.write(() => applyLapsedRestores(w.db, plan, LATER));
+  assert.deepEqual(moved.map((m) => [m.question, m.to]), [[on.id, ["ann", "mia"]]], "the decision is keyed on the question, not the setting");
+  assert.deepEqual((await loadQuestion(w.db, on.id))?.inbox, ["ann", "mia"]);
+});
+
+test("a legacy decision (no normal inbox kept) whose assignee changed between the read and the write is still moved back to the item's normal inbox", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const legacy = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), AT));
+  const q = queryDb(w.db);
+  await q.run(q.k.updateTable("main.questions").set({ normal_inbox: null }).where("id", "=", legacy.id));
+  await setPermission(w, { lee: "read" });
+  const plan = await planLapsedRestores(w.db);
+  assert.deepEqual(plan.map((p) => [p.q.id, p.to]), [[legacy.id, await inboxOf(w.db, ITEM)]]);
+
+  // The setting moves to mia after the read. The decision is still with lee alone and unchanged, so it goes back as read.
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "mia"));
+  const moved = await w.db.write(() => applyLapsedRestores(w.db, plan, LATER));
+  assert.deepEqual(moved.map((m) => m.question), [legacy.id]);
+  assert.deepEqual((await loadQuestion(w.db, legacy.id))?.inbox, await inboxOf(w.db, ITEM));
+});
+
+test("a legacy decision a maintainer reassigned between the read and the write is not moved", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee"));
+  const legacy = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann"]), AT));
+  const q = queryDb(w.db);
+  await q.run(q.k.updateTable("main.questions").set({ normal_inbox: null }).where("id", "=", legacy.id));
+  await setPermission(w, { lee: "read" });
+  const plan = await planLapsedRestores(w.db);
+
+  const by = { login: "root", role: "operator", canWrite: async () => true };
+  assert.equal((await w.db.write(() => reassignDecision(w.db, { item: ITEM, questionId: legacy.id, to: "mia", by, at: LATER }))).ok, true);
+  assert.deepEqual(await w.db.write(() => applyLapsedRestores(w.db, plan, EVEN_LATER)), []);
+  assert.deepEqual((await loadQuestion(w.db, legacy.id))?.inbox, ["mia"]);
 });
