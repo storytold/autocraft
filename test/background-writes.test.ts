@@ -65,10 +65,11 @@ test("a page held by a git read of the item core holds later pages only for the 
   }
 });
 
-test("a command past its limit answers though it ignores SIGTERM, or a child it left holds its output open", { timeout: 30_000 }, async () => {
-  const run = (script: string) => exec("bash", ["-c", script], { timeoutMs: 300, graceMs: 300 });
-  const [stubborn, orphan, quick] = await Promise.all([run("trap '' TERM; while :; do sleep 0.1; done"), run("sleep 5 & exit 0"), run("echo done")]);
+test("a command past its limit answers though it ignores SIGTERM, or a child it left holds its output open", { timeout: 120_000 }, async () => {
+  // The limit leaves a slow machine the time to start bash and set the trap; the one that ends by itself never meets it.
+  const run = (script: string, timeoutMs = 3_000) => exec("bash", ["-c", script], { timeoutMs, graceMs: 300 });
+  const [stubborn, orphan, quick] = await Promise.all([run("trap '' TERM; while :; do sleep 0.1; done"), run("sleep 30 & exit 0"), run("echo done", 60_000)]);
   assert.equal(stubborn.signal, "SIGKILL");
-  assert.ok(orphan.code === 0 && orphan.signal === undefined && orphan.ms! < 4_000, "its own result, without waiting for the child");
+  assert.ok(orphan.code === 0 && orphan.signal === undefined && orphan.ms! < 25_000, "its own result, without waiting for the child");
   assert.deepEqual([quick.code, quick.stdout, quick.signal], [0, "done\n", undefined]);
 });

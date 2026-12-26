@@ -643,22 +643,22 @@ test("a further turn that answers a steer message after the first result is not 
 });
 
 test("the progress limit holds while a later turn runs", async () => {
-  const { r } = await steeredRun(helper, 1, { FAKE_CLAUDE_LATER_TURN: "20000" });
+  const { r } = await steeredRun(helper, 5, { FAKE_CLAUDE_LATER_TURN: "20000" });
   assert.equal(r.timedOut, true, r.stderr);
   assert.equal(r.limit, "idle");
 });
 
 test("a steered run that answers and does not exit is stopped without a limit, and its answer stands", async () => {
-  const { r, report } = await steeredRun(helper, 1, { FAKE_CLAUDE_LINGER: "1" });
+  const { r, report } = await steeredRun(helper, 5, { FAKE_CLAUDE_LINGER: "1" });
   assert.equal(r.timedOut, false, r.stderr);
   assert.equal(r.limit, undefined);
   assert.deepEqual(report.steered, ["one more thing"]);
 });
 
 test("a steering run that answers and does not exit is stopped without a limit, and its answer stands", async () => {
-  const helper = await scaledHelper("0.5");
-  const b = steerBundle();
-  assert.ok(b.idleSeconds! * 1000 < helper.STEER_EXIT_GRACE_MS, "the progress limit would end the run first");
+  const helper = await scaledHelper("1");
+  const b = { ...steerBundle(), idleSeconds: 4 };
+  assert.ok(b.idleSeconds * 1000 < helper.STEER_EXIT_GRACE_MS, "the progress limit would end the run first");
   const cap = 30_000, began = Date.now();
   const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
   const r = await helper.harness({ cmd: process.execPath, args, env: { ...process.env, FAKE_CLAUDE_LINGER: "1" } as Record<string, string> }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);

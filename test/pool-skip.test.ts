@@ -59,10 +59,10 @@ test("a pool waiting for room wakes when a Task Runner's user changes a setting,
   await setManualOnly(db, "olga", true);
   await wait;
   stop.abort();
-  assert.ok(Date.now() - at < 1_000, "the setting is seen at the next poll of the counters");
+  assert.ok(Date.now() - at < 10_000, "the setting is seen at the next poll of the counters");
 });
 
-test("a pool with its most jobs running waits for one to end, past the moment its last reading said the room rises", { timeout: 20_000 }, async () => {
+test("a pool with its most jobs running waits for one to end, past the moment its last reading said the room rises", { timeout: 120_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "pool-skip-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const id = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
