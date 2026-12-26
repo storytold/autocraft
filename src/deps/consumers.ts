@@ -56,7 +56,7 @@ export type ItemName = { name: string; word: string };
 
 /**
  * The public item names of a call: 1 to NAMES_MAX strings, each a Rust path or an identifier (`crate::color::to_hex`, `Color.rgb`,
- * `to_hex`); one entry per searched identifier. A string with the reason when they are not.
+ * `to_hex`); one entry per distinct name. A string with the reason when they are not.
  */
 export function itemNames(raw: unknown): ItemName[] | string {
   if (!Array.isArray(raw) || !raw.length) return `"items" must be a list of 1 to ${NAMES_MAX} public item names`;
@@ -66,7 +66,7 @@ export function itemNames(raw: unknown): ItemName[] | string {
     const name = typeof x === "string" ? x.trim() : "";
     if (!name || name.length > NAME_CHARS || !NAME.test(name)) return `${JSON.stringify(x)} is not a public item name: give a path (a::b::c) or an identifier`;
     const word = name.split(/::|\./).at(-1)!;
-    if (!out.has(word)) out.set(word, { name, word });
+    if (!out.has(name)) out.set(name, { name, word });
   }
   return [...out.values()];
 }
@@ -175,7 +175,16 @@ function consumerText(c: Consumer, names: readonly ItemName[], uses: Uses | null
   const headLine = `- ${c.repo}: pins ${pinned.join(", ") || "(no pin read)"}; default branch ${c.defaultBranch ?? "(unknown)"} at ${c.head}.`;
   if (!uses) return `${headLine}\n  Not searched: ${why}.`;
   const total = [...uses.counts.values()].reduce((n, x) => n + x, 0);
-  const per = names.map((n) => `${n.name}: ${uses.counts.get(n.word) ?? 0}`).join(", ");
+  const byWord = new Map<string, string[]>();
+  for (const n of names) {
+    const list = byWord.get(n.word);
+    if (list) { if (!list.includes(n.name)) list.push(n.name); }
+    else byWord.set(n.word, [n.name]);
+  }
+  const per = [...byWord].map(([word, group]) => {
+    const count = uses.counts.get(word) ?? 0;
+    return group.length === 1 ? `${group[0]}: ${count}` : `${group.join(" / ")} (shared identifier ${word}): ${count}`;
+  }).join(", ");
   const lines = [headLine, `  Uses: ${total} (${per}).`];
   if (uses.hits.length) lines.push(...uses.hits.map((h) => `  ${h.file}:${h.line} (${h.word})`));
   if (uses.hitsCut) lines.push(`  [only the first ${uses.hits.length} uses are listed; the counts are whole]`);
@@ -197,7 +206,7 @@ export async function consumerUses(db: Db, repo: string, names: readonly ItemNam
   const consumers = await visibleConsumersOf(db, repo);
   if (!consumers.length) return `No tracked repository you may see depends on ${repo}.`;
   const deadline = now() + SEARCH_MS;
-  const words = names.map((n) => n.word);
+  const words = [...new Set(names.map((n) => n.word))];
   const parts: string[] = [];
   for (const c of consumers) {
     let uses: Uses | null = null, why: string | null = null;

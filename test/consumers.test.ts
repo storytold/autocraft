@@ -148,3 +148,26 @@ test("a checkout that outlasts the call's limit or a caller that gives up leaves
   const late = await searchUses(tree({ "a.rs": "to_hex" }), ["to_hex"], { deadline: 5, now: () => 10 });
   assert.ok(late.timeCut, "the search's deadline is read on the given clock");
 });
+
+test("requested names that share a last segment are all named with one shared count, and exact duplicates collapse", async () => {
+  const parsed = itemNames(["Color::new", "Palette::new", "Color::new", "to_hex"]);
+  assert.ok(Array.isArray(parsed));
+  assert.deepEqual(parsed.map((n) => n.name), ["Color::new", "Palette::new", "to_hex"]);
+  assert.deepEqual(parsed.map((n) => n.word), ["new", "new", "to_hex"]);
+
+  const dir = tree({ "src/view.rs": "let c = Color::new();\nlet p = Palette::new();\nlet s = to_hex(c);\n" });
+  const was = consumerOptions.checkout;
+  consumerOptions.checkout = async (repo) => (repo === "photo-app" ? dir : null);
+  try {
+    const r = await ask(await world("public"), ["Color::new", "Palette::new", "to_hex"]);
+    assert.ok(!r.isError, r.text);
+    const usesLine = r.text.split("\n").find((l) => l.includes("Uses:")) ?? "";
+    assert.match(usesLine, /Uses: 3\b/, "the shared identifier is counted once in the total");
+    assert.match(usesLine, /Color::new.*Palette::new.*: 2\b/, "both names are listed under their shared count");
+    assert.match(usesLine, /shared.*new/, "the shared identifier is named");
+    assert.doesNotMatch(usesLine, /Color::new: 2\b/, "matches are not attributed to the first name alone");
+    assert.match(usesLine, /to_hex: 1\b/, "unrelated items keep their own count");
+  } finally {
+    consumerOptions.checkout = was;
+  }
+});
