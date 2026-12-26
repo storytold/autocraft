@@ -289,6 +289,15 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   const hides = "@@ -1,10 +1,9 @@\n pub mod page;\n #[cfg(windows)]\n-<<<<<<< ours\n-mod a_tests;\n-=======\n-mod b_tests;\n->>>>>>> theirs\n #[test]\n fn t() {}\n+#[cfg(windows)]\n+mod a_tests;\n+#[cfg(windows)]\n+mod b_tests;\n pub fn last() {}";
   const inY = `mod y {\n${t}\n}`;
   for (const more of [[], [inY]]) await refused({ ours: lib(wa, t, ...more), theirs: lib(wb, t, ...more), fork: lib(t, ...more), result: lib(hiddenT, wa, wb, ...more) }, hides, "mod a_tests");
+  // The whole file, or a product impl, put under an attribute; a bare test that swaps with its namesake in a module, or moves into
+  // a module under an attribute.
+  const swaps = shared("b_tests", "a_tests"), impl = "impl Keys {\n}", w = `#[cfg(windows)]\nmod w {\n${t}\n}`;
+  await refused({ ...swapped, result: `#![cfg(windows)]\n${swapped.result}` }, swaps, "mod a_tests");
+  await refused({ ours: lib(a, impl), theirs: lib(b, impl), fork: lib(impl), result: lib(b, a, `#[cfg(test)]\n${impl}`) }, swaps, "mod a_tests");
+  const inBoth = (outer: string, inner: string) => [outer, `mod y {\n${inner}\n}`];
+  for (const [had, has] of [[inBoth(t, hiddenT), inBoth(hiddenT, t)], [[t, w.replace(t, "")], [w]]] as const) {
+    await refused({ ours: lib(a, ...had), theirs: lib(b, ...had), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
+  }
   // A name declared twice, whose attributes cannot be told apart, and a task that resolves no conflict.
   const twice = `mod unix {\n    mod a_tests;\n}`;
   await refused({ ...swapped, ours: lib(twice, a), result: lib(twice, b, a) }, shared("b_tests", "a_tests"), "mod a_tests");

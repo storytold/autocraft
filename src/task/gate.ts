@@ -660,20 +660,21 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
    * gives it: git's conflict regions share attribute lines between items, so the hunk alone shows a change where there is none. An
    * item takes one side's attributes when the other side has the same or left them as the merge base has them. The hunk's count of
    * equal attributes can name one item for a line another gained or lost, so every item of the file with such an attribute after
-   * the resolution or on a side has to pass. Not for a target with none, or with a name some side declares more than once.
+   * the resolution or on a side, or in a block with one, has to pass. The hunk names the target without its path: not for a target
+   * with none, or whose items of that name differ.
    */
   const asMerged = (path: string, target: string | null): boolean => {
     if (input.task.kind !== "conflict" || target === null || !parents.length || !commit || !base) return false;
-    const items = commit.items.get(path);
-    if (!items?.get(target)?.some(Boolean)) return false;
+    const named = [...commit.items.get(path) ?? []].filter(([k]) => k.split("\n").at(-1) === target).flatMap(([, x]) => x.guards);
+    if (!named[0] || new Set(named).size > 1) return false;
     return parents.every((p, i) => {
       const fork = forks[i];
       if (!p || !fork) return false;
-      return [...items.keys()].every((name) => {
-        const sides = [commit, base, p, fork].map((w) => w.items.get(path)?.get(name));
-        if (name === target && sides.some((s) => s && s.length > 1)) return false;
-        if (!sides.slice(0, 3).some((s) => s?.some(Boolean))) return true;
-        const [now, ours, theirs, was] = sides.map((s) => s?.join("\0"));
+      const sides = [commit, base, p, fork].map((w) => w.items.get(path));
+      return [...new Set(sides.slice(0, 3).flatMap((s) => [...s?.keys() ?? []]))].every((name) => {
+        const guards = sides.map((s) => s?.get(name)?.guards);
+        if (!sides[0]?.get(name)?.shut && !guards.slice(0, 3).some((g) => g?.some(Boolean))) return true;
+        const [now, ours, theirs, was] = guards.map((g) => g?.join("\0"));
         return (now === ours && (theirs === ours || theirs === was)) || (now === theirs && ours === was);
       });
     });

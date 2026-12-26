@@ -117,11 +117,11 @@ function rustTokenSpans(src: string): { t: string; at: number }[] | null {
 type SideLine = { text: string; changed: boolean; line: number };
 /**
  * An attribute on one side of a hunk: `line` is the file line of its `#`, `fn` the function and `mod` the module it sits on when
- * the hunk shows it, `at` that item's `fn` or `mod` token (-1 for none), `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
+ * the hunk shows it, `start` and `end` its token range (end exclusive), `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
  */
 type HunkAttr = {
   name: string; last: string; idents: Set<string>; inner: boolean; changed: boolean; line: number; text: string; fn: string | null; mod: string | null;
-  at: number; body: string; lints: string[];
+  start: number; end: number; body: string; lints: string[];
 };
 
 /** The two sides of each hunk of one file's patch (hunk bodies only; file headers are skipped). */
@@ -175,18 +175,18 @@ function sideAttrs(lines: SideLine[]): HunkAttr[] {
     let last = name;
     for (let k = 1; body[k]?.t === "p::" && body[k + 1]?.t === "~:"; k += 3) last = ident(body[k + 2]?.t) ?? last;
     const inner = code[i + 1]!.t === "p:!";
-    let fn: string | null = null, mod: string | null = null, at = -1;
+    let fn: string | null = null, mod: string | null = null;
     for (let j = end; !inner && j < code.length; j++) {
       const t = code[j]!.t;
       const skip = past(j);
       if (skip >= 0) { j = skip - 1; continue; }
-      if (ident(t) === "fn") { fn = ident(code[j + 1]?.t); at = j; break; }
-      if (ident(t) === "mod") { mod = ident(code[j + 1]?.t); at = j; break; }
+      if (ident(t) === "fn") { fn = ident(code[j + 1]?.t); break; }
+      if (ident(t) === "mod") { mod = ident(code[j + 1]?.t); break; }
       if (t === "p:;" || t === "p:{" || t === "p:}") break;
     }
     const from = code[i]!.line, to = code[Math.min(end, code.length) - 1]!.line;
     out.push({
-      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, at, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
+      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, start: i, end, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
       changed: lines.slice(from, to + 1).some((l) => l.changed), line: lines[from]!.line, text: lines[from]!.text.trim().slice(0, 160),
     });
   }
@@ -299,6 +299,72 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
   return out;
 }
 
+/**
+ * The items of a file by path: its enclosing blocks (`mod x`, a function's name, an impl's header) and its own name, joined by line
+ * ends. A function is its name and a module `mod <name>`; any other item is `~` and its first tokens, there only when it has a
+ * configuration attribute; a file's or block's inner configuration attributes are `#!`. `guards`: the configuration attributes of
+ * each declaration of that path ("" for none), sorted. `shut`: a block around one of them has one other than `cfg(test)`.
+ */
+export type RustItems = Map<string, { guards: string[]; shut: boolean }>;
+
+/** The path part of the block that opens after `head`; null for one that is no item (a match, a loop). */
+function blockPart(head: Code): string | null {
+  const k = head.findIndex((x) => /^i:(fn|mod|impl|trait|struct|enum)$/.test(x.t));
+  if (k < 0) return null;
+  if (head[k]!.t === "i:impl") return head.slice(k).map((x) => x.t).join(" ");
+  const kind = ident(head[k]!.t), name = ident(head[k + 1]?.t);
+  return name === null ? null : kind === "fn" ? name : `${kind} ${name}`;
+}
+
+/** The name of the item at `i` that is no function or module; null for a `use`, which the compiler checks and merges often join. */
+function otherItem(code: Code, i: number): string | null {
+  if (code[i]?.t === "i:pub") i = code[i + 1]?.t === "p:(" ? closing(code, i + 1) + 1 : i + 1;
+  if (code[i]?.t === "i:use") return null;
+  const impl = code[i]?.t === "i:impl" || (code[i]?.t === "i:unsafe" && code[i + 1]?.t === "i:impl");
+  let j = i;
+  for (; j < code.length; j++) {
+    const t = code[j]!.t;
+    if (t === "p:{" || t === "p:;") break;
+    if (!impl && (t === "p:=" || t === "p:(" || t === "p:," || t === "p:}" || (t === "p::" && code[j + 1]?.t !== "~:"))) break;
+  }
+  return `~${code.slice(i, j).map((x) => x.t).join(" ")}`;
+}
+
+function rustItems(code: Code, attrs: HunkAttr[]): RustItems {
+  const out: RustItems = new Map();
+  const at = new Map(attrs.map((a) => [a.start, a]));
+  const shuts = (body: string): boolean => body !== "i:cfg p:( i:test p:)";
+  /** The open brackets: `head` starts the item being read in it, `own` holds that item's configuration attributes so far. */
+  const open: { part: string | null; shut: boolean; head: number; own: string[] }[] = [{ part: null, shut: false, head: 0, own: [] }];
+  const add = (name: string, own: string[]): void => {
+    const path = [...open.flatMap((b) => b.part ?? []), name].join("\n"), was = out.get(path);
+    out.set(path, { guards: [...was?.guards ?? [], own.toSorted().join("\n")].toSorted(), shut: (was?.shut ?? false) || open.some((b) => b.shut) });
+  };
+  for (let i = 0; i < code.length; i++) {
+    const b = open[open.length - 1]!, t = code[i]!.t, a = at.get(i);
+    if (a) {
+      // Not right after the item's start or another attribute of it: the next field, variant or arm, which no `;` or `}` parts.
+      if (b.head !== i) b.own = [];
+      if (gates(a) && a.inner) { add("#!", [a.body]); b.shut ||= shuts(a.body); }
+      else if (gates(a)) b.own.push(a.body);
+      b.head = a.end;
+      i = a.end - 1;
+      const other = !a.inner && b.own.length && a.fn === null && a.mod === null && !at.has(a.end) ? otherItem(code, a.end) : null;
+      if (other !== null) add(other, b.own);
+    } else if (OPEN.has(t)) {
+      open.push({ part: t === "p:{" ? blockPart(code.slice(b.head, i)) : null, shut: t === "p:{" && b.own.some(shuts), head: i + 1, own: [] });
+    } else if (CLOSE.has(t) && open.length > 1) {
+      open.pop();
+      if (t === "p:}") Object.assign(open[open.length - 1]!, { head: i + 1, own: [] });
+    } else if (t === "p:;") Object.assign(b, { head: i + 1, own: [] });
+    else if (t === "i:fn" || t === "i:mod") {
+      const name = ident(code[i + 1]?.t);
+      if (name !== null) add(t === "i:fn" ? name : `mod ${name}`, b.own);
+    }
+  }
+  return out;
+}
+
 /** What a whole Rust file holds of tests, read as rustAttrChange reads a hunk side. */
 export type RustTests = {
   /** Test function names (under an attribute whose last segment is `test`), and the test modules. */
@@ -308,11 +374,8 @@ export type RustTests = {
   bodies: Map<string, string[]>;
   /** The configuration attributes on test code, `<attribute tokens>@<test function or mod name>`, or `@` with none shown. */
   cfgs: string[];
-  /**
-   * Every function (by name) and module (`mod <name>`) the file declares, with the configuration attributes of each declaration of
-   * that name ("" for none), sorted.
-   */
-  items: Map<string, string[]>;
+  /** The items of the file and their own configuration attributes (rustItems). */
+  items: RustItems;
 };
 
 /** The tests of a whole Rust file. `testFile`: as in rustAttrChange. */
@@ -327,15 +390,6 @@ export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTest
     .map((a) => `${a.body}@${a.fn ?? (a.mod !== null ? `mod ${a.mod}` : "")}`);
   const bodies = new Map<string, string[]>();
   const code = sideTokens(lines);
-  const guards = new Map<number, string[]>();
-  for (const a of attrs) if (gates(a) && a.at >= 0) guards.set(a.at, [...guards.get(a.at) ?? [], a.body]);
-  const items = new Map<string, string[]>();
-  for (let i = 0; i + 1 < code.length; i++) {
-    const kind = ident(code[i]!.t), name = ident(code[i + 1]!.t);
-    if ((kind !== "fn" && kind !== "mod") || name === null) continue;
-    const item = kind === "fn" ? name : `mod ${name}`;
-    items.set(item, [...items.get(item) ?? [], (guards.get(i) ?? []).toSorted().join("\n")].toSorted());
-  }
   for (let i = 0; i + 1 < code.length; i++) {
     const name = ident(code[i + 1]!.t);
     if (ident(code[i]!.t) !== "fn" || name === null || !named.has(name)) continue;
@@ -346,7 +400,7 @@ export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTest
     bodies.set(name, [...bodies.get(name) ?? [], code.slice(i + 2, close + 1).map((x) => x.t).join(" ")]);
     i = close;
   }
-  return { tests, mods, bodies, cfgs, items };
+  return { tests, mods, bodies, cfgs, items: rustItems(code, attrs) };
 }
 
 /** JavaScript and TypeScript sources, whose added lines the gate reads for silenced type checks and lints (nodeSilencing). */
