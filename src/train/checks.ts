@@ -33,6 +33,8 @@ export type Reading = {
    */
   ended: boolean;
   running: boolean;
+  /** Of a commit that has failed and `ended`: only summaries go on, so `running` says no more than that a summary has not its result. */
+  summariesGo: boolean;
   /** Checks that hang or never appeared; attempt 0 is one that never appeared. */
   stuck: { check: string; attempt: number }[];
 };
@@ -192,7 +194,7 @@ export function readChecks(
   summaries: Train["expected"] = [],
 ): Reading {
   // A repository whose expected checks are not known has nothing that could pass.
-  const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
+  const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, summariesGo: false, stuck: [] };
   const busy = checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)));
   // A job that only repeats how others ended is judged by those, so it comes after them.
   const repeats = (want: Train["expected"][number]) => { const end = attemptsFor(checks, want).findLast(finished); return (end && result(end)?.repeats) || []; };
@@ -246,7 +248,7 @@ export function readChecks(
   }
   const jobs = train.expected.filter((want) => !summaries.includes(want));
   const isOver = (want: Train["expected"][number]) => { const last = attemptsFor(checks, want).at(-1); return !!last && finished(last) && skipCounts(checks, want, now) !== "not yet"; };
-  if (reading.failed.some(({ check, skipped }) => !skipped && jobs.some(({ name }) => name === check)) && jobs.every(isOver)) reading.ended = true;
+  if (reading.failed.some(({ check, skipped }) => !skipped && jobs.some(({ name }) => name === check)) && jobs.every(isOver)) Object.assign(reading, { ended: true, summariesGo: reading.running });
   return reading;
 }
 

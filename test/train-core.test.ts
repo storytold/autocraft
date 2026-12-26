@@ -346,6 +346,23 @@ test("a car that has failed does not wait for a summary, only for the real jobs;
   assert.deepEqual(pick(step(old(check(gate, "cancelled")[0]!)), "rerun").flatMap(({ checks }) => checks.map(({ name }) => name)), [one, gate]);
 });
 
+test("a failure that is proven is acted on while only a summary is queued, but nothing is rerun beside it", () => {
+  const [one, gate] = ["test", "ci / gate"];
+  const queued: Check = { name: gate, app: "ci", attempts: [{ n: 1, state: "queued", startedAt: null, endedAt: null, failure: null }] };
+  const past = check(gate, "build");
+  for (const { failure } of past[0]!.attempts) if (failure?.is === "known") failure.value.repeats = [one];
+  const start = (runs: Run[], count = 4) => {
+    const s = oneCar(count, runs, { verdicts: [unsure("car1")], tips: [probed("ok"), tip("past", past)] });
+    s.train.expected = [one, gate].map((name) => ({ name, app: "ci", usualMs: 60 * MIN }));
+    s.tips[0] = tip("car1", [...check(one, ...runs), queued]);
+    return s;
+  };
+  // It failed twice and the base is fine: it is split, as it would be without the summary.
+  assert.deepEqual(untilCars(start([["t1"], ["t1"]])).retire, [{ car: "1.1", cause: "split" }]);
+  // It failed once: it must run again, which GitHub refuses beside the queued job, so the car waits as it did.
+  assert.deepEqual([pick(step(start([["t1"]])), "rerun"), pick(step(start([["t1"]])), "cars")], [[], []]);
+});
+
 test("a base run that cannot be read proves nothing: nobody goes out, no probe starts, no landing ends", () => {
   const hidden = tip("probe", [], { tree: "tree-main0", checks: unknown });
   const acts = step(oneCar(1, [["t1"], ["t1"]], { verdicts: [verdict("car1", [1])], tips: [probed("ok"), { ...hidden, sha: "probe2" }] }));
