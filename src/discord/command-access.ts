@@ -1,7 +1,9 @@
 // Who may use the operators' control panel (command-panel.ts), and for which repo. Viewing a repo's control view needs a code-linked
 // Discord account with the role operator or maintainer, and `see` on the repo (maySee). Changing a repo (pull or release its break, switch AutoCraft) also needs
 // live GitHub write access on that repo: the same rule as the repo settings' write (`mayRunRepo` on the dashboard, `writeAccess` here).
-// A repo name from a component or modal is trusted only once it is a tracked repo.
+// A repo name from a component or modal is trusted only once it is a tracked repo. A Community Manager (the Discord role
+// COMMUNITY_MANAGER_ROLE, read from the roles Discord sends with the press) who is code-linked may also open the view and set the
+// repo's decision assignee (assigneeAccess); nothing else changes for them.
 import { mayRunCommands, codeLoginOf } from "./links.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { Db } from "../db/index.ts";
@@ -47,4 +49,41 @@ export async function commandAccess(db: Db, keys: DiscordKeys, discordUserId: st
   const unknown = await write.writeError(repo);
   if (unknown) return { ok: false, why: `AutoCraft could not confirm your write access to ${repo} on GitHub just now (${unknown}). Try again later.` };
   return { ok: false, why: `You have no write access to ${repo} on GitHub, so you cannot change it from here.` };
+}
+
+/** The Discord role of the Community Managers in the server: its holders may set a repo's decision assignee from the control panel. */
+export const COMMUNITY_MANAGER_ROLE = "1559521790999662602";
+
+/** Whether the member who pressed a control holds the Community Manager role (Discord sends the member's roles with the press). */
+export const isCommunityManager = (member: { roles?: string[] } | undefined): boolean => !!member?.roles?.includes(COMMUNITY_MANAGER_ROLE);
+
+/**
+ * The audit actor of a change a Community Manager made from the panel: their Discord account as a keyed hash, never its id, so the
+ * audit tells it from the operator and maintainer changes, which name a login.
+ */
+export const communityActor = (keys: DiscordKeys, discordUserId: string): string => `discord:${keys.hash("author", discordUserId)}`;
+
+/**
+ * Who may set a repo's decision assignee from the panel: a code-linked operator or maintainer as commandAccess (with write access
+ * there), or a code-linked Community Manager who may see the repo and whose repo is tracked. The chosen person's eligibility is not
+ * part of this; setDecisionAssignee checks it. `by`: the audit actor, the login or the Community Manager's communityActor.
+ */
+export async function assigneeAccess(db: Db, keys: DiscordKeys, discordUserId: string | null, member: { roles?: string[] } | undefined, repo: string, permission?: PermissionFn): Promise<{ ok: true; by: string } | { ok: false; why: string }> {
+  const a = await commandAccess(db, keys, discordUserId, repo, permission);
+  if (a.ok) return { ok: true, by: a.login };
+  if (!discordUserId || !isCommunityManager(member)) return a;
+  const login = await codeLoginOf(db, keys, discordUserId);
+  if (!login || !(await loadTrackedRepos(db, [repo])).has(repo) || !(await maySee(db, login, repo, permission))) return a;
+  return { ok: true, by: communityActor(keys, discordUserId) };
+}
+
+/**
+ * The login whose view of a repo the panel may open: the code-linked operator or maintainer (commandAccess for viewing), or a
+ * code-linked Community Manager. Its `see` is checked by the caller.
+ */
+export async function viewerOf(db: Db, keys: DiscordKeys, discordUserId: string | null, member: { roles?: string[] } | undefined, permission?: PermissionFn): Promise<Access> {
+  const a = await commandAccess(db, keys, discordUserId, null, permission);
+  if (a.ok || !discordUserId || !isCommunityManager(member)) return a;
+  const login = await codeLoginOf(db, keys, discordUserId);
+  return login ? { ok: true, login } : a;
 }

@@ -9,13 +9,14 @@ import { setRepoLimit } from "../src/data/access/limits.ts";
 import { addLogin } from "../src/data/access/roles.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
-import { NO_ROLE, NOT_LINKED, commandAccess } from "../src/discord/command-access.ts";
+import { COMMUNITY_MANAGER_ROLE, NO_ROLE, NOT_LINKED, commandAccess } from "../src/discord/command-access.ts";
 import { attentionOf, ensureCommandPanels, installCommandPanel, loadBoard, renderDecisions, renderPanel, renderReassign, renderRepoView, type Board, type CommandRest, type RepoBoard } from "../src/discord/command-panel.ts";
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import type { MessageBody } from "../src/discord/rest.ts";
 import { listChannelBriefs, listChannelRows, loadCommandPanels, markCommand, saveChannels } from "../src/data/discord/index.ts";
 import { expireTrips, listAudit, loadRepoSwitches, loadTrip, loadTrips, pullBreak, resumeStage, tripsQuery } from "../src/data/control/index.ts";
 import { loadQuestion, openDecisions, unreadNotes } from "../src/data/item/index.ts";
+import { decisionAssigneeOf } from "../src/item/autoassign.ts";
 import type { PermissionFn } from "../src/remote/permission.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { queryDb } from "../src/db/query-db.ts";
@@ -499,10 +500,10 @@ async function panelWith(permission: PermissionFn) {
   const fake = { ...rest, interactionCallback: async () => {}, editInteractionResponse: async (_a: string, _t: string, b: MessageBody) => { edits.push(b); } };
   const ix = new Interactions(fake as never, (l) => assert.fail(l));
   installCommandPanel(ix, { db, keys, rest, log: () => {}, permission });
-  return async (user: string, custom_id: string, values?: string[]): Promise<MessageBody> => {
+  return async (user: string, custom_id: string, values?: string[], roles: string[] = []): Promise<MessageBody> => {
     const before = edits.length;
     ix.dispatch("INTERACTION_CREATE", { id: `i-${before}-${custom_id}`, token: "t", type: 3, application_id: "app1", guild_id: "g1", channel_id: "ops-1",
-      member: { user: { id: user }, roles: [] }, data: { custom_id, values } as Interaction["data"] } satisfies Interaction);
+      member: { user: { id: user }, roles }, data: { custom_id, values } as Interaction["data"] } satisfies Interaction);
     for (let k = 0; k < 12_000 && edits.length === before; k++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(edits.length > before, `${custom_id} is answered`);
     return edits[edits.length - 1]!;
@@ -608,6 +609,75 @@ test("a maintainer's reassignment from the control panel moves the decision as t
   const refused = await press("dina-op", `cpanel:move:app:${id}`, ["kaz"]);
   assert.match(refused.content ?? "", /kaz may not answer for app/, "a person without write access is refused");
   assert.deepEqual((await loadQuestion(db, id))?.inbox, ["milo"], "the refused move changes nothing");
+});
+
+test("a Community Manager who is code-linked sets and clears the repo's decision assignee from the panel, audited under their hashed Discord actor", async () => {
+  await track("app");
+  await roster();
+  await linked("cm-1", "cora", "viewer");
+  const press = await panelWith(WRITE);
+  const cm = [COMMUNITY_MANAGER_ROLE];
+
+  const view = await press("cm-1", "cpanel:view:app", undefined, cm);
+  assert.ok(parts(view).some((p) => p.custom_id === "cpanel:assignee:app"), "the view opens for them, with the assignee button");
+
+  const list = await press("cm-1", "cpanel:assignee:app", undefined, cm);
+  assert.ok(optionsOf(list).some((o) => o.value === "milo"), "the people who may answer are offered");
+  assert.ok(!optionsOf(list).some((o) => o.value === "vivi" || o.value === "kaz"), "a viewer and one without write access are not");
+
+  const set = await press("cm-1", "cpanel:assignset:app", ["milo"], cm);
+  assert.match(set.content ?? "", /New decisions of app go to milo alone/);
+  assert.equal(await decisionAssigneeOf(db, "app"), "milo");
+  const rows = await listAudit(db, { actions: ["decision-assignee"] });
+  const row = rows.find((r) => r.login.startsWith("discord:"));
+  assert.equal(row?.login, `discord:${keys.hash("author", "cm-1")}`, "the audit names the Community Manager's hashed Discord account");
+  assert.equal(JSON.stringify(row).includes("cm-1"), false, "the Discord id is not stored");
+  assert.equal(JSON.stringify(row).includes("cora"), false, "the login is not named for this path");
+
+  const cleared = await press("cm-1", "cpanel:assignset:app", ["-"], cm);
+  assert.match(cleared.content ?? "", /go to their normal assignees/);
+  assert.equal(await decisionAssigneeOf(db, "app"), null);
+});
+
+test("a Community Manager may not set an assignee who cannot answer, and may use no other control of the repo", async () => {
+  await track("app");
+  await roster();
+  await linked("cm-2", "carl", "viewer");
+  const press = await panelWith(WRITE);
+  const cm = [COMMUNITY_MANAGER_ROLE];
+
+  const refused = await press("cm-2", "cpanel:assignset:app", ["kaz"], cm);
+  assert.match(refused.content ?? "", /kaz may not answer for app/, "the chosen person's eligibility is still checked");
+  assert.equal(await decisionAssigneeOf(db, "app"), null, "nothing was written");
+
+  const other = await press("cm-2", "cpanel:switch:app:review:off", undefined, cm);
+  assert.equal(other.content, NO_ROLE, "the other controls still need an operator or maintainer");
+  assert.equal((await loadRepoSwitches(db, ["app"])).get("app")?.switches.review.on, true, "the review switch is unchanged");
+});
+
+test("someone without the Community Manager role, or not code-linked, cannot set a repo's decision assignee, even with write access", async () => {
+  await track("app");
+  await roster();
+  await linked("vi-9", "vance", "viewer");
+  const press = await panelWith(WRITE);
+  const before = (await listAudit(db, { actions: ["decision-assignee"] })).length;
+
+  assert.equal((await press("vi-9", "cpanel:view:app")).content, NO_ROLE, "a viewer without the role does not open the view");
+  assert.equal((await press("vi-9", "cpanel:assignset:app", ["milo"])).content, NO_ROLE);
+  assert.equal((await press("cm-unlinked", "cpanel:view:app", undefined, [COMMUNITY_MANAGER_ROLE])).content, NOT_LINKED, "the role does not replace the link");
+  assert.equal((await press("cm-unlinked", "cpanel:assignset:app", ["milo"], [COMMUNITY_MANAGER_ROLE])).content, NOT_LINKED);
+  assert.equal(await decisionAssigneeOf(db, "app"), null, "nothing was written");
+  assert.equal((await listAudit(db, { actions: ["decision-assignee"] })).length, before, "nothing was audited");
+});
+
+test("a maintainer with write access still sets the decision assignee under their login, with no role needed", async () => {
+  await track("app");
+  await roster();
+  const press = await panelWith(WRITE);
+  const set = await press("lucy-ma", "cpanel:assignset:app", ["milo"]);
+  assert.match(set.content ?? "", /New decisions of app go to milo alone/);
+  const rows = await listAudit(db, { actions: ["decision-assignee"] });
+  assert.ok(rows.some((r) => r.login === "lucy"), "the maintainer path names the login, as before");
 });
 
 test("a list longer than a select's 25 options is paged: every candidate or decision is on exactly one page, with previous and next", () => {

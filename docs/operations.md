@@ -79,6 +79,7 @@ In a channel an operator marks as the command channel, AutoCraft keeps one pinne
 - **AutoCraft** (per repo): off, AutoCraft starts and writes nothing in the repo, and requests from people do not run either.
 - **Automatic reviews**: off, AutoCraft no longer chooses the items it reviews or triages new issues by itself. Reviews people ask for still run. **Automatic fixes** and **Automatic merges** are AutoCraft's own work on those items and go with it.
 - **Merge train** (the repo's whole merge queue): off, no merge lands in the repo, whoever asks, app managers included.
+- **Decision assignee** (each repo's view): the person its new decisions go to alone. Operators and maintainers with write access set it, and so do code-linked Community Managers (the Discord role `1559521790999662602`); the chosen person must still have write access and a role above viewer.
 
 The full behaviour, the permission checks and the audit entries are in docs/pipeline.md, Discord mentions, replies and search (Control panel).
 

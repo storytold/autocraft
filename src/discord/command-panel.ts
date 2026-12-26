@@ -6,6 +6,7 @@
 // switches: AutoCraft Enabled, Automatic reviews, Automatic fixes, Automatic merges and Merge train. A repo with open decisions has an Open decisions
 // button: its list, where a decision is picked and moved to a person through reassignDecision (src/item/reassign.ts), the dashboard's rule.
 // Every repo's view has a Decision assignee button: the person its new decisions go to alone, or the normal assignment (src/item/autoassign.ts).
+// A Community Manager (the role in command-access.ts) who is code-linked may open the view and press that button, and no other.
 // The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
@@ -25,7 +26,7 @@ import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
 import type { Interactions, Call } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { MessageBody } from "./rest.ts";
-import { commandAccess, maySee, NO_ROLE, type Access } from "./command-access.ts";
+import { assigneeAccess, commandAccess, maySee, NO_ROLE, viewerOf, type Access } from "./command-access.ts";
 import { fitText, repoId, repoOfId } from "./repo-ids.ts";
 import { writeAccess, type PermissionFn } from "../remote/permission.ts";
 import { exclusive } from "../async-seq.ts";
@@ -417,7 +418,7 @@ export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l:
  * repo as the person typed it, for the answer when it names no tracked repo.
  */
 async function openView(call: Call, d: PanelDeps, repo: string, written = shownRepo(repo)): Promise<void> {
-  const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
+  const who = await viewerOf(d.db, d.keys, call.userId, call.interaction.member, d.permission);
   if (!who.ok) return void await call.edit({ content: who.why });
   const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
   // One answer for both, so it does not tell that a repo they may not see is tracked.
@@ -438,6 +439,14 @@ async function acting(call: Call, d: PanelDeps, repo: string): Promise<Access> {
   const a = await commandAccess(d.db, d.keys, call.userId, repo, d.permission);
   if (!a.ok) await call.edit({ content: a.why });
   return a;
+}
+
+/** The decision assignee's check for the sender (assigneeAccess): their audit actor, or the refusal, which is shown to them. */
+async function assigning(call: Call, d: PanelDeps, repo: string): Promise<{ ok: true; by: string } | { ok: false }> {
+  const a = await assigneeAccess(d.db, d.keys, call.userId, call.interaction.member, repo, d.permission);
+  if (a.ok) return a;
+  await call.edit({ content: a.why });
+  return { ok: false };
 }
 
 /** The open decisions of a tracked repo, for the code-linked operator or maintainer with live write access on it (the rule of every later step). */
@@ -582,21 +591,21 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         const [id, page] = rest.split(":");
         const repo = await repoOf(d, id ?? "");
         if (!repo) return void await call.edit({ content: GONE });
-        if (!(await acting(call, d, repo)).ok) return;
+        if (!(await assigning(call, d, repo)).ok) return;
         return void await showAssignee(call, d, repo, Number(page ?? 0));
       }
       case "assignset": {
         await call.ack();
         const repo = await repoOf(d, rest);
         if (!repo) return void await call.edit({ content: GONE });
-        const a = await acting(call, d, repo);
+        const a = await assigning(call, d, repo);
         if (!a.ok) return;
         const pick = call.values()[0] ?? "";
         if (!pick) return void await showAssignee(call, d, repo, 0, t("Choose who gets new decisions."));
         let notice: string;
         try {
           const login = pick === NORMAL_PICK ? null : pick;
-          const changed = await setDecisionAssignee(d.db, a.login, repo, login);
+          const changed = await setDecisionAssignee(d.db, a.by, repo, login);
           notice = !changed ? t("Nothing changed for {repo}.", { repo: shownRepo(repo) })
             : login ? t("New decisions of {repo} go to {login} alone.", { repo: shownRepo(repo), login })
               : t("New decisions of {repo} go to their normal assignees.", { repo: shownRepo(repo) });
