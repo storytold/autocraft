@@ -20,7 +20,7 @@ const ident = (t: string | undefined): string | null => (t?.startsWith("i:") ? t
 const COMPOUND = new Set(["->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "..", "::", "..=", "...", "<<=", ">>="]);
 const RUST_SPACE = /[ \t\n\r\v\f\u0085\u200e\u200f\u2028\u2029]/;
 const IDENT = /[\p{L}\p{N}_]/u;
-const CHAR_LIT = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'/;
+const CHAR_LIT = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'/u;
 const trimLines = (t: string) => t.split("\n").map((l) => l.trimEnd()).join("\n");
 
 /**
@@ -309,10 +309,10 @@ export type RustItems = Map<string, { guards: string[]; shut: boolean }>;
 
 /** The path part of the block that opens after `head`; null for one that is no item (a match, a loop). */
 function blockPart(head: Code): string | null {
-  const k = head.findIndex((x) => /^i:(fn|mod|impl|trait|struct|enum)$/.test(x.t));
+  const k = head.findIndex((x) => /^i:(fn|mod|impl|trait|struct|enum|macro_rules)$/.test(x.t));
   if (k < 0) return null;
   if (head[k]!.t === "i:impl") return head.slice(k).map((x) => x.t).join(" ");
-  const kind = ident(head[k]!.t), name = ident(head[k + 1]?.t);
+  const kind = ident(head[k]!.t), name = ident(head[kind === "macro_rules" ? k + 2 : k + 1]?.t);
   return name === null ? null : kind === "fn" ? name : `${kind} ${name}`;
 }
 
