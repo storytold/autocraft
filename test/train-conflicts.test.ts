@@ -129,7 +129,7 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
 test("a conflict of a version the pull request has moved on from gets an answer and no session", async () => {
   const t = await setup(1), base = t.car("one");
   await t.db.prepare("UPDATE items SET head_oid = ? WHERE number = 1").run("e".repeat(40));
-  assert.match(await t.job(1, base), /"resolved":false.*newest commit/);
+  assert.match(await t.job(1, base), /"resolved":false.*only the newest commit/);
   assert.equal((await t.sessions(1)).length, 0);
 });
 

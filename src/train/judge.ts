@@ -240,7 +240,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
     if (fits.value === "person") return end(one, resolved(one.key, false, "its resolution writes a file that only a person may write"));
     const ref = refKey(repo, one.entry.pr), { sha } = one.entry;
     const head = mirrored.get(ref)?.head_oid;
-    if (head && head !== sha) return end(one, resolved(one.key, false, `${sha.slice(0, 7)} conflicts with the PRs before it, and a session resolves only the newest commit of a pull request, which is ${head.slice(0, 7)}.`));
+    if (head && head !== sha) return end(one, resolved(one.key, false, "it conflicts with the PRs before it, and a session resolves only the newest commit of a pull request."));
     const sessions = (tasks.get(ref) ?? []).filter((task) => task.kind === "conflict");
     // A PR has one session at a time. An ask while it works on another conflict is stored as refused without a resolution, and the
     // one it makes then counts as the answer to this conflict too. Of two conflicts that wait, the newer is asked for.

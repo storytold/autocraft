@@ -143,8 +143,8 @@ function blind(s: Snapshot): Snapshot {
 /** The actions, after two checks: without answers nothing happens, and the same facts do not give them again once they are written. */
 function step(s: Snapshot): Action[] {
   const acts = decide(s, NOW);
-  // A conflict nobody can resolve is the answer of a job, and still known.
-  const blindActs = decide(blind(s), NOW).filter((act) => !(act.do === "out" && act.exit.reason === "conflict"));
+  // A conflict nobody can resolve is the answer of a job, and still known, also when a newer commit takes the place of the one that has it.
+  const blindActs = decide(blind(s), NOW).filter((act) => !(act.do === "out" && (act.exit.reason === "conflict" || act.exit.evidence.includes("in the train in its place"))));
   assert.deepEqual(blindActs.filter((act) => !["wait", "tell", "answered", "job"].includes(act.do)), []);
   const answered = pick(acts, "answered").map((act) => act.wait);
   assert.deepEqual(acts.filter((act) => act.do !== "answered" && "wait" in act && answered.includes(act.wait ?? "")), []);
@@ -216,6 +216,13 @@ test("a conflict takes an entry out only when nothing can resolve it", () => {
   assert.deepEqual(outs(step(s(false, false))), [[2, "conflict"]]);
   assert.deepEqual(pick(step(s(false, null)), "job").map(({ job }) => job.kind), ["resolution"]);
   assert.deepEqual(pick(step(s(false, true)), "job").flatMap(({ job }) => (job.kind === "build" ? [job.input.resolutions] : [])), [["k"]]);
+  // Its PR was pushed to since: the comment tells the approved commit from the newest one.
+  const pushed = known(read(2, { head: "pushed" }));
+  const told = pick(step({ ...s(false, false), prs: { 2: pushed } }), "tell").map(({ row }) => row.body).join();
+  assert.match(told, /sha2.*\n.*pushed/);
+  // That newer commit is in the train itself: the older one goes out alone, and nobody is told that the PR did.
+  const both = s(false, false), replaced = step({ ...both, entries: [...both.entries, entry(3, { pr: 102, state: "waiting", carId: null })], prs: { 2: pushed, 3: known(read(3)) } });
+  assert.deepEqual([outs(replaced), pick(replaced, "tell")], [[[2, "superseded"]], []]);
 });
 
 test("nothing else on a PR touches its car: a push, older change requests, a newer approval on top, an unknown", () => {
