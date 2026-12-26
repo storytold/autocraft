@@ -968,7 +968,9 @@ function applyIntentOf(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Intent {
         }
         // The head, or its resolution, does not merge onto a car's base: next() starts a conflict task onto that base (check 13).
         case "needs-resolution": {
-          const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
+          // Of a version the PR has moved on from: what holds for the head stays, as its own conflict may be among it.
+          if (f?.kind === "pr" && f.github.head !== m.head) break;
+          const resolution = f?.kind === "pr" ? f.landing.resolution : null;
           row.mergeRefused = {
             head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
             conflict: { main: m.base, commit: resolution?.commit ?? null },

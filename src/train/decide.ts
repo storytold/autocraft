@@ -54,7 +54,8 @@ function takeOut(v: View): boolean {
 function putOut(v: View, entry: Entry, exit: Exit): void {
   v.leaving.add(entry.id);
   v.acts.push({ do: "out", entry: entry.id, exit, why: exit.evidence });
-  const back = ["held", "closed", "draft"].includes(exit.reason) ? "It comes back when that ends." : "A new approval brings it back.";
+  const back = ["held", "closed", "draft"].includes(exit.reason) ? "It comes back when that ends."
+    : exit.reason === "conflict" ? "It comes back when its conflict is resolved, or with a newer commit that is approved." : "A new approval brings it back.";
   tell(v, `out:${entry.id}`, entry.pr, `Taken out of the merge train (${exit.reason}): ${exit.evidence}\n${back}`, exit.evidence);
 }
 

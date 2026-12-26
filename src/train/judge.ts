@@ -2,10 +2,11 @@
 // conflict task. An answer that does not fit the question is no answer.
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
 import { loadBlames } from "../data/train/index.ts";
 import { tasksOfAll } from "../data/task/index.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
-import type { ItemEvent } from "../item/contract.ts";
+import type { ItemEvent, ItemRow } from "../item/contract.ts";
 import { emitTogether } from "../item/events.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
 import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
@@ -200,12 +201,27 @@ async function rounds(reach: Reach, here: Waiting, every: number): Promise<void>
   here.running = false;
 }
 
+/**
+ * What keeps the item core from a session for a conflict it was told of, when only a person or another PR ends that. Null: a session may
+ * still start. An open question or an author's push is not waited for in the train: once it has come, the core resolves the conflict and
+ * queues the PR again.
+ */
+function declined({ state, wait }: ItemRow, onBase: boolean): string | null {
+  if (state === "asking") return "a question on the pull request has to be answered before a session resolves its conflict with the PRs before it.";
+  if (wait?.kind === "author") return "it conflicts with the PRs before it, and its author was asked to go on.";
+  if (wait?.kind === "item" || wait?.kind === "access") return `it conflicts with the PRs before it, and a session for that waits for ${wait.ref.replace(/^login:/, "the sign-in of ")}.`;
+  // The core queues a PR with a conflict it was told of only when it has found that nothing resolves onto that base.
+  if (onBase && wait?.kind === "ci" && wait.ref.startsWith("queue:")) return "no session can resolve its conflict with the PRs before it.";
+  return null;
+}
+
 /** One look at all of them, in 1 round trip beside those of the events for the ones nobody works on. */
 async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict, done: Done) => void): Promise<void> {
   const { db } = reach, { repo } = reach.git;
   const item = (one: Conflict) => ({ repo, number: one.entry.pr });
   // The sessions are read first: the resolution of one that is seen ended is then among those read after it.
-  const [tasks, stored] = await db.together(() => Promise.all([tasksOfAll(db, [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()]), conflictRows(reach, all.map((one) => one.entry))]));
+  const prs = [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()];
+  const [tasks, stored, mirrored, rows] = await db.together(() => Promise.all([tasksOfAll(db, prs), conflictRows(reach, all.map((one) => one.entry)), loadItems(db, prs, "pr"), loadItemRows(db, prs)]));
   const resolutions = resolutionsOf(reach, all.map((one) => one.entry), stored);
   const asks = new Map<number, ItemEvent>();
   const merger = new Merger(reach.git.git.dir, reach.git.command);
@@ -222,14 +238,22 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
     if (fits.is !== "known") return end(one, fits);
     if (fits.value === "yes") return end(one, resolved(one.key, true, "resolved by a session"));
     if (fits.value === "person") return end(one, resolved(one.key, false, "its resolution writes a file that only a person may write"));
-    const sessions = (tasks.get(`${repo}#${one.entry.pr}`) ?? []).filter((task) => task.kind === "conflict");
+    const ref = refKey(repo, one.entry.pr), { sha } = one.entry;
+    const head = mirrored.get(ref)?.head_oid;
+    if (head && head !== sha) return end(one, resolved(one.key, false, `${sha.slice(0, 7)} conflicts with the PRs before it, and a session resolves only the newest commit of a pull request, which is ${head.slice(0, 7)}.`));
+    const sessions = (tasks.get(ref) ?? []).filter((task) => task.kind === "conflict");
     // A PR has one session at a time. An ask while it works on another conflict is stored as refused without a resolution, and the
     // one it makes then counts as the answer to this conflict too. Of two conflicts that wait, the newer is asked for.
     const live = sessions.some((task) => task.state === "queued" || task.state === "running");
     const tried = sessions.filter((task) => task.trigger.base === one.base && Date.parse(task.createdAt) >= one.requestedAt && task.outcome !== null).length;
     if (!live && tried >= TRIES) return end(one, resolved(one.key, false, `${tried} sessions could not resolve the conflict with the PRs before it.`));
+    const row = rows.get(ref), told = row?.mergeRefused, last = sessions.at(-1);
+    // What the core did before it heard of the conflict, or before its last session ended, says nothing of what it does next.
+    const heard = told?.conflict && told.head === sha && told.at >= (last?.endedAt ?? "");
+    const why = row && heard && !live ? declined(row, told.conflict!.main === one.base) : null;
+    if (why) return end(one, resolved(one.key, false, why));
     if (Date.now() >= one.stop) return end(one, unknown("the session that resolves the conflict has not ended"));
     // The core takes an event once by its key, so asking again changes nothing until another session has ended.
-    if (!live) asks.set(one.entry.pr, { item: item(one), at: new Date().toISOString(), key: `train-resolution:${one.key}:${sessions.at(-1)?.id ?? "none"}`, kind: "merge-event", event: { kind: "needs-resolution", item: item(one), head: one.entry.sha, base: one.base } });
+    if (!live) asks.set(one.entry.pr, { item: item(one), at: new Date().toISOString(), key: `train-resolution:${one.key}:${last?.id ?? "none"}`, kind: "merge-event", event: { kind: "needs-resolution", item: item(one), head: one.entry.sha, base: one.base } });
   }
 }

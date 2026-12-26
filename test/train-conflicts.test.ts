@@ -126,6 +126,24 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
   assert.equal((await t.sessions(1)).length, 2);
 });
 
+test("a conflict of a version the pull request has moved on from gets an answer and no session", async () => {
+  const t = await setup(1), base = t.car("one");
+  await t.db.prepare("UPDATE items SET head_oid = ? WHERE number = 1").run("e".repeat(40));
+  assert.match(await t.job(1, base), /"resolved":false.*newest commit/);
+  assert.equal((await t.sessions(1)).length, 0);
+});
+
+test("a conflict whose pull request waits for its author or for a maintainer's answer gets an answer and no further session", async () => {
+  const t = await setup(2), [one, two] = [t.car("one"), t.car("two")];
+  // The core asks the author of a fork, and the maintainers for the branch of a bot.
+  await t.db.prepare("UPDATE items SET author = 'robot[bot]' WHERE number = 2").run();
+  for (const pr of [1, 2]) await t.db.prepare("INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, result, tries, created_at, ended_at) VALUES ('app', ?, 'conflict', 1, ?, ?, 'done', 'failed', ?, 2, ?, ?)")
+    .run(pr, JSON.stringify({ batchResolve: true, base: one }), t.head(pr), JSON.stringify({ summary: "refused" }), T0, T0);
+  assert.match(await t.job(1, two), /"resolved":false.*its author was asked/);
+  assert.match(await t.job(2, two), /"resolved":false.*a question/);
+  for (const pr of [1, 2]) assert.equal((await t.sessions(pr)).length, 1);
+});
+
 test("a round over many conflicts costs the database what a round over one does", { skip: testRedirect() ? false : "round trips are counted on Postgres only" }, async () => {
   const cost = async (n: number) => {
     const t = await setup(n), base = t.car("one");

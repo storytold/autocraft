@@ -1337,6 +1337,9 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
     assert.equal(r.next.task.trigger.batchResolve, true);
     assert.equal(r.next.task.trigger.base, base, "the resolution is made onto the car's base");
     assert.equal((await loadItemRow(db, pr))?.mergeQueued, null, "out of the queue while it is resolved");
+    // What the train tells of a version the PR has moved on from replaces nothing that holds for the head.
+    await reduceItem(db, { ...needs, at: at(3), event: { ...needs.event, head: "0".repeat(40), base: "9".repeat(40) } }, deps);
+    assert.equal((await loadItemRow(db, pr))?.mergeRefused?.conflict?.main, base);
     // The train tells it again while the conflict task runs: still one conflict task.
     await reduceItem(db, { ...needs, at: at(4) }, deps);
     await recheckItem(db, pr, at(5), "recheck", { deps });
