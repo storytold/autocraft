@@ -835,7 +835,8 @@ describe("user-local remote calls", async () => {
     // The session's slot claims and leases another call (its claim lists that slot's sessions only, and the parent is not among them).
     const other = await queue();
     assert.equal((await claimCall(db, bob, { ...claim(), sessions: [], root: slot(1) }, canWrite)).lease?.id, other);
-    const o = await Promise.race([out, sleep(60_000).then(() => null)]);
+    let late: NodeJS.Timeout | undefined;
+    const o = await Promise.race([out, new Promise<null>((r) => { late = setTimeout(() => r(null), 60_000); })]).finally(() => clearTimeout(late));
     if (o === null) { await withdrawCall(db, followUp, "test over", ["queued"]); await out.catch(() => {}); }
     assert.equal(o?.state, "unclaimed", "the caller asks again in a fresh session instead of waiting for the slot");
     assert.match((o as { why: string }).why, /slot holding the session/);
