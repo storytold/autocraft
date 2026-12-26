@@ -13,7 +13,7 @@ import { slugOf } from "../owners.ts";
 import { graph, saidNo, type Reach } from "./ask.ts";
 import { build } from "./build.ts";
 import { finished } from "./attempts.ts";
-import { fileOf, readAttempts, runsOf, type WorkflowRun } from "./checks-read.ts";
+import { readAttempts, runsOf } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
 import { carBranch, type Rows } from "./io.ts";
 import { isProbe, startProbe } from "./probe.ts";
@@ -351,9 +351,9 @@ export class TrainWrites {
   }
 
   /**
-   * Starts checks that never appeared, once: the workflows that run them again, each only when it has a run here, or, when GitHub started
-   * none at all, the PR closed and opened again. No other workflow is started: its jobs have their results, and none of them is this check.
-   * GitHub itself says whether that was done before: by the attempts of the runs, and by the PR's history.
+   * Starts checks that never appeared, once: the workflows here that did not succeed run again, or, when GitHub started none at all, the PR
+   * is closed and opened again. One that succeeded brings nothing new. GitHub itself says whether that was done before: by the attempts of
+   * the runs, and by the PR's history.
    */
   private async start(sha: string, missing: string[], grant: GuardedRepo): Promise<Answer<null>> {
     const { repo } = this.rows;
@@ -362,11 +362,9 @@ export class TrainWrites {
     const here = runs.value.filter((run) => run.head_sha === sha);
     if (here.some((run) => run.status !== "completed")) return unknown("its workflows still run");
     if (here.length) {
-      const own = here.filter((run) => missing.some((name) => this.workflowsOf(name).includes(fileOf(run) ?? "")));
-      const once = own.filter((run) => (run.run_attempt ?? 1) === 1);
+      const once = here.filter((run) => run.conclusion !== "success" && (run.run_attempt ?? 1) === 1);
       if (once.length) return this.said(await ghRerunRuns(this.w, grant, this.reach.exec, { repo, head: sha, runIds: once.map(({ id }) => id), all: true }));
-      const why = missing.flatMap((name) => this.whyMissing(name, own) ?? []);
-      return why.length ? refused(`${MISSING}${why.join(" ")}`) : unknown("the workflows of the missing checks did not start, and these may be skipped");
+      return refused(`${MISSING}${missing.map((name) => this.whyMissing(name)).join(" ")}`);
     }
     const pulls = await this.pulls(sha);
     if (pulls.is !== "known") return pulls;
@@ -386,18 +384,12 @@ export class TrainWrites {
     return known(null);
   }
 
-  private workflowsOf(name: string): string[] {
-    return this.rows.train.workflows?.[name] ?? [];
-  }
-
-  /** Why nothing here can start this check, and what a person can do. `own`: the runs of the missing checks' workflows. Null: it may be skipped, as the next read of the checks finds. */
-  private whyMissing(name: string, own: WorkflowRun[]): string | null {
-    const { repo, train } = this.rows, want = train.expected.find((one) => one.name === name), files = this.workflowsOf(name);
+  /** Why nothing here can start this check, and what a person can do. */
+  private whyMissing(name: string): string {
+    const { repo, train } = this.rows, want = train.expected.find((one) => one.name === name);
     if (want && want.app !== "github-actions") return `"${name}" is no job of GitHub Actions, so it cannot be started from here.`;
-    if (own.some((run) => files.includes(fileOf(run) ?? ""))) return `"${name}" did not appear when its workflow ran again.`;
-    if (want?.maySkip) return files.length ? null : `"${name}" may be skipped, but no run has shown yet which workflow it belongs to, so nobody can tell whether that did not start.`;
-    const what = files.length ? `its workflow (${files.map((file) => file.split("/").at(-1)).join(", ")}) did not start for this car` : "no workflow that is known to run it started for this car";
-    return `"${name}": ${what}. If only some cars need it, an operator can mark it as one that may be skipped ("maySkip": true in merge expected --repo ${repo} set).`;
+    const paths = want?.paths ? `The car changes files that fit its "paths", or that could not be read; an operator can correct them` : `If only some cars need it, an operator can give it "paths"`;
+    return `"${name}": GitHub did not start it for this car, and nothing is left to run again. ${paths} (merge expected --repo ${repo} set).`;
   }
 
   private async cancelRuns(sha: string, only: number[] | null): Promise<Answer<null>> {

@@ -1003,23 +1003,20 @@ test("a check that only some cars run passes when its job is skipped, unless a j
   assert.deepEqual([lands([...green, ...old, ...pick_(61, 1)]), lands([...green, ...old, ...pick_(61, 30)]), lands([...green, ...old, ...pick_(40, 1)])], [false, true, true]);
 });
 
-test("a check that only some cars run is not needed where GitHub did not start its workflow, and is needed in any other case", () => {
-  const book = "mdBook build / gate", CI = "ci.yml", BOOK = "book.yml";
-  const lands = (o: { maySkip?: boolean; runs?: string[]; known?: string[]; checks?: Check[] } = {}) => {
+test("a check with paths is not needed by a car known to change none of them, unless it is there or no other check would be left", () => {
+  const paths = ["book/**"], touches = [{ paths, head: "main0", any: false }];
+  const lands = (o: { more?: Partial<Tip>; checks?: Check[]; only?: boolean } = {}) => {
     const s = oneCar(1, []);
-    s.train.expected.push({ name: book, app: "ci", usualMs: 60 * MIN, ...(o.maySkip === false ? {} : { maySkip: true }) });
-    s.train.workflows = { test: [CI], [book]: o.known ?? [BOOK] };
-    s.tips = [tip("car1", o.checks ?? check("test", "ok"), { started: o.runs ?? [CI] })];
+    s.train.expected = [...(o.only ? [] : s.train.expected), { name: "book", app: "ci", usualMs: 60 * MIN, paths }];
+    s.tips = [tip("car1", [...check("test", "ok"), ...(o.checks ?? [])], { touches, ...o.more })];
     return landings(step(s)).length === 1;
   };
   assert.equal(lands(), true);
-  assert.equal(lands({ maySkip: false }), false, "every car needs it");
-  assert.equal(lands({ runs: [BOOK, CI] }), false, "its workflow has a run without the job");
-  assert.equal(lands({ known: [] }), false, "nobody knows its workflow");
-  assert.equal(lands({ runs: [] }), false, "the runs were not read");
-  for (const other of ["runs", "cancelled", ["t1"]] as Run[]) assert.equal(lands({ checks: check("test", other) }), false, `another check: ${String(other)}`);
-  assert.equal(lands({ checks: [...check("test", "ok"), ...check("lint", "runs")] }), false, "a job goes on that may come before it");
-  assert.equal(lands({ checks: [...check("test", "ok"), ...check(book, "cancelled")] }), false);
+  assert.equal(lands({ more: { touches: [{ ...touches[0]!, any: true }] } }), false);
+  assert.equal(lands({ more: { touches: [{ ...touches[0]!, paths: ["docs/**"] }] } }), false, "it was read for other paths");
+  assert.equal(lands({ more: { touches: undefined } }), false);
+  for (const run of ["runs", "cancelled", "skipped", ["t1"]] as Run[]) assert.equal(lands({ checks: check("book", run) }), false, String(run));
+  assert.equal(lands({ only: true }), false);
 });
 
 test("a car that lacks a check nothing can start is told of once and stays, and a car above that passes lands it", () => {

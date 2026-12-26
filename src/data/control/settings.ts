@@ -15,6 +15,7 @@ import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
 import { dropHeld, heldFor, heldMark, holdSettings, onHeldMoved, patchHeld, processSettings, processTracked, readingMark, readOnce, type Held } from "./held.ts";
 import { loadTrips } from "./trips.ts";
+import { isPathGlob } from "../../core/path-globs.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
@@ -43,7 +44,8 @@ const jsonOf = (raw: string | undefined): unknown => {
 const expectedChecks = (raw: string | undefined): ExpectedCheck[] => {
   const v = jsonOf(raw);
   return (Array.isArray(v) ? (v as Partial<ExpectedCheck>[]) : []).flatMap((c) => (typeof c?.name === "string" && typeof c.app === "string" && typeof c.usualMs === "number" && c.usualMs > 0
-    && ["boolean", "undefined"].includes(typeof c.maySkip) ? [{ name: c.name, app: c.app, usualMs: c.usualMs, ...(c.maySkip ? { maySkip: true } : {}) }] : []));
+    && ["boolean", "undefined"].includes(typeof c.maySkip) && (c.paths === undefined || (Array.isArray(c.paths) && c.paths.length > 0 && c.paths.every(isPathGlob)))
+    ? [{ name: c.name, app: c.app, usualMs: c.usualMs, ...(c.maySkip ? { maySkip: true } : {}), ...(c.paths ? { paths: c.paths } : {}) }] : []));
 };
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
@@ -308,7 +310,7 @@ export const REPO_SETTINGS = {
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /** What lands the repo's PRs: `old` (src/merge), `new` (src/train), or `shadow`: old, with the new train's decisions only logged. */
   mergeEngine: reg<"old" | "shadow" | "new">("merge_engine", "text", "old", { owner: "merge", scope: "repo" }, (r) => (r === "new" || r === "shadow" ? r : "old")),
-  /** The checks a car of the new train must pass: JSON [{name, app, usualMs, maySkip?}]. Without a list the new train does not run the repo. */
+  /** The checks a car of the new train must pass: JSON [{name, app, usualMs, maySkip?, paths?}]. Without a list the new train does not run the repo. */
   mergeExpected: reg<ExpectedCheck[]>("merge_expected", "json", [], { owner: "merge", scope: "repo" }, expectedChecks),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),

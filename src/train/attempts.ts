@@ -105,19 +105,14 @@ export function skipCounts(checks: Check[], want: Want, now: number): "yes" | "n
   return now - since < FOLLOWS_MS && since > (skip.endedAt ?? 0) ? "not yet" : "yes";
 }
 
-/** The missing checks of a commit whose jobs have all ended that only some cars run, and whose workflow is known. */
-export function missingOptional(checks: Check[], train: Train): Want[] {
-  if (!checks.length || checks.some(({ attempts }) => attempts.slice(-1).some((attempt) => !finished(attempt)))) return [];
-  return train.expected.filter((want) => want.maySkip && train.workflows?.[want.name]?.length && !attemptsFor(checks, want).length);
-}
+export const samePaths = (a: readonly string[], b: readonly string[]): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /**
- * The train with the checks that count for this commit. One that may be skipped does not when GitHub did not start its workflow here, as
- * for a path filter that no changed file fits: then nothing reports it. A workflow that has a run without that job still owes it.
+ * The train with the checks that this commit needs. One with `paths` is not needed when the car is known to change no file that fits and
+ * the commit has no check of that name: one that is there is judged like any other. A car that would need none at all needs them all.
  */
 export function neededOn(tip: Tip, train: Train): Train {
-  const { checks, started } = tip;
-  if (checks.is !== "known" || !started?.length) return train;
-  const left = missingOptional(checks.value, train).filter(({ name }) => !train.workflows![name]!.some((file) => started.includes(file)));
-  return left.length ? { ...train, expected: train.expected.filter((want) => !left.includes(want)) } : train;
+  const has = (name: string) => tip.checks.is !== "known" || tip.checks.value.some((check) => check.name === name);
+  const expected = train.expected.filter(({ name, paths }) => !paths || has(name) || tip.touches?.find((one) => samePaths(one.paths, paths))?.any !== false);
+  return expected.length ? { ...train, expected } : train;
 }
