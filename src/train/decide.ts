@@ -144,7 +144,7 @@ function headFirst(v: View, line: Placed[]): boolean {
  * wait, and formCar takes the build that is asked for here. While paused it makes no car, so the line is replaced as a whole. After a second
  * loss the bottom is halved.
  */
-function replace(v: View, from: number, cause: "conflict" | "member out", why: string): void {
+function replace(v: View, from: number, cause: "conflict" | "member out" | "split", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
   const below = v.line[from - 1]?.car;
   const head = v.s.head.is === "known" ? v.s.head.value.sha : null;
@@ -341,8 +341,8 @@ function split(v: View, at: number, car: Car, { signature, stage }: Failed): voi
   if (conflict && !head) return;
   const group = { members: half, sync: head ?? car.sync?.sha ?? null, replaces: car.id };
   const cars = head && at === 0 ? buildLine(v, [{ ...group, sync: null }], head, null) : buildLine(v, [group], car.on, car.parent);
-  // Nothing of the half can be placed on the head: what conflicts is found when the whole is built there.
-  if (cars && !cars.length) return replace(v, at, "conflict", "it conflicts with the default branch");
+  // Nothing of the half can be placed on the head, or on what is below: what conflicts is found when the whole is built there.
+  if (cars && !cars.length) return head ? replace(v, at, "conflict", "it conflicts with the default branch") : replace(v, at, "split", "its lower half conflicts with what is below it");
   const [low] = cars ?? [];
   if (!low) return;
   const again = (old: Car, parent: string): Car => ({ ...old, id: nextId(v), parent, replaces: old.id, createdAt: v.now, state: "testing" });
