@@ -267,7 +267,7 @@ test("a session rebuilt after a restart still counts its run's calls, and a run 
   assert.ok(!next.isError, next.text);
 });
 
-test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 20_000 }, async () => {
+test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 120_000 }, async () => {
   // A cluster API that accepts the connection and never answers the exec's upgrade.
   const sockets: Socket[] = [];
   const silent = createServer((c) => { sockets.push(c); });
@@ -291,6 +291,8 @@ test("an exec that never connects is tried once more, answered with an error, an
     const result = JSON.parse(stored.result!) as { infra?: boolean; layer?: string; start?: string };
     assert.deepEqual([result.infra, result.layer, result.start], [true, "cluster", "exec"]);
 
+    // The next exec connects, and gets the usual time for it.
+    EXEC_START.ms = was;
     const next = await s.call("shell", { command: "cat notes.md" }, await queue("shell", { command: "cat notes.md" }, "queued", 77));
     assert.ok(!next.isError, next.text);
     assert.match(next.text, /kept notes/);

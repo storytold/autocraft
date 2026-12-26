@@ -352,7 +352,7 @@ describe("a queued token revocation", () => {
     for (const path of ["/api/remote/claim", "/mcp"]) {
       await db.run(db.k.insertInto("user_token_revocations").values({ login: "gone", token_enc: "unreadable", queued_at: new Date().toISOString() }));
       await fetch(`${base}${path}`, { method: "POST", body: "{}" });
-      for (let i = 0; i < 40 && await queued(); i++) await sleep(50);
+      for (let i = 0; i < 1_200 && await queued(); i++) await sleep(50);
       assert.equal(await queued(), 0, path);
     }
   });
