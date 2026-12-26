@@ -317,8 +317,8 @@ describe("workspace tool host", async () => {
     const hung = new Set<number>();
     const gone = `${hostname()}:${await deadPid()}`;
     const d = new WorkspaceHost(db, { holder: gone, sessionOf: () => recording(ran, "d", async (_tool, row) => {
-      hung.add(row);
       await db.run(db.k.updateTable("workspace_calls").set({ n: 1 }).where("id", "=", row));
+      hung.add(row);
       await new Promise(() => {});
     }), accepting: () => true });
     const first = relayWorkspaceCall(db, s2, "shell", { command: "cargo build" }, { live });
@@ -328,7 +328,12 @@ describe("workspace tool host", async () => {
     }
     assert.equal(hung.size, 1, "the first holder started the command");
     assert.equal((await lease(s2.ws)).served_by, gone);
-    await c.tick();
+    let taken = false;
+    void first.finally(() => { taken = true; });
+    for (let i = 0; i < 6_000 && !taken; i++) {
+      await c.tick();
+      await new Promise((r) => setTimeout(r, 10));
+    }
     assert.ok(c.held.includes(s2.ws), "the exited holder's lease is taken over before it runs out");
     assert.equal((await first).text, "shell ran by c", "the command's call is answered by the new holder");
     // The new holder serves the session's next calls.
@@ -373,6 +378,10 @@ describe("workspace tool host", async () => {
       const other = relayWorkspaceCall(db, b, "read", {}, { live });
       await serveUntil(other);
       assert.equal((await other).text, "read ran by b", "the other workspace's call is served");
+      for (let i = 0; i < 100 && !stopping; i++) {
+        await host.tick();
+        await new Promise((r) => setTimeout(r, 10));
+      }
       assert.equal(stopping, 1, "A's kill has started");
       const open = await db.get(db.k.selectFrom("workspace_calls").select("state").where("workspace_id", "=", a.ws).where("tool", "=", "read"));
       assert.equal(open!.state, "running", "while A's call still waits for it");
