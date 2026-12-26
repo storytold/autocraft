@@ -11,7 +11,7 @@ import { overdue, settled } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
 import {
   DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
-  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedBuilds, yes, type Placed, type View,
+  proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedNow, yes, type Placed, type View,
 } from "./view.ts";
 
 export { jobKey };
@@ -49,7 +49,7 @@ function takeOut(v: View): boolean {
     const exit = read && exitOf(entry, read, v.s.train.branch);
     if (exit) putOut(v, entry, exit);
   }
-  const met = stillMet(v, usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null));
+  const met = eachOnce(usedNow(v).flatMap(({ result }) => result.conflicts));
   for (const entry of v.s.entries.filter((one) => isLive(one) && !v.leaving.has(one.id))) {
     const exit = unresolvable(v, entry, met) ?? named(v, entry);
     if (exit) putOut(v, entry, exit);
@@ -417,7 +417,7 @@ function formCar(v: View): boolean {
   const alone = sync !== null && headFirst(v, v.line);
   const syncAlone = sync !== null && (waitsOnHead(v, v.line) || v.line.some(({ reading }) => reading?.failed.length || (yes(train.strict) && reading?.passes)));
   const on = top ? top.car.tip.sha : head.value.sha;
-  const met = stillMet(v, jobs.flatMap((job) => (job.kind === "build" && job.input.on === on && job.result ? [job.result] : [])));
+  const met = eachOnce(usedNow(v).flatMap(({ input, result }) => (input.on === on ? result.conflicts : [])));
   const ready = entries.filter((entry) => mayRide(v, entry, met)).toSorted((a, b) => a.seq - b.seq);
   // Entries arrive while a build runs, so any finished build on this commit will do. The later ones ride the next car.
   for (const job of jobs) {
@@ -443,14 +443,6 @@ function mayRide(v: View, entry: Entry, met: Built["conflicts"]): boolean {
   return met.every((one) => one.entry !== entry.id || resolutionOf(v.s.jobs, one) !== null);
 }
 
-/**
- * The conflicts of these builds, each once. A build that placed an entry which is gone since does not count: its conflicts may be with that
- * one, and the next build, which is without it, meets those that are not.
- */
-function stillMet(v: View, builds: Built[]): Built["conflicts"] {
-  const live = new Set(v.s.entries.flatMap((entry) => (isLive(entry) && !v.leaving.has(entry.id) ? [entry.id] : [])));
-  return eachOnce(builds.filter((built) => built.placed.every((id) => live.has(id))).flatMap((built) => built.conflicts));
-}
 const eachOnce = (conflicts: Built["conflicts"]) => [...new Map(conflicts.map((one) => [`${one.entry}:${one.key}:${one.personOnly}`, one])).values()];
 
 /** The resolutions of the conflicts that builds met with these entries, on any commit. */

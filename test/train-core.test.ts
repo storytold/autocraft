@@ -5,6 +5,8 @@ import { readChecks } from "../src/train/checks.ts";
 import { decide, jobKey } from "../src/train/decide.ts";
 import { FOR_GOOD, MISSING, due, tried, unanswered } from "../src/train/retry.ts";
 import type { Action, Answer, Attempt, Built, Car, Check, Commit, Entry, Failure, Job, PrRead, Snapshot, Tip, Wait } from "../src/train/types.ts";
+import type { Rows } from "../src/train/io.ts";
+import { Running } from "../src/train/running.ts";
 
 const MIN = 60_000;
 const NOW = 1_000 * MIN;
@@ -259,6 +261,35 @@ test("a conflict met beside an entry that is gone takes nobody out and holds nob
     const met = structuredClone(s);
     met.jobs.push(build("again", "car1", [4], { conflicts }));
     assert.deepEqual(outs(step(met)), [[4, "conflict"]]);
+  }
+});
+
+test("a conflict met on a car with an entry that is gone, in it or below it, takes nobody out and gets no session; one that landed is not gone", () => {
+  const input = { entry: 4, key: "k" }, asked = { kind: "resolution", key: jobKey({ kind: "resolution", input }), requestedAt: NOW, input } as const;
+  const met = (on: string, personOnly: boolean, answer: Job[], second: Partial<Entry>): Snapshot => {
+    const result: Built = { tip: commit("met"), base: commit(on), sync: null, pin: null, placed: [], contained: [], conflicts: [{ ...input, personOnly }] };
+    const s = oneCar(2, ["runs"], { jobs: [{ kind: "build", key: "late", requestedAt: NOW, input: { on, sync: null, entries: [4], probe: null, resolutions: [] }, result }, ...answer] });
+    Object.assign(s.entries[1]!, second);
+    s.entries.push(entry(3, { carId: "1.2" }), entry(4, { state: "waiting", carId: null }));
+    for (const id of [3, 4]) s.prs[id] = known(read(id));
+    s.cars.push(car("1.2", [3], "car2", { parent: "1.1", on: "car1", base: commit("car1") }));
+    s.tips.push(tip("car2", check("test", "runs")));
+    return s;
+  };
+  const failed = { ...asked, result: { resolved: false, why: "both rewrote it" } }, open = { ...asked, result: null };
+  const sessions = (acts: Action[]) => pick(acts, "job").filter(({ job }) => job.kind === "resolution").length;
+  const due = (s: Snapshot) => new Running({} as never, async () => unknown).due({ ...s, repo: "app", seenHead: "main0" } as unknown as Rows, [], new Map(), NOW).ready.filter((job) => job.kind === "resolution").length;
+  for (const on of ["car1", "car2"]) {
+    for (const [personOnly, answer] of [[true, []], [false, [failed]]] as const) {
+      // PR 2 is found closed in this step, or went out in an earlier one while the car is still built again.
+      const closing = met(on, personOnly, [...answer], {});
+      closing.prs[2] = known(read(2, { state: "closed" }));
+      assert.deepEqual(outs(step(closing)), [[2, "closed"]]);
+      assert.deepEqual(outs(step(met(on, personOnly, [...answer], { state: "out", carId: null }))), []);
+      assert.deepEqual(outs(step(met(on, personOnly, [...answer], { state: "landed", carId: null }))), [[4, "conflict"]]);
+    }
+    const gone = (...jobs: Job[]) => met(on, false, jobs, { state: "out", carId: null }), stays = (...jobs: Job[]) => met(on, false, jobs, {});
+    assert.deepEqual([sessions(step(gone())), sessions(step(stays())), due(gone(open)), due(stays(open))], [0, 1, 0, 1]);
   }
 });
 
