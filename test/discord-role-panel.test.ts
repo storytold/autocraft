@@ -7,9 +7,10 @@ import { after, test } from "node:test";
 import { Interactions } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
-import { installRolePanel, setRoleConfig } from "../src/discord/role-panel.ts";
+import { COMMUNITY_MANAGER_ROLE, installRolePanel, ROLE_ID_KEY, setRoleConfig } from "../src/discord/role-panel.ts";
 import type { CallbackData, CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
 import { saveChannels } from "../src/data/discord/index.ts";
+import { writeSetting } from "../src/data/control/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -36,7 +37,9 @@ class FakeRest implements DiscordRest {
 
 const rest = new FakeRest();
 const ix = new Interactions(rest, (l) => assert.fail(l));
-installRolePanel(ix, { db, keys, rest, log: (l) => assert.fail(l), check: async (_db, who) => ({ merged: who.login === "merger", via: "search" }) });
+const logs: string[] = [];
+let clock = Date.now();
+installRolePanel(ix, { db, keys, rest, log: (l) => logs.push(l), now: () => clock, check: async (_db, who) => ({ merged: who.login === "merger", via: "search" }) });
 
 const GUILD = "100000000000000001", CHANNEL = "100000000000000002", ROLE = "100000000000000003";
 await saveChannels(db, [{ channelId: CHANNEL, guildId: GUILD, guildName: "Server", name: "contributor-role" }]);
@@ -61,4 +64,22 @@ test("Verify gives the role only to a linked member with a merged pull request",
   assert.match(await press("200000000000000009"), /\/autocraft account action:link/);
   assert.match(await press("200000000000000002"), /No merged pull request by newcomer/);
   assert.equal(rest.roles.length, 1);
+});
+
+test("a role setting saved before the refusals existed is refused at Verify, and nothing is granted", async () => {
+  // Written straight to the settings, bypassing setRoleConfig's set-time check.
+  const legacy = (roleId: string) => db.write(async () => { await writeSetting(db, ROLE_ID_KEY, roleId); });
+  for (const roleId of [COMMUNITY_MANAGER_ROLE, GUILD]) {
+    await legacy(roleId);
+    logs.length = 0;
+    assert.match(await press("200000000000000001"), /contributor role is not set up/);
+    assert.match(logs.join("\n"), /is not given/);
+  }
+  assert.equal(rest.roles.length, 1, "nothing was granted");
+
+  // A legacy setting naming an ordinary role still grants.
+  clock += 11 * 60_000;
+  await legacy(ROLE);
+  assert.match(await press("200000000000000001"), /contributor role/);
+  assert.equal(rest.roles.length, 2);
 });

@@ -32,6 +32,8 @@ function invoked(i: Interaction): { key: string; sub: InteractionOption | undefi
 
 export type Interaction = {
   id: string; token: string; type: number; application_id?: string; guild_id?: string; channel_id?: string;
+  /** The partial channel, when the payload gives one: a thread's `parent_id` names the channel it hangs under. */
+  channel?: { id?: string; type?: number; parent_id?: string | null };
   member?: { nick?: string | null; user?: DiscordUser; roles?: string[] }; user?: DiscordUser;
   data?: {
     name?: string; type?: number; custom_id?: string; target_id?: string;

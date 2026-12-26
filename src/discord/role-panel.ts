@@ -23,6 +23,13 @@ import { AppReadError, readEnv, trackedOwner } from "../github/read.ts";
 import { t } from "../i18n/index.ts";
 import type { Db } from "../db/index.ts";
 
+/**
+ * The Discord role of the Community Managers, who change AutoCraft's Discord settings from Discord (src/discord/config-commands.ts).
+ * Fixed for every deployment: a per-deployment setting would need a registry key, its settings page and its docs. It lives here so
+ * the contributor role panel can refuse it, on both paths: Verify would hand it to anyone with a merged pull request.
+ */
+export const COMMUNITY_MANAGER_ROLE = "1559521790999662602";
+
 export const ROLE_CHANNEL_KEY = "discord_role_channel";
 export const ROLE_ID_KEY = "discord_role_id";
 /** Where the runner keeps the posted panel (a bookkeeping setting: writing it wakes no page and no planner). */
@@ -76,7 +83,8 @@ export async function setRoleConfig(db: Db, actor: string, cfg: { channelId: str
   if (!SNOWFLAKE.test(channelId) || !SNOWFLAKE.test(roleId)) throw new RoleConfigError("channel and role must be Discord ids (digits only)");
   const ch = (await loadChannelGuilds(db, [channelId])).get(channelId);
   if (!ch) throw new RoleConfigError("the bot has not reported that channel");
-  if (roleId === ch.guildId) throw new RoleConfigError("that is the server's @everyone role");
+  const refused = refusedRole(roleId, ch.guildId);
+  if (refused) throw new RoleConfigError(refused);
   await db.write(async () => {
     await writeSetting(db, ROLE_CHANNEL_KEY, channelId);
     await writeSetting(db, ROLE_ID_KEY, roleId);
@@ -109,10 +117,23 @@ export type RoleRest = {
 export class UnsafeRoleError extends Error {}
 
 /**
+ * Why a role may not be the contributor role in a server, or null when it may. The set-time check and the runtime grant share it,
+ * so a setting written before a refusal existed (written directly, or by an older build) is refused at grant time too.
+ */
+export function refusedRole(roleId: string, guildId: string): string | null {
+  if (roleId === guildId) return "that is the server's @everyone role";
+  if (roleId === COMMUNITY_MANAGER_ROLE) return "that is the Community Managers' role: Verify would give it to anyone with a merged pull request, and its members change AutoCraft's Discord settings";
+  return null;
+}
+
+/**
  * The contributor role may carry no permission and no integration: Verify hands it to anyone with a merged pull request, so a
- * role that grants rights would be a way into the server's moderation. Throws UnsafeRoleError otherwise.
+ * role that grants rights would be a way into the server's moderation. Throws UnsafeRoleError otherwise, and before any REST call
+ * for a role refusedRole turns away.
  */
 async function checkRoleSafe(rest: RoleRest, cfg: RoleConfig): Promise<void> {
+  const refused = refusedRole(cfg.roleId, cfg.guildId);
+  if (refused) throw new UnsafeRoleError(refused);
   const role = await rest.guildRole(cfg.guildId, cfg.roleId);
   if (!role) throw new UnsafeRoleError("the server has no role with that id");
   if (role.managed) throw new UnsafeRoleError("that role belongs to an integration");
