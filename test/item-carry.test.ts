@@ -419,6 +419,18 @@ test("a hold stops a carry, and a carry the writer refuses ends with the refusal
   });
 });
 
+test("a refused push that was not carried is asked even when the fix had only recommended parts", () => {
+  const fix = { ...update, kind: "fix", scope: null, trigger: { parts: [1] } } as Task;
+  const row = rowOf(7, { goal: "merge", started: miraAt, approved: miraAt, parts: [{ n: 1, title: "Unclear name", detail: "", blocking: false, recommended: true, state: "planned" }] as ItemRow["parts"] });
+  const denied: RunEnd = { end: "outcome", outcome: "failed", why: "Nothing was pushed", cannot: { rule: "cannot-push", detail: "GitHub refused the push (403)" } };
+  const carried = applyIntent(row, ended, { facts: factsOf(row, fix, { maintainerCanModify: false }), task: fix, end: denied }).row;
+  assert.ok(carried.carry, "the refusal is carried first");
+  const ev: ItemEvent = { item: key(7), at: T0, kind: "carry-ended", key: carryEndedKey(key(7), HEAD, carried.carry.at), head: HEAD, since: carried.carry.at, why: "refused" };
+  const out = applyIntent(carried, ev, { facts: factsOf(carried, null) });
+  assert.equal(out.asks[0]?.kind, "cannot", "the refusal is asked");
+  assert.equal(out.row.parts[0]?.state, "listed");
+});
+
 test("a head move AutoCraft did not make clears the author ask though no source names its pusher; AutoCraft's own push does not", () => {
   const asked = rowOf(7, { authorAsk: { by: mira, at: T0 } });
   const later = "2026-12-01T10:05:00.000Z";

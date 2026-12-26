@@ -15,6 +15,7 @@ import { applyCommands } from "../src/commands/apply.ts";
 import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, preloadFacts, reviewFacts } from "../src/item/facts.ts";
 import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check.ts";
 import { GATES_OFF, type RepoGates } from "../src/core/scope.ts";
+import { FORK_WORKFLOWS_REASON, WORKFLOWS_REASON } from "../src/core/rules.ts";
 import type { AheadView } from "../src/runner/core-route.ts";
 import type { RunnerRow } from "../src/data/runners/types.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
@@ -918,6 +919,15 @@ test("an approved item's full review plans the findings its recommendation fixes
   assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
   assert.equal(mixed.failedTwice?.ask.kind, "failed-twice", "a blocker that failed twice still asks");
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
+  // A branch GitHub refuses takes no part of the fix, so it is asked at once; a refused workflow change refuses that change only.
+  const refused = (rule: "cannot-push" | "fork-workflows", detail: string): RunEnd => ({ ...failed, cannot: { rule, detail } });
+  for (const scope of [[4], [1, 4]]) {
+    const out = fix(scope, refused("cannot-push", "GitHub refused the push to the pull request's branch"));
+    assert.deepEqual(out.asks.map((a) => a.kind === "cannot" && a.cause.kind === "cannot" && a.cause.rule), ["cannot-push"], `parts ${scope}: the refused push is asked at once`);
+    assert.equal(out.row.parts[2]?.state, "listed", `parts ${scope}: the recommended part is still listed again`);
+    assert.equal(fix(scope, refused("cannot-push", WORKFLOWS_REASON)).asks.length, 0, `parts ${scope}: a workflow refusal asks nothing yet`);
+    assert.equal(fix(scope, refused("fork-workflows", FORK_WORKFLOWS_REASON)).asks.length, 0, `parts ${scope}: a workflow refusal on a fork asks nothing yet`);
+  }
 });
 
 test("a pre-merge review plans its blocking and in-file findings, and a failed fix-up check sends one more fix before it asks", () => {
