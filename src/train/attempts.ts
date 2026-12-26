@@ -1,5 +1,5 @@
 // The attempts of an expected check, and when a skipped job counts as passed.
-import type { Attempt, Check, Train } from "./types.ts";
+import type { Attempt, Check, Failure, Train } from "./types.ts";
 
 type Want = Train["expected"][number];
 const MIN_MS = 60_000;
@@ -8,6 +8,9 @@ const FOLLOWS_MS = 15 * MIN_MS;
 
 export const finished = (attempt: Attempt) => attempt.state !== "queued" && attempt.state !== "running";
 export const broke = (attempt: Attempt | undefined) => ["failed", "timed out", "cancelled"].includes(attempt?.state ?? "");
+
+/** Whether everything was read that a failure without a name needs. */
+export const isWhole = (failure: Failure) => failure.stage !== "build" || failure.tests.length > 0 || failure.repeats !== undefined;
 
 export const expectedCheck = (checks: Check[], want: Want) => checks.find((check) => check.name === want.name && check.app === want.app);
 

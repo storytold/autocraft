@@ -1,5 +1,5 @@
 // What the CI of a commit says: against the expected checks, and against what the default branch already fails.
-import { attemptsFor, broke, callerOf, expectedCheck, finished, onOwnMachine, skipCounts } from "./attempts.ts";
+import { attemptsFor, broke, callerOf, expectedCheck, finished, isWhole, onOwnMachine, skipCounts } from "./attempts.ts";
 import type { Attempt, Check, Pull, Tip, Train } from "./types.ts";
 
 /** How far a job came. A run further along proves the earlier stages fine. */
@@ -27,7 +27,10 @@ export type Reading = {
   failed: Failed[];
   /** Failed checks whose log is not read yet. */
   unread: string[];
-  /** Every expected check finished once, or ran past its allowance. */
+  /**
+   * Every expected check finished once, or ran past its allowance. Of a commit that has failed, the summaries (summariesOf) are not
+   * waited for: once every other check has its last result, they can only repeat it.
+   */
   ended: boolean;
   running: boolean;
   /** Checks that hang or never appeared; attempt 0 is one that never appeared. */
@@ -166,11 +169,27 @@ function repeatsOnly(checks: Check[], want: Train["expected"][number], named: st
 }
 
 /**
+ * The expected checks that only say how other jobs ended. The log of a failure is what shows that, so one is known by its failures on
+ * any of these commits, when all of them that say something of the job repeat others.
+ */
+export function summariesOf(tips: Tip[], train: Train): Train["expected"] {
+  const all = tips.flatMap((tip) => (tip.checks.is === "known" ? [tip.checks.value] : []));
+  return train.expected.filter((want) => {
+    const failures = all.flatMap((checks) => (expectedCheck(checks, want) ?? onOwnMachine(checks, want, train.expected))?.attempts ?? [])
+      .flatMap(({ failure }) => (failure?.is === "known" ? [failure.value] : []))
+      // A broken machine says nothing of the job, and neither does a log that nobody searched for this.
+      .filter((failure) => failure.stage !== "setup" && isWhole(failure));
+    return failures.length > 0 && failures.every(({ repeats }) => repeats?.length);
+  });
+}
+
+/**
  * Read one commit's checks. A missing check is running until its allowance (three times its usual time) is over. `givenUp` says
- * whether the log of a failed attempt was asked for long enough.
+ * whether the log of a failed attempt was asked for long enough. `summaries`: see summariesOf.
  */
 export function readChecks(
   checks: Check[], pull: Pull | null, train: Train, baseline: Baseline, now: number, givenUp: (check: string, attempt: number) => boolean,
+  summaries: Train["expected"] = [],
 ): Reading {
   // A repository whose expected checks are not known has nothing that could pass.
   const reading: Reading = { passes: train.expected.length > 0, over: [], failed: [], unread: [], ended: true, running: false, stuck: [] };
@@ -225,6 +244,9 @@ export function readChecks(
       seen: same.map((attempt) => attempt.endedAt ?? now), repeated: before !== undefined && same.includes(before), final: false,
     });
   }
+  const jobs = train.expected.filter((want) => !summaries.includes(want));
+  const isOver = (want: Train["expected"][number]) => { const last = attemptsFor(checks, want).at(-1); return !!last && finished(last) && skipCounts(checks, want, now) !== "not yet"; };
+  if (reading.failed.some(({ check, skipped }) => !skipped && jobs.some(({ name }) => name === check)) && jobs.every(isOver)) reading.ended = true;
   return reading;
 }
 
@@ -321,7 +343,7 @@ export function provenBy(failed: Failed, tips: Tip[], under: Under, train: Train
  * What became of the rerun of a failed check. "Blocked": other jobs of the commit go on, and GitHub starts no rerun beside them.
  * Null: it failed again, hangs, or could not be started for as long as a hang takes.
  */
-export function rerunOf(signature: string, checks: Check[], train: Train, now: number): "passed" | "running" | "blocked" | "to start" | null {
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number, summaries: Train["expected"]): "passed" | "running" | "blocked" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const all = (want && expectedCheck(checks, want)?.attempts) ?? [];
   // What came before this failure, as a skipped job or a failed setup, is no first run of it.
@@ -338,8 +360,9 @@ export function rerunOf(signature: string, checks: Check[], train: Train, now: n
   if (!finished(last) || last.state === "success") return null;
   const lasts = checks.flatMap((check) => check.attempts.slice(-1));
   const going = lasts.filter((attempt) => !finished(attempt));
-  // The jobs of a rerun appear one after the other: one that has begun is no hang, and brings this check too.
-  if (going.some((attempt) => attempt.n > 1 && (attempt.startedAt === null || recent(attempt.startedAt)))) return "running";
+  const isSummary = (attempt: Attempt) => summaries.some((one) => expectedCheck(checks, one)?.attempts.includes(attempt));
+  // The jobs of a rerun appear one after the other: one that has begun is no hang, and brings this check too. A summary comes last.
+  if (going.some((attempt) => attempt.n > 1 && !isSummary(attempt) && (attempt.startedAt === null || recent(attempt.startedAt)))) return "running";
   if (going.length) return "blocked";
   return recent(Math.max(...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
 }

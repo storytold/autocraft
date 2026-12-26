@@ -97,7 +97,7 @@ function cleanUp(v: View): void {
     // The rerun tells whether an entry that went out by the model's word was named rightly. What blocks it is cancelled.
     const failures = v.s.culprits.flatMap(({ out }) => (out?.failure?.source === "model" && out.failure.sha === sha ? [out.failure] : []));
     const checks = checksOf(tip);
-    const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now));
+    const reruns = failures.map(({ signature }) => rerunOf(signature, checks, v.s.train, v.now, v.summaries));
     if (reruns.some((rerun) => rerun === "running" || rerun === "to start" || !mayTry(v, `rerun:${sha}`))) continue;
     const givenUp = logsGivenUp(v.s, sha, v.now);
     if (failuresOf(tip).some(({ name, attempt }) => attempt.failure?.is !== "known" && !givenUp(name, attempt.n))) continue;

@@ -307,6 +307,45 @@ test("a confident verdict takes its entry out when the run has ended, unless the
   assert.deepEqual(outs(step(oneCar(3, [["t1"], ["t1"]], { verdicts: [verdict("car1", [2])], tips: [probed(["t1"])] }))), []);
 });
 
+test("a car that has failed does not wait for a summary, only for the real jobs; its run is cancelled, and the failure then runs again", () => {
+  const [one, two, gate] = ["ci / test 1/2", "ci / test 2/2", "ci / gate"];
+  const queued = (name: string, n = 1): Check => ({ name, app: "ci", attempts: [{ n, state: "queued", startedAt: null, endedAt: null, failure: null }] });
+  const said = (repeats: string[]) => {
+    const past = check(gate, "build");
+    for (const { failure } of past[0]!.attempts) if (failure?.is === "known") failure.value.repeats = repeats;
+    return tip("past", past);
+  };
+  const red = check(one, ["t1"]);
+  const signature = `${one}\nt1`;
+  const start = (checks: Check[], ...past: Tip[]) => {
+    const s = oneCar(3, [], { verdicts: [{ ...verdict("car1", [2]), signature }], tips: past });
+    s.train.expected = [one, two, gate].map((name) => ({ name, app: "ci", usualMs: 60 * MIN }));
+    s.tips[0] = tip("car1", checks);
+    return s;
+  };
+  const out = (checks: Check[], ...past: Tip[]) => outs(step(start(checks, ...past)));
+  const waits = [...red, ...check(two, "ok"), queued(gate)];
+  assert.deepEqual(out(waits, said(["test"])), [[2, "culprit"]]);
+  assert.deepEqual(out([...red, ...check(two, "ok")], said(["test"])), [[2, "culprit"]], "also before it has appeared");
+  assert.deepEqual([out([...red, queued(two), queued(gate)], said(["test"])), out([...red, ...check(two, ["t2"], "runs"), queued(gate)], said(["test"]))], [[], []], "a real job goes on");
+  assert.deepEqual([out(waits), out(waits, said([])), out(waits, said(["test"]), { ...said([]), sha: "past2" })], [[], [], []], "nothing proves that it is a summary");
+  const green = step(start([...check(one, "ok"), ...check(two, "ok"), queued(gate)], said(["test"])));
+  assert.deepEqual([landings(green), outs(green)], [[], []]);
+
+  let s = start(waits, said(["test"]));
+  const went = step(s);
+  assert.deepEqual(pick(went, "rerun"), []);
+  s = finishJobs(apply(s, went));
+  s.culprits = s.entries.filter(({ state }) => state === "out");
+  const replaced = step(s);
+  assert.deepEqual([pick(replaced, "cars").flatMap(members), pick(replaced, "rerun")], [[[1, 3]], []], "GitHub would refuse a rerun beside the queued job");
+  s = { ...apply(s, replaced), leftovers: ["car1"] };
+  assert.deepEqual([pick(step(s), "cancel").map(({ sha }) => sha), pick(step(s), "rerun")], [["car1"], []]);
+  const old = (last: Check) => ({ ...s, tips: s.tips.map((have) => (have.sha === "car1" ? tip("car1", [...red, ...check(two, "ok"), last]) : have)) });
+  assert.deepEqual(pick(step(old(queued(gate, 2))), "cancel").map(({ sha }) => sha), ["car1"], "a summary of a rerun does not bring the failed job again");
+  assert.deepEqual(pick(step(old(check(gate, "cancelled")[0]!)), "rerun").flatMap(({ checks }) => checks.map(({ name }) => name)), [one, gate]);
+});
+
 test("a base run that cannot be read proves nothing: nobody goes out, no probe starts, no landing ends", () => {
   const hidden = tip("probe", [], { tree: "tree-main0", checks: unknown });
   const acts = step(oneCar(1, [["t1"], ["t1"]], { verdicts: [verdict("car1", [1])], tips: [probed("ok"), { ...hidden, sha: "probe2" }] }));

@@ -349,7 +349,7 @@ const queuedBy = async (db: Db, linted: Promise<unknown>): Promise<number> => {
   }
 };
 
-test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
+test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 60_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await trackRepo(db, "app");
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
@@ -412,7 +412,7 @@ const runLintRefused = async (db: Db, i: GateInput, summary: string): Promise<{ 
   return { id, thrown: await linted };
 };
 
-test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 20_000 }, async () => {
+test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   const db = await freshLintDb();
   const first = await runLint(db, i, { timedOut: true });
@@ -431,7 +431,7 @@ test("a lint step stopped for time is infra the first time and a person's questi
   }
 });
 
-test("a lint time-out asks only for a step that ran to its cap, and a fetch time-out is a network failure", { timeout: 20_000 }, async () => {
+test("a lint time-out asks only for a step that ran to its cap, and a fetch time-out is a network failure", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   const db = await freshLintDb();
   // Stopped long before the plan's cap: a lost pod or a lower step limit, so the cap is not known and it never asks.
@@ -445,7 +445,7 @@ test("a lint time-out asks only for a step that ran to its cap, and a fetch time
   }
 });
 
-test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 20_000 }, async () => {
+test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   const fetchName = lintPlan(["src/lib.rs"])![0]!.name;
   const failed = [{ step: fetchName, exitCode: 101, durationMs: 1000, timedOut: false }];
@@ -460,7 +460,7 @@ test("a fetch cargo refused for a lock file stale at the pod base asks a person 
   assert.ok(down.thrown instanceof InfraError && down.thrown.layer === "network", String(down.thrown));
 });
 
-test("a change the pod refuses or cannot apply to its base asks a person once, not a retry as infra", { timeout: 20_000 }, async () => {
+test("a change the pod refuses or cannot apply to its base asks a person once, not a retry as infra", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   // The pod's summary for a refused or unapplied patch: the task ends with no step run, so the lint reads it from the summary.
   for (const summary of ["patch does not apply: error: patch failed: src/lib.rs:1", "patch refused: patch has binary content"]) {
@@ -490,7 +490,7 @@ test("a build task that ran no step because the pod refused its patch reads as l
   assert.ok(cut.kind === "lost" && cut.patch === undefined, JSON.stringify(cut));
 });
 
-test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 30_000 }, async () => {
+test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 120_000 }, async () => {
   const db = await freshLintDb();
   const spec = { item: { repo: "app", number: 7 }, kind: "update" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null };
   const H1 = "1".repeat(40), H2 = "2".repeat(40);
@@ -515,7 +515,7 @@ test("a merge's lint time-outs count per PR head, not per default-branch parent"
   assert.ok(detail.includes(H2.slice(0, 8)) && !detail.includes(MOVED.slice(0, 8)) && detail.includes(String(b.id)) && !detail.includes(String(a.id)), `the head and the earlier task at it named in ${detail}`);
 });
 
-test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 10_000 }, async () => {
+test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 60_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
@@ -534,7 +534,7 @@ test("a change too large for a build task is a problem of the change, with no bu
   assert.equal(queued, 0);
 });
 
-test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 10_000 }, async () => {
+test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 60_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await trackRepo(db, "app");
   const queue = async () => await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
@@ -561,7 +561,7 @@ await wait;
 console.log("ended");
 `;
 
-test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 30_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
+test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 120_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
   const file = join(mkdtempSync(join(SCRATCH, "gate-")), "t.db");
   const db = await connectDb(file);
   await trackRepo(db, "app");

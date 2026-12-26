@@ -99,7 +99,7 @@ function stands(v: View, verdict: Verdict, open: string[], entry: Entry): boolea
   let reading = v.line[found]?.reading ?? null;
   if (found < 0 && tip?.checks.is === "known" && testsOwnCode(tip)) {
     const baseline = excused(v.s.tips, v.line.slice(0, at + 1).map(({ car }) => car), v.s.train);
-    reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now));
+    reading = readChecks(tip.checks.value, null, v.s.train, baseline, v.now, logsGivenUp(v.s, tip.sha, v.now), v.summaries);
   }
   const same = reading?.ended ? reading.failed.filter((failed) => failuresIn(failed.signature).some((one) => open.includes(one))) : [];
   return same.some((failed) => {
