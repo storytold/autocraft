@@ -247,7 +247,10 @@ async function stuckWorker(ends: "sibling" | "time"): Promise<void> {
     await sleep(300);
     assert.equal(served, false, "serve goes on while another job runs within its stuck time");
     if (ends === "sibling") await w.db.run(w.db.k.updateTable("jobs").set({ cancel_requested_at: new Date().toISOString() }).where("id", "=", sibling));
-    await Promise.race([serving, sleep(90_000).then(() => { throw new Error(`serve did not exit; workers' log:\n${w.lines.join("\n")}`); })]);
+    const over = new AbortController();
+    try {
+      await Promise.race([serving, sleep(90_000, undefined, { signal: over.signal }).then(() => { throw new Error(`serve did not exit; workers' log:\n${w.lines.join("\n")}`); })]);
+    } finally { over.abort(); }
     assert.equal(a.host.running.size, 0, ends === "time" ? "serve stopped the other job once its stuck time was up" : "serve exited once the other job had ended");
     const s = await w.row(sibling);
     if (ends === "time") assert.ok(s.state !== "running" && s.held_by === null, `the other job was given up for another worker: ${s.state}, ${s.held_by}`);

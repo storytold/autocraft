@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { allocation, setCallContext, WaitLimitError } from "../src/agents/call.ts";
 import { askClaude, setWorkspace } from "../src/classify/run.ts";
 import type { Lint } from "../src/replylint.ts";
@@ -127,7 +127,20 @@ describe("user-local remote calls", async () => {
     bundle: { stdin: "x", timeoutSeconds: 600, mcpServers: [], hints: {}, mounts: [], keepSession: false, system: null } as never,
   });
 
-  test("a waiting caller gets the helper's progress lines, each once", async () => {
+  /**
+   * How many timers of a length only the poller's fallback reads have (SEEN_EVERY_MS or more) fired since this call. A wake
+   * replaces the pending one, so a reply that came by its wake fired none, however slow the machine.
+   */
+  const fallbacks = (t: TestContext): (() => number) => {
+    const real = globalThis.setTimeout;
+    let fired = 0;
+    t.mock.method(globalThis, "setTimeout", ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+      real(ms !== undefined && ms > SEEN_EVERY_MS / 2 ? (...a: unknown[]) => { fired++; fn(...a); } : fn, ms, ...args)) as typeof setTimeout);
+    return () => fired;
+  };
+
+  test("a waiting caller gets the helper's progress lines, each once", async (t) => {
+    const fellBack = fallbacks(t);
     const id = await queue();
     const lines: string[] = [];
     // On wakes (the in-process bus on SQLite): a progress line wakes the waiting call, which is not read otherwise for 30 s.
@@ -143,9 +156,11 @@ describe("user-local remote calls", async () => {
     await done(lease.secret, "ok", h);
     assert.equal((await out).state, "done");
     assert.deepEqual(lines, ["reading a.rs", "reading b.rs"]);
+    assert.equal(fellBack(), 0, "the lines and the reply came by their wakes");
   });
 
-  test("with wakes, an awaited call is not read while a Task Runner runs it, and its submit hands its reply out once", { timeout: 120_000, skip: sqliteOnly("compares with a handle that gets no wakes") }, async () => {
+  test("with wakes, an awaited call is not read while a Task Runner runs it, and its submit hands its reply out once", { timeout: 120_000, skip: sqliteOnly("compares with a handle that gets no wakes") }, async (t) => {
+    const fellBack = fallbacks(t);
     // The wait of a call that runs for `hold`, measured in the await's own context; the submit goes through the same handle, whose
     // notifications the bus carries.
     const wait = async (h: typeof db, hold: () => Promise<void>) => {
@@ -153,9 +168,11 @@ describe("user-local remote calls", async () => {
       const out = h.meter(() => awaitCall(h, id));
       const lease = (await leaseFor("bob"))!;
       await hold();
+      const before = fellBack();
       await submitCall(h, lease.secret, { ok: true, text: "ran long", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
       const { value, stats } = await out;
-      assert.equal(value.state === "done" && value.text, "ran long", "the submit's wake hands the reply out: the next read without it is minutes away");
+      assert.equal(value.state === "done" && value.text, "ran long");
+      assert.equal(fellBack(), before, "the submit's wake hands the reply out, not the fallback read");
       assert.equal((await db.get(db.k.selectFrom("remote_calls").select(["reply", "consumed_at"]).where("id", "=", id)))!.reply, null, "the reply was taken");
       return stats.statements;
     };
@@ -168,11 +185,13 @@ describe("user-local remote calls", async () => {
       heldMs = Date.now() - began;
     });
     stop();
-    const woken = await wait(withLocalNotify(db), async () => { await sleep(heldMs); });
+    // Submitted well before the fallback read falls due.
+    const woken = await wait(withLocalNotify(db), async () => { await sleep(Math.min(heldMs, SEEN_EVERY_MS / 2)); });
     assert.ok(polled > 2 * woken, `a wait on wakes reads the call at its start and its end only: ${woken} statements, polled ${polled}`);
   });
 
-  test("with wakes, a call awaited while another call's read is minutes away is read at its first wait", { timeout: 120_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {
+  test("with wakes, a call awaited while another call's read is minutes away is read at its first wait", { timeout: 120_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async (t) => {
+    const fellBack = fallbacks(t);
     const h = withLocalNotify(db);
     const first = await queue();
     const running = awaitCall(h, first);
@@ -184,9 +203,11 @@ describe("user-local remote calls", async () => {
     assert.equal(done.id, second);
     await submitCall(h, done.secret, { ok: true, text: "already done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     const out = await awaitCall(h, second);
-    assert.equal(out.state === "done" && out.text, "already done", "the second call is read at once, not at the first call's fallback");
+    assert.equal(out.state === "done" && out.text, "already done");
+    const late = fellBack();
     await submitCall(h, lease.secret, { ok: true, text: "ran", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     assert.equal((await running).state, "done");
+    assert.equal(late, 0, "the second call is read at once, not at the first call's fallback");
   });
 
   test("with wakes, a queued call nobody takes is withdrawn at its wait limit, not at the poller's fallback", { timeout: 120_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {

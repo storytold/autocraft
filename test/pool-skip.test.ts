@@ -50,16 +50,21 @@ test("a pool waiting for room wakes when a Task Runner's user changes a setting,
   await storeStatus(db, id, "olga", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }));
   const room = poolRoom(db, () => ["deckcraft"], () => [{ repo: "deckcraft", number: 1 }]);
   await room.room(0);
+  let looks = 0;
+  const seqs = db.seqs.bind(db);
+  db.seqs = (topics) => { looks++; return seqs(topics); };
   const stop = new AbortController();
   let woke = false;
   const wait = room.changed(5, stop.signal).then(() => { woke = true; });
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(woke, false, "nothing that moves the room changed");
-  const at = Date.now();
+  // Timers of one process fire in the order they fall due, however late: a pause of 5 ms ends before the one of 50 ms above.
+  assert.ok(looks > 0, "the counters are read every `pollMs`");
   await setManualOnly(db, "olga", true);
+  const before = looks;
   await wait;
   stop.abort();
-  assert.ok(Date.now() - at < 10_000, "the setting is seen at the next poll of the counters");
+  assert.ok(looks - before <= 1, "the setting is seen at the next poll of the counters");
 });
 
 test("a pool with its most jobs running waits for one to end, past the moment its last reading said the room rises", { timeout: 120_000 }, async () => {

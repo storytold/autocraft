@@ -90,19 +90,21 @@ test("a wait past the job's slice ends the pass, leaving the items for Jev in th
 test("a wait lengthened past the slice while the job sleeps ends the pass instead of sleeping on", { timeout: 120_000 }, async () => {
   const db = await fresh();
   let calls = 0;
-  const restore = setRunner(async () => { calls++; return limited(2); });
-  // Once the job's own wait is recorded, another Jev caller (duplicates, areas) gets a 429 and pushes the end of the wait far out.
-  const later = (async () => {
-    for (const end = Date.now() + 60_000; !(await jevRateLimit(db)) && Date.now() < end;) await new Promise((r) => setTimeout(r, 20));
-    await markJevRateLimited(db, 3_600_000);
-  })();
+  const restore = setRunner(async () => { calls++; return limited(60); });
+  // The pass shows the wait when it finds it, then before each step of its sleep. At the first step, whose end is already set,
+  // another Jev caller (duplicates, areas) gets a 429 and pushes the end of the wait far out.
+  let shown = 0;
+  const ctx: StepContext = {
+    ...fakeCtx(db, 600_000, []),
+    progress: async (text) => { if (WAIT_LINE.test(text) && ++shown === 2) await markJevRateLimited(db, 3_600_000); },
+    // Ends a sleep that runs on.
+    cancelled: async () => shown > 3,
+  };
   const todo = items(2);
-  const t0 = Date.now();
   try {
-    const r = await jevPass(fakeCtx(db, 60_000, []), "run1", todo, hashes(todo), tally(), async () => true);
-    assert.ok(r.limitedUntil !== undefined && r.limitedUntil > t0 + 60_000, "the pass ended for the wait past the slice");
-    assert.ok(Date.now() - t0 < 50_000, "the sleep did not run on to the lengthened end");
-    await later;
+    const r = await jevPass(ctx, "run1", todo, hashes(todo), tally(), async () => true);
+    assert.equal(shown, 3, "after the step it was in, the sleep ended, and the pass found the wait once more");
+    assert.ok(r.limitedUntil !== undefined && r.limitedUntil >= ctx.sliceEndsAt()!, "the pass ended for the wait past the slice");
   } finally { restore(); }
   assert.equal(calls, 1);
 });

@@ -792,7 +792,9 @@ test("calls domains: concurrent picks of one login never pass its most picks; a 
     await check.prepare("UPDATE remote_calls SET picked_by = NULL, picked_at = NULL, pick_until = NULL").run();
     let h = holdBare(check, [itemDomain(key(9))]);
     await h.holding;
-    assert.equal(await within(savePick(workers[0]!, { callId: ids[0]!, login: "mira", cap: null, max: MAX, now: CALL_NOW }), 20_000), "picked", "a pick runs while another item's write holds the writer lock shared");
+    assert.equal(await savePick(workers[0]!, { callId: ids[0]!, login: "mira", cap: null, max: MAX, now: CALL_NOW }), "picked");
+    // A pick that waits for the held write ends only after it: its time limit, or the server's for an idle transaction, ends it.
+    if (!SERIALIZABLE) assert.deepEqual(await writerModes(workers[0]!), ["ShareLock"], "a pick runs while another item's write holds the writer lock shared");
     h.release();
     await h.done;
     h = holdBare(check);
