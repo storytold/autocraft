@@ -142,3 +142,17 @@ test("an abort ends the wait for a lock another process holds, and the work runs
   // Already aborted: no wait at all.
   assert.equal(await withFileLock(path, async (h) => h, { signal: ctl.signal }), false);
 });
+
+test("a failing `needless` probe does not end the wait for a lock another process holds", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fetch-lock-"));
+  const path = join(root, FETCH_LOCK);
+  writeFileSync(path, "another process");
+  let asked = 0;
+  const needless = async (): Promise<boolean> => {
+    if (++asked <= 2) throw new Error("spawn EAGAIN");
+    return true;
+  };
+  const held = await withFileLock(path, async (h) => h, { needless, pollMs: 10 });
+  assert.equal(held, false);
+  assert.equal(asked, 3, "the two failed probes were looked past; the answer after them ended the wait");
+});

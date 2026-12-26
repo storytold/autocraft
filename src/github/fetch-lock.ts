@@ -18,7 +18,7 @@ export const FETCH_LOCK = "autocraft-fetch.lock";
 
 /**
  * `signal`: once it aborts, the wait for the lock ends and `fn` runs without it (`held` false). `needless`: asked at each look
- * of the wait; once it says true the wait ends the same way.
+ * of the wait; once it says true the wait ends the same way (when it fails, the wait goes on).
  */
 export type FetchLockOpts = { pollMs?: number; heartbeatMs?: number; staleMs?: number; maxWaitMs?: number; signal?: AbortSignal; needless?: () => Promise<boolean> };
 
@@ -78,7 +78,8 @@ async function acquire(path: string, o: FetchLockOpts): Promise<(() => Promise<v
     const release = await create(path, token, beat);
     if (release) return release;
     if (await takeOver(path, stale)) continue;
-    if (Date.now() >= until || o.signal?.aborted || await o.needless?.()) return null;
+    // A `needless` that fails (its probe could not run) is no answer: the wait goes on rather than ending beside a live holder.
+    if (Date.now() >= until || o.signal?.aborted || await o.needless?.().catch(() => false)) return null;
     // Only the hand-over is lost when the mark cannot be written.
     await writeFile(waiting, "").catch(ignore);
     await sleep(poll + Math.floor(Math.random() * poll), o.signal);
