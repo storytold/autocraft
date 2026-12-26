@@ -79,7 +79,10 @@ const ms = (iso: string): number => Date.parse(iso);
 /** Discord's relative timestamp: "in 3 hours", "2 days ago". */
 const ago = (iso: string): string => `<t:${Math.floor(ms(iso) / 1000)}:R>`;
 
-/** The repos, their switches, merge breaks, queues and open decisions. 4 statements in one wave. */
+/**
+ * The repos, their switches, merge breaks, queues, open decisions and decision assignees: one wave of eight reads, then the lapsed
+ * check of the assignees, a second wave of two reads (lapsedAssigneesOf: the access rows and the permissions of the assignees).
+ */
 export async function loadBoard(db: Db, now = Date.now()): Promise<Board> {
   const since = new Date(now - DAY_MS).toISOString();
   const [tracked, switches, trips, queue, open, merged, heads, assignees] = await db.together(() => Promise.all([

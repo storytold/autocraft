@@ -7,6 +7,7 @@ import type { ItemEvent, ItemKey } from "../../item/contract.ts";
 import { answerOf, lastAnswer, type RepoLevel, type RepoPermission } from "../../permissions/model.ts";
 import { HOLD_MAX, loadPermissions, permKey } from "../access/permissions.ts";
 import { loadAccess } from "../access/roles.ts";
+import type { AccessRow, PermKey } from "../access/types.ts";
 import { loadVisibilityInputs } from "../views/visibility.ts";
 
 export type NoteRow = { id: number; item: ItemKey; from: string; to: string; text: string; at: string; readAt: string | null };
@@ -78,15 +79,21 @@ export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]>
   return await withWriteAccess(db, item.repo, rows.flatMap((r) => [r.from_login, r.to_login]));
 }
 
+/**
+ * Whether `login` may write to `repo`, by the access rows and levels read for it (the test withWriteAccess applies, in memory, so a
+ * caller that reads many logins in one wave decides each the same way).
+ */
+export function grantsWrite(users: ReadonlyMap<string, AccessRow>, perms: ReadonlyMap<PermKey, RepoLevel>, repo: string, login: string): boolean {
+  const user = users.get(login.toLowerCase());
+  return !!user && user.role !== "viewer" && holds(user, perms.get(permKey(login, repo)), "act");
+}
+
 /** Of `logins`, those of dashboard users above viewer with write access to `repo` (as stored, holds), by their own spelling. 2 statements. */
 export async function withWriteAccess(db: Db, repo: string, logins: readonly string[]): Promise<string[]> {
   const lower = [...new Set(logins.map((l) => l.toLowerCase()))];
   if (!lower.length) return [];
   const [users, perms] = await Promise.all([loadAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
-  return lower.flatMap((l) => {
-    const user = users.get(l);
-    return user && user.role !== "viewer" && holds(user, perms.get(permKey(l, repo)), "act") ? [user.login] : [];
-  });
+  return lower.flatMap((l) => grantsWrite(users, perms, repo, l) ? [users.get(l)!.login] : []);
 }
 
 /**

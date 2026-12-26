@@ -8,10 +8,11 @@ import { t } from "../i18n/index.ts";
 import { AUTO_RULE, type Ask, type By, type Facts, type ItemKey, type Question } from "./contract.ts";
 import type { Command } from "../commands/contract.ts";
 import { loadConversationsOfItem, loadMessages } from "../data/chat/index.ts";
-import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, moveOpenQuestion, noteParticipants, openQuestionsFor, openQuestionsOfRepos, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
+import { answerQuestion, insertQuestion, loadItemRow, loadQuestion, moveOpenQuestion, noteParticipants, openQuestionsFor, openQuestionsOfRepos, openQuestionsWithNormalInbox, withdrawQuestion, withWriteAccess } from "../data/item/index.ts";
+import { permKey } from "../data/access/index.ts";
 import { addAudit } from "../data/control/index.ts";
 import { causeHolds } from "./next.ts";
-import { AUTO_ASSIGN_ACTOR, AUTO_ASSIGN_RESTORED_AUDIT, autoAssignOf, decisionAssigneesOf, lapsedAssigneesOf, recordAutoAssign } from "./autoassign.ts";
+import { AUTO_ASSIGN_ACTOR, AUTO_ASSIGN_RESTORED_AUDIT, autoAssignOf, decisionAssigneesOf, lapsedPairsOf, recordAutoAssign } from "./autoassign.ts";
 
 /**
  * Opens the item's one question (inside the reducer's transaction). A repo with a decision assignee shows it to that person alone
@@ -35,30 +36,50 @@ export async function ask(db: Db, item: ItemKey, a: Ask, at: string): Promise<Qu
   return q;
 }
 
+/** The open decisions the sweep moves back per run (restoreLapsedDecisions); the rest wait for the next run, so a sweep's round trips stay bounded. */
+export const RESTORE_PER_SWEEP = 10;
+
+const sameLogin = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+
 /**
- * Puts back the normal inbox of each open decision that its repo's decision assignee alone is shown, once they may no longer
- * answer (write access or role lost), so that no decision stays out of every inbox. The normal inbox is the one kept when the
- * decision was opened (Question.normalInbox); a decision opened before that was kept gets the item's normal inbox worked out now.
- * Only a decision still shown to that one person alone moves: one a maintainer reassigned is left as it is. Each move is audited
+ * Puts back the normal inbox of each open decision that is shown to one person alone, once that person may no longer answer (write
+ * access or role lost), so that no decision stays out of every inbox. A decision the setting routed (one with a normal inbox kept,
+ * Question.normalInbox) is picked whichever person the setting names now, so changing or clearing the setting does not strand it. A
+ * decision opened before the normal inbox was kept (no normalInbox) is picked only while that person is the repo's current decision
+ * assignee, and gets the item's normal inbox worked out now. A decision a maintainer reassigned has no normal inbox (moveOpenQuestion
+ * clears it), so it is never picked unless it is the current assignee's and still shown to them alone. Each move is audited
  * (`decision-autoassign-restored`) in the same write. Run by the sweep (src/item/sweep.ts). Returns the decisions it moved.
  */
 export async function restoreLapsedDecisions(db: Db, at: string): Promise<{ item: ItemKey; question: number; to: string[] }[]> {
-  const assignees = await decisionAssigneesOf(db);
-  const lapsed = await lapsedAssigneesOf(db, assignees);
-  const out: { item: ItemKey; question: number; to: string[] }[] = [];
-  for (const q of await openQuestionsOfRepos(db, [...lapsed])) {
-    const login = assignees.get(q.item.repo) ?? "";
-    if (q.inbox.length !== 1 || q.inbox[0]!.toLowerCase() !== login.toLowerCase()) continue;
+  const [assignees, routed] = await db.together(() => Promise.all([decisionAssigneesOf(db), openQuestionsWithNormalInbox(db)]));
+  const byId = new Map<number, Question>();
+  for (const q of [...routed, ...await openQuestionsOfRepos(db, [...assignees.keys()])]) byId.set(q.id, q);
+  const candidates = [...byId.values()].sort((a, b) => a.id - b.id).filter((q) => q.inbox.length === 1
+    && (q.normalInbox !== undefined || sameLogin(q.inbox[0]!, assignees.get(q.item.repo) ?? "")));
+
+  const lapsed = await lapsedPairsOf(db, candidates.map((q) => ({ login: q.inbox[0]!, repo: q.item.repo })));
+  const picked = candidates.filter((q) => lapsed.has(permKey(q.inbox[0]!, q.item.repo))).slice(0, RESTORE_PER_SWEEP);
+  const moves: { q: Question; to: string[] }[] = [];
+  for (const q of picked) {
+    // A decision opened before the normal inbox was kept: its normal inbox is worked out now (one read per such decision).
     const to = q.normalInbox ?? await inboxOf(db, q.item);
-    const ref = `${q.item.repo}#${q.item.number}`;
-    const moved = await db.write(async () => {
-      if (!(await moveOpenQuestion(db, q.id, q.inbox, to))) return false;
-      await addAudit(db, [{ login: AUTO_ASSIGN_ACTOR, action: AUTO_ASSIGN_RESTORED_AUDIT, target: ref, at, details: { item: ref, question: q.id, configured: q.inbox[0], to } }]);
-      return true;
-    });
-    if (moved) out.push({ item: q.item, question: q.id, to });
+    if (to.length === 1 && sameLogin(to[0]!, q.inbox[0]!)) continue;
+    moves.push({ q, to });
   }
-  return out;
+  if (!moves.length) return [];
+
+  return await db.write(async () => {
+    const out: { item: ItemKey; question: number; to: string[] }[] = [];
+    const rows: Parameters<typeof addAudit>[1] = [];
+    for (const { q, to } of moves) {
+      if (!(await moveOpenQuestion(db, q.id, q.inbox, to))) continue;
+      const ref = `${q.item.repo}#${q.item.number}`;
+      out.push({ item: q.item, question: q.id, to });
+      rows.push({ login: AUTO_ASSIGN_ACTOR, action: AUTO_ASSIGN_RESTORED_AUDIT, target: ref, at, details: { item: ref, question: q.id, configured: q.inbox[0], to } });
+    }
+    if (rows.length) await addAudit(db, rows);
+    return out;
+  });
 }
 
 /**

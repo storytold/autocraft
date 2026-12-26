@@ -14,6 +14,7 @@ import { answerOf } from "../permissions/model.ts";
 import { freshPermission, githubLevels, writeAccess } from "../remote/permission.ts";
 import type { PermissionFn } from "../remote/permission.ts";
 import { shownRepo } from "../owners.ts";
+import { t } from "../i18n/index.ts";
 
 export type Access = { ok: true; login: string } | { ok: false; why: string };
 
@@ -73,7 +74,9 @@ export async function assigneeAccess(db: Db, keys: DiscordKeys, discordUserId: s
   if (a.ok) return { ok: true, by: a.login };
   if (!discordUserId || !isCommunityManager(member)) return a;
   const login = await codeLoginOf(db, keys, discordUserId);
-  if (!login || !(await loadTrackedRepos(db, [repo])).has(repo) || !(await maySee(db, login, repo, permission))) return a;
+  if (!login) return a;
+  // The same answer as the view gives (command-panel.ts openView), so a Community Manager is not told they lack a role for a repo they cannot see.
+  if (!(await loadTrackedRepos(db, [repo])).has(repo) || !(await maySee(db, login, repo, permission))) return { ok: false, why: t("{repo} is not a tracked repo you can see.", { repo: shownRepo(repo) }) };
   return { ok: true, by: communityActor(keys, discordUserId) };
 }
 

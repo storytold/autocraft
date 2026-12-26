@@ -8,7 +8,8 @@
 // as `decision-assignee`.
 import type { Db } from "../db/index.ts";
 import { addAudit, listSettings, loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey } from "../data/control/index.ts";
-import { withWriteAccess } from "../data/item/index.ts";
+import { grantsWrite, withWriteAccess } from "../data/item/index.ts";
+import { loadAccess, loadPermissions, permKey, type PermKey } from "../data/access/index.ts";
 import { shownRepo } from "../owners.ts";
 import { t } from "../i18n/index.ts";
 import type { ItemKey } from "./contract.ts";
@@ -38,13 +39,22 @@ export async function decisionAssigneesOf(db: Db): Promise<Map<string, string>> 
   return out;
 }
 
+/**
+ * The (login, repo) pairs, as permKey, whose login may no longer write to the repo. One wave of two statements (loadAccess and
+ * loadPermissions, chunked by size), decided in memory by grantsWrite, the test withWriteAccess applies.
+ */
+export async function lapsedPairsOf(db: Db, pairs: readonly { login: string; repo: string }[]): Promise<Set<PermKey>> {
+  const lapsed = new Set<PermKey>();
+  if (!pairs.length) return lapsed;
+  const [users, perms] = await Promise.all([loadAccess(db, [...new Set(pairs.map((p) => p.login))]), loadPermissions(db, pairs)]);
+  for (const p of pairs) if (!grantsWrite(users, perms, p.repo, p.login)) lapsed.add(permKey(p.login, p.repo));
+  return lapsed;
+}
+
 /** The repos whose decision assignee may no longer answer (`assignees`: login by repo), so that their new decisions fall back to the normal assignees. */
 export async function lapsedAssigneesOf(db: Db, assignees: ReadonlyMap<string, string>): Promise<Set<string>> {
-  const lapsed = new Set<string>();
-  await Promise.all([...assignees].map(async ([repo, login]) => {
-    if ((await withWriteAccess(db, repo, [login])).length === 0) lapsed.add(repo);
-  }));
-  return lapsed;
+  const lapsed = await lapsedPairsOf(db, [...assignees].map(([repo, login]) => ({ login, repo })));
+  return new Set([...assignees].filter(([repo, login]) => lapsed.has(permKey(login, repo))).map(([repo]) => repo));
 }
 
 /**

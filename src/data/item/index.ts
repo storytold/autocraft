@@ -25,7 +25,7 @@ export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, itemsWithPending, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { loadSensitive, saveSensitive, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "./sensitive.ts";
-export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
+export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, grantsWrite, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -929,6 +929,14 @@ export async function openQuestionsOfRepos(db: Db, repos: readonly string[]): Pr
   return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
+/** The open questions that keep a normal inbox from a decision assignee (normal_inbox set), oldest first, in any repo. 1 statement. */
+export async function openQuestionsWithNormalInbox(db: Db): Promise<Question[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where("normal_inbox", "is not", null).orderBy("id"),
+    { label: "item.openQuestionsWithNormalInbox" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
 /** The open questions of `kind` in `repo`, oldest first. 1 statement. */
 export async function openQuestionsIn(db: Db, repo: string, kind: Question["kind"]): Promise<Question[]> {
   const q = queryDb(db);
@@ -968,11 +976,13 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
 
 /**
  * Sets an open question's inbox (who it is shown to) when it is still open and its inbox is `from`, as stored: the compare keeps a
- * reassignment that raced another from overwriting it. False when it did not move. Inside the caller's write (reassignDecision).
+ * reassignment that raced another from overwriting it. It also clears the normal inbox kept for a decision assignee (normal_inbox), so
+ * a decision that has been moved by hand, or put back, is never restored again by the sweep. False when it did not move. Inside the
+ * caller's write (reassignDecision, restoreLapsedDecisions).
  */
 export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[]): Promise<boolean> {
   const q = queryDb(db);
-  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
+  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox), normal_inbox: null })
     .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
 }
 

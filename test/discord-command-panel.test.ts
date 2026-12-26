@@ -655,6 +655,22 @@ test("a Community Manager may not set an assignee who cannot answer, and may use
   assert.equal((await loadRepoSwitches(db, ["app"])).get("app")?.switches.review.on, true, "the review switch is unchanged");
 });
 
+test("a Community Manager who may not see the repo is refused its assignee and its view, with the answer an untracked repo gets, not a missing role", async () => {
+  await track("app");
+  await roster();
+  await linked("cm-3", "cole", "viewer");
+  const none: PermissionFn = async () => ({ kind: "ok" as const, permission: "none" });
+  const press = await panelWith(none);
+  const cm = [COMMUNITY_MANAGER_ROLE];
+
+  const set = await press("cm-3", "cpanel:assignset:app", ["milo"], cm);
+  assert.match(set.content ?? "", /app is not a tracked repo you can see\./);
+  assert.doesNotMatch(set.content ?? "", /role/, "not told they lack a role");
+  const view = await press("cm-3", "cpanel:view:app", undefined, cm);
+  assert.match(view.content ?? "", /app is not a tracked repo you can see\./);
+  assert.equal(await decisionAssigneeOf(db, "app"), null, "nothing was written");
+});
+
 test("someone without the Community Manager role, or not code-linked, cannot set a repo's decision assignee, even with write access", async () => {
   await track("app");
   await roster();
