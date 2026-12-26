@@ -39,19 +39,22 @@ import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
+import { writesSomewhere } from "../../data/access/index.ts";
 import { grantHolds, signInAccess } from "./write-access.ts";
-import { isAddedStaff } from "../api/staff.ts";
-import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { appPermission, unreadWhy } from "../../remote/permission.ts";
-import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { FakeProvider, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
+import { appPermission, setSessionRead, unreadWhy } from "../../remote/permission.ts";
+import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, readThroughSession, refreshSessionLevels, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
+import { levelOfGithub } from "../../permissions/github-words.ts";
+import { loweredBelow } from "../../permissions/model.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { cfAccessConfig } from "./cf-access.ts";
+import { callerOfRequest, isRestricted, pruneTokens, runServiceTokenSweep, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
@@ -280,6 +283,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // The org setup link signs in with the OAuth App even when dashboard sign-in uses the GitHub App.
   const setupProvider = config.secrets.oauth ? opts.provider ?? (config.devAuth ? provider : oauthProviderFor(config)) : null;
   const box = new TokenBox(config.secrets.sessionKey);
+  // A credential's levels the GitHub App cannot read are read through the login's live session (src/remote/permission.ts refreshLevels).
+  const sessionRead = (d: Db, login: string, repo: string): Promise<void> => readThroughSession(d, box, provider, login, repo);
+  setSessionRead(sessionRead);
   // The GitHub App's keys live in the database, imported once from the secrets file; `config.secrets.app` reads them.
   const dbAppKeys = await new AppKeys(db, box, config.secretsFile).load();
   if (!config.secrets.oauth && !dbAppKeys.current()) throw new ConfigError(t("GitHub App keys are required for sign-in. Restore the app's keys and session_key."));
@@ -383,6 +389,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const mcpExpensive = new TokenBucket(share(40), shareRate(1));
   const callbackUrl = `${config.baseUrl ?? ""}/auth/callback`;
   let lastPrune = 0;
+  let lastLevels = 0;
   // The previous maintenance pass, for the runners whose status went stale in between; the first pass looks back two periods.
   let staleChecked = Date.now() - scaled(120_000);
 
@@ -395,6 +402,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (xff.length) return xff[Math.max(0, xff.length - config.trustProxy)]!;
     }
     return req.socket.remoteAddress ?? "?";
+  }
+
+  // Expired sessions and tokens, the Cloudflare service-token sweep and the vault's revocations, at most once an hour. A request
+  // runs it, and so does the maintenance pass below, so a server that only answers health probes still sweeps every hour.
+  async function hourly(): Promise<void> {
+    if (Date.now() - lastPrune <= 3_600_000) return;
+    lastPrune = Date.now();
+    await pruneExpired(db);
+    for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
+    apart(() => void runServiceTokenSweep(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
+    apart(() => void vault.sweepRevocations().catch(() => {}));
   }
 
   // Ended remote calls, finished check relays and the status of deleted tokens, once a minute; a busy database skips a round.
@@ -412,6 +430,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       await refreshReadIdentity(rdb);
     } catch (e) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
+    }
+    await hourly().catch((e: unknown) => { if (!isBusy(e)) console.log(`hourly pruning failed: ${(e as Error).message}`); });
+    // The levels of maintainers with a live session that the GitHub App cannot read, every few minutes: the access sweep of the periodic
+    // process holds no session key and must find them fresh (src/dash/server/sessions.ts refreshSessionLevels).
+    if (Date.now() - lastLevels > scaled(300_000)) {
+      lastLevels = Date.now();
+      await refreshSessionLevels(rdb).catch((e: unknown) => { if (!isBusy(e)) console.log(`session levels failed: ${(e as Error).message}`); });
     }
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));
@@ -730,23 +755,24 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return { r: errorPage(nonce, 404, "Not found", "No such page.") };
   }
 
-  /** A request with the session of an operator or of a maintainer an operator added: /healthz/checks gives them its times and counts. */
+  /** A request with the session of a writer: /healthz/checks gives them its times and counts. */
   const staffCaller = async (req: IncomingMessage): Promise<boolean> => {
     const s = await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE));
-    return !!s && isAddedStaff(s);
+    return !!s && (s.role === "operator" || (s.role === "maintainer" && await writesSomewhere(db, s.login)));
   };
 
   /**
-   * One request, counted by the database meter as one unit of the `mcp` path (the MCP routes) or the `dashboard` path (the rest;
-   * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
+   * One request, counted by the database meter as one unit of its path (pathOf; src/db/path-meter.ts), with what it did on the helper
+   * routes' own handle (rdb); a request that ran many statements is logged. The live stream is not a request-sized unit.
    */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     followBranding();
     const pathname = (req.url ?? "").split("?")[0] ?? "";
     if (pathname === "/api/live") return await serve(req, res);
     const t = Date.now();
-    const { stats } = await db.meter(() => serve(req, res));
-    notePath(isMcpPath(pathname) ? "mcp" : "dashboard", stats, { units: 1 }, t);
+    const { value: own, stats: main } = await db.meter(async () => (rdb === db ? void await serve(req, res) : (await rdb.meter(() => serve(req, res))).stats));
+    const stats = own ? { statements: main.statements + own.statements, roundTrips: main.roundTrips + own.roundTrips, ms: main.ms + own.ms } : main;
+    notePath(pathOf(pathname), stats, { units: 1 }, t);
     const seconds = (Date.now() - t) / 1000;
     if (stats.statements > REQUEST_STATEMENTS_LOGGED) {
       console.log(`${req.method} ${pathname}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database${seconds > SLOW_REQUEST_SECONDS ? `, ${seconds.toFixed(1)} s` : ""}`);
@@ -789,12 +815,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (await serveHealth(req, res, async () => await dbReady(db)) || await serveChecks(req, res, db, Date.now(), 5_000, staffCaller)) return;
     const nonce = randomToken(16);
     try {
-      if (Date.now() - lastPrune > 3_600_000) {
-        lastPrune = Date.now();
-        await pruneExpired(db);
-        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
-        apart(() => void vault.sweepRevocations().catch(() => {}));
-      }
+      await hourly();
       // Dev auth lets anyone who reaches the port sign in as any login, so
       // a request that came through a proxy or under a public name is refused.
       if (config.devAuth && (req.headers["x-forwarded-for"] !== undefined || !isLoopbackHost(req.headers.host))) {
@@ -928,11 +949,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const rpcError = (code: number, message: string) => ({ jsonrpc: "2.0", id: null, error: { code, message } });
     if (req.method !== "POST") return reply(405, rpcError(-32000, "POST one JSON-RPC message; this server has no event stream"), { allow: "POST" });
     if (!sameOrigin(req)) return reply(403, rpcError(-32000, "cross-origin request refused"));
-    const auth = String(req.headers.authorization ?? "");
-    const caller = await loadToken(db, /^Bearer\s+(\S+)$/i.exec(auth)?.[1]);
+    const caller = await callerOfRequest(db, req.headers);
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
-    if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    if (!caller) return reply(401, rpcError(-32001, `a valid AutoCraft agent token is required (${cfAccessConfig() ? "the CF-Access-Client-Id and CF-Access-Client-Secret headers" : "Authorization: Bearer <token>"}); make one on the dashboard's Connect page`), { "www-authenticate": 'Bearer realm="autocraft"' });
     // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
     if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner
@@ -955,7 +975,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
-      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite, { auto: caller.auto }),
+      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
       ...(waiting && { wait: waiting.opts }),
@@ -964,7 +984,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // reads as one, and a read ahead that failed is left to the code that needs it.
     const out = mcpWrites(m) || mcpExternal(m) ? await answer(await hasFreshRunner(db, caller.login)) : await db.shareReads(() => db.together(async () => {
       const [settings, reader, fresh] = await Promise.allSettled([
-        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false, { auto: caller.auto }), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
+        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
       ]);
       const runs = settled(fresh) ?? await hasFreshRunner(db, caller.login), snapshot = settled(settings);
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));
@@ -982,13 +1002,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // past that the call is passed over and `errors` says why.
   // Claims are helper routes: the permission reads and writes use their short busy timeout (rdb).
   async function claimPermission(login: string, role: Role): Promise<{ canWrite: (repo: string) => Promise<boolean>; errors: Map<string, string> }> {
-    const user = await userForLogin(rdb, box, provider, login, role, true);
+    // A held claim outlives this read, so each later try reads what an operator lowered again, at the check.
+    const [user] = await Promise.all([userForLogin(rdb, box, provider, login, role, true), sessions.loadLoweredOf(rdb, login)]);
     const errors = new Map<string, string>();
     return {
       errors,
       canWrite: async (repo) => {
+        if (loweredBelow((await sessions.loadLoweredOf(rdb, login)).get(repo), "takeCalls")) return false;
         const app = await appPermission(rdb, login, repo);
-        if (app.kind === "ok") return WRITE_PERMISSIONS.has(app.permission);
+        if (app.kind === "ok") return levelOfGithub(app.permission) === "write";
         if (app.kind === "error") {
           if (await cachedWrite(rdb, login, repo, PERM_READ_TTL)) return true;
           errors.set(repo, app.why);
@@ -1022,10 +1044,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const db = rdb;
     /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
     const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
-      const caller = await loadToken(db, bearer);
+      const caller = await callerOfRequest(db, req.headers);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
-        else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
+        else reply(401, { error: "a valid Task Runner credential is required; add a Task Runner on the dashboard's Connect page and log in with autocraft login --stdin" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
       if (caller.kind === "runner" || isRestricted(caller)) return caller;
@@ -1077,8 +1099,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const caller = await runner();
         if (!caller) return;
         if (!remoteStatusLimit.allow(String(caller.tokenId))) return tooMany();
-        await storeStatus(db, caller.tokenId, caller.login, parseStatus(await readRemoteJson(req)));
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies StatusReply);
+        const raw = await readRemoteJson(req);
+        await storeStatus(db, caller.tokenId, caller.login, parseStatus(raw));
+        // A runner still on a bearer credential that asks is moved onto a service token of the same credential.
+        const credential = (raw as { credentialUpgrade?: unknown } | null)?.credentialUpgrade === true && !req.headers["cf-access-jwt-assertion"]
+          ? await upgradeRunner(db, caller).catch((e: unknown) => { console.error(`runner credential upgrade: ${(e as Error).message}`); return null; }) : null;
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), ...(credential && { credential }) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {
@@ -1186,7 +1212,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     res.on("close", () => { if (!res.writableEnded) ac.abort(); });
     let tar: Awaited<ReturnType<typeof archiveOf>>;
     try {
-      tar = await archiveOf(lease, repo, sha, { secret, signal: ac.signal });
+      tar = await archiveOf(db, lease, repo, sha, { secret, signal: ac.signal });
     } catch (e) {
       if (!(e instanceof LeaseGone)) throw e;
       res.writeHead(410, secure({ "cache-control": "no-store", "content-type": "application/json; charset=utf-8" }, "default-src 'none'"));
@@ -1319,7 +1345,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   }
 
   // Shutting down answers the held claims at once, each with its own short retry, and holds no new ones.
-  return { handle, routes: opts.routes, provider, live, close: () => { clearInterval(maintenance); claimWaits.close(); live.close(); } };
+  return { handle, routes: opts.routes, provider, live, close: () => { clearInterval(maintenance); claimWaits.close(); live.close(); setSessionRead(null, sessionRead); } };
 }
 
 /** What a read request has read along with its session; what is missing was not read ahead, or failed. */
@@ -1327,8 +1353,9 @@ type RequestReads = { settings?: SettingsSnapshot; permissions?: CachedPermissio
 
 const settled = <T>(r: PromiseSettledResult<T>): T | undefined => (r.status === "fulfilled" ? r.value : undefined);
 
-/** Whether a request is one of an MCP server's (`/mcp`, and a remote call's tools under ROUTES.mcp): the `mcp` path, else `dashboard`. */
-const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname.startsWith(`${ROUTES.mcp}/`);
+/** The path a request counts under: `mcp` (the MCP Connector), `mcp-task` (the helper routes: a Task Runner's and its calls' tools), else `dashboard`. */
+const pathOf = (pathname: string): string =>
+  pathname === "/mcp" ? "mcp" : pathname.startsWith("/api/remote/") || pathname.startsWith(`${ROUTES.mcp}/`) ? "mcp-task" : "dashboard";
 
 /** A request that runs more statements than this is logged with its counts. */
 const REQUEST_STATEMENTS_LOGGED = 100;

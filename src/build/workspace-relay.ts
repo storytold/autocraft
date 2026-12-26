@@ -29,7 +29,7 @@ export const REPLY_CHANNEL = "workspace_reply";
 /** How often the waiting dashboard request calls `tick` (the HTTP layer writes a keep-alive byte). */
 const TICK_MS = scaled(15_000);
 /** The poll behind the wake on Postgres; while a side is not listening (connecting, or the connection failed) it polls at the model queue's interval. */
-const SAFETY_POLL_MS = scaled(10_000);
+export const SAFETY_POLL_MS = scaled(10_000);
 /** A session's first images keep their bytes on the row, for the Workspaces page; later ones keep only type, size and hash. */
 export const KEPT_IMAGES = 60;
 /** Kept image bytes are dropped this long after their workspace ended. */
@@ -80,7 +80,7 @@ async function queueCall(db: Db, lease: { id: number; runId: number | null }, na
 }
 
 /** Resolves a waiter early: `poke` before `wait` makes the next wait return at once. */
-class Waker {
+export class Waker {
   #poked = false;
   #fire: (() => void) | null = null;
   poke(): void {
@@ -393,10 +393,11 @@ export class WorkspaceRows {
     // Pipelined, the claim goes out with the transaction's BEGIN.
     const parsed = await retryRows(db, () => db.write(async () => {
       const rows = (await claim(deadlineAt)).filter((r) => !this.#running.has(r.id));
-      // The session gets the whole arguments; the row keeps them cut to its record size.
+      // The session gets the arguments whole and as sent; the row keeps them cut to its record size, with a NUL or lone surrogate
+      // as sent too: a takeover that finds the command not started in the pod runs it from the row's arguments (takeOver).
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args), stored: JSON.stringify(capJson(parseArgs(r.args) ?? {})) }));
       const cut = parsed.filter((r) => r.stored !== r.args);
-      if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, set: { args: r.stored } })));
+      if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, exact: ["args"], set: { args: r.stored } })));
       return parsed;
     }, { rows: true, pipeline: true }));
     // The kills exec in the pod, so they run after the claim's transaction.

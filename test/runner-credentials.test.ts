@@ -10,7 +10,7 @@ import { addLogin, setWorkspaces } from "../src/access.ts";
 import { splitRunnerTokens } from "../src/db.ts";
 import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
-import { createToken } from "../src/dash/mcp/tokens.ts";
+import { callerOfRequest, createToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { randomToken, sha256hex } from "../src/dash/server/crypto.ts";
 import { startServer, SUBMIT_BODY_LIMIT } from "../src/dash/server/index.ts";
@@ -22,6 +22,7 @@ import { PROTOCOL_VERSION, ROUTES, type LoginStartReply, type PendingRunnerLogin
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "runner-credentials-"));
@@ -75,6 +76,7 @@ describe("over HTTP", async () => {
   let close: () => Promise<void>;
   before(async () => {
     await addLogin(db, "cli", "maint", "maintainer", null);
+    await grantWrite(db, "maint");
     await addLogin(db, "cli", "watcher", "viewer", null);
     await addLogin(db, "cli", "boss", "operator", null);
     const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: file, AUTOCRAFT_DEV_PERMS: perms });
@@ -192,6 +194,18 @@ describe("over HTTP", async () => {
     const list = await maint<RunnersReply>("POST", "/api/runners/approve", { code: userCode, agent: true, answer: true });
     assert.ok(list.runners.some((r) => r.label === "laptop" && r.agent && r.answer));
     assert.ok((await toolNames(credential)).includes("command"));
+  });
+
+  test("a maintainer adds a Task Runner on the dashboard and is shown its credential once; a viewer cannot add one", async () => {
+    await (await signedIn("watcher"))("POST", "/api/runners/add", { label: "spare", agent: false, answer: false }, 403);
+    const maint = await signedIn("maint");
+    const made = await maint<RunnersReply & { id: number; token: string }>("POST", "/api/runners/add", { label: "rack", agent: false, answer: true });
+    const caller = await callerOfRequest(db, { authorization: `Bearer ${made.token}` }, null);
+    assert.ok(caller && caller.kind === "runner" && caller.taskRunner, "the credential is a Task Runner's, not a CLI login's");
+    assert.equal(caller.login, "maint");
+    assert.equal((await claim(made.token)).status, 200);
+    assert.ok(made.runners.some((r) => r.tokenId === made.id && r.taskRunner && r.answer && !r.agent));
+    assert.ok(!JSON.stringify(await maint<RunnersReply>("GET", "/api/runners")).includes(made.token), "the list never shows it again");
   });
 
   test("a CLI login is listed apart from Task Runners and gets its commands switch; a Task Runner's login is listed as one", async () => {

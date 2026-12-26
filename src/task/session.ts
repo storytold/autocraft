@@ -5,19 +5,21 @@
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
-import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { loadItemRow, openQuestion } from "../data/item/index.ts";
+import { emit } from "../item/events.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { loadComments, loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
-import { loginsWithRole } from "../data/access/index.ts";
+import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { appSlug, ownLoginTest } from "../github/identity.ts";
 import { mentionName, shownMention } from "../github/slugs.ts";
 import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
-import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
+import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-access.ts";
+import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
+import { IssueTextUnreadError, issueTextUnreadEnd, pinnedIssue } from "./pinned-issue.ts";
 import {
-  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
+  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
+  runsOf, savePassRecord, sessionItems, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage, type SessionItem,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
@@ -54,7 +56,7 @@ import { loadTrackedRepos, ownPushLanded, readConfig, repoGates, REPO_SETTINGS, 
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
-  type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
+  type OutsideFinding, type OutsideRef, type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
@@ -63,12 +65,12 @@ import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import { inPrDiff, inReadDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ghNameOf, ownerOf, slugOf } from "../owners.ts";
-import { endItemSessions, withdrawIfStopped } from "./stop.ts";
+import { endSessionsWork, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
-import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WokenRows, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
-import { RunRows } from "./run-rows.ts";
+import { RunRows, type WorkspaceLook } from "./run-rows.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** How a run that ended because its workspace stopped answering begins its error. */
@@ -161,8 +163,13 @@ export type TurnReply = { callId: string; report: SessionReport | null; error?: 
 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
-  /** The title, body and discussion (src/task/review/discussion.ts): a pull request's read live with its review threads, an issue's from the mirror. */
-  item(db: Db, item: ItemKey): Promise<SessionInput["item"]>;
+  /**
+   * The title, body and discussion (src/task/review/discussion.ts), read live and whole: sessionInput fits it to its budget. For a
+   * `task` that plans or implements an issue they are as at the maintainer's command (src/task/pinned-issue.ts), and `pinned`.
+   * With `settled`, a pull request's read also gives its outside findings that are not settled (outsideFindings),
+   * every open one with its newest comment (`open`, openFindings), and the head GitHub gave (`head`).
+   */
+  item(db: Db, item: ItemKey, o?: { settled?: (id: string, at: string) => boolean; task?: Task }): Promise<SessionInput["item"] & { outside?: OutsideFinding[]; open?: OutsideRef[]; head?: string; pinned?: true }>;
   /** The item's start and merge approval, from its row, and whether its repo's Fix switch keeps AutoCraft's own fixes off it. */
   standing(db: Db, item: ItemKey): Promise<ItemStanding | null>;
   /**
@@ -242,13 +249,14 @@ const ageMs = (s: ItemSession, at: string): number => Date.parse(at) - Date.pars
 
 /**
  * The item's session for a task of `form`. Pushing: the live one, unless `fresh` (a later try starts a fresh session, design
- * 3.5) or it is past SESSION_TURNS_MAX or SESSION_AGE_MS, which are ended first. Read-only: always a new one, so a review never
+ * 3.5, and so does a review takeover), one of its prompts was not gated (ItemSession.gated), or it is past SESSION_TURNS_MAX or
+ * SESSION_AGE_MS, which are ended first. Read-only: always a new one, so a review never
  * shares a tree or a harness session with another task.
  */
 export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: string, o: { fresh?: boolean; workspace?: WorkspaceDeps } = {}): Promise<ItemSession> {
   if (form === "push") {
     const live = await liveSession(db, item, "push");
-    if (live && !o.fresh && live.turns <= SESSION_TURNS_MAX && ageMs(live, at) <= SESSION_AGE_MS) return live;
+    if (live && live.gated && !o.fresh && live.turns <= SESSION_TURNS_MAX && ageMs(live, at) <= SESSION_AGE_MS) return live;
     if (live) await endSession(db, live, at, o.workspace);
   }
   return await insertSession(db, { item, form, workspaceId: null, head: null, lastCallId: null, startedAt: at });
@@ -267,32 +275,32 @@ export async function endSession(db: Db, session: ItemSession, at: string, works
 const STOPPED_STATES: readonly string[] = ["parked", "merged", "closed"];
 
 /**
- * The session sweep, beside the item sweep: ends the live sessions that nothing will use again, with their workspaces, so the
- * live set stays as large as the work. Of an item that stopped (parked, merged, closed) or has no row; a read-only session no
- * live task runs in (its job ended before its run's own end); a pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which
- * the item's next task would end anyway. A session a live task runs in, or of an item with a running task, stays. Returns how
- * many it ended.
+ * The session sweep, beside the item sweep: ends the live sessions that nothing will use again (dueSessions), with their
+ * workspaces, so the live set stays as large as the work. One read, then one write for all that are due, which checks each again
+ * on current rows; a write that fails is done again item by item, so one bad item leaves only its own sessions for the next sweep.
+ * Returns how many it ended.
  */
 export async function sweepSessions(db: Db, now: string): Promise<number> {
-  const live = await liveSessions(db);
-  if (!live.length) return 0;
-  const items = [...new Map(live.map((s) => [`${s.item.repo}#${s.item.number}`, s.item])).values()];
-  const [rows, tasks] = await db.together(() => Promise.all([loadItemRows(db, items), liveTasksMany(db, items)]));
-  const due = new Map<string, { item: ItemKey; why: string }>();
-  for (const s of live) {
-    const key = `${s.item.repo}#${s.item.number}`;
-    const row = rows.get(key);
-    const t = tasks.get(key) ?? [];
-    if (t.some((x) => x.sessionId === s.id) || !sweepable(s, t, row?.state, now)) continue;
-    const why = !row || STOPPED_STATES.includes(row.state) ? `${key} is ${row?.state ?? "not tracked"}`
-      : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit";
-    if (!due.has(key)) due.set(key, { item: s.item, why });
+  const [live, items] = await db.together(() => Promise.all([liveSessions(db), sessionItems(db)]));
+  const reasons = dueSessions(live, items, now);
+  const due = live.filter((s) => reasons.has(s.id));
+  if (!due.length) return 0;
+  const end = (sessions: readonly ItemSession[]): Promise<number> => db.write(() => endSessionsWork(db, sessions, now, async () => {
+    const current = await sessionItems(db, sessions.map((s) => s.id));
+    return (x) => dueSessions(x, current, now);
+  }), { pipeline: true });
+  const byItem = Map.groupBy(due, (s) => refKey(s.item.repo, s.item.number));
+  if (byItem.size > 1) {
+    try {
+      return await end(due);
+    } catch (e) {
+      console.error(`item sessions of ${byItem.size} items not ended together; each item is tried alone: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   let n = 0;
-  for (const { item, why } of due.values()) {
-    // One item at a time in its own transaction; a failure leaves the rest for the next sweep.
-    n += await db.write(async () => await endItemSessions(db, item, now, why, { only: (s, t) => sweepable(s, t, rows.get(`${item.repo}#${item.number}`)?.state, now) })).catch((e: unknown) => {
-      console.error(`item sessions of ${item.repo}#${item.number} not ended: ${e instanceof Error ? e.message : String(e)}`);
+  for (const [key, sessions] of byItem) {
+    n += await end(sessions).catch((e: unknown) => {
+      console.error(`item sessions of ${key} not ended: ${e instanceof Error ? e.message : String(e)}`);
       return 0;
     });
   }
@@ -300,13 +308,25 @@ export async function sweepSessions(db: Db, now: string): Promise<number> {
 }
 
 /**
- * Whether the sweep ends `s`, of an item in `state` with live tasks `t` (endItemSessions already skips a session a live task
- * runs in): a running task of an open item may be between making its session and binding it, so that item's sessions stay.
+ * Which of `live` the sweep ends, with the reason their calls are withdrawn for (one per item, its first session's): those of an
+ * item that stopped (parked, merged, closed) or has no row; a read-only session (its job ended before its run's own end); a
+ * pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which the item's next task would end anyway. A session a live task
+ * runs in stays, and so do all of an open item with a running task, which may be between making its session and binding it. Pure.
  */
-function sweepable(s: ItemSession, t: readonly Task[], state: string | undefined, now: string): boolean {
-  if (state === undefined || STOPPED_STATES.includes(state)) return true;
-  if (t.some((x) => x.state === "running")) return false;
-  return s.form === "read-only" || s.turns > SESSION_TURNS_MAX || ageMs(s, now) > SESSION_AGE_MS;
+function dueSessions(live: readonly ItemSession[], items: ReadonlyMap<string, SessionItem>, now: string): Map<number, string> {
+  const whys = new Map<string, string>();
+  const out = new Map<number, string>();
+  for (const s of live) {
+    const key = refKey(s.item.repo, s.item.number);
+    const { state, tasks } = items.get(key) ?? { state: null, tasks: [] };
+    const stopped = state === null || STOPPED_STATES.includes(state);
+    if (tasks.some((t) => t.sessionId === s.id) || (!stopped && tasks.some((t) => t.state === "running"))) continue;
+    if (!stopped && s.form !== "read-only" && s.turns <= SESSION_TURNS_MAX && ageMs(s, now) <= SESSION_AGE_MS) continue;
+    const why = whys.get(key) ?? (stopped ? `${key} is ${state ?? "not tracked"}` : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit");
+    whys.set(key, why);
+    out.set(s.id, `withdrawn: ${why}`);
+  }
+  return out;
 }
 
 // ---- inputs -----------------------------------------------------------------------------------------------------------
@@ -317,32 +337,45 @@ const ghText = async (args: string[]): Promise<string> => {
   return r.out;
 };
 
-/** The pull request's discussion read live with DISCUSSION_QUERY; a failed read is infra (layer github), so nobody's words are lost silently. */
-async function livePr(repo: string, number: number): Promise<LivePr> {
-  const r = await gh(["api", "graphql", "-f", `query=${DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
+/**
+ * The item's discussion read live, which tells an app from a person (the mirror keeps no account type of a comment's author); a
+ * failed read is infra (layer github), so nobody's words are lost silently.
+ */
+async function liveDiscussion(repo: string, number: number, kind: "pr" | "issue"): Promise<LivePr> {
+  const r = await gh(["api", "graphql", "-f", `query=${kind === "pr" ? DISCUSSION_QUERY : ISSUE_DISCUSSION_QUERY}`, "-f", `owner=${ownerOf(repo)}`, "-f", `name=${ghNameOf(repo)}`, "-F", `number=${number}`]);
   if (r.code !== 0) throw new InfraError("github", `the discussion of ${repo}#${number} could not be read: ${r.err.trim().split("\n")[0] || `gh exited ${r.code}`}`);
-  const pr = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null } | null } }).data?.repository?.pullRequest;
-  if (!pr) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
-  return pr;
+  const found = (JSON.parse(r.out) as { data?: { repository?: { pullRequest?: LivePr | null; issue?: LivePr | null } | null } }).data?.repository;
+  const item = kind === "pr" ? found?.pullRequest : found?.issue;
+  if (!item) throw new InfraError("github", `the discussion of ${repo}#${number} was not returned`);
+  return item;
 }
 
 export const inputDeps: InputDeps = {
-  async item(db, item) {
+  async item(db, item, o) {
     const k = refKey(item.repo, item.number);
+    if (o?.task && (isIssueReview(o.task) || o.task.kind === "plan" || o.task.kind === "implement")) {
+      // An issue review that work follows without coming back gives that work its instructions, so it reads the same text.
+      const state = await loadItemRow(db, item);
+      const then = o.task.kind === "plan" || o.task.kind === "implement" ? o.task.kind : state?.afterReview;
+      if (then === "plan" || then === "implement") return await pinnedIssue(db, item, state, then, o.task.kind === "plan" ? o.task.instruction : null);
+    }
+    const settled = o?.settled;
     const row = (await loadItems(db, [{ repo: item.repo, number: item.number }], "text")).get(k);
-    const [own, staff] = await Promise.all([ownLoginTest(db, item.repo), loginsWithRole(db, ["operator", "maintainer"])]);
-    const w: Writers = { own, itemAuthor: row?.author ?? null, staff: new Set(staff.map((l) => l.toLowerCase())) };
-    const entries = row?.kind === "pr" ? liveEntries(await livePr(item.repo, item.number), w)
-      : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
-        .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
-    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries) };
+    const own = await ownLoginTest(db, item.repo);
+    const live = row ? await liveDiscussion(item.repo, item.number, row.kind === "pr" ? "pr" : "issue") : {};
+    const w: Writers = { own, itemAuthor: row?.author ?? null, writers: await writersOf(db, item.repo, discussionPeople(live, own)) };
+    const pr = row?.kind === "pr" ? live : null;
+    const access = pr && settled ? await outsideAccess(db, item.repo, pr, own) : null;
+    const outside = pr && settled && access ? outsideFindings(pr, own, access, settled) : [];
+    const open: OutsideRef[] | undefined = pr && access ? openFindings(pr, own, access) : undefined;
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: liveEntries(live, w), ...(outside.length && { outside }), ...(open && { open }), ...(open && pr?.headRefOid && { head: pr.headRefOid }) };
   },
   async standing(db, item) {
     const [row, tracked] = await Promise.all([loadItemRow(db, item), loadTrackedRepos(db, [item.repo])]);
     if (!row) return null;
     const fixesOff = automatic(row) && !repoGates(tracked.get(item.repo)).fix;
     const mention = automatic(row) && row.goal === "review" ? shownMention(appSlug(), await mentionName(db)) : null;
-    return { goal: row.goal, started: row.started, approved: row.approved, ...(fixesOff && { fixesOff }), ...(mention && { autoReview: { mention } }) };
+    return { goal: row.goal, started: row.started, approved: row.approved, ...(row.outsideN !== undefined && { outsideN: row.outsideN }), ...(fixesOff && { fixesOff }), ...(mention && { autoReview: { mention } }) };
   },
   async repoDocs(db, repo, rows) {
     const kept = rows?.repo(repo);
@@ -534,8 +567,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item, o.rows);
   // The inputs' reads go out together: each level of their awaits is one round trip, not one per read.
-  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
-    d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
+  const [read, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
+    d.item(db, task.item, { task }), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run, o.rows), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo, o.rows),
@@ -545,6 +578,10 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     // A restricted review gets no private reference documentation either: its author controls the machine that holds the lease.
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]));
+  // A session that changes code and a fix-up's check hear only reviewers who may direct a change (src/task/review/outside-access.ts).
+  // What they may not hear is taken out first, so it takes no room in the budget.
+  const heard = gatedTask(task) ? await writersDiscussion(db, task.item.repo, read.comments) : read.comments;
+  const item = { ...read, comments: fitDiscussion(heard, read.pinned ? { pinned: true } : {}) };
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -613,6 +650,13 @@ const commitMessage = (task: Task, report: SessionReport): string => {
 };
 
 const failed = (why: string, cannot?: CannotBlock): RunEnd => ({ end: "outcome", outcome: "failed", why, ...(cannot && { cannot }) });
+/** `end` with, when it failed or the gate could not run, what the session's pushed report `of` said of the outside findings (src/item/reduce.ts outsideBlockers). */
+function keepOutside(end: RunEnd, of: OutcomeEnd): RunEnd {
+  const { outside, outsideN } = of.result;
+  if (end.end === "infra" || end.end === "source-size" || end.end === "packages-missing") return outside ? { ...end, outside } : end;
+  if (end.end !== "outcome" || end.outcome !== "failed" || (!outside && outsideN === undefined)) return end;
+  return { ...end, result: { summary: end.why, ...end.result, ...(outside && { outside }), ...(outsideN !== undefined && { outsideN }) } };
+}
 /** The model a session ran on, kept on its result for the note line of a reply posted on GitHub. */
 function withModel(end: RunEnd, model: string | undefined): RunEnd {
   if (!model || end.end !== "outcome" || !end.result) return end;
@@ -756,7 +800,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
   const s = kind.seed(task);
   const ref = s.ref ?? (s.at === "default-head" ? await d.defaultHead(db, task.item.repo) : task.headAtStart);
   if (!ref) throw new Error(`task ${task.id} (${task.kind}): the seed ${s.at} names no commit`);
-  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
+  return { at: s.at, ref, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
 
 /**
@@ -772,7 +816,7 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
 function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref: string }) | null {
   const s = kind.seed(task);
   if (s.at !== "merge-commit") return { at: s.at, ref: head };
-  return s.ref === head ? { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}) } : null;
+  return s.ref === head ? { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }) } : null;
 }
 
 /**
@@ -782,13 +826,13 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
  * at, whatever the default branch did since: its unused tree is not reseeded, and the launcher's seed fetch is the run's. Null
  * otherwise: the seed is read again (seedOf), and a lost workspace is made at the fresh head.
  */
-async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession): Promise<(Seed & { ref: string }) | null> {
+async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession, kept: WokenRows): Promise<(Seed & { ref: string }) | null> {
   if (run.callId !== null || run.requestedWorkspaceId == null) return null;
   const s = kind.seed(task);
   if (s.at !== "default-head" || s.ref != null) return null;
-  const base = await requestedBase(db, session, run.requestedWorkspaceId);
+  const base = await requestedBase(db, session, run.requestedWorkspaceId, kept);
   if (!base) return null;
-  return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
+  return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
 
 /**
@@ -829,6 +873,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   const stopIfEnded = async (): Promise<void> => {
     const s = await stateOf(db, task.id);
     if (s !== "running") throw new TaskStoppedError(task.id, s);
+  };
+  // The ready wait's look: the stop check and the workspace in one statement.
+  const lookAt = async (id: number): Promise<WorkspaceLook> => {
+    const seen = await rows.lookAtWorkspace(id);
+    const s = deps.taskState ? await deps.taskState(db, task.id) : seen.taskState;
+    if (s !== "running") throw new TaskStoppedError(task.id, s);
+    return seen;
   };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
@@ -1020,14 +1071,29 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   try {
     if (kind.beforeRun) {
-      const p = await kind.beforeRun(db, task, d);
+      const began = (r: TaskRun): boolean => r.callId !== null || r.workspaceId !== null || r.requestedWorkspaceId != null;
+      const begun = began(run) || (await runsOf(db, task.id)).some(began);
+      const p = await kind.beforeRun(db, task, d, { begun });
+      if (p.revoked) {
+        const live = await liveSession(db, task.item, "push");
+        if (live) await endSession(db, live, now(), w);
+      }
+      // A run that ends here goes on with nothing: a fix's call an earlier execution left open is taken back.
+      if ((p.revoked || "end" in p) && run.callId !== null && task.kind === "fix") await withdrawRunCalls(db, run.callId, null, "its run ended before a session went on with it");
       if ("end" in p) return p.end;
+      if (p.revoked && begun) return startsOver("the author of a finding its session was given may no longer direct changes");
       task = p.task;
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
     // One statement reads what the run goes on with from where its job left it, and the item's and repo's rows its inputs read.
-    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
+    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, requestedId: run.requestedWorkspaceId ?? null, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
     const cut = await cutOff(db, task, run, deps, w, rows);
+    if (cut?.ungated) {
+      session = cut.session;
+      await withdrawRunCalls(db, run.callId, cut.record, "its prompt is from before reviewers' words were gated");
+      await endSession(db, session, now(), w);
+      return (ended = startsOver("its session is from before reviewers' words were gated"));
+    }
     // The tree is the one the workspace was seeded at for this try, whatever the default branch did since: a merge seed keeps
     // the default head the run first merged, so only a pin gone from the branch, a changed CI-named base in a ci-fix, or a run with
     // no pin yet (a continuation after a progress stop) makes another one.
@@ -1061,8 +1127,6 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own, (p) => p);
     }
-    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
-    rows.dropSlow();
     const cont = await continuation(db, task, run, kind, w, rows);
     if (cont) {
       session = cont.session;
@@ -1088,19 +1152,24 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note, reviewOnly(task))}`);
     }
-    session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
+    // A takeover works in the words of people with write access only: an earlier task's conversation may hold anyone's comments.
+    session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1 || task.trigger.preset === "takeover", workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
+    // What the wake read of the session's workspace and of what one is made from; nothing once the run waited since (dropSlow).
+    const basis = rows.basis(), woken = basis && session.workspaceId !== null ? rows.lastWorkspace(Number(session.workspaceId)) : undefined;
+    const kept: WokenRows = { at: performance.now(), ...(basis && { basis }), ...(woken && { workspace: woken }) };
+    const seed = await pinnedSeed(db, task, run, kind, session, kept) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.
     rows.dropSlow();
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
-      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
+      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), run: run.id, kept, look: lookAt,
       stopKey: wakeKey.task(task.id),
     });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, rows, ...(ws.upstreams && { upstreams: ws.upstreams }) });
-    await w.placeInputs(db, ws, input, files);
+    const placedIn = rows.lastWorkspace(Number(ws.id))?.row, envs = rows.envs();
+    await w.placeInputs(db, ws, input, files, placedIn && envs ? { row: placedIn, envs } : undefined);
     await deps.inputsPlaced?.(db);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
@@ -1130,6 +1199,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     if (e instanceof SourceTooLargeError) {
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
       return (ended = sourceSizeEnd(task, kind.seed(task).at === "default-head", e.sha, e, e.message));
+    }
+    // An issue whose text at the maintainer's command cannot be read back: a maintainer decides, and no model ran.
+    if (e instanceof IssueTextUnreadError) {
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = issueTextUnreadEnd(e));
     }
     // A commit AutoCraft's clone lacks objects of, which its repair did not bring: no try and no infra failure, the item waits for a new head.
     if (e instanceof CloneIncompleteError) {
@@ -1272,6 +1346,12 @@ export function runCallIds(callId: string | null, record: PassRecord | null): nu
     .filter((c): c is string => typeof c === "string").map(Number).filter((id) => Number.isSafeInteger(id)))];
 }
 
+/** Whether every prompt of the task's session is gated (src/task/review/outside-access.ts): a session that changes code, and a fix-up's check, which plans changes. */
+const gatedTask = (task: Pick<Task, "pushes" | "scope">): boolean => task.pushes || task.scope === "fix-check";
+
+/** The end of a run whose session is not gone on with: the task's next run starts a new one in a new tree. */
+const startsOver = (why: string): RunEnd => ({ end: "infra", layer: "call", error: `${why}; the task starts over` });
+
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
 async function goesOn(db: Db, taskId: number, runId: number, end: RunEnd | null, rows: RunRows): Promise<boolean> {
   if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete" && end?.end !== "packages-missing") return false;
@@ -1324,7 +1404,9 @@ async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, 
   if (!stop || stop.end?.end !== "stopped") return null;
   const found = await (async () => {
     if (task.sessionId === null || !w.workspaceAsIs || stop.workspaceId === null) return null;
-    const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
+    const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live" && (s.gated || !gatedTask(task)));
+    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
+    if (session) rows.dropSlow();
     const ws = session ? await w.workspaceAsIs(db, session, stop.workspaceId) : null;
     const seed = ws ? resumedSeed(task, kind, ws.head) : null;
     return session && ws && seed ? { session, ws, seed } : null;
@@ -1377,9 +1459,10 @@ type First = { adopt: string; askAgain?: true; state?: TurnState } | { ask: stri
  * A run with a passes record (`record`, the plan a kind's passes kept) goes on in the workspace as its tree is whatever its last
  * call did, with no call to take back (`first` null) when it had none open or read: the passes take back their own calls, and
  * the workspace is never reseeded under them; with the workspace lost, their open calls are withdrawn too. Null: a run no
- * executor began, or its session ended.
+ * executor began, or its session ended. `ungated`: the session or its call was given a prompt from before reviewers' words were
+ * gated (gatedTask), so nothing of it is gone on with.
  */
-async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps, rows: RunRows): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null; lost?: LintFix } | null> {
+async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: WorkspaceDeps, rows: RunRows): Promise<{ session: ItemSession; record: PassRecord | null; go: { ws: WorkspaceRef; first: First | null } | null; lost?: LintFix; ungated?: true } | null> {
   if (task.sessionId === null) return null;
   // Each read is the wake's (RunRows.wake), or its own when the wake did not read it.
   const session = (rows.sessions() ?? await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live");
@@ -1387,6 +1470,7 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   const woken = rows.passRecord();
   const kept = run.workspaceId === null ? null : woken !== undefined ? woken : await loadPassRecord(db, run.id);
   const record = kept?.plan != null ? kept : null;
+  if (gatedTask(task) && (!session.gated || (run.callId !== null && !run.turnState?.gated))) return { session, record, go: null, ungated: true };
   if (run.workspaceId === null || (run.callId === null && !record)) return { session, record, go: null };
   const read = deps.earlierCall || run.callId === null ? undefined : rows.call(Number(run.callId));
   const call = run.callId === null ? null : read !== undefined ? earlierOfCall(read) : await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
@@ -1542,14 +1626,14 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     fixing = kept.lint ?? null;
   }
   // The state before a turn, noted on the run with the turn's call.
-  const stateNow = (lint: LintFix | null): TurnState => ({ n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, again, ...(lint && { lint }) });
+  const stateNow = (lint: LintFix | null): TurnState => ({ n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, again, gated: true, ...(lint && { lint }) });
   // The task's runs as the run keeps them, or read when it keeps none.
   const taskRuns = async (): Promise<readonly TaskRun[]> => c.deps.rows?.runs() ?? await runsOf(db, task.id);
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
   // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
   // try pushes it again when the push failed in the github layer (implement's beforeRun).
   const recordGate = async (st: GateStageRow, g: GateResult): Promise<void> =>
-    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }) });
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }), ...(st.data.input.issueTitle !== undefined && { issueTitle: st.data.input.issueTitle }) });
   const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
     await endStage(db, run.id, st.stage, g, c.now());
     await recordGate(st, g);
@@ -1582,6 +1666,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     let g = st.result;
     if (!g) {
       await c.stopIfEnded();
+      // The gate takes minutes: the PR leaves its merge car now that a finding is to be fixed, so the others land.
+      if (task.trigger.outsideOnly) await emit(db, { item: task.item, at: c.now(), kind: "outside-fix", taskId: task.id });
       g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
       await settled(st, g);
     }
@@ -1594,22 +1680,22 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     if (g.infra) {
       // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
       await c.stopIfEnded();
-      return gateInfraEnd(task, c.seed.at === "default-head", g.infra);
+      return keepOutside(gateInfraEnd(task, c.seed.at === "default-head", g.infra), end);
     }
     if (g.cannot) {
       await c.stopIfEnded();
-      return failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot);
+      return keepOutside(failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot), end);
     }
     if (g.step === "lease" || g.step === "push") {
       await c.stopIfEnded();
-      return superseded(g);
+      return keepOutside(superseded(g), end);
     }
     const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
     if (refusals >= GATE_REFUSALS_MAX) {
       const outside = await outsideRefusal(task, c.input, g.problems, (id) => (c.deps.inputs?.reviewedDiff ?? inputDeps.reviewedDiff)(db, id));
       if (outside) return outside;
       const prot = g.problems.find((p) => p.code === "protected-path");
-      return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
+      return keepOutside(failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
     }
     refusals++;
     followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
@@ -1761,21 +1847,22 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
 
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
-      if (emptyAsks++ >= 1) return failed("the session reported a change, but the tree holds none");
+      if (emptyAsks++ >= 1) return keepOutside(failed("the session reported a change, but the tree holds none"), end);
       followUp(NO_CHANGE_MESSAGE, NO_CHANGE_FRESH_MESSAGE);
       continue;
     }
-    if ("fails" in change) return failed(change.fails);
+    if ("fails" in change) return keepOutside(failed(change.fails), end);
     if ("unusable" in change) {
-      if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
+      if (unusableAsks++ >= 1) return keepOutside(failed(`the change could not be taken from the tree: ${change.unusable}`), end);
       followUp(unusableMessage(change.unusable), unusableMessage(change.unusable, { fresh: true }));
       continue;
     }
     const data: GateStageData = {
       call: at.callId, turn: n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, report, ...(at.model !== undefined && { model: at.model }),
       input: {
-        repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
+        repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), ...(c.seed.followsDefault && { followsDefault: c.seed.followsDefault }), commit: change.commit, diff: change.diff,
         scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }), ...(c.given && { given: c.given }),
+        ...(task.kind === "implement" && { issueTitle: c.input.item.title }),
       },
     };
     const stage = gateStage(at.callId);
@@ -1883,7 +1970,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(o.as?.agents && { agents: o.as.agents }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }

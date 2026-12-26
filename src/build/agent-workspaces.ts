@@ -15,6 +15,7 @@
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import { AGENT_OWNER_PREFIX, agentLoginOf } from "./agent-build-slots.ts";
 import type { Db } from "../db/index.ts";
+import { retryRows } from "../db/rows.ts";
 import { audit } from "../dash/audit.ts";
 import {
   addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadAgentSlots, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
@@ -32,7 +33,7 @@ import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
 import { kubeletMarker } from "./lost-nodes.ts";
 import { forgetBuildPods } from "./workspace-build.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
-import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
+import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, SAFETY_POLL_MS, settleImages, Waker } from "./workspace-relay.ts";
 import { isToolName, SESSION_IMAGES, STDIN_MAX_BYTES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
 import { SESSION_LIMITS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
@@ -56,6 +57,8 @@ export const HOURS = { min: 1, max: 24, default: 8 } as const;
 /** Longest the dashboard waits for one call before answering that it still runs (workspace_result fetches it later). */
 export const WAIT_SEC = { max: 900, default: 660 } as const;
 const POLL_MS = 1000;
+/** How often a waiting request calls its `tick`, which keeps the HTTP reply open behind proxies. */
+const TICK_MS = 15_000;
 /** How often a build line whose command has not started looks at its wait (each look is a shell_status row, which counts toward the workspace's calls). */
 const WAIT_LOOK_SEC = 30;
 /** The end of shell_status's answer for a background command whose build pod has not started it (src/build/workspace-tools.ts). */
@@ -152,12 +155,11 @@ export async function agentWorkspace(db: Db, id: unknown): Promise<WorkspaceRow 
   return { ...w, login };
 }
 
-/** Queues one call on the workspace for the runner's server; returns the row id. */
+/** Queues one call on the workspace and wakes the runner's server, in one write; returns the row id. */
 export async function queueCall(db: Db, workspaceId: number, tool: string, args: unknown, login: string): Promise<number> {
   const [id] = await addWorkspaceCalls(db, [{
     workspace_id: workspaceId, n: null, run_id: null, tool, args: JSON.stringify(args ?? {}), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null, agent_login: login,
-  }]);
-  await db.notify(CALL_CHANNEL, String(workspaceId));
+  }], { wake: CALL_CHANNEL });
   return id!;
 }
 
@@ -168,13 +170,15 @@ export async function isAgentCall(db: Db, workspaceId: number, call: number): Pr
 
 /**
  * Waits up to `waitMs` for the call's result; null while it still runs (a call still queued then stays queued, so it runs
- * later and workspace_result reads it). `tick` is called about every 15 s, so the HTTP reply stays open behind proxies.
+ * later and workspace_result reads it). `tick` is called every TICK_MS. The call's REPLY_CHANNEL notice ends the wait; the row is
+ * read every SAFETY_POLL_MS behind it, and every POLL_MS while notices do not arrive.
  */
 export async function awaitCall(db: Db, workspaceId: number, id: number, o: { waitMs: number; signal?: AbortSignal; tick?: () => void }): Promise<WorkspaceToolResult | null> {
   const until = Date.now() + o.waitMs;
-  let woken: (() => void) | null = null;
-  const sub = db.listen(REPLY_CHANNEL, (p) => { if (p === null || p === String(id)) woken?.(); });
-  let lastTick = Date.now();
+  const waker = new Waker();
+  // Read at once when the listening starts or stops: a notice before the start was missed, and after the stop the short interval applies.
+  const sub = db.listen(REPLY_CHANNEL, (p) => { if (p === null || p === String(id)) waker.poke(); }, { onListening: () => waker.poke() });
+  const ticks = o.tick && setInterval(o.tick, TICK_MS);
   try {
     for (;;) {
       const r = await db.fresh(() => loadCallResult(db, id, workspaceId));
@@ -185,14 +189,10 @@ export async function awaitCall(db: Db, workspaceId: number, id: number, o: { wa
         return out;
       }
       if (Date.now() >= until || o.signal?.aborted) return null;
-      if (o.tick && Date.now() - lastTick >= 15_000) { lastTick = Date.now(); o.tick(); }
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(done, Math.min(POLL_MS, Math.max(0, until - Date.now())));
-        function done(): void { clearTimeout(t); woken = null; resolve(); }
-        woken = done;
-      });
+      await waker.wait(Math.min(sub?.listening() ? SAFETY_POLL_MS : POLL_MS, Math.max(0, until - Date.now())), o.signal);
     }
   } finally {
+    clearInterval(ticks);
     sub?.off();
   }
 }
@@ -371,13 +371,16 @@ export function progressText(workspaceId: number, call: number, p: BuildProgress
   return [`Build call ${call} in workspace ${workspaceId}: ${buildSummary(p)}.`, ...p.lines.map(lineText)].join("\n");
 }
 
-/** Queues a build on the workspace; returns its call id. The queued row and its audit row are one write. */
+/**
+ * Queues a build on the workspace; returns its call id. The queued row and its audit row are one write, a row write as both are
+ * appends: a serializable one conflicts at its commit with every other workspace call, as each moves the `workspaces` topic's row.
+ */
 export async function queueBuild(db: Db, w: { id: number; repo: string }, input: BuildInput, login: string): Promise<number> {
-  return await db.write(async () => {
+  return await retryRows(db, () => db.write(async () => {
     const id = await queueCall(db, w.id, BUILD_TOOL, { steps: input.steps, step_minutes: input.stepMinutes, files: input.files, log_lines: input.logLines }, login);
     await audit(db, login, "mcp-workspace-build", w.repo, { workspace: w.id, call: id, steps: input.steps.length, via: "mcp" });
     return id;
-  });
+  }, { rows: true }));
 }
 
 /** A call's progress while it is a running build; null for any other call or once it ended. */
@@ -400,9 +403,9 @@ export async function listWorkspaces(db: Db, f: { repos: string[]; all: boolean;
   return out;
 }
 
-/** Closes every live workspace of `login` (an operator took the workspaces permission back): their pods end, their queued calls are refused and their running builds stop. */
-export async function closeLoginWorkspaces(db: Db, login: string): Promise<number[]> {
-  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true });
+/** Closes every live workspace of `login`, or those on `repo` (they may no longer use them): their pods end, their queued calls are refused and their running builds stop. */
+export async function closeLoginWorkspaces(db: Db, login: string, repo?: string): Promise<number[]> {
+  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true, ...(repo !== undefined && { repos: [repo] }) });
   for (const id of ids) await closeWorkspace(db, id);
   return ids;
 }
@@ -551,7 +554,8 @@ export class AgentWorkspaceServer {
       // A setup keeps its whole patch (at most 5 MiB, checked at workspace_open) while it runs, so a runner that restarts before
       // git apply starts can apply it (recover); #run cuts it once the setup ends.
       const set = r.tool === SETUP_TOOL ? { state: "running", started_at: iso() } : { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) };
-      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set }]);
+      // The claim's copy of the arguments is stored as sent (exact): recover runs the call from it again.
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], exact: ["args"], set }]);
       if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;
@@ -605,7 +609,7 @@ export class AgentWorkspaceServer {
       workspace_id: r.workspace_id, n: null, run_id: null, tool, args: JSON.stringify(args), state: "running", result: null, created_at: at, started_at: at, deadline_at: null, finished_at: null,
       agent_login: r.agent_login ?? null, parent_id: r.id,
     }]);
-    return { id: id!, out: await this.sessionOf(r.workspace_id).call(tool, args, id!) };
+    return { id: id!, out: await this.sessionOf(r.workspace_id).call(tool, args, id!, { wake: REPLY_CHANNEL }) };
   }
 
   /**
@@ -625,7 +629,8 @@ export class AgentWorkspaceServer {
       startedAt: iso(), phase: "lines",
       lines: input.steps.map((command, i) => ({ line: i + 1, command, state: "waiting", exitCode: null, seconds: null, call: null, log: `${BUILD_LOG_DIR}/${r.id}/line-${i + 1}.log` })),
     };
-    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, set: { progress: JSON.stringify(p) } }]); };
+    // The progress keeps the command lines as sent (exact): a resume runs them, and a lone surrogate in one must be refused as it is for a build that runs through.
+    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, exact: ["progress"], set: { progress: JSON.stringify(p) } }]); };
     await save();
     const tails = new Map<number, string>();
     const readTail = async (l: BuildLine): Promise<void> => {
@@ -736,7 +741,7 @@ export class AgentWorkspaceServer {
       from = Number.isFinite(saved) ? saved : calledOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
     } else {
       const args = lineStart(l);
-      const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id) } : await this.#sub(r, "shell", args);
+      const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id, { wake: REPLY_CHANNEL }) } : await this.#sub(r, "shell", args);
       if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text, from };
       // The line goes from after the session's start call (it may resume a parked workspace and wait for the seed's fetch), and,
       // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's earlier time.

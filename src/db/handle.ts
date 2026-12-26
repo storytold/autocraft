@@ -21,6 +21,8 @@ export interface Tx {
   mode: "read" | "write";
   state: "opening" | "open" | "closed";
   lockTimeoutMs?: number;
+  /** The answer limit of its batch (WriteOptions.answerMs). */
+  answerMs?: number;
   /** The named lock the transaction takes in place of the writer lock (WriteOptions.lock). */
   lock?: string;
   /** The transaction takes no writer lock (WriteOptions.rows). */
@@ -568,18 +570,23 @@ export class Handle implements QueryDb {
     const c = q.compile();
     this.#refuseInRead(!WRITE_NODE.test(c.query.kind));
     const shared = this.#sharedReads();
-    if (!shared || this.#current()) return [...(await this.#query(q, c, this.k, o))] as O[];
-    if (c.query.kind !== "SelectQueryNode") return [...(await this.#forgetting(() => this.#query(q, c, this.k, o)))] as O[];
-    const key = readKey(c);
-    let read = shared.get(key);
-    // A request that reads this many different statements reads the rest uncached.
-    if (!read && shared.size >= SHARED_READS_MAX) return [...(await this.#query(q, c, this.k, o))] as O[];
-    if (!read) {
-      read = this.#query(q, c, this.#engine.kysely, o);
-      shared.set(key, read);
-      void read.catch(() => shared.get(key) === read && shared.delete(key));
-    }
-    return copies(await read) as O[];
+    const go = async (): Promise<O[]> => {
+      if (!shared || this.#current()) return [...(await this.#query(q, c, this.k, o))] as O[];
+      if (c.query.kind !== "SelectQueryNode") return [...(await this.#forgetting(() => this.#query(q, c, this.k, o)))] as O[];
+      const key = readKey(c);
+      let read = shared.get(key);
+      // A request that reads this many different statements reads the rest uncached.
+      if (!read && shared.size >= SHARED_READS_MAX) return [...(await this.#query(q, c, this.k, o))] as O[];
+      if (!read) {
+        read = this.#query(q, c, this.#engine.kysely, o);
+        shared.set(key, read);
+        void read.catch(() => shared.get(key) === read && shared.delete(key));
+      }
+      return copies(await read) as O[];
+    };
+    // A write that returns rows (UPDATE ... RETURNING) comes through here: it tells the control hook like `run` does, so a held reading of
+    // the settings or tracked repos is dropped before and after it, not only when its NOTIFY arrives.
+    return c.query.kind === "SelectQueryNode" ? await go() : await this.#controlWrite([c.sql], go);
   }
 
   /**
@@ -597,7 +604,8 @@ export class Handle implements QueryDb {
       rows = node?.kind === "SelectQueryNode" ? await this.#join(t, k, node as SelectQueryNode, c, o, key) : await this.#direct(c, k, o, key);
     } else {
       if (t && c.query.kind !== "SelectQueryNode") await this.#flush(k);
-      rows = await this.#direct(c, k, o, key);
+      // A write that returns rows comes this way too.
+      rows = await this.#controlWrite(c.query.kind === "SelectQueryNode" ? [] : [c.sql], () => this.#direct(c, k, o, key));
     }
     count(m, key, 0, rows.length);
     return rows;
@@ -1023,13 +1031,14 @@ export class Handle implements QueryDb {
     const key = m && textSite(compiled.sql);
     count(m, key, 1, 0);
     const onRows = o.onRows;
-    this.#engine.defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } });
+    const { defer } = this.#engine;
+    await this.#controlWrite([compiled.sql], async () => defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } }));
   }
 
   requireWriter(why: string, keys?: readonly string[]): void {
     const tx = this.#als.getStore();
-    // A round's write (WriteOptions.joinWrites) holds its items' row locks only: what needs more fails it, and its items take
-    // their own steps (src/item/batch.ts).
+    // A round's write (WriteOptions.joinWrites) holds its items' row locks only: what needs more fails it, and the item goes
+    // to a joint write (src/item/batch.ts).
     if (tx?.mode === "write" && tx.state === "open" && tx.joinWrites) throw new Error(`db: a write that holds only row locks reached ${why}`);
     if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared || (keys && domainsCover(tx.locks!, keys))) return;
     tx.restart ??= why;
@@ -1294,7 +1303,7 @@ export class Handle implements QueryDb {
     if (locks) domainLocks(locks);
     const site = siteError();
     for (let attempt = 1; ; attempt++) {
-      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
+      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, answerMs: opts.answerMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
       try {
         const out = await whileBusy(this, () => this.#als.run(tx, () => this.#underSite(key, () => send(compiled, tx, { commit: true }))));
         this.#noteLock(tx, site, tx.lockWaitMs ?? 0, tx.holdMs ?? 0);

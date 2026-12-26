@@ -13,11 +13,13 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv } from "../src/build/envs.ts";
+import { WorkspaceRows } from "../src/build/workspace-relay.ts";
 import { kubeApi, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { SESSION_LIMITS, WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { createWorkspace, EXEC_START, moveWorkspace, takeCallNumber } from "../src/build/workspaces.ts";
+import { addWorkspaceCalls, markCalls } from "../src/data/build/index.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -220,6 +222,39 @@ test("a command killed because its run ended is charged up to the kill in a sess
   assert.ok(acct.limit > SESSION_LIMITS.shellMs / 1000 - 60, `${acct.limit} s left`);
 });
 
+test("a NUL or lone surrogate in a call's input or output fails neither that call nor those of a session rebuilt after it", async () => {
+  const argsOf = async (id: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "args", "result"]).where("id", "=", id)))!;
+  // Served as the relay serves a queued call: the command gets the bytes as sent, and so does the row a takeover would run it from.
+  const args = { command: "cat > nul.bin; od -An -tx1 nul.bin; cat nul.bin", stdin: "a\0b" };
+  const [id] = await addWorkspaceCalls(db, [{ workspace_id: ws, n: null, run_id: null, tool: "shell", args: JSON.stringify(args), state: "queued", result: null, created_at: new Date().toISOString(), started_at: null, deadline_at: null, finished_at: null }]);
+  const rows = new WorkspaceRows(db, ws, new WorkspaceSession(db, api, ws), "test:1");
+  await rows.serve(async () => [{ id: id!, tool: "shell", args: (await argsOf(id!)).args, runId: null }], () => undefined);
+  while (rows.running) await new Promise((r) => setTimeout(r, 10));
+  const row = await argsOf(id!);
+  assert.equal(row.state, "done", row.result!);
+  assert.match((JSON.parse(row.result!) as { text: string }).text, /61 00 62/);
+  assert.equal((JSON.parse(row.args) as { stdin: string }).stdin, "a\0b");
+  // A claim that cuts the arguments (a string past the record size) keeps the NUL of what it keeps.
+  const [long] = await addWorkspaceCalls(db, [{ workspace_id: ws, n: null, run_id: null, tool: "shell", args: JSON.stringify({ command: "true", stdin: `a\0${"b".repeat(3000)}` }), state: "queued", result: null, created_at: new Date().toISOString(), started_at: null, deadline_at: null, finished_at: null }]);
+  await rows.serve(async () => [{ id: long!, tool: "shell", args: (await argsOf(long!)).args, runId: null }], () => undefined);
+  while (rows.running) await new Promise((r) => setTimeout(r, 10));
+  const cut = JSON.parse((await argsOf(long!)).args) as { stdin: string };
+  assert.ok(cut.stdin.startsWith("a\0b") && cut.stdin.length < 3000, `${cut.stdin.length} characters`);
+  // Rows that hold the characters themselves, as a call does from its queueing on, with the two above.
+  for (const stdin of ["a\0b", "a\ud83d"]) await queue("shell", { command: "true", stdin }, "done");
+  const next = await new WorkspaceSession(db, api, ws).call("shell", { command: "echo hi" }, await queue("shell", { command: "echo hi" }));
+  assert.ok(!next.isError && next.text.includes("hi"), next.text);
+});
+
+test("a text a restart runs a command from (a build's progress, a result's later) is stored as sent, the other texts of a row with a NUL or lone surrogate replaced", async () => {
+  const id = await queue("workspace_build", {}, "running");
+  const text = JSON.stringify({ lines: [{ command: "echo \ud83d\u0000" }] });
+  await markCalls(db, [{ id, exact: ["progress"], set: { progress: text, result: text } }]);
+  const row = (await db.get(db.k.selectFrom("workspace_calls").select(["progress", "result"]).where("id", "=", id)))!;
+  assert.equal(row.progress, text);
+  assert.equal(row.result, text.replace("\\ud83d\\u0000", "\\ufffd\\ufffd"));
+});
+
 test("a session rebuilt after a restart still counts its run's calls, and a run that goes on in the workspace has its own", async () => {
   const done = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", ws).where("state", "!=", "queued").where("run_id", "is", null));
   const at = new Date().toISOString();
@@ -232,7 +267,7 @@ test("a session rebuilt after a restart still counts its run's calls, and a run 
   assert.ok(!next.isError, next.text);
 });
 
-test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 20_000 }, async () => {
+test("an exec that never connects is tried once more, answered with an error, and the next call runs", { timeout: 120_000 }, async () => {
   // A cluster API that accepts the connection and never answers the exec's upgrade.
   const sockets: Socket[] = [];
   const silent = createServer((c) => { sockets.push(c); });
@@ -256,6 +291,8 @@ test("an exec that never connects is tried once more, answered with an error, an
     const result = JSON.parse(stored.result!) as { infra?: boolean; layer?: string; start?: string };
     assert.deepEqual([result.infra, result.layer, result.start], [true, "cluster", "exec"]);
 
+    // The next exec connects, and gets the usual time for it.
+    EXEC_START.ms = was;
     const next = await s.call("shell", { command: "cat notes.md" }, await queue("shell", { command: "cat notes.md" }, "queued", 77));
     assert.ok(!next.isError, next.text);
     assert.match(next.text, /kept notes/);

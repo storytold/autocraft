@@ -15,8 +15,8 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { changeContext, dependencies, gate, lease, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
-import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { cancelTasks, failQueuedTasks, loadTasks, type TaskRecord } from "../src/data/build/index.ts";
+import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors, readBuildTest } from "../src/task/build-check.ts";
 import { taskEnded } from "../src/data/build/ended.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
@@ -30,6 +30,7 @@ import type { SessionReport } from "../src/task/contract.ts";
 import { applyCommands, withAnswers } from "../src/commands/apply.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
+import { trackRepo } from "./helpers/repos.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
 const AT = "2026-11-29T00:00:00Z";
@@ -231,6 +232,89 @@ test("a test the default branch removed, or a test renamed with its body, is not
   assert.ok((await deleted({ [BASE]: { ...withOwn, "tests/roundtrip.rs": src }, [PUSHED]: { ...withOwn, "src/lib.rs": `${own}// edited\n` } }, [gone, edit])).some((d) => d.includes("tests/roundtrip.rs")));
 });
 
+test("a conflict resolution may give a test module the cfg line one side has it under, and no other", async () => {
+  const MAIN = "d".repeat(40), FORK = "e".repeat(40);
+  const lib = (...mods: string[]) => ["pub mod page;", ...mods, "pub fn last() {}", ""].join("\n");
+  const under = (name: string, cfg = "test") => `#[cfg(${cfg})]\nmod ${name};`;
+  type Sides = { ours: string; theirs: string; fork: string; result: string };
+  const refusals = async (s: Sides, patch: string, kind: TaskKind = "conflict", bases = [FORK]) => {
+    const at: Record<string, string> = { [BASE]: s.ours, [MAIN]: s.theirs, [FORK]: s.fork, [PUSHED]: s.result };
+    const reader: TreeReader = {
+      git: async (args) => args[0] === "merge-base" ? { code: 0, stdout: `${bases.join("\n")}\n` } : { code: args[0] === "cat-file" ? 1 : 0, stdout: "Cargo.toml\nsrc/lib.rs" },
+      file: async (sha, path) => (path === "src/lib.rs" ? { ok: true, content: at[sha]! } : path === "Cargo.toml" ? { ok: true, content: MANIFEST } : { ok: false }),
+    };
+    const i: GateInput = { ...input(taskOf(kind), [{ path: "src/lib.rs", status: "modified", patch }]), parents: [MAIN] };
+    return mechanical(i, await changeContext(reader, i)).map((p) => p.detail);
+  };
+  const [a, b] = [under("a_tests"), under("b_tests")];
+  const both: Sides = { ours: lib(a), theirs: lib(b), fork: lib(), result: lib(a, b) };
+  const swapped = { ...both, result: lib(b, a) };
+  // The shared attribute line above the markers: the added line falls on whichever module comes second.
+  const shared = (first: string, second: string, cfg = "test") => `@@ -1,8 +1,6 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n-mod a_tests;\n-=======\n-mod b_tests;\n->>>>>>> theirs\n+mod ${first};\n+#[cfg(${cfg})]\n+mod ${second};\n pub fn last() {}`;
+  assert.deepEqual(await refusals(both, shared("a_tests", "b_tests")), []);
+  assert.deepEqual(await refusals(swapped, shared("b_tests", "a_tests")), []);
+  // The attribute line inside the markers, on both sides.
+  const inside = "@@ -1,9 +1,6 @@\n pub mod page;\n-<<<<<<< ours\n #[cfg(test)]\n mod a_tests;\n-=======\n #[cfg(test)]\n mod b_tests;\n->>>>>>> theirs\n pub fn last() {}";
+  assert.deepEqual(await refusals(both, inside), []);
+  // A module all sides have as it is, which the diff shows under the added line.
+  const old = under("old_tests"), pushedDown = "@@ -1,7 +1,6 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n mod a_tests;\n-=======\n->>>>>>> theirs\n+#[cfg(test)]\n mod old_tests;\n pub fn last() {}";
+  assert.deepEqual(await refusals({ ours: lib(a, old), theirs: lib(old), fork: lib(old), result: lib(a, old) }, pushedDown), []);
+
+  const refused = async (s: Sides, patch: string, target: string, kind?: TaskKind) => {
+    const found = await refusals(s, patch, kind);
+    assert.ok(found.some((d) => d.includes("decides whether tests are compiled") && d.includes(target)), `${target}: ${JSON.stringify(found)}`);
+  };
+  // A condition neither side has, and an attribute on a module neither side has it on.
+  await refused({ ...swapped, result: lib(b, under("a_tests", "any()")) }, shared("b_tests", "a_tests", "any()"), "mod a_tests");
+  await refused({ ...swapped, result: lib(b, `#[cfg(any())]\n${a}`) }, shared("b_tests", "a_tests"), "mod a_tests");
+  const bare = lib("mod render;"), hidden = "@@ -1,3 +1,4 @@\n pub mod page;\n+#[cfg(test)]\n mod render;\n pub fn last() {}";
+  await refused({ ours: bare, theirs: bare, fork: bare, result: lib(under("render")) }, hidden, "mod render");
+  // The attribute dropped from a module both sides, or only the pull request, has under it.
+  const dropped = "@@ -1,4 +1,3 @@\n pub mod page;\n-#[cfg(test)]\n mod a_tests;\n pub fn last() {}";
+  for (const theirs of [lib(a), lib()]) await refused({ ours: lib(a), theirs, fork: theirs, result: lib("mod a_tests;") }, dropped, "mod a_tests");
+  // Two modules get their line, and a third loses its own: the hunk counts one added line, on a module that is right.
+  const lost = "@@ -1,10 +1,8 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n mod a_tests;\n-#[cfg(test)]\n mod c_tests;\n-=======\n+#[cfg(test)]\n mod b_tests;\n->>>>>>> theirs\n+#[cfg(test)]\n mod old_tests;\n pub fn last() {}";
+  await refused({ ours: lib(a, under("c_tests"), old), theirs: lib(b, old), fork: lib(old), result: lib(a, "mod c_tests;", b, old) }, lost, "mod old_tests");
+  // A module one side deleted brought back.
+  const padded = (first: string, last: string) => lib(first, "pub fn mid() {}", last);
+  await refused({ ours: padded(a, "mod o;"), theirs: padded("", "mod q;"), fork: padded(a, ""), result: padded(a, "mod o;\nmod q;") }, "@@ -1,2 +1,4 @@\n pub mod page;\n+#[cfg(test)]\n+mod a_tests;\n pub fn mid() {}", "mod a_tests");
+  // The whole file, or a product impl, put under an attribute; a bare test that swaps with its namesake in a module, or moves into
+  // a module under an attribute.
+  const t = "#[test]\nfn t() {}", hiddenT = `#[cfg(windows)]\n${t}`;
+  const swaps = shared("b_tests", "a_tests"), impl = "impl Keys {\n}", w = `#[cfg(windows)]\nmod w {\n${t}\n}`;
+  await refused({ ...swapped, result: `#![cfg(windows)]\n${swapped.result}` }, swaps, "mod a_tests");
+  await refused({ ours: lib(a, impl), theirs: lib(b, impl), fork: lib(impl), result: lib(b, a, `#[cfg(test)]\n${impl}`) }, swaps, "mod a_tests");
+  const inBoth = (outer: string, inner: string) => [outer, `mod y {\n${inner}\n}`];
+  for (const [had, has] of [[inBoth(t, hiddenT), inBoth(hiddenT, t)], [[t, w.replace(t, "")], [w]]] as const) {
+    await refused({ ours: lib(a, ...had), theirs: lib(b, ...had), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
+  }
+  // A test that leaves a module under an attribute.
+  const wide = (had: string[], has: string[], theirs = had) => refused({ ours: lib(a, ...had), theirs: lib(b, ...theirs), fork: lib(...had), result: lib(b, a, ...has) }, swaps, "mod a_tests");
+  await wide([w], [t, w.replace(t, "")]);
+  // Product code that moves into a module only tests compile.
+  const product = "pub fn product() {}", hiddenMod = (inner: string) => `#[cfg(test)]\nmod hidden {\n${inner}\n}`;
+  await wide([product, hiddenMod("")], [hiddenMod(product)]);
+  // Two tests of one name that swap their attributes.
+  const pair = (first: string, second: string) => [`#[cfg(${first})]\n#[test]\nfn t() { one(); }`, `#[cfg(${second})]\n#[test]\nfn t() { two(); }`];
+  await wide(pair("unix", "windows"), pair("windows", "unix"));
+  // Two match arms of one pattern under an attribute, whose guards or bodies swap.
+  const arms = (first: string, second: string) => [`fn pick(e: E) {\n    match e {\n        #[cfg(test)]\n        E::A { x } if x < 0 => ${first},\n        E::A { x } if x > 0 => ${second},\n        _ => none(),\n    }\n}`];
+  await wide(arms("none()", "save(x)"), arms("save(x)", "none()"));
+  // An item one side deleted, brought back without its attribute.
+  await wide(["#[cfg(unix)]\npub struct Product;"], ["pub struct Product;"], []);
+  // A test module that moves into an arm of a macro, or into a macro that drops it.
+  for (const into of [(x: string) => `cfg_if! {\n    if #[cfg(any())] {\n    } else {\n${x}\n    }\n}`, (x: string) => `skip! {\n${x}\n}`]) await wide([old, into("")], [into(old)]);
+  // An item with its own attribute that moves between two blocks of one name, of which one is under an attribute.
+  const step = '#[cfg(any(test, feature = "sim"))]\npub fn step() {}', inImpl = (inner: string) => `impl Keys {\n${inner}\n}`;
+  await wide([inImpl(step), `#[cfg(test)]\n${inImpl("")}`], [inImpl(""), `#[cfg(test)]\n${inImpl(step)}`]);
+  // Two merge bases: what a side added or removed cannot be told.
+  assert.ok((await refusals(swapped, swaps, "conflict", [FORK, "f".repeat(40)])).some((d) => d.includes("mod a_tests")));
+  // A name declared twice, whose attributes cannot be told apart, and a task that resolves no conflict.
+  const twice = `mod unix {\n    mod a_tests;\n}`;
+  await refused({ ...swapped, ours: lib(twice, a), result: lib(twice, b, a) }, shared("b_tests", "a_tests"), "mod a_tests");
+  await refused(swapped, shared("b_tests", "a_tests"), "mod a_tests", "ci-fix");
+});
+
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
   const calls: string[] = [];
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
@@ -332,8 +416,25 @@ test("a rate-limited live read before a task's push is a refusal, not an error t
   assert.equal(pushes.length, 0);
 });
 
-test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
+/**
+ * The id of the build task that `linted` queues. It polls until the task is there, however long a loaded server takes: a caller that
+ * gave up earlier would never end the task, and `linted` would wait for that end for ever. Throws when `linted` ends with no task queued.
+ */
+const queuedBy = async (db: Db, linted: Promise<unknown>): Promise<number> => {
+  let ended: { with: unknown } | null = null;
+  void linted.then((r) => { ended = { with: r }; }, (e: unknown) => { ended = { with: e }; });
+  for (;;) {
+    const before = ended as { with: unknown } | null;
+    const { id } = await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null };
+    if (id !== null) return id;
+    assert.ok(!before, `the lint ended without queueing a build task: ${String(before?.with)}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
+test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 60_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await trackRepo(db, "app");
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
   const MAIN = "d".repeat(40);
@@ -347,13 +448,9 @@ test("a merge's lint task checks out the default-branch parent and gets the chan
   const rs = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
   const sent = async (i: GateInput) => {
     const linted = lintOnPod(db, i, tree).catch(() => []);
-    let id: number | undefined;
-    for (let n = 0; n < 1000 && id === undefined; n++) {
-      await new Promise((r) => setImmediate(r));
-      id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
-    }
-    const t = (await loadTasks(db, [id!], { patch: true })).get(id!)!;
-    await cancelTasks(db, { ids: [id!] }, "mira");
+    const id = await queuedBy(db, linted);
+    const t = (await loadTasks(db, [id], { patch: true })).get(id)!;
+    await cancelTasks(db, { ids: [id] }, "mira");
     await linted;
     return { head: t.headSha, patch: t.patch };
   };
@@ -369,6 +466,7 @@ const lintTree = (): TreeReader => ({
 const lintFile = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
 const freshLintDb = async (): Promise<Db> => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await trackRepo(db, "app");
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
   return db;
@@ -379,22 +477,25 @@ const freshLintDb = async (): Promise<Db> => {
  */
 const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[], log?: string): Promise<{ id: number; thrown: unknown }> => {
   const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
-  let id: number | undefined;
-  for (let n = 0; n < 1000 && id === undefined; n++) {
-    await new Promise((r) => setImmediate(r));
-    id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
-  }
+  const id = await queuedBy(db, linted);
   const [fetch, format] = lintPlan(["src/lib.rs"])!.map((s) => s.name);
   const results = only ?? [{ step: fetch, exitCode: 0, durationMs: 1000, timedOut: false }, { step: format, exitCode: 0, durationMs: 1000, timedOut: false }, { step: "clippy", exitCode: null, durationMs: 3_600_000, timedOut: false, ...clippy }];
-  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id!, String(results[0]!.step), log);
-  await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id!);
-  await taskEnded(db, [id!]);
-  return { id: id!, thrown: await linted };
+  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id, String(results[0]!.step), log);
+  await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id);
+  await taskEnded(db, [id]);
+  return { id, thrown: await linted };
 };
 const isInfra = (e: unknown): boolean => e instanceof InfraError && e.layer === "lint";
 const isLintTimeout = (e: unknown): boolean => e instanceof GateCannot && e.cannot.rule === "lint-timeout";
+/** Runs the lint on `i`, ends its task as failed before any step with `summary` (the pod's refusal), and returns it and what the lint threw. */
+const runLintRefused = async (db: Db, i: GateInput, summary: string): Promise<{ id: number; thrown: unknown }> => {
+  const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
+  const id = await queuedBy(db, linted);
+  await failQueuedTasks(db, [{ id, summary }], new Date().toISOString());
+  return { id, thrown: await linted };
+};
 
-test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 20_000 }, async () => {
+test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   const db = await freshLintDb();
   const first = await runLint(db, i, { timedOut: true });
@@ -413,7 +514,7 @@ test("a lint step stopped for time is infra the first time and a person's questi
   }
 });
 
-test("a lint time-out asks only for a step that ran to its cap, and a fetch time-out is a network failure", { timeout: 20_000 }, async () => {
+test("a lint time-out asks only for a step that ran to its cap, and a fetch time-out is a network failure", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   const db = await freshLintDb();
   // Stopped long before the plan's cap: a lost pod or a lower step limit, so the cap is not known and it never asks.
@@ -427,7 +528,7 @@ test("a lint time-out asks only for a step that ran to its cap, and a fetch time
   }
 });
 
-test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 20_000 }, async () => {
+test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 120_000 }, async () => {
   const i = input(taskOf("fix"), [lintFile]);
   const fetchName = lintPlan(["src/lib.rs"])![0]!.name;
   const failed = [{ step: fetchName, exitCode: 101, durationMs: 1000, timedOut: false }];
@@ -442,7 +543,37 @@ test("a fetch cargo refused for a lock file stale at the pod base asks a person 
   assert.ok(down.thrown instanceof InfraError && down.thrown.layer === "network", String(down.thrown));
 });
 
-test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 30_000 }, async () => {
+test("a change the pod refuses or cannot apply to its base asks a person once, not a retry as infra", { timeout: 120_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  // The pod's summary for a refused or unapplied patch: the task ends with no step run, so the lint reads it from the summary.
+  for (const summary of ["patch does not apply: error: patch failed: src/lib.rs:1", "patch refused: patch has binary content"]) {
+    const r = await runLintRefused(await freshLintDb(), i, summary);
+    assert.ok(r.thrown instanceof GateCannot && r.thrown.cannot.rule === "patch-unbuildable", `${summary}: ${String(r.thrown)}`);
+    const detail = (r.thrown as GateCannot).cannot.detail;
+    for (const want of [BASE.slice(0, 8), String(r.id), summary]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+    assert.equal((r.thrown as GateCannot).cannot.defaultHead, undefined, "a fix's patch base is the PR's head: no default head is recorded");
+  }
+  // An issue's implementation records the default-branch head it was seeded at (its base), which the question holds on.
+  const seeded = await runLintRefused(await freshLintDb(), input(taskOf("implement"), [lintFile]), "patch refused: patch has binary content");
+  assert.ok(seeded.thrown instanceof GateCannot && seeded.thrown.cannot.defaultHead === BASE, String(seeded.thrown));
+  // A CI fix merges the commit its CI named, so a default-branch move changes nothing for it: none is recorded.
+  const ciFix = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)] }, "patch refused: patch has binary content");
+  assert.ok(ciFix.thrown instanceof GateCannot && ciFix.thrown.cannot.defaultHead === undefined, String(ciFix.thrown));
+  // One that merged the default branch's tip (the CI named no commit the branch holds) records it: the next try merges the new tip.
+  const tip = await runLintRefused(await freshLintDb(), { ...input(taskOf("ci-fix"), [lintFile]), parents: ["b".repeat(40)], followsDefault: true }, "patch refused: patch has binary content");
+  assert.ok(tip.thrown instanceof GateCannot && tip.thrown.cannot.defaultHead === "b".repeat(40), String(tip.thrown));
+});
+
+test("a build task that ran no step because the pod refused its patch reads as lost with the patch flag; a source download cut short does not", async () => {
+  const db = await freshLintDb();
+  const read = (summary: string) => readBuildTest(db, { id: 9, headSha: BASE, state: "failed", results: [], summary } as unknown as TaskRecord);
+  const refused = await read("patch refused: patch touches a symlink or special file");
+  assert.ok(refused.kind === "lost" && refused.patch === true, JSON.stringify(refused));
+  const cut = await read("source download failed: HTTP 502");
+  assert.ok(cut.kind === "lost" && cut.patch === undefined, JSON.stringify(cut));
+});
+
+test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 120_000 }, async () => {
   const db = await freshLintDb();
   const spec = { item: { repo: "app", number: 7 }, kind: "update" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null };
   const H1 = "1".repeat(40), H2 = "2".repeat(40);
@@ -467,7 +598,7 @@ test("a merge's lint time-outs count per PR head, not per default-branch parent"
   assert.ok(detail.includes(H2.slice(0, 8)) && !detail.includes(MOVED.slice(0, 8)) && detail.includes(String(b.id)) && !detail.includes(String(a.id)), `the head and the earlier task at it named in ${detail}`);
 });
 
-test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 10_000 }, async () => {
+test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 60_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
   await reloadRepoOwners(db);
@@ -486,8 +617,9 @@ test("a change too large for a build task is a problem of the change, with no bu
   assert.equal(queued, 0);
 });
 
-test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 10_000 }, async () => {
+test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 60_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await trackRepo(db, "app");
   const queue = async () => await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
   for (const end of [(id: number) => cancelTasks(db, { ids: [id] }, "mira"), (id: number) => failQueuedTasks(db, [{ id, summary: "no environment" }], AT)]) {
     const id = await queue();
@@ -512,9 +644,10 @@ await wait;
 console.log("ended");
 `;
 
-test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 30_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
+test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 120_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
   const file = join(mkdtempSync(join(SCRATCH, "gate-")), "t.db");
   const db = await connectDb(file);
+  await trackRepo(db, "app");
   const id = await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
   const child = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", WAITER, file, String(id)], {
     stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, AUTOCRAFT_REMOTE_TIME_SCALE: "0.01" },

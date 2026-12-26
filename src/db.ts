@@ -213,6 +213,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "car_fixes", "TEXT"],
   // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
   ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
+  // The car of src/train this row shows (train_cars.id): the core, the queue page and the counts read cars here.
+  ["merge_batches", "train_car", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -419,6 +421,10 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
   ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
+  // Why the author of an outside finding counted when a fix task listed it (src/task/review/outside-access.ts).
+  ["outside_findings", "access", "TEXT"],
+  // The last call of a session whose every prompt was gated ('' for none yet); another value than last_call_id, or none, is a session some prompt of which was not.
+  ["item_sessions", "gated_call_id", "TEXT"],
   // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
   ["task_runs", "first_call_id", "TEXT"],
   // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
@@ -529,6 +535,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // The row of a car of src/train.
+  "CREATE INDEX IF NOT EXISTS main.merge_batches_train_car ON merge_batches(repo, train_car) WHERE train_car IS NOT NULL",
   // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
   // answeredQuestionsSince).
   "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",
@@ -720,6 +728,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
+  // The failed reads in a row of the write access of the PR's approver at its landing, and the last one counted (src/merge/train/land.ts).
+  ["review_gates", "approver_failures", "INTEGER NOT NULL DEFAULT 0"],
+  ["review_gates", "approver_failed_at", "TEXT"],
   // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
   ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
   // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
@@ -784,9 +795,13 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
   // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
   ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
-  // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
+  // JSON MergePaused: the head a PR held out of the merge queue only by a merge pause, an unread check of its head or findings being judged was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
+  // JSON MergeRiding: the approved version of the PR that stays in its merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
+  ["item_state", "merge_riding", "TEXT"],
+  // JSON MergeLanded: the approved version of a PR that is still open which a merge car landed (src/item/contract.ts ItemRow.mergeLanded).
+  ["item_state", "merge_landed", "TEXT"],
   // What the failing checks' logs a ci-fix run's session was given showed (src/task/kinds/ci-fix.ts), which a resumed run that
   // goes on in the workspace holding them takes: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was
   // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
@@ -803,6 +818,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
   // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
   ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],
+  // 1: no workflow run at the ended car's tip is left to end (src/merge/train/ci.ts endRuns), so no later pass reads its runs again.
+  ["merge_batches", "runs_ended", "INTEGER NOT NULL DEFAULT 0"],
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
@@ -858,16 +875,32 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
   // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
   ["item_state", "answers", "TEXT"],
+  // The Cloudflare Access service token of an agent credential (src/dash/server/cf-access.ts); token_hash is then sha256 of its
+  // client id. NULL: an older acmcp_/acrun_ bearer token.
+  ["mcp_tokens", "cf_token_id", "TEXT"],
+  // sha256 of that service token's client id, which the Access JWT names. Equal to token_hash once the credential takes only the
+  // service token; a Task Runner moving over from a bearer token keeps its bearer hash in token_hash until its first call with the
+  // service token (src/dash/mcp/tokens.ts upgradeRunner).
+  ["mcp_tokens", "cf_client_hash", "TEXT"],
+  // ms since epoch: when a Task Runner was last given a service token to move to; another is given only UPGRADE_RETRY_MS later.
+  ["mcp_tokens", "cf_offered_at", "INTEGER"],
   // JSON AutoReviewMark: the repo's automatic review of the PR was decided, once (src/item/contract.ts ItemRow.autoReview).
   ["item_state", "auto_review", "TEXT"],
   // When a sync last saw the PR marked ready for review (src/item/contract.ts ItemRow.readyAt).
   ["item_state", "ready_at", "TEXT"],
+  // The highest part number a fix-up gave one of the PR's outside findings (src/item/contract.ts ItemRow.outsideN).
+  ["item_state", "outside_n", "INTEGER"],
+  // The open outside findings no fix-up works through before the merge, JSON (src/item/contract.ts ItemRow.outsideLeft).
+  ["item_state", "outside_left", "TEXT"],
   // `github`: AutoCraft added the login as a maintainer because GitHub grants it write access to a tracked repo (src/dash/server/write-access.ts);
   // NULL: an operator set the row. `source_checked_at`: when GitHub last confirmed that write access for a `github` row.
   ["access", "source", "TEXT"],
   ["access", "source_checked_at", "TEXT"],
   // The blocked row's GitHub account, so a renamed account stays blocked (src/dash/server/write-access.ts); NULL when it never signed in.
   ["access_blocks", "github_id", "INTEGER"],
+  // The GitHub account of the login a limit was lowered on, set when the login's access row is removed (src/data/access/roles.ts removeLogin), so
+  // the limit follows the account to a new login (addLoginByWrite); NULL while the login has its access row, or when it never had a GitHub id.
+  ["repo_level_limits", "github_id", "INTEGER"],
   // GitHub's repo identity (src/owners.ts keyById, keyOf): its databaseId, and its current name when that is not the key `name`.
   ["repos", "github_id", "INTEGER"],
   ["repos", "gh_name", "TEXT"],
@@ -914,6 +947,8 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
   // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
+  // A credential found by its service token's client id (src/data/access/tokens.ts loadCredential).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_cf_client ON mcp_tokens(cf_client_hash) WHERE cf_client_hash IS NOT NULL",
   // The issue in work whose PR an item is (src/data/control/started.ts startedExpr): without it Postgres may scan the repo's
   // item_state rows once per row it scopes, which took the label plan past the statement timeout.
   "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",

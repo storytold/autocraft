@@ -3,7 +3,7 @@
 // header and the per-session limits; these handlers check roles and GitHub
 // permissions themselves. Item and comment text is returned as data only.
 import * as items from "./items.ts";
-import { mayRunRepo } from "../repo-access.ts";
+import { holdsCredentials, mayRunRepo } from "../repo-access.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../hidden-sql.ts";
 import { loadRepos, loadSyncState } from "../../data/mirror/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
@@ -84,12 +84,14 @@ async function runRepos(db: Db, req: Req): Promise<string[]> {
 }
 
 async function me(db: Db, req: Req): Promise<User> {
+  const [runs, held] = [await runRepos(db, req), await holdsCredentials(db, req.user)];
   return {
     login: req.user.login,
     role: req.user.role,
     writeRepos: await writeRepos(db, req),
-    runRepos: await runRepos(db, req),
-    ...(req.user.auto ? { auto: true } : {}),
+    runRepos: runs,
+    levels: Object.fromEntries((await allVisibleRepos(db, req)).map((r) => [r, runs.includes(r) ? "write" as const : "read" as const])),
+    credentials: { held, reason: held ? null : req.user.role === "viewer" ? "Viewers have no agent tokens or Task Runners." : "Agent tokens and Task Runners need write access to a tracked repo." },
   };
 }
 
@@ -201,12 +203,14 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
     post("/api/mcp/tokens/revoke", mcp.revoke),
+    post("/api/mcp/tokens/replace", mcp.replace),
     // An author's item counts, for their page and the hover card on their name.
     get("/api/authors/:login", authors.stats),
     get("/api/me/settings", userSettings.settings),
     { method: "PUT", pattern: "/api/me/settings", handler: ok(userSettings.setSettings) },
     get("/api/runners", runners.list),
     get("/api/runners/pending", runners.pending),
+    post("/api/runners/add", runners.add),
     post("/api/runners/approve", runners.approve),
     post("/api/runners/deny", runners.deny),
     post("/api/runners/revoke", runners.revoke),
@@ -263,6 +267,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
     post("/api/repos/merge-settings", adm.setMergeSettings),
     post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
+    { method: "POST", pattern: "/api/repos/merge-engine", operator: true, handler: ok(adm.setMergeEngineRoute) },
     post("/api/repos/merge-check", adm.setMergeCheckRoute),
     get("/api/repos/:repo/trusted", async (db, req) => await adm.trustedUsers(db, req, req.params.repo!)),
     post("/api/repos/:repo/trusted/add", async (db, req) => await adm.trustedAdd(db, req, req.params.repo!, opts.githubUser ?? githubUser)),
@@ -273,6 +278,9 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },
     { method: "POST", pattern: "/api/access/role", operator: true, handler: ok(adm.accessRole) },
     { method: "POST", pattern: "/api/access/limits", operator: true, handler: ok(adm.accessLimits) },
+    { method: "GET", pattern: "/api/access/levels", operator: true, handler: ok(adm.accessLevels) },
+    { method: "POST", pattern: "/api/access/lower", operator: true, handler: ok(adm.accessLower) },
+    { method: "POST", pattern: "/api/access/restore", operator: true, handler: ok(adm.accessRestore) },
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),

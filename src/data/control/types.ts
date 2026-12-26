@@ -22,7 +22,7 @@ export type RepoSwitchRow = { repo: string; on: boolean; by: string | null; at: 
  * What a GitHub write in a repo is gated on: the repo's switches, as gates (`on`: Review; `fix` and `merge` count only while Review
  * is on), and the global switch.
  */
-export type RepoGuard = { /** The repo's AutoCraft Enabled switch: off, nothing is written there. */ enabled: boolean; on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
+export type RepoGuard = { /** The repo's AutoCraft Enabled switch: off, nothing is written there. */ enabled: boolean; /** The repo is tracked with that switch off. */ disabled: boolean; on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
 /**
  * `enabled`: the repo's AutoCraft Enabled switch; `on`: its Review switch, with who flipped it last and when; `fix` and `merge`: its Fix
  * and Merge switches as stored (repoGates reads them as gates).
@@ -38,7 +38,7 @@ export type Details = Record<string, unknown>;
 export type AuditWhere = { state?: string; source?: string; card?: number; held?: number; commit?: string };
 export type AuditFilter = { targets?: string[]; actions?: string[]; since?: string; until?: string; where?: AuditWhere; order?: "asc" | "desc"; limit?: number };
 /** `visible` or `actions` set: a viewer who is not an operator (only `actions` listed; security rows of the `visible` repos). */
-export type AuditPageFilter = { login?: string; action?: string; q?: string; before?: number; limit: number; offset: number; visible?: string[]; hidden?: string[]; actions?: string[] };
+export type AuditPageFilter = { login?: string; action?: string; q?: string; before?: number; limit: number; offset: number; visible?: string[]; /** Only rows that name one of these repos. */ repos?: string[]; hidden?: string[]; actions?: string[] };
 export type WriteLogRow = { rowid: number; at: string; action: string; target: string | null; state: string | null; identity: string | null; commit: string | null; url: string | null; review: string | null; head: string | null; labels: string[]; jobId: number | null; error: string | null };
 export type WritePace = { identity: string; owner: string; bulk: boolean };
 export type PaceKey = { action: string; identity: string; owner: string };
@@ -62,7 +62,9 @@ export type ControlSnapshot = {
   trips: Map<string, TripRow>;
   limits: Map<string, LimitRow>;
 };
-export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly mergeQuietMinutes: number; readonly mergeHoldMinutes: number | null; readonly mergeRuns: number; readonly mergeBeta: number; readonly mergeDryRun: boolean; readonly mergeCheck: boolean; readonly reviewTakeoverHours: number; readonly testRepo: boolean; readonly toolchain: string | null; readonly ci: "autocraft" | null; readonly ciScripts: ExtraScript[]; readonly sourceMaxMib: number | null; readonly decisionAssignee: string | null; buildFeature(feature: string): boolean };
+/** A check every merge car must pass, the app that reports it, and how long it usually takes. `maySkip`: only some cars run it. */
+export type ExpectedCheck = { name: string; app: string; usualMs: number; maySkip?: boolean };
+export type RepoConfig = { readonly optionalChecks: string[]; readonly prBuildsScope: "all" | "outside"; readonly mergeQuietMinutes: number; readonly mergeHoldMinutes: number | null; readonly mergeRuns: number; readonly mergeBeta: number; readonly mergeDryRun: boolean; readonly mergeEngine: "old" | "shadow" | "new"; readonly mergeExpected: ExpectedCheck[]; readonly mergeCheck: boolean; readonly reviewTakeoverHours: number; readonly testRepo: boolean; readonly toolchain: string | null; readonly ci: "autocraft" | null; readonly ciScripts: ExtraScript[]; readonly sourceMaxMib: number | null; readonly decisionAssignee: string | null; buildFeature(feature: string): boolean };
 /** Typed instance properties of the registry (`SETTINGS` in settings.ts) plus the per-repo accessor. */
 export type Config = InstanceConfig & { repo(repo: string): RepoConfig };
 /** The live keys with their defaults applied (`stepParallel` is Infinity for "none"). */

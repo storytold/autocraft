@@ -33,16 +33,52 @@ async function updateItemsFrom(db: Db, rows: Record<string, Param>[], cols: Para
 
 /** The statements of updateItemsFrom, each returning the items it matched. */
 function itemUpdates(db: Db, rows: Record<string, Param>[], cols: Parameters<typeof kx.valuesTable>[2], set: (eb: kx.AnyEb) => Record<string, Expression<unknown>>, more: (eb: kx.AnyEb) => Expression<SqlBool>[] = () => []): Compilable<unknown>[] {
+  return rowUpdates(db, "it", rows, cols, set, more);
+}
+
+/** The tables rowUpdates writes, by the alias its `set` and `more` name them with. */
+const UPDATED = { it: "main.items as it", pc: "main.pr_checks as pc" } as const;
+
+/**
+ * `UPDATE <table> AS <alias> ... FROM (rows) v WHERE <alias>.(repo, number) = v.(repo, number) AND <more>`, in chunks of 10,000 rows,
+ * each statement returning the rows it matched.
+ */
+function rowUpdates(db: Db, alias: keyof typeof UPDATED, rows: Record<string, Param>[], cols: Parameters<typeof kx.valuesTable>[2], set: (eb: kx.AnyEb) => Record<string, Expression<unknown>>, more: (eb: kx.AnyEb) => Expression<SqlBool>[] = () => []): Compilable<unknown>[] {
   const q = queryDb(db);
   return kx.chunks(rows).map((chunk) => {
     const v = kx.valuesTable(db, chunk.map(keyed), keyedCols(cols), "v");
-    return (q.k.updateTable("main.items as it") as any).from(v).set(set)
-      .where((eb: kx.AnyEb) => eb.and([eb("it.repo", "=", eb.ref("v.k_repo")), eb("it.number", "=", eb.ref("v.k_number")), ...more(eb)]))
+    return (q.k.updateTable(UPDATED[alias]) as any).from(v).set(set)
+      .where((eb: kx.AnyEb) => eb.and([eb(`${alias}.repo`, "=", eb.ref("v.k_repo")), eb(`${alias}.number`, "=", eb.ref("v.k_number")), ...more(eb)]))
       .returning(["repo", "number"]);
   });
 }
 
+/**
+ * The draft and maintainer-edit flags of item reads onto the PRs' checks rows at the read's head, where the checks were fetched
+ * before the read began, so the newer of the two readings decides (the item core and the merge train read the checks row at the
+ * head first). A read without a maintainer-edit flag (a light read) keeps the stored one. Rows already equal are not written.
+ */
+function checksFlagUpdates(db: Db, rows: { repo: string; number: number; head: string; draft: number; mcm: number | null; read_at: string }[]): Compilable<unknown>[] {
+  return rowUpdates(db, "pc", rows, { ...ONE, head: "text", draft: "bigint", mcm: "bigint", read_at: "text" },
+    (eb) => ({ is_draft: eb.ref("v.draft"), maintainer_can_modify: eb.fn.coalesce("v.mcm", "pc.maintainer_can_modify") }),
+    (eb) => [
+      eb("pc.head_oid", "=", eb.ref("v.head")),
+      eb(eb.fn<number>("julianday", [eb.ref("pc.fetched_at")]), "<", eb.fn<number>("julianday", [eb.ref("v.read_at")])),
+      eb.or([eb("pc.is_draft", "is distinct from", eb.ref("v.draft")), eb.and([eb("v.mcm", "is not", null), eb("pc.maintainer_can_modify", "is distinct from", eb.ref("v.mcm"))])]),
+    ]);
+}
+
 const ONE = { repo: "text", number: "bigint" } as const;
+
+/** What a merge at `v.at` sets on the item. */
+const mergedSet = (eb: kx.AnyEb) => ({ state: eb.val("MERGED"), merged_at: eb.fn.coalesce("it.merged_at", eb.ref("v.at")), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) });
+
+/**
+ * The statements that show the PRs a merge train car landed as merged, each while it is OPEN and its car (`car`) is not recorded as merged
+ * yet, for the write that records the cars (src/data/merge/train.ts carsLanded). The model calls queued for them are withdrawn by the caller, as applyLocal does.
+ */
+export const landedItems = (db: Db, rows: readonly { repo: string; number: number; at: string; car: number }[]) => itemUpdates(db, lastOf(rows), { ...ONE, at: "text", car: "bigint" }, mergedSet,
+  (eb) => [eb("it.state", "=", "OPEN"), eb.exists(eb.selectFrom("merge_batches as lc").select(eb.lit(1).as("one")).where("lc.id", "=", eb.ref("v.car")).where("lc.state", "<>", "merged"))]);
 
 /** The mirror held the item as it was just before our own write: at `v.before` or later, and before `v.after`. */
 const heldBefore = (eb: kx.AnyEb) => [eb("it.updated_at", ">=", eb.ref("v.before")), eb("it.updated_at", "<", eb.ref("v.after"))];
@@ -80,7 +116,7 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
     const ended: RefKey[] = [];
     const based: { item: { repo: string; number: number }; base: string; head: string }[] = [];
     if (merged.length) ended.push(...await updateItemsFrom(db, merged.map((p) => ({ repo: p.repo, number: p.number, at: p.at })), { ...ONE, at: "text" },
-      (eb) => ({ state: eb.val("MERGED"), merged_at: eb.fn.coalesce("it.merged_at", eb.ref("v.at")), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open));
+      mergedSet, open));
     const stated = state.length ? await updateItemsFrom(db, state.map((p) => ({ repo: p.repo, number: p.number, state: p.state, at: p.at ?? null })), { ...ONE, state: "text", at: "text" },
       (eb) => ({ state: eb.ref("v.state"), closed_at: eb.fn.coalesce("it.closed_at", eb.ref("v.at")) }), open) : [];
     ended.push(...stated);
@@ -201,7 +237,9 @@ const same = (a: unknown, b: unknown): boolean => (a ?? null) === (b ?? null) ||
  * that changed or left (an identical comment writes nothing), the writer opinions that replace the stored ones (gateReplaces), and
  * `item_reads`. The org high water is advanced last, in the same transaction, so what the sync records commits with the items or not at
  * all. An item given twice keeps its last entry. A read never replaces what a later-started read stored; a row equal to the stored
- * one writes nothing unless `force` (the call's or the entry's). The queued model calls of items the write moves from open to merged
+ * one writes nothing unless `force` (the call's or the entry's). A PR's checks row at the read's head takes the read's draft flag, and
+ * its maintainer-edit flag when the read has one, if the checks were fetched before the read began (checksFlagUpdates), so the newer
+ * reading decides and a later checks read overrides it again. The queued model calls of items the write moves from open to merged
  * or closed are withdrawn in the same transaction (runners withdrawGoneItemCalls). It reads no row of another item: the logins it saw with an account id are
  * returned for bindAuthors, after the commit. Returns what it changed (SavedItems).
  */
@@ -259,6 +297,12 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         }).map((e) => ({ repo: e.repo, number: e.row.number, text_refs: e.row.text_refs ?? null }));
         await kx.updateFrom(db, "main.items", ["repo", "number"], refs, ["text_refs"]);
       }
+      // Unchanged rows too: a checks row an older version left with a stale flag is corrected by the PR's next read.
+      const flags = current.filter((e) => e.kind === "pr" && typeof e.row.head_oid === "string" && e.row.is_draft != null).map((e) => ({
+        repo: e.repo, number: e.row.number, head: e.row.head_oid!, draft: Number(e.row.is_draft) ? 1 : 0,
+        mcm: e.row.maintainer_can_modify == null ? null : Number(e.row.maintainer_can_modify) ? 1 : 0, read_at: readAt(e),
+      }));
+      for (const w of checksFlagUpdates(db, flags)) await send(w);
       for (const e of chunk) {
         const s = old.get(ref(e));
         if (s) out.before.set(ref(e), s);
@@ -294,7 +338,7 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         const read = reads.get(ref(e))!, was = held.get(ref(e)) ?? null;
         const next = gateReplaces(was, read);
         if (next) replace.push(read);
-        out.gates.set(ref(e), { before: was, after: next ? { ...read, failures: 0, failed_at: null } : was });
+        out.gates.set(ref(e), { before: was, after: next ? { ...read, failures: 0, failed_at: null, approver_failures: was?.approver_failures ?? 0, approver_failed_at: was?.approver_failed_at ?? null } : was });
       }
       if (replace.length) await upsertGates(db, replace);
       if (current.length) {

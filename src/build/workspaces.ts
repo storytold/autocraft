@@ -2,19 +2,23 @@
 // the pod labelled with the row's id, runs the helper `ws` with fixed argv positions for anything that came from a
 // session, and records the call in workspace_calls. Output from the pod is untrusted: it is decoded as UTF-8 with
 // replacement and stripped of control characters before it is stored or printed.
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import type { Db } from "../db/index.ts";
 import { WORKSPACE_SLOTS } from "../db/domains.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import {
-  endWorkspaceCall, loadCheckpoint, loadEnvs, loadWorkspaceEnvSettings, loadWorkspaces, markCalls, moveWorkspaces, patchWorkspaces, requestWorkspaces, startWorkspaceCall, takeCallNumber as nextCallNumber, WorkspaceError,
+  endWorkspaceCall, endWorkspaceCalls, loadCheckpoint, loadEnvs, loadWorkspaceEnvSettings, loadWorkspaces, markCalls, moveWorkspaces, patchWorkspaces, requestWorkspaces, startWorkspaceCall, startWorkspaceCalls,
+  takeCallNumber as nextCallNumber, WorkspaceError, workspaceRowOf,
   DEFAULT_WORKSPACE_DEADLINE_SEC, LIVE_STATES, POD_STATES, WORKSPACE_STATES,
 } from "../data/build/index.ts";
-import type { WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
+import type { EndedCall, EnvRecord, NewWorkspace, WorkspaceBasis, WorkspaceRow, WorkspaceStateName } from "../data/build/index.ts";
+import { readConfig } from "../data/control/index.ts";
 import { workspaceFreed } from "./core-events.ts";
-import { BuildError, envSettings } from "./envs.ts";
+import { BuildError, buildEnvsOf, envSettings } from "./envs.ts";
 import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
 import { ciCheckout, settingsOf } from "./pods.ts";
-import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
+import { availableToolchains, chooseToolchain, isRustToolchain, repoToolchain, toolchainsOf } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
 
@@ -35,7 +39,17 @@ export const MAX_CALL_OUTPUT = 64 * 1024;
 
 
 export const getWorkspace = async (db: Db, id: number): Promise<WorkspaceRow | undefined> => (await loadWorkspaces(db, { ids: [id] })).get(id);
-export const getCheckpoint = async (db: Db, id: number): Promise<Uint8Array | null> => await loadCheckpoint(db, id);
+/** The largest diff a checkpoint holds, uncompressed. */
+export const MAX_CHECKPOINT_BYTES = 32 * 1024 ** 2;
+const gunzipAsync = promisify(gunzip);
+/** The diff in a stored checkpoint: gzipped, or plain (a diff never starts with gzip's magic bytes). Throws when it is damaged or over MAX_CHECKPOINT_BYTES. */
+export const unpackCheckpoint = async (stored: Uint8Array): Promise<Uint8Array> =>
+  stored[0] === 0x1f && stored[1] === 0x8b ? await gunzipAsync(stored, { maxOutputLength: MAX_CHECKPOINT_BYTES }) : stored;
+/** The workspace's checkpoint as a plain diff, or null when it has none. */
+export async function getCheckpoint(db: Db, id: number): Promise<Uint8Array | null> {
+  const stored = await loadCheckpoint(db, id);
+  return stored && await unpackCheckpoint(stored);
+}
 
 /** A running call holds the pod until this long past its own time limit. */
 export const CALL_GRACE_MS = 30_000;
@@ -62,13 +76,31 @@ const mapped = (e: unknown): never => {
   throw e instanceof WorkspaceError ? new BuildError(e.status, e.message) : e;
 };
 
+/** Request `r` in `toolchain`: a Rust repository with a warm target works at the CI paths, so its builds reuse the node's warm version (workspace-layout.ts). */
+const requestIn = (r: WorkspaceRequest, toolchain: string) =>
+  ({ repo: r.repo, baseSha: r.baseSha, envId: r.envId, app: r.app, limits: r.limits, owner: r.owner, ciCheckout: isRustToolchain(toolchain) && ciCheckout(r.repo) !== null, toolchain });
+
 /** Records a `requested` workspace; the launcher creates its volume and pod when the environment has a free slot. */
 export async function createWorkspace(db: Db, r: WorkspaceRequest, now = Date.now()): Promise<number> {
-  // A Rust repository with a warm target works at the CI paths, so its builds reuse the node's warm version (workspace-layout.ts).
   const { toolchain } = await repoToolchain(db, r.repo, await availableToolchains(db, r.envId));
-  const ci = isRustToolchain(toolchain) && ciCheckout(r.repo) !== null;
-  const ids = await requestWorkspaces(db, [{ repo: r.repo, baseSha: r.baseSha, envId: r.envId, app: r.app, limits: r.limits, owner: r.owner, ciCheckout: ci, toolchain }], new Date(now).toISOString()).catch(mapped);
+  const ids = await requestWorkspaces(db, [requestIn(r, toolchain)], new Date(now).toISOString()).catch(mapped);
   return ids[0]!;
+}
+
+/** The toolchain a workspace of `repo` in environment `envId` is made in now, from the stored rows in `basis`. */
+export async function workspaceToolchain(db: Db, repo: string, envId: string, basis: Pick<WorkspaceBasis, "envs" | "toolchain">): Promise<string> {
+  const cfg = await readConfig(db, [`toolchain:${repo}`]);
+  return chooseToolchain(basis.toolchain, cfg.repo(repo).toolchain, toolchainsOf(buildEnvsOf(basis.envs), envId)).toolchain;
+}
+
+/** The row createWorkspace inserts for `r`, for a caller that inserts it in a write of its own (requestSessionWorkspace). */
+export async function newWorkspace(db: Db, r: WorkspaceRequest, basis: WorkspaceBasis, now = Date.now()): Promise<NewWorkspace> {
+  const toolchain = await workspaceToolchain(db, r.repo, r.envId, basis);
+  try {
+    return workspaceRowOf(requestIn(r, toolchain), basis, new Date(now).toISOString());
+  } catch (e) {
+    return mapped(e);
+  }
 }
 
 /**
@@ -230,13 +262,24 @@ export class WorkspaceInfraError extends BuildError {
 /** Whether `e` is the workspace's infrastructure failing (WorkspaceInfraError, or a cluster API call that failed in a way that passes). */
 export const isWorkspaceInfra = (e: unknown): boolean => e instanceof WorkspaceInfraError || (e instanceof KubeError && passingStatus(e.status));
 
-/** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
-export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
+/** A workspace's row and the environments, as its caller read them a moment ago. */
+export type KeptWorkspace = { row: WorkspaceRow; envs: readonly EnvRecord[] };
+
+/**
+ * The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names.
+ * `kept`: the row and environments to check by, with no read of them.
+ */
+export async function workspacePod(db: Db, api: KubeApi, id: number, kept?: KeptWorkspace): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
+  if (kept) return await podOf(api, id, kept.row, envSettings(kept.envs.find((e) => e.id === kept.row.env_id) ?? { settings: null }).namespace);
   // The row and its environment's settings in one round trip.
   const [row, settings] = await db.together(() => Promise.all([getWorkspace(db, id), loadWorkspaceEnvSettings(db, id)]));
+  return await podOf(api, id, row, settingsOf(settings).namespace);
+}
+
+/** workspacePod by the workspace's row and its environment's namespace. */
+async function podOf(api: KubeApi, id: number, row: WorkspaceRow | undefined, ns: string): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
   if (!row) throw new WorkspaceInfraError(404, `no workspace ${id}`);
   if ((row.state !== "seeding" && row.state !== "ready") || !row.pod) throw new WorkspaceInfraError(409, `workspace ${id} is ${row.state}, with no pod to run in`);
-  const ns = settingsOf(settings).namespace;
   // An earlier pod of the workspace may still be shutting down (a resume while its node is gone); it never runs anything.
   const pods = (await api.listPods(ns, workspaceSelector(id))).filter((p) => !p.metadata.deletionTimestamp);
   const pod = pods.find((p) => p.metadata.name === row.pod);
@@ -410,28 +453,88 @@ export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o
     r = await execHelper(db, api, id, full, { stdin: o.stdin, maxOut: o.maxOut ?? MAX_CALL_OUTPUT, timeoutMs: o.timeoutMs }, at);
   } catch (e) {
     await finish("failed", { error: e instanceof KubeError ? e.message : String((e as Error).message) });
-    // A pod the caller checked once for several calls (`o.at`) may have gone since: its check, made again, names that failure. A
-    // check that passes, or fails otherwise than on the workspace, leaves the exec's own error.
-    if (o.at && e instanceof KubeError) {
-      try {
-        await workspacePod(db, api, id);
-      } catch (x) {
-        if (x instanceof BuildError || x instanceof WorkspaceInfraError) throw x;
-      }
-    }
+    if (o.at) await podGone(db, api, id, e);
     throw e;
   }
-  const header = r.header;
+  const header = r.header, result = callResult(r);
   const out: WsCallResult = {
-    callId, n, header, output: cleanOutput(r.body).slice(0, MAX_CALL_OUTPUT), stderr: r.stderr,
+    callId, n, header, output: result.output, stderr: r.stderr,
     truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}), ...(r.transport ? { transport: r.transport } : {}),
   };
-  await finish(header && header.kind !== "error" && r.error === undefined ? "done" : "failed",
-    { header, output: out.output, ...(out.stderr ? { stderr: out.stderr } : {}), ...(r.error ? { error: r.error } : {}), ...(r.truncated ? { truncated: true } : {}) });
+  await finish(header && header.kind !== "error" && r.error === undefined ? "done" : "failed", result);
   return out;
 }
 
+/** What a helper call's row keeps of its outcome. */
+const callResult = (r: WsRaw) => ({
+  header: r.header, output: cleanOutput(r.body).slice(0, MAX_CALL_OUTPUT), ...(r.stderr ? { stderr: r.stderr } : {}), ...(r.error ? { error: r.error } : {}), ...(r.truncated ? { truncated: true } : {}),
+});
+
+/**
+ * After an exec that never started (`e`) in a pod its caller checked once for several calls: the pod may have gone since, and its
+ * check, made again, names that failure. A check that passes, or fails otherwise than on the workspace, leaves the exec's own error.
+ */
+async function podGone(db: Db, api: KubeApi, id: number, e: unknown): Promise<void> {
+  if (!(e instanceof KubeError)) return;
+  try {
+    await workspacePod(db, api, id);
+  } catch (x) {
+    if (x instanceof BuildError || x instanceof WorkspaceInfraError) throw x;
+  }
+}
+
+/** A file putFiles writes: its path in the pod, its bytes, and the arguments its call is recorded with. */
+export type PutFile = { path: string; body: Buffer; args: unknown };
+/** The file putFiles could not write, by its place in the list, and what the helper answered. */
+export type PutFailure = { index: number; header: WsHeader | null; error?: string; transport?: true };
+
+/**
+ * Writes `files` into the workspace's pod `at` (workspacePod), one `ws put` after another, each recorded as a `seed` call: one
+ * write records them all as running before the first exec, and one ends them all. The first file that cannot be written stops
+ * the rest: its call keeps what failed, and those after it are failed as not written. Null when every file is in the pod;
+ * throws as execWs does when an exec never started. All counts as activity.
+ */
+export async function putFiles(db: Db, api: KubeApi, id: number, files: readonly PutFile[], at: { ns: string; pod: string }, timeoutMs: number, now: () => number = Date.now): Promise<PutFailure | null> {
+  if (!files.length) return null;
+  const iso = () => new Date(now()).toISOString();
+  const queued = iso(), deadline = new Date(now() + timeoutMs + CALL_GRACE_MS).toISOString();
+  const ids = await startWorkspaceCalls(db, id, files.map((f) => ({ tool: "seed", args: JSON.stringify(capJson(f.args)), created_at: queued, started_at: queued, deadline_at: deadline })), queued);
+  if (!ids) throw new WorkspaceInfraError(404, `no workspace ${id}`);
+  const ended: EndedCall[] = [];
+  const end = (state: EndedCall["state"], result: object, started: string): void => {
+    ended.push({ id: ids[ended.length]!, state, result: JSON.stringify(result), started_at: started, finished_at: iso() });
+  };
+  const finish = async (failed?: string): Promise<void> => {
+    while (ended.length < ids.length) end("failed", { error: `not written: ${failed} could not be written before it` }, iso());
+    await endWorkspaceCalls(db, id, ended, iso());
+  };
+  for (const [index, f] of files.entries()) {
+    const started = iso();
+    let r: WsRaw;
+    try {
+      r = await execHelper(db, api, id, ["put", f.path], { stdin: f.body, maxOut: MAX_CALL_OUTPUT, timeoutMs }, at);
+    } catch (e) {
+      end("failed", { error: String((e as Error).message) }, started);
+      await finish(f.path);
+      await podGone(db, api, id, e);
+      throw e;
+    }
+    const ok = r.header !== null && r.header.kind !== "error" && r.error === undefined;
+    end(ok ? "done" : "failed", callResult(r), started);
+    if (r.header?.kind !== "ok") {
+      await finish(f.path);
+      return { index, header: r.header, ...(r.error !== undefined && { error: r.error }), ...(r.transport && { transport: r.transport }) };
+    }
+  }
+  await finish();
+  return null;
+}
+
 // ---- diff stat ------------------------------------------------------------------
+
+const PLUS = 0x2b, MINUS = 0x2d;
+/** First bytes of the lines diffStat reads: `diff --git`, `@@`, `GIT binary patch`, `Binary files`. */
+const HEADER_STARTS = new Set(Buffer.from("d@GB"));
 
 /**
  * A `git diff --stat`-like summary of a `git diff --binary` (a checkpoint), read from its headers and hunks: one line per
@@ -441,7 +544,19 @@ export function diffStat(diff: Uint8Array, maxFiles = 40): string {
   const files: { name: string; add: number; del: number; binary: boolean }[] = [];
   let cur: (typeof files)[number] | null = null;
   let inHunk = false;
-  for (const line of cleanOutput(diff).split("\n")) {
+  const bytes = Buffer.from(diff.buffer, diff.byteOffset, diff.length);
+  // A diff may be MAX_CHECKPOINT_BYTES long, so changed lines are counted by their first byte and only possible headers are decoded.
+  for (let at = 0, end: number; at < bytes.length; at = end + 1) {
+    end = at;
+    while (end < bytes.length && bytes[end] !== 0x0a) end++;
+    const first = bytes[at]!;
+    if (inHunk && cur && (first === PLUS || first === MINUS)) {
+      if (first === PLUS) cur.add++;
+      else cur.del++;
+      continue;
+    }
+    if (!HEADER_STARTS.has(first)) continue;
+    const line = cleanOutput(bytes.subarray(at, end));
     const head = /^diff --git a\/(.*) b\/(.*)$/.exec(line);
     if (head) {
       cur = { name: head[2]!, add: 0, del: 0, binary: false };
@@ -450,8 +565,6 @@ export function diffStat(diff: Uint8Array, maxFiles = 40): string {
     } else if (!cur) continue;
     else if (line.startsWith("@@")) inHunk = true;
     else if (!inHunk && (line.startsWith("GIT binary patch") || line.startsWith("Binary files "))) cur.binary = true;
-    else if (inHunk && line.startsWith("+")) cur.add++;
-    else if (inHunk && line.startsWith("-")) cur.del++;
   }
   if (!files.length) return "no changes";
   const shown = files.slice(0, maxFiles).map((f) => ` ${f.name} | ${f.binary ? "binary" : `+${f.add} -${f.del}`}`);

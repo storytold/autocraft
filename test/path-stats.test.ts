@@ -141,6 +141,29 @@ test("a path whose queue age stays over its target warns once that has lasted th
   });
 });
 
+test("a sync lane fails health once it is silent past its limit while its process still writes, and the re-read lane also when its oldest request is too old", async () => {
+  const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
+  await withDb("sqlite", async (db) => {
+    const nowMs = Date.now();
+    const states = async () => Object.fromEntries((await computeChecks(db, nowMs)).filter((c) => c.id.startsWith("sync-lane:")).map((c) => [c.id.slice("sync-lane:".length), c.state]));
+    const row = (scope: string, agoMs: number, oldest = 0) => ({ scope, minute: minuteOf(nowMs - agoMs), statements: 1, round_trips: 1, ms: 1, calls: 1, units: 1, queue_oldest_ms: oldest });
+    const past = THRESHOLDS.laneSilentMs.reread + 60_000;
+    // An install whose periodic process runs no lanes, or has not started, has none to check.
+    assert.deepEqual(await states(), { reread: "ok", bulk: "ok", chores: "ok" });
+    // The process has run for longer than the re-read lane may be silent, not than the others may.
+    await addStats(db, [row("process:periodic", past), row("process:periodic", 60_000)]);
+    assert.deepEqual(await states(), { reread: "fail", bulk: "ok", chores: "ok" });
+    await addStats(db, [row("lane:reread", 60_000)]);
+    assert.equal((await states()).reread, "ok");
+    await addStats(db, [row("lane:reread", 60_000, THRESHOLDS.rereadOldestMs + 60_000)]);
+    assert.equal((await states()).reread, "ok", "one minute over is a request that just joined the line");
+    await addStats(db, [row("lane:reread", 120_000, THRESHOLDS.rereadOldestMs + 60_000)]);
+    assert.equal((await states()).reread, "fail");
+    await addStats(db, [row("lane:bulk", THRESHOLDS.laneSilentMs.bulk + 60_000), row("lane:chores", THRESHOLDS.laneSilentMs.chores + 60_000), row("chore:deps", 60_000)]);
+    assert.deepEqual(await states(), { reread: "fail", bulk: "fail", chores: "ok" });
+  });
+});
+
 test("a path over its target for longer than the minutes the checks first read shows when the run began; one longer than the longest read says at least", async () => {
   const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
   const { PATHS_WINDOW_MS, PATHS_LONG_WINDOW_MS } = await import("../src/data/views/health.ts");
@@ -163,15 +186,15 @@ test("a path over its target for longer than the minutes the checks first read s
   });
 });
 
-test("a path whose round trips per unit stay over twice its budget warns once that has lasted the trips time; within it, or for a run too short, it does not", async () => {
+test("a path whose round trips per unit stay over its budget warns once that has lasted the trips time; within it, or for a run too short, it does not", async () => {
   const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
   const { PATHS } = await import("../src/db/path-meter.ts");
   await withDb("sqlite", async (db) => {
     const nowMs = Date.now();
     const check = async (id: string) => (await computeChecks(db, nowMs)).find((c) => c.id === id);
     const long = THRESHOLDS.pathTripsMs / 60_000;
-    // The rows have 2 units each: the budget per unit over twice, and within it.
-    const perMinute = (path: string, factor: number): number => PATHS[path]!.budget! * 2 * factor * 2;
+    // The rows have 2 units each: over the budget per unit, and within it.
+    const perMinute = (path: string, factor: number): number => PATHS[path]!.budget * factor * 2;
     await minutes(db, "rereads", long, 0, nowMs, perMinute("rereads", 1.5));
     await minutes(db, "new-items", long - 1, 0, nowMs, perMinute("new-items", 1.5));
     await minutes(db, "commands", long, 0, nowMs, perMinute("commands", 0.5));
@@ -179,8 +202,27 @@ test("a path whose round trips per unit stay over twice its budget warns once th
     assert.equal(warn?.state, "warn");
     assert.match(warn.text, /rereads: .* round trips per unit/);
     assert.equal(await check("path-trips:new-items"), undefined, "a minute short of the trips time");
-    assert.equal(await check("path-trips:commands"), undefined, "within twice the budget");
+    assert.equal(await check("path-trips:commands"), undefined, "within the budget");
   });
+});
+
+both("a job type with a job over the round-trip limit in the last hour fails health with its median, its worst job and that job's top sites; jobs within it, or ended earlier, do not", async (db) => {
+  const { computeChecks, publicChecks } = await import("../src/health-checks.ts");
+  const { JOB_TRIPS_LIMIT } = await import("../src/db/path-meter.ts");
+  const nowMs = Date.now(), q = queryDb(db), ago = (min: number): string => new Date(nowMs - min * 60_000).toISOString();
+  const sites = JSON.stringify([["src/a.ts:1", 40], ["src/b.ts:2", 30], ["src/c.ts:3", 20], ["src/d.ts:4", 10], ["other", 90]].map(([site, roundTrips]) => ({ site, statements: roundTrips, roundTrips, rows: 0, ms: 1 })));
+  const job = async (step: string, trips: number, min: number) => Number((await q.get(q.k.insertInto("jobs").values({
+    step, params: "{}", requested_by: "pipeline", requested_at: ago(min + 1), state: "done", started_at: ago(min + 1), ended_at: ago(min), db_statements: trips, db_round_trips: trips, db_sites: sites,
+  }).returning("id")))!.id);
+  for (const trips of [JOB_TRIPS_LIMIT, JOB_TRIPS_LIMIT + 1]) await job("merge", trips, 10);
+  const worst = await job("merge", 190, 30);
+  await job("rank", JOB_TRIPS_LIMIT, 5);
+  await job("groom", 500, 61);
+  const checks = await computeChecks(db, nowMs);
+  const mine = checks.filter((c) => c.id.startsWith("job-trips"));
+  assert.deepEqual(mine.map((c) => [c.id, c.state, c.count, c.to]), [["job-trips:merge", "fail", 2, `/pipeline/${worst}`]]);
+  assert.match(mine[0]!.text, new RegExp(`2 of 3 jobs .*median ${JOB_TRIPS_LIMIT + 1}, worst 190 in job ${worst}: src/a\\.ts:1 40, src/b\\.ts:2 30, src/c\\.ts:3 20\\)`));
+  assert.equal(publicChecks(checks).checks.find((c) => c.id === "job-trips")?.state, "fail");
 });
 
 test("the new-item latency check reports the p99 from GitHub's creation to the core's opened event, and warns once it passes the new-items target", async () => {
@@ -257,9 +299,11 @@ test("the monitor lists the merge pass of a repo the reader may not read to an o
   const { get } = await import("../src/dash/api/v2/monitor.ts");
   await withDb("sqlite", async (db) => {
     const nowMs = Date.now();
+    await queryDb(db).run(queryDb(db).k.insertInto("main.tracked_repos").values({ name: "app" }));
     await minutes(db, "merge:acme/hidden", 3, 0, nowMs);
     await minutes(db, "dashboard", 3, 0, nowMs);
-    const names = async (role: "operator" | "maintainer") => ((await get(db, req(role))).paths ?? []).map((p) => p.path);
+    const writer = (role: "operator" | "maintainer"): Req => ({ ...req(role), user: { ...req(role).user, canRead: async (r) => r === "app", canWrite: async (r) => r === "app" } });
+    const names = async (role: "operator" | "maintainer") => ((await get(db, writer(role))).paths ?? []).map((p) => p.path);
     assert.ok((await names("operator")).includes("merge:acme/hidden"), "an operator reads every repo");
     const maintainer = await names("maintainer");
     assert.ok(!maintainer.includes("merge:acme/hidden"), "a maintainer who cannot read the repo does not see its name");

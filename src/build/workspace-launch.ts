@@ -41,7 +41,7 @@
 // A workspace that leaves its slot (parked, ended, failed) sends the item core a capacity-freed re-check.
 //   any live   → failed    the pod could not start or seed, or passed its time limit; pod and volume deleted
 //   ended                  set by whoever is done with it; the pass deletes pod and volume
-// While ready, a checkpoint (`git diff --binary` against the base commit) is stored every CHECKPOINT_EVERY_MS. Seeding,
+// While ready, a checkpoint (`git diff --binary` against the base commit, gzipped when over MAX_DIFF_BYTES) is stored every CHECKPOINT_EVERY_MS. Seeding,
 // checkpoints and parking run in the background, at most one per workspace, so a slow exec never holds up the pass.
 // Stateless between passes apart from what is in flight: after a restart a `seeding` row seeds again (from an empty tree).
 // A ready workspace's seed fetch a launcher that restarted left running is fetched again on its row (adoptLauncherFetches).
@@ -59,8 +59,10 @@
 // when it grows.
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { exec, failReason, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { cloneWith, type CommitFetch } from "./clone-commit.ts";
 import { CloneIncompleteError, repairClone, SourceArchiveError, type RepairFetch } from "./clone-repair.ts";
 import { slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
@@ -89,7 +91,7 @@ import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
 import { REPLY_CHANNEL } from "./workspace-relay.ts";
-import { CALL_GRACE_MS, capJson, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { CALL_GRACE_MS, capJson, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, MAX_CHECKPOINT_BYTES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -126,9 +128,12 @@ export const READY_FALLBACK_MS = 60_000;
 const LEASE_TOUCH_MS = 60_000;
 /** A bound call back in the queue (its Task Runner was lost) gets a fresh checkpoint for the next session's prompt, tried this often. */
 const REQUEUE_CHECKPOINT_MS = 60_000;
-export const MAX_CHECKPOINT_BYTES = 5 * 1024 ** 2;
+/** The largest diff a session's change or an agent's workspace_diff returns. */
+export const MAX_DIFF_BYTES = 5 * 1024 ** 2;
+/** The largest checkpoint stored, after gzip: one statement writes it. MAX_CHECKPOINT_BYTES caps the diff itself (src/build/workspaces.ts). */
+export const MAX_CHECKPOINT_STORED_BYTES = 8 * 1024 ** 2;
 const CREATE_BACKOFF_MS = 60_000;
-const CHECKPOINT_FILE = "/work/.ws/checkpoint.diff";
+const CHECKPOINT_FILE = "/work/.ws/checkpoint.stored";
 const RESUME_FILE = "/work/.ws/resume.diff";
 /** Reads of a layout-2 workspace's CI gate before it fails, and the wait between them. */
 export const PREPARE_TRIES = 3;
@@ -146,22 +151,30 @@ export const WARM_FULL_MARK_MS = 5 * 60_000;
 export const WARM_NODE_TRIES = 3;
 /**
  * The script that writes the workspace's diff against the commit in `$1` to `/work/.ws/<name>.diff`, with its own index copy and
- * temporary files per name. `flags` go before the commit. The diff is cut one byte past the cap, so an oversized one shows as such;
- * head stopping early makes git's status 141. It works on a copy of the index, so the session's index and its lock are never touched.
- * The copy keeps the index's mtime (cp -p): git re-reads a file whose mtime is not older than the index, so an edit of the same size
+ * temporary files per name. `flags` go before the commit. The diff is cut one byte past `max`, so an oversized one shows as such;
+ * head stopping early makes git's status 141, which `set -e` must not act on before it is written down. It works on a copy of the
+ * index, so the session's index and its lock are never touched. The copy keeps the index's mtime (cp -p): git re-reads a file whose mtime is not older than the index, so an edit of the same size
  * made in the second the index was written still shows, which a copy with a new mtime would hide.
  */
-export const diffScript = (name: string, flags = ""): string => `set -e
+export const diffScript = (name: string, max: number, flags = ""): string => `set -e
 GIT_INDEX_FILE=/work/.ws/${name}.index
 export GIT_INDEX_FILE
-rm -f "$GIT_INDEX_FILE" "$GIT_INDEX_FILE.lock"
+rm -f "$GIT_INDEX_FILE" "$GIT_INDEX_FILE.lock" /work/.ws/${name}.rc
 cp -p .git/index "$GIT_INDEX_FILE" 2>/dev/null || :
 git add -A -N
-{ git diff --binary --no-ext-diff --no-textconv${flags ? ` ${flags}` : ""} "$1"; echo $? >/work/.ws/${name}.rc; } | head -c ${MAX_CHECKPOINT_BYTES + 1} >/work/.ws/${name}.tmp
+{ rc=0; git diff --binary --no-ext-diff --no-textconv${flags ? ` ${flags}` : ""} "$1" || rc=$?; echo "$rc" >/work/.ws/${name}.rc; } | head -c ${max + 1} >/work/.ws/${name}.tmp
 rc=$(cat /work/.ws/${name}.rc)
-[ "$rc" = 0 ] || [ "$(wc -c </work/.ws/${name}.tmp)" -gt ${MAX_CHECKPOINT_BYTES} ] || exit "$rc"
+[ "$rc" = 0 ] || [ "$(wc -c </work/.ws/${name}.tmp)" -gt ${max} ] || exit "$rc"
 mv /work/.ws/${name}.tmp /work/.ws/${name}.diff`;
-const CHECKPOINT_SH = diffScript("checkpoint");
+/**
+ * Writes the checkpoint to store to CHECKPOINT_FILE: the diff, gzipped when it is over MAX_DIFF_BYTES. A smaller one stays plain, so a
+ * version that reads only plain checkpoints can restore it after a rollback. The last line is `<diff bytes> <stored bytes> <sha256 of
+ * the stored bytes>` (CHECKPOINT_LINE).
+ */
+export const CHECKPOINT_SH = `${diffScript("checkpoint", MAX_CHECKPOINT_BYTES)}
+if [ "$(wc -c </work/.ws/checkpoint.diff)" -gt ${MAX_DIFF_BYTES} ]; then gzip -1 -n -c /work/.ws/checkpoint.diff; else cat /work/.ws/checkpoint.diff; fi >${CHECKPOINT_FILE}
+echo "$(wc -c </work/.ws/checkpoint.diff) $(wc -c <${CHECKPOINT_FILE}) $(sha256sum <${CHECKPOINT_FILE} | cut -d' ' -f1)"`;
+const CHECKPOINT_LINE = /^(\d+) (\d+) ([0-9a-f]{64})$/;
 
 /**
  * What is in flight between passes. One state is shared by every environment's pass: each per-workspace entry swept at the end
@@ -177,6 +190,8 @@ export class WorkspaceState {
   unknownSince = new Map<number, { since: number; env: string }>();
   /** When each workspace's last checkpoint was tried, so a failing one is retried on the same schedule, not every pass; and its environment. */
   checkpointTried = new Map<number, { at: number; env: string }>();
+  /** The sha256 of the checkpoint each workspace's row holds, stored at `at` (its checkpoint_at), so an unchanged one is not written again. */
+  checkpointStored = new Map<number, { sha: string; at: string; env: string }>();
   backoff = new Map<string, number>();
   counts = new Map<string, string>();
   /** Failed reads of each requested workspace's CI gate: how many, when the next may start, and its environment. */
@@ -477,14 +492,14 @@ function placeIn(c: Ctx, pool: { cap: Capacity; request: Res }): Place {
 function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
   const live = new Set(owned.map((w) => w.id));
   const { state } = c;
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.checkpointStored, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (t.env === c.env.id && !live.has(id)) m.delete(id);
   }
 }
 
 /** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
 function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.checkpointStored, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
@@ -731,7 +746,7 @@ async function prepare(c: Ctx, id: number): Promise<void> {
     const f = c.d.fetchImpl ?? fetch;
     const config = await gateConfig(db);
     const gate = await resolveGate(w.repo, w.base_sha, slugOf, config, f);
-    const g = await cloneWith(w.repo, w.base_sha);
+    const g = await cloneWith(db, w.repo, w.base_sha);
     const lock = await g.git(["cat-file", "blob", `${w.base_sha}:Cargo.lock`]);
     const p: WorkspacePrepared = {
       env: gate ? gateStepEnv(gate) : {}, checkouts: checkoutRefs(gate, config.checkouts), cacheVersion: gate?.cacheVersion ?? null,
@@ -1199,33 +1214,26 @@ async function lost(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
 // ---- seeding ---------------------------------------------------------------------
 
 /**
- * The size of the tar of `sha` from AutoCraft's clone of `repo` (fetching the commit first when the clone lacks it), from its tree:
+ * The size of the tar of `sha` from AutoCraft's clone of `repo` (which gets the commit first when it lacks it, cloneWith), from its tree:
  * a 512-byte header per entry and each blob padded to 512 bytes. What the source size limit (`source_max_mib`) measures.
  */
-export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {}): Promise<number> {
-  return (await measured(repo, sha, o)).bytes;
+export async function sourceBytes(db: Db, repo: string, sha: string, o: RepairOpts = {}): Promise<number> {
+  return (await measured(db, repo, sha, o)).bytes;
 }
 
 /**
  * `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). `commitFetch`: how a commit the
- * clone lacks is fetched into it as `refs/workspace/<ref>` (cloneWith; default from GitHub); it throws when the fetch fails.
+ * clone lacks is fetched into it as `refs/workspace/<ref>` (src/build/clone-commit.ts cloneWith; default from GitHub); it throws when the fetch fails.
  */
 export type RepairOpts = { fetch?: RepairFetch; commitFetch?: CommitFetch };
-/** Fetches commit `sha` of `repo` into AutoCraft's clone `g` as `refs/workspace/<ref>`. */
-export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Promise<void>;
-
-/** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
-const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
-  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(repo)}.git`, `+${sha}:refs/workspace/${ref}`]);
-};
 
 /**
  * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
  * blob's size reads `BAD`, a missing blob) has the clone repaired once (repairClone) and is measured again; objects still
  * missing after it throw CloneIncompleteError.
  */
-async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
-  const g = await cloneWith(repo, sha, "base", o.commitFetch);
+async function measured(db: Db, repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
+  const g = await cloneWith(db, repo, sha, "base", o.commitFetch);
   let r = await treeBytes(g, sha);
   if (typeof r !== "number") {
     const repaired = await repairClone(g, repo, sha, o);
@@ -1253,13 +1261,13 @@ async function treeBytes(g: Git, sha: string): Promise<number | { error: string 
 export type SourceTar = { bytes: number; open: () => AsyncIterable<Buffer>; failed: () => SourceArchiveError | null };
 
 /**
- * The tar of `sha` from AutoCraft's clone of `repo`, fetching the commit first when the clone lacks it. Refuses a source over
+ * The tar of `sha` from AutoCraft's clone of `repo`, which gets the commit first when it lacks it (cloneWith). Refuses a source over
  * `limit` (sourceBytes): over the repo's source size limit (src/build/source-limit.ts) with SourceTooLargeError, over a plain
  * byte count (an extra checkout's) with an Error. A stream whose git archive fails throws SourceArchiveError with git's reason,
  * which is the input's failure, not an exec connection's (src/build/kube-api.ts LocalInputError); `failed` keeps it.
  */
-export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number, o: RepairOpts = {}): Promise<SourceTar> {
-  const { g, bytes } = await measured(repo, sha, o);
+export async function sourceArchive(db: Db, repo: string, sha: string, limit: SourceLimit | number, o: RepairOpts = {}): Promise<SourceTar> {
+  const { g, bytes } = await measured(db, repo, sha, o);
   if (typeof limit !== "number" && bytes > limit.bytes) throw new SourceTooLargeError(repo, sha, bytes, limit);
   if (typeof limit === "number" && bytes > limit) throw new Error(`the source of ${repo}@${sha.slice(0, 8)} is ${Math.round(bytes / 1024 ** 2)} MiB, over the ${limit / 1024 ** 2} MiB limit`);
   const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(g.dir) };
@@ -1300,8 +1308,8 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
  * run again (a response already partly sent), the clone is still repaired, for the next caller, and the first stream's
  * SourceArchiveError is thrown without measuring the source again.
  */
-export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
-  const first = await sourceArchive(repo, sha, limit, o);
+export async function withArchive<T>(db: Db, repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
+  const first = await sourceArchive(db, repo, sha, limit, o);
   let out: T;
   try {
     out = await send(first);
@@ -1313,7 +1321,7 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
   if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
   if (!canResend()) throw failure;
-  const again = await sourceArchive(repo, sha, limit, o);
+  const again = await sourceArchive(db, repo, sha, limit, o);
   let second: T;
   try {
     second = await send(again);
@@ -1325,21 +1333,13 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   return second;
 }
 
-/** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
-async function cloneWith(repo: string, sha: string, ref = "base", fetchCommit: CommitFetch = githubCommitFetch): Promise<Git> {
-  const g = new Git(exec, fixupDir(), repo);
-  await g.init();
-  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) await fetchCommit(g, repo, sha, ref);
-  return g;
-}
-
 /**
  * The base commit's files that differ from the warm commit's, with the deleted-file rule of a build pod's list
  * (warm-copy.ts changedFrom), from AutoCraft's clone.
  */
-export async function warmChanges(repo: string, warmCommit: string, base: string): Promise<{ files: string[] | null; dirs?: string[] }> {
-  const g = await cloneWith(repo, base);
-  if ((await g.git(["cat-file", "-e", `${warmCommit}^{commit}`])).code !== 0) await cloneWith(repo, warmCommit, "warm");
+export async function warmChanges(db: Db, repo: string, warmCommit: string, base: string): Promise<{ files: string[] | null; dirs?: string[] }> {
+  const g = await cloneWith(db, repo, base);
+  if ((await g.git(["cat-file", "-e", `${warmCommit}^{commit}`])).code !== 0) await cloneWith(db, repo, warmCommit, "warm");
   const tree = parseLsTree(await g.must(["ls-tree", "-r", "-z", "--full-tree", warmCommit]));
   const head = parseLsTree(await g.must(["ls-tree", "-r", "-z", "--full-tree", base]));
   const dirs = new Set<string>();
@@ -1351,14 +1351,14 @@ export async function warmChanges(repo: string, warmCommit: string, base: string
  * Whether the Cargo.lock files of `to` differ from those of `from`, read in AutoCraft's clone; with `from` null, whether `to` has
  * any. A clone that cannot tell counts as a difference.
  */
-export const cargoLocksDiffer = async (repo: string, from: string | null, to: string): Promise<boolean> => (await compareCargoLocks(repo, from, to)) ?? true;
+export const cargoLocksDiffer = async (db: Db, repo: string, from: string | null, to: string): Promise<boolean> => (await compareCargoLocks(db, repo, from, to)) ?? true;
 
 /** As cargoLocksDiffer, but null when the clone cannot tell. */
-export async function compareCargoLocks(repo: string, from: string | null, to: string): Promise<boolean | null> {
+export async function compareCargoLocks(db: Db, repo: string, from: string | null, to: string): Promise<boolean | null> {
   try {
-    const g = await cloneWith(repo, to);
+    const g = await cloneWith(db, repo, to);
     if (from === null) return (await g.must(["ls-tree", "-r", "-z", "--name-only", to])).split("\0").some((p) => p === "Cargo.lock" || p.endsWith("/Cargo.lock"));
-    if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(repo, from, "warm");
+    if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(db, repo, from, "warm");
     const r = await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"]);
     return r.code === 0 ? false : r.code === 1 ? true : null;
   } catch {
@@ -1411,7 +1411,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
       if (wipe.header?.kind !== "status" || wipe.header.exit !== 0) throw new Error(`could not empty /work/src: ${describeHeader(wipe.header)}`);
       return await untar(src);
     };
-    const r = await withArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
+    const r = await withArchive(db, w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
       if (sentAt !== null) repairedMs += c.now() - sentAt;
       try {
         return await sendSeed(src);
@@ -1574,7 +1574,7 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
   // The clone repair between the sends (withArchive) is not the put's time: its limit moves by the time the repair took.
   let sentAt: number | null = null, repairedMs = 0;
   const left = () => Math.max(10_000, deadline + repairedMs - c.now());
-  const put = await withArchive(name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => {
+  const put = await withArchive(db, name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => {
     if (sentAt !== null) repairedMs += c.now() - sentAt;
     try {
       return await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now);
@@ -1611,7 +1611,7 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
   if (mark?.state !== "done" || mark.commit !== use.commit) return done(`started cold: ${mark?.why ?? "the warm copy left no result"}`, null);
   let how = "";
   if (mtimes) {
-    const ch = mark.trimmed ? await warmChanges(w.repo, use.commit, w.base_sha).catch((e: Error) => ({ error: errText(e) })) : null;
+    const ch = mark.trimmed ? await warmChanges(db, w.repo, use.commit, w.base_sha).catch((e: Error) => ({ error: errText(e) })) : null;
     let list = ch && "files" in ch && ch.files ? { files: ch.files, dirs: ch.dirs ?? [] } : null;
     if (list) {
       const put = async (file: string, paths: string[]) => {
@@ -1683,7 +1683,7 @@ async function applyCheckpoint(c: Ctx, id: number): Promise<Uint8Array | null> {
 /**
  * Stores the workspace's diff against its base commit. Problems are recorded on the row and never fail the workspace; false then,
  * and when nothing was stored. Both writes hold only while the row is at the tree the diff was read from: a reseed or a restore
- * meanwhile (a new base commit or restored_at) makes the diff stale.
+ * meanwhile (a new base commit or restored_at) makes the diff stale. A diff equal to the stored one only moves checkpoint_at.
  */
 async function checkpoint(c: Ctx, id: number): Promise<boolean> {
   const { db } = c.d;
@@ -1701,11 +1701,23 @@ async function checkpoint(c: Ctx, id: number): Promise<boolean> {
     if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
       return await problem(`the diff failed (${r.error ?? describeHeader(r.header)})${r.output.trim() ? `: ${clean(r.output.trim().split("\n").pop())}` : ""}`);
     }
-    const raw = await execInWorkspace(db, c.api, id, ["head", "-c", String(MAX_CHECKPOINT_BYTES + 1), CHECKPOINT_FILE], { maxOut: MAX_CHECKPOINT_BYTES + 1, timeoutMs: 120_000 });
-    if (raw.exitCode !== 0) return await problem(`the diff could not be read (${raw.error ?? `exit ${raw.exitCode}`})`);
-    if (raw.stdout.length > MAX_CHECKPOINT_BYTES) return await problem(`the diff is over ${MAX_CHECKPOINT_BYTES / 1024 ** 2} MiB; the previous checkpoint is kept`);
+    const said = CHECKPOINT_LINE.exec(r.output.trim().split("\n").pop() ?? "");
+    if (!said) return await problem("the diff's size could not be read");
+    const [bytes, packed, sha] = [Number(said[1]), Number(said[2]), said[3]!];
+    if (bytes > MAX_CHECKPOINT_BYTES) return await problem(`the diff is over ${MAX_CHECKPOINT_BYTES / 1024 ** 2} MiB; the previous checkpoint is kept`);
+    if (packed > MAX_CHECKPOINT_STORED_BYTES) return await problem(`the diff is over ${MAX_CHECKPOINT_STORED_BYTES / 1024 ** 2} MiB compressed; the previous checkpoint is kept`);
+    const stored = c.state.checkpointStored.get(id);
+    let blob: { checkpoint: Uint8Array } | null = null;
+    if (stored?.sha !== sha || stored.at !== w.checkpoint_at) {
+      const raw = await execInWorkspace(db, c.api, id, ["head", "-c", String(packed), CHECKPOINT_FILE], { maxOut: packed, timeoutMs: 120_000 });
+      if (raw.exitCode !== 0) return await problem(`the diff could not be read (${raw.error ?? `exit ${raw.exitCode}`})`);
+      if (createHash("sha256").update(raw.stdout).digest("hex") !== sha) return await problem("the diff changed while it was read");
+      blob = { checkpoint: raw.stdout };
+    }
     const at = new Date(c.now()).toISOString();
-    return await patchWorkspaces(db, [{ id, whereState: ["ready"], where: same, set: { checkpoint: raw.stdout, checkpoint_at: at, checkpoint_error: null, error: null, updated_at: at } }]) > 0;
+    if (!await patchWorkspaces(db, [{ id, whereState: ["ready"], where: { ...same, checkpoint_at: w.checkpoint_at }, set: { ...blob, checkpoint_at: at, checkpoint_error: null, error: null, updated_at: at } }])) return false;
+    c.state.checkpointStored.set(id, { sha, at, env: c.env.id });
+    return true;
   } catch (e) {
     return await problem(errText(e));
   }

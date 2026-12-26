@@ -12,13 +12,17 @@ import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
-import { FORMAL_REVIEWS } from "../src/merge/changes-requested.ts";
+import { FORMAL_REVIEWS, THREAD_COMMENTS } from "../src/merge/changes-requested.ts";
 import { authorIdsQuery } from "../src/author-ids.ts";
 import { lockField, visibilityField } from "../src/build/mirror-sources.ts";
 import { aliasedQuery } from "../src/github/aliased.ts";
 import { checksField } from "../src/item/ci-poll.ts";
 import { MERGED_PRS_FIELD } from "../src/deps/on-default.ts";
 import { timelineQuery } from "../src/groom/candidates.ts";
+
+import { partsQuery } from "../src/train/ask.ts";
+import { pullPart, reviews } from "../src/train/pulls.ts";
+import { tipParts } from "../src/train/world.ts";
 
 const SRC = new URL("../src", import.meta.url).pathname;
 
@@ -85,7 +89,7 @@ function scan(file: string, src: string): Found[] {
 const walk = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : []);
 
-const KNOWN: Record<string, string> = { ORG: "home-org", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD };
+const KNOWN: Record<string, string> = { ORG: "home-org", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD, THREAD_COMMENTS };
 
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {
@@ -97,6 +101,7 @@ const BUILT: Record<string, string[]> = {
   "dupes/compare.ts": [liveQuery([1, 2])],
   "groom/candidates.ts": [timelineQuery([1, 2]), timelineQuery([1, 2], new Map([[2, "Y3Vyc29yOjEwMA"]]))],
   "author-ids.ts": [authorIdsQuery(1), authorIdsQuery(3)],
+  "train/ask.ts": [partsQuery([["p1", pullPart(1)], ["p2", `pullRequest(number: 2) { ${reviews("Y3Vyc29yOjEwMA")} }`], ...tipParts("0123abcd")])],
   "github/aliased.ts": [
     aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
     aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,

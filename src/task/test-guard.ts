@@ -20,7 +20,7 @@ const ident = (t: string | undefined): string | null => (t?.startsWith("i:") ? t
 const COMPOUND = new Set(["->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "..", "::", "..=", "...", "<<=", ">>="]);
 const RUST_SPACE = /[ \t\n\r\v\f\u0085\u200e\u200f\u2028\u2029]/;
 const IDENT = /[\p{L}\p{N}_]/u;
-const CHAR_LIT = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'/;
+const CHAR_LIT = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^\\'\n])'/u;
 const trimLines = (t: string) => t.split("\n").map((l) => l.trimEnd()).join("\n");
 
 /**
@@ -106,7 +106,7 @@ function rustTokenSpans(src: string): { t: string; at: number }[] | null {
     }
     const glued = lastPunctEnd === i && (COMPOUND.has(run.slice(-1) + ch) || COMPOUND.has(run.slice(-2) + ch));
     out.push(`${glued ? "~" : "p:"}${ch}`);
-    run = lastPunctEnd === i ? run + ch : ch;
+    run = lastPunctEnd === i ? run.slice(-1) + ch : ch;
     lastPunctEnd = i + 1;
     i++;
   }
@@ -297,6 +297,112 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
     }
   }
   return out;
+}
+
+/** Whether an attribute's tokens name `cfg` or `cfg_attr` anywhere. */
+const namesCfg = (attr: { t: string }[]): boolean => attr.some((x) => /^(cfg|cfg_attr)$/.test(ident(x.t) ?? ""));
+const PAIR: Record<string, string> = { "p:)": "p:(", "p:]": "p:[", "p:}": "p:{" };
+
+/**
+ * The test modules at the root of a Rust file (`#[cfg(test)]` and no other configuration attribute) that a conflict resolution has
+ * with their whole text as the merge of both sides has them; none unless the rest holds too. No such module is missing. What else
+ * has a configuration attribute, whole and with all that opens the blocks around it, is in file order as on the one side that
+ * changed it, and none of it is there without its attribute more often than the merge has that name (`struct Keys`, `let x`). A
+ * file that does not lex, a bracket that does not match and a module name used twice leave none.
+ */
+export function mergedTestMods(now: string, ours: string, theirs: string, fork: string): Set<string> {
+  // A token, and a pair of earlier ids, has one id over all four files: equal ids are equal token sequences.
+  const ids = new Map<string | number, number>();
+  const id = (key: string | number): number => { const had = ids.get(key) ?? ids.size + 1; if (had > ids.size) ids.set(key, had); return had; };
+  const pair = (a: number, b: number): number => id(a * 2 ** 26 + b);
+  const chain = (tokens: { t: string }[]): number => tokens.reduce((n, x) => pair(n, id(x.t)), 0);
+
+  const read = (src: string) => {
+    const spans = rustTokenSpans(src);
+    if (!spans) return null;
+    const code = spans.flatMap((x, line) => (/^c:/i.test(x.t) ? [] : [{ t: x.t, line }])); // line: the index in spans
+    const tests = new Map<string, number>(), bare = new Map<number, number>(), guarded = new Set<number>();
+    /** The last token of the attribute at `i`, or -1. */
+    const attrEnd = (i: number): number => {
+      const at = code[i + 1]?.t === "p:!" ? i + 2 : i + 1;
+      return code[i]?.t === "p:#" && code[at]?.t === "p:[" ? closing(code, at) : -1;
+    };
+    const testMod = (start: number): { name: string; end: number } | null => {
+      let i = start, own = "";
+      for (let end = attrEnd(i); end >= 0; i = end + 1, end = attrEnd(i)) {
+        const attr = code.slice(i, end + 1);
+        if (attr[1]!.t === "p:!") return null;
+        if (namesCfg(attr)) own += attr.map((x) => x.t).join(" ");
+      }
+      if (code[i]?.t === "i:pub") i = code[i + 1]?.t === "p:(" ? closing(code, i + 1) + 1 : i + 1;
+      const name = ident(code[i + 1]?.t), end = code[i + 2]?.t === "p:{" ? closing(code, i + 2) : code[i + 2]?.t === "p:;" ? i + 2 : -1;
+      return own === "p:# p:[ i:cfg p:( i:test p:) p:]" && code[i]?.t === "i:mod" && name !== null && end >= 0 ? { name, end } : null;
+    };
+    /** An open bracket: what is around its content, the statement being read and those before it, whether that one has a cfg; its leading name (null once ended), and whether that has one. */
+    const block = (open: string, around: number, macro: boolean) => ({ open, around, macro, seg: 0, all: 0, cfg: false, name: 0 as number | null, guard: false });
+    const open = [block("", 0, false)];
+    let rest = 0;
+    for (let i = 0; i <= code.length; i++) {
+      const b = open[open.length - 1]!, up = open[open.length - 2], t = code[i]?.t ?? "", attr = attrEnd(i), mod = up || b.seg ? null : testMod(i);
+      if (open.length > 256 || ids.size > 2 ** 23) return null;
+      const endName = (): void => {
+        if (b.name !== null && b.guard) guarded.add(b.name);
+        else if (b.name !== null) bare.set(b.name, (bare.get(b.name) ?? 0) + 1);
+        b.name = null;
+      };
+      const endSeg = (x: typeof b): void => {
+        if (x.cfg) rest = pair(pair(rest, x.around), x.seg);
+        Object.assign(x, { all: pair(x.all, x.seg), seg: 0, cfg: false });
+      };
+      if (mod) {
+        let from = code[i]!.line;
+        while (/^(c:\/\/\/|C:\/\*\*)/.test(spans[from - 1]?.t ?? "")) from--;
+        if (tests.has(mod.name)) return null;
+        tests.set(mod.name, chain(spans.slice(from, code[mod.end]!.line + 1)));
+        i = mod.end;
+      } else if (attr >= 0) {
+        const tokens = code.slice(i, attr + 1), cfg = namesCfg(tokens), a = chain(tokens);
+        i = attr;
+        if (tokens[1]!.t !== "p:!") Object.assign(b, { seg: pair(b.seg, a), ...(cfg && { cfg, name: 0, guard: true }) });
+        else {
+          Object.assign(b, { around: pair(b.around, a), all: pair(b.all, a) });
+          if (cfg && up) up.cfg = true;
+          else if (cfg) rest = pair(rest, a);
+        }
+      } else if (OPEN.has(t)) {
+        if (b.name || t === "p:{") endName();
+        open.push(block(t, pair(pair(b.around, b.seg), id(t)), b.macro || code[i - 1]?.t === "p:!" || code[i - 2]?.t === "p:!"));
+      } else if (CLOSE.has(t) || !t) {
+        if (b.name) endName();
+        endSeg(b);
+        if (!up || b.open !== PAIR[t]) { if (up || t) return null; break; }
+        open.pop();
+        up.seg = pair(up.seg, pair(id(t), b.all));
+        if (t === "p:}") Object.assign(up, { name: 0, guard: false });
+        // In a macro's body, and before what goes on with it (`else`, a match guard, the `in` of a loop, an operator), a block does not end the statement.
+        if (t === "p:}" && !up.macro && /^(p:#$|i:(?!(else|as|if|in|where)$))/.test(code[i + 1]?.t ?? "")) endSeg(up);
+      } else {
+        b.seg = pair(b.seg, id(t));
+        const next = t === "p:;" || t === "p:,";
+        if (next || /^p:[=<>]$/.test(t) || (t === "p::" && code[i + 1]?.t !== "~:")) { if (b.name) endName(); }
+        else if (b.name !== null && t !== "i:pub") b.name = pair(t === "i:fn" ? 0 : b.name, id(t));
+        if (next) Object.assign(b, { name: 0, guard: false });
+        if (t === "p:;" && !b.macro) endSeg(b);
+      }
+    }
+    const names = [...tests.keys()].map((name) => chain([{ t: "i:mod" }, { t: `i:${name}` }]));
+    if (names.some((x) => bare.has(x) || guarded.has(x))) return null;
+    return { tests, rest, bare, guarded: new Set([...guarded, ...names]) };
+  };
+
+  const [n, o, t, f] = [now, ours, theirs, fork].map(read);
+  if (!n || !o || !t || !f) return new Set();
+  type Side = typeof n;
+  const merged = (of: (s: Side) => number | undefined): boolean => (of(n) === of(o) && (of(t) === of(o) || of(t) === of(f))) || (of(n) === of(t) && of(o) === of(f));
+  const count = (s: Side, name: number): number => s.bare.get(name) ?? 0;
+  const kept = merged((s) => s.rest) && [n, o, t, f].every((s) => [...s.tests.keys()].every((k) => merged((x) => x.tests.get(k)))
+    && [...s.guarded].every((k) => count(n, k) <= count(o, k) + count(t, k) - count(f, k)));
+  return new Set(kept ? n.tests.keys() : []);
 }
 
 /** What a whole Rust file holds of tests, read as rustAttrChange reads a hunk side. */

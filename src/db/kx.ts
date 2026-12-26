@@ -69,6 +69,19 @@ export function jsonValid(d: D, e: Ex): RawBuilder<SqlBool> {
 }
 
 /**
+ * The JSON text `e` as the helpers above can read it: NULL when it is not valid JSON, and with U+FFFD for each escaped NUL and
+ * lone surrogate. JSON allows both and `jsonValid` accepts them, but on Postgres reading any field of a document that holds
+ * one, in whatever field, fails the statement. For text written by JSON.stringify, whose escapes are lower case and which
+ * escapes a surrogate only when it is alone.
+ */
+export function jsonReadable(d: D, e: Ex): RawBuilder<string | null> {
+  if (!pgOf(d)) return sql`(CASE WHEN json_valid(${x(e)}) THEN ${x(e)} END)`;
+  // An escape counts only after an even number of backslashes: `\\u0000` is a backslash and the text "u0000".
+  return sql`(CASE WHEN (${x(e)}) IS JSON THEN CASE WHEN strpos(${x(e)}, '\\u0000') > 0 OR strpos(${x(e)}, '\\ud') > 0
+    THEN regexp_replace(${x(e)}, '(?<!\\\\)((?:\\\\\\\\)*)\\\\u(?:0000|d[89a-f][0-9a-f]{2})', '\\1\\\\ufffd', 'g') ELSE ${x(e)} END END)`;
+}
+
+/**
  * The JSON object `e` without its top-level `key`, as text. Postgres goes through jsonb, so key order and spacing of the
  * text may differ from SQLite's (the parsed value is the same); guard text that may not be valid JSON.
  */
@@ -243,22 +256,27 @@ export const chunks = <T>(rows: readonly T[], n: number = JSON_CHUNK): T[][] => 
  * inside `db.write`.
  */
 export async function updateFrom(db: Db, table: string, keyCols: readonly string[], rows: readonly Record<string, Param>[], setCols?: readonly string[]): Promise<number> {
-  if (rows.length === 0) return 0;
+  const q = queryDb(db);
+  let changed = 0;
+  for (const stmt of updateFromStatements(db, table, keyCols, rows, setCols)) changed += (await q.run(stmt)).changes;
+  return changed;
+}
+
+/** updateFrom's statements, for a write that sends them with its own (QueryDb.batch). */
+export function updateFromStatements(db: Db, table: string, keyCols: readonly string[], rows: readonly Record<string, Param>[], setCols?: readonly string[]): Compilable<unknown>[] {
+  if (rows.length === 0) return [];
   const set = setCols ?? Object.keys(rows[0]).filter((c) => !keyCols.includes(c));
   if (set.length === 0 || keyCols.length === 0) throw new Error("updateFrom needs key columns and columns to set");
-  const qdb = queryDb(db), k = qdb.k as any;
+  const k = queryDb(db).k as any;
   const names = [...keyCols, ...set].map(ident);
-  let changed = 0;
-  for (const chunk of chunks(rows)) {
+  return chunks(rows).map((chunk) => {
     const v = db.dialect === "postgres"
       ? sql`json_populate_recordset(NULL::${sql.table(table)}, ${JSON.stringify(chunk)}::json)`.as("v")
       : valuesTable(db, chunk, Object.fromEntries(names.map((n) => [n, "text" as const])), "v");
-    const q = k.updateTable(table).from(v)
+    return k.updateTable(table).from(v)
       .set((eb: ExpressionBuilder<any, any>) => Object.fromEntries(set.map((c) => [c, eb.ref(`v.${c}`)])))
       .where((eb: ExpressionBuilder<any, any>) => eb.and(keyCols.map((c) => eb(`${table}.${c}`, "=", eb.ref(`v.${c}`)))));
-    changed += (await qdb.run(q)).changes;
-  }
-  return changed;
+  });
 }
 
 // ---- item refs ----------------------------------------------------------------------------------------------------

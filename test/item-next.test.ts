@@ -1,9 +1,10 @@
 // next(): the PR path and the issue path of design 2.7 and 2.8, the red-main PR rules of 4.4, and totality (I6): every
 // result is one of the five variants, and a wait always names its kind, ref and start.
+import { TAKEOVER_READING } from "../src/task/takeover-text.ts";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
+import { causeHolds, keptBeside, next, outsideReadEffect, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
@@ -15,6 +16,7 @@ import { commandsOf } from "../src/commands/request.ts";
 import { endsWithoutProgress } from "../src/data/task/index.ts";
 import type { Task, TaskKind, TaskResult } from "../src/task/contract.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { outsideCounts } from "../src/task/outside.ts";
 import type { Command } from "../src/commands/contract.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
@@ -83,6 +85,51 @@ function decide(f: Facts): Next {
 const approved = (over: Partial<ItemRow> = {}) => row({ goal: "merge", approved: MIRA, started: MIRA, ...over });
 
 describe("next() on a pull request", () => {
+  test("an approved PR's open outside findings start a fix-up before the merge; nothing waits on their reading", () => {
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
+    const facts = (outside: PrFacts["review"]["outside"]) => pr({ row: approved(), review: { ...covered, outside } });
+    const at = (outside: PrFacts["review"]["outside"]) => decide(facts(outside));
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `T${i}`, kind: "thread" as const, login: "bot", access: "app" as const, url: null, at: NOW }));
+    assert.equal(at({ read: true, fresh: [], capped: false }).type, "merge", "a reading with nothing fresh lets the merge go on");
+
+    // Ten other reviewers' comments on a PR AutoCraft's own review found nothing in: a fix-up for them alone, before any merge step.
+    const fix = at({ read: true, fresh: ten, capped: false });
+    assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.trigger.outsideOnly === true, JSON.stringify(fix));
+    assert.equal(fix.task.trigger.outsideLast, undefined);
+    const last = at({ read: true, fresh: ten, capped: true });
+    assert.ok(last.type === "start-task" && last.task.trigger.outsideLast === true, "past the round cap the fix-up changes no file for them");
+    for (const left of ["fixes-off", "cannot-push", "failed", "used-up"] as const) assert.equal(at({ read: true, fresh: ten, left, capped: false }).type, "merge", `${left}: the merge goes on`);
+
+    // No reading at the head holds nothing: the read is sent beside the merge, once per head.
+    assert.equal(at({ read: false, fresh: [], capped: false }).type, "merge", "an unread head merges");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false }))?.kind, "outside-read");
+    assert.equal(outsideReadEffect(facts({ read: true, fresh: [], capped: false })), null, "one read per head");
+    assert.equal(outsideReadEffect(facts({ read: false, fresh: [], capped: false, updated: true })), null, "none at a head AutoCraft's own update pushed");
+
+    // Sessions: fix-ups for outside findings alone since the approval, whatever their outcome. Rounds: finished fix-ups that listed
+    // outside findings, at a head a fix-up of AutoCraft's pushed since the approval.
+    const listed = { summary: "", outsideN: 9 };
+    const tasks = [
+      task("fix", { id: 1, createdAt: "2026-11-29T08:00:00.000Z", headAtStart: "aaa1111", pushedHead: "bbb2222", endedAt: "2026-11-29T08:30:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 2, createdAt: "2026-11-29T09:10:00.000Z", headAtStart: "aaa1111", pushedHead: "ccc3333", endedAt: "2026-11-29T09:20:00.000Z", outcome: "pushed", result: listed }),
+      task("fix", { id: 3, createdAt: "2026-11-29T09:30:00.000Z", headAtStart: "ccc3333", pushedHead: "ddd4444", endedAt: "2026-11-29T09:40:00.000Z", outcome: "pushed", result: listed, trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 4, createdAt: "2026-11-29T09:50:00.000Z", headAtStart: "ddd4444", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+      task("fix", { id: 5, createdAt: "2026-11-29T09:55:00.000Z", headAtStart: "ddd4444", outcome: "nothing-to-do", result: { summary: "" } }),
+      // Its listing's read kept failing and it ended before any session ran.
+      task("fix", { id: 6, createdAt: "2026-11-29T09:56:00.000Z", headAtStart: "ddd4444", state: "done", outcome: "failed", trigger: { parts: [], outsideOnly: true } }),
+    ];
+    assert.deepEqual(outsideCounts(tasks, MIRA.at), { sessions: 2, rounds: 1 }, "a failed one counts as a session, not a round, unless it ran no session; neither one before the approval nor one that listed none is a round");
+  });
+
+  test("`drop n` on an outside part drops it at once in the person's name, with no fresh check first", () => {
+    const part = { n: 3, title: "finding by eve at src/a.rs:3", source: "outside" as const, blocking: true, class: "regression" as const, taskId: 40, state: "listed" as const, outside: { id: "T1", login: "eve", url: null, at: NOW, text: "This breaks decoding." } };
+    const r = applyCommands(approved({ parts: [part] }), [{ word: "drop", part: 3 }], MIRA, { question: null, head: "aaa1111", live: { pushing: null, readOnly: [] } });
+    const p = r.row.parts.find((x) => x.n === 3)!;
+    assert.equal(p.state, "dropped");
+    assert.equal(p.droppedBy, MIRA.login);
+    assert.equal(p.verify, undefined, "no fresh review is asked for another reviewer's finding");
+  });
+
   test("walks an approved PR from the command to the merge", () => {
     const idle = decide(pr());
     assert.ok(idle.type === "done" && idle.state === "idle");
@@ -195,7 +242,7 @@ describe("next() on a pull request", () => {
     assert.ok(queued.type === "merge" && queued.hold.kind === "ci" && queued.hold.ref === `queue:${REPO}`);
     assert.deepEqual(queued.hold.detail.close, quiet, "the queue wait names the close rule's wait");
     // In a car: it waits on that car's CI, as car n of m.
-    const inCar = decide(at({}, { batch: { id: 3, ref: "batch-3" }, place: { in: "car", car: 3, index: 2, of: 3, minutesLeft: 20 } }));
+    const inCar = decide(at({}, { batch: { id: 3, ref: "batch-3", head: "bbb2222" }, place: { in: "car", car: 3, index: 2, of: 3, minutesLeft: 20 } }));
     assert.ok(inCar.type === "merge" && inCar.hold.kind === "ci" && inCar.hold.ref === "batch:3" && inCar.hold.detail.car?.index === 2 && inCar.hold.detail.car.of === 3);
 
     const flying = decide(at({}, { inFlight: { head: "bbb2222", since: NOW } }));
@@ -304,6 +351,16 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, at("m1", "f".repeat(40))), false, "a new head ends it");
   });
 
+  test("a build-scope question ends when the repository's automatic work is back on", () => {
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "build-scope" as const, detail: "no build environment may take build task 5" };
+    const it = applyIntent(approved(), ended, { facts: pr({ row: approved() }), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end: { end: "outcome", outcome: "failed", why: cannot.detail, cannot }, startAccepted: true });
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...it.asks[0] } as unknown as Question;
+    assert.equal(causeHolds(q, pr({ row: row({ goal: "merge", started: null, approved: null }) })), true, "it holds while automatic work is off and nobody started the item");
+    assert.equal(causeHolds(q, pr({ row: row({ goal: "merge", started: null, approved: null }), repoOn: true })), false);
+    assert.equal(causeHolds(q, pr({ row: approved() })), false, "a person starting the item ends it, also when that came before the question was asked");
+  });
+
   test("a stale-lock question records the default head its lint ran on, not the one at the run's end", () => {
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
     const cannot = { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa is missing or does not match its manifests under --locked", defaultHead: "m0" };
@@ -314,6 +371,34 @@ describe("next() on a pull request", () => {
     assert.ok(ask?.cause.kind === "cannot" && ask.cause.defaultHead === "m0", JSON.stringify(it.asks));
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
     assert.equal(causeHolds(q, facts), false, "the default branch already moved past the base the lint ran on");
+  });
+
+  test("a patch-unbuildable question holds until the head moves; a merge's default head, an issue's seed and a car's base also end it", () => {
+    const q = (cause: Record<string, unknown>) => ({ id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, cause: { kind: "cannot", rule: "patch-unbuildable", detail: "d", taskId: 41, ...cause } }) as unknown as Question;
+    const at = (defaultHead: string, head = pr().github.head) => pr({ row: approved(), github: { ...pr().github, defaultHead, head } });
+    const head = pr().github.head;
+    // A merge records the default head it merged: a new one ends the question.
+    assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m1")), true);
+    assert.equal(causeHolds(q({ head, defaultHead: "m1" }), at("m2")), false);
+    // A CI fix of a commit its CI named records neither: only a new head ends it, whatever the default branch did.
+    assert.equal(causeHolds(q({ head }), at("m2")), true);
+    assert.equal(causeHolds(q({ head }), at("m2", "f".repeat(40))), false);
+    // A car's conflict records the car base: it holds while the train still refuses the head onto it, whatever the default branch did.
+    const onCar = (main: string, defaultHead = "m1") => pr({
+      row: approved(), github: { ...pr().github, defaultHead },
+      merge: { ...pr().merge, refused: { reason: `does not merge onto ${main}`, canClear: true, at: "2026-11-29T09:40:00.000Z", conflict: { main, commit: null } } },
+    });
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666")), true);
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("fff6666", "m2")), true);
+    assert.equal(causeHolds(q({ head, base: "fff6666" }), onCar("ddd4444")), false, "the train refuses the head onto another base now");
+    // An issue's implementation: held while the default branch's head is the seed the pod built on (`defaultHead`) or the head the
+    // task was queued at (the mirror may lag the seed's live read), released when it moves past both.
+    const issueAt = (defaultHead: string) => issue({ github: { ...issue().github, defaultHead } });
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m1")), true, "queued at m0, seeded at m1");
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m0")), true, "the mirror has not caught up with the seed's live read");
+    assert.equal(causeHolds(q({ head: "m0", defaultHead: "m1" }), issueAt("m2")), false, "the default branch moved past the seed");
+    assert.equal(causeHolds(q({ head: "m1" }), issueAt("m1")), true);
+    assert.equal(causeHolds(q({ head: "m1" }), issueAt("m2")), false);
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {
@@ -771,7 +856,7 @@ describe("next() on a pull request", () => {
       row: approved(), review: covered, github: { ...github, defaultHead: o.main ?? "fff0000" },
       ci: { ...red, rerunsAtHead: o.rerunAfter?.length ?? 0, ...(o.rerunAfter ? { rerunAfter: o.rerunAfter } : {}) },
       tries: { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: o.ends.map(end) }, ...(o.updatedFor ? { update: { head: "aaa1111", since: null, work: 0, infra: 0, updatedFor: o.updatedFor } } : {}) },
-      ...(o.batch ? { merge: { ...pr().merge, batch: { id: 4, ref: "autocraft/car-4" } } } : {}),
+      ...(o.batch ? { merge: { ...pr().merge, batch: { id: 4, ref: "autocraft/car-4", head: "aaa1111" } } } : {}),
     });
     const first = decide(pr({ row: approved(), review: covered, github, ci: red }));
     assert.ok(first.type === "start-task" && first.task.kind === "ci-fix");
@@ -930,7 +1015,7 @@ describe("next() on a pull request", () => {
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
     const facts = (main: string, question: Question | null = null) => pr({
       row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: main }, question,
-      merge: { ...pr().merge, batch: { id: 4, ref: "autocraft/car-4" } }, ci: red,
+      merge: { ...pr().merge, batch: { id: 4, ref: "autocraft/car-4", head: "aaa1111" } }, ci: red,
       tries: { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }, { taskId: 51, tests: ["suite::slow"] }] } },
     });
     const asked = decide(facts("fff0000"));
@@ -1414,6 +1499,9 @@ describe("next() on a pull request", () => {
     await readAt(app11, SQ, false, 0, { number: 7, commit: MERGE });
     const squashed = await decideAt(app11);
     assert.ok(squashed.type === "start-task" && squashed.task.trigger.preset === "autorepin" && squashed.task.trigger.upstream?.repo === "lib" && squashed.task.trigger.upstream.number === 7, JSON.stringify(squashed));
+    const refused = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
+    await moveTask(db, refused.id, ["queued"], { state: "done", outcome: "failed", result: { summary: "no build", cannot: { rule: "build-scope", detail: "no build" } }, at: NOW });
+    assert.equal((await decideAt(app11)).type, "start-task", "a repin whose build no environment might take did not run: it starts again");
     const sqRepin = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
     await moveTask(db, sqRepin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
     const sqAsked = await decideAt(app11);
@@ -1564,13 +1652,13 @@ describe("next() on a pull request", () => {
     // A takeover whose proof a busy runner stopped after its push has not run: the proof alone runs again at that commit after
     // the infra backoff, with no new reading or session.
     const stopped = await insertTask(db, { ...take.task, headAtStart: HEAD }, AFTER);
-    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, infra: { layer: "runner" as const, error: "no room: busy" } } };
+    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, reading: TAKEOVER_READING, infra: { layer: "runner" as const, error: "no room: busy" } } };
     await moveTask(db, stopped.id, ["queued"], { state: "done", at: AFTER, outcome: "pushed", result: infraResult });
     const waiting = held((await decideAt(app5, AFTER)).n);
     assert.ok(waiting?.proof && waiting.takeoverAt && waiting.takeoverAt > AFTER, JSON.stringify(waiting));
     const reprove = (await decideAt(app5, waiting.takeoverAt)).n;
     assert.ok(reprove.type === "start-task" && reprove.task.kind === "do" && reprove.task.trigger.preset === "takeover" && reprove.task.headAtStart === HEAD, JSON.stringify(reprove));
-    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."] });
+    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."], reading: TAKEOVER_READING });
     // AutoCraft's merge or another's push may move the head first, and the repo's hours may be 0 by then: the proof still runs,
     // at the live head.
     const MOVED = "b".repeat(40);
@@ -1665,6 +1753,15 @@ describe("next() on a pull request", () => {
       assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now, `held at ${now}: ${JSON.stringify(held)}`);
     }
     assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge", "a successful read resets the failures and the PR goes on");
+  });
+
+  test("a PR whose approver's write access the landing could not read waits on the backoff and asks nobody, until a read succeeds", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const at = "2026-11-29T09:00:00.000Z";
+    for (const now of ["2026-11-29T09:05:00.000Z", "2026-11-29T09:15:00.000Z", "2026-11-29T11:00:00.000Z"]) {
+      const held = decide(pr({ now, row: approved(), review: covered, merge: { ...pr().merge, approverUnread: { login: "mira", failures: 3, at } } }));
+      assert.ok(held.type === "wait" && held.wait.kind === "backoff" && held.wait.until > now && "merge" in held.wait.detail && /mira/.test(held.wait.detail.merge), `held at ${now}: ${JSON.stringify(held)}`);
+    }
   });
 
   test("a dependency in the text counts only right after its words, outside comments, code and quotes", async () => {
@@ -1994,6 +2091,57 @@ describe("next() on a pull request", () => {
   });
 });
 
+describe("next() on a pull request in a merge car", () => {
+  const covered = { ...pr().review, finalCovered: true };
+  const at = { head: "aaa1111", at: NOW };
+  const inCar = { ...pr().merge, batch: { id: 3, ref: "batch-3", head: "aaa1111" } };
+  const riding = (over: Partial<PrFacts> = {}) => pr({ row: approved({ mergeQueued: at }), review: covered, merge: inCar, ...over });
+  const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+
+  test("a question a runner answers leaves the PR in its car, and only the merge or its pause goes on beside it", () => {
+    const chat = { task: task("do", { pushes: false, state: "running" }), claimed: true };
+    const live = { pushing: null, readOnly: [chat] };
+    const n = decide(riding({ live }));
+    assert.ok(n.type === "merge" && n.hold.ref === "batch:3", JSON.stringify(n));
+    // A merge pause keeps the PR's place too (ItemRow.mergePaused), so the chat does not end it.
+    const paused = decide(riding({ live, row: approved({ mergePaused: at }), paused: { merge: { by: "switch", step: "merge", ref: `switch:${REPO}` } } }));
+    assert.ok(paused.type === "wait" && paused.wait.kind === "paused", JSON.stringify(paused));
+
+    const working = (f: PrFacts, why: string) => { const w = decide(f); assert.ok(w.type === "done" && w.state === "working", `${why}: ${JSON.stringify(w)}`); };
+    working(riding({ live: { pushing: null, readOnly: [chat, { task: task("review", { id: 42, state: "running" }), claimed: true }] } }), "a running review's verdict can stop the merge");
+    working(riding({ live, merge: { ...inCar, changesRequested: { by: ["mira"] } } }), "requested changes take the PR out");
+    working(riding({ live, row: approved({ mergeQueued: { ...at, head: "old0000" } }) }), "queued at another head");
+  });
+
+  test("the PR's own CI at an unchanged head takes it out of its car only for a new failure of its own", () => {
+    const open: Record<string, Partial<PrFacts["ci"]>> = {
+      pending: { state: "pending", running: 2 }, unreported: { state: "unreported", total: 0 }, unread: { state: "unread", total: 0 },
+      "still running": { ...red, running: 1 }, "log not read": { ...red, noNewFailures: "unknown" }, transient: { ...red, transient: true },
+      "known flake": { ...red, knownFlakes: { entries: ["t1"], reruns: 2 } }, "on the default branch": { ...red, onDefault: { sha: "fff0000", checks: ["test"] } },
+    };
+    for (const [why, ci] of Object.entries(open)) {
+      const facts = (over: Partial<PrFacts> = {}) => riding({ ci: { ...pr().ci, ...ci }, ...over });
+      const stays = decide(facts());
+      assert.ok(stays.type === "merge" && stays.hold.ref === "batch:3", `${why}: ${JSON.stringify(stays)}`);
+      // The normal checks decide without the car: it ended, it holds another head, or the PR had left the queue.
+      const out = decide(facts({ merge: pr().merge }));
+      assert.notEqual(out.type, "merge", `${why}: its car ended`);
+      assert.notEqual(decide(facts({ merge: { ...inCar, batch: { ...inCar.batch, head: "old0000" } } })).type, "merge", `${why}: the car holds another head`);
+      assert.notEqual(decide(facts({ row: approved() })).type, "merge", `${why}: the PR left the queue`);
+      assert.deepEqual(stays.effects ?? [], out.type === "wait" ? out.effects : [], `${why}: the same reruns are sent in the car`);
+    }
+    const fork = decide(riding({ ci: { ...pr().ci, forkRunsAwaiting: true } }));
+    assert.ok(fork.type === "wait" && fork.effects.some((e) => e.kind === "approve-runs"), "fork runs that wait for approval take it out");
+  });
+
+  test("a new failure of the PR's own takes it out of its car for a CI fix", () => {
+    const n = decide(riding({ ci: red }));
+    assert.ok(n.type === "start-task" && n.task.kind === "ci-fix", JSON.stringify(n));
+    const rerunFailed = decide(riding({ ci: { ...red, knownFlakes: { entries: ["t1"], reruns: 1 }, rerunsAtHead: 1 } }));
+    assert.ok(rerunFailed.type === "start-task" && rerunFailed.task.kind === "ci-fix", "also a flake that failed its reruns");
+  });
+});
+
 describe("next() on an issue", () => {
   test("walks review, implement, the implementation PR and its end", () => {
     const idle = decide(issue());
@@ -2123,7 +2271,7 @@ describe("next() is total", () => {
         row: row({ goal, approved: goal === "merge" ? MIRA : null, fullReview: on(0), parts: on(1) ? [{ n: 1, title: "x", source: "review", blocking: true, state: "planned" }] : [] }),
         review: { headAccepted: !on(2), fullCovered: on(3), finalCovered: on(3), reviewDone: on(4), lastReviewTaskId: 1, recommendation: null, recommendationTaskId: null },
         ci: { ...pr().ci, state: ci, transient: on(5), failingRunIds: ["r"], noNewFailures: on(6) ? "unknown" : on(7) },
-        merge: { ...pr().merge, mergeable: on(5) ? "conflicting" : "mergeable", ...(on(8) ? { batch: { id: 3, ref: "batch-3" }, place: { in: "car" as const, car: 3, index: 1, of: 1, minutesLeft: null } } : {}) },
+        merge: { ...pr().merge, mergeable: on(5) ? "conflicting" : "mergeable", ...(on(8) ? { batch: { id: 3, ref: "batch-3", head: "aaa1111" }, place: { in: "car" as const, car: 3, index: 1, of: 1, minutesLeft: null } } : {}) },
         pods: { workspace: !on(6), build: true },
         redMain: on(4) && on(1) ? [{ id: "t" }] : null,
       });

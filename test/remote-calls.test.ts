@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
-import { describe, test } from "node:test";
+import { describe, test, type TestContext } from "node:test";
 import { allocation, setCallContext, WaitLimitError } from "../src/agents/call.ts";
 import { askClaude, setWorkspace } from "../src/classify/run.ts";
 import type { Lint } from "../src/replylint.ts";
@@ -36,6 +36,7 @@ import { markHelperIdle } from "../src/data/runners/index.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { withLocalNotify } from "./helpers/local-notify.ts";
 import { sqliteOnly } from "./test-db.ts";
+import { grantWrite } from "./helpers/writers.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-calls-"));
@@ -49,6 +50,7 @@ describe("user-local remote calls", async () => {
   const callers: Record<string, Caller> = {};
   for (const login of ["alice", "bob", "carol", "dave"]) {
     await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await grantWrite(db, login);
     callers[login] = { tokenId: (await createToken(db, login, "helper", { kind: "runner" })).row.id, login, role: "maintainer" };
   }
   let claims = 0;
@@ -125,42 +127,71 @@ describe("user-local remote calls", async () => {
     bundle: { stdin: "x", timeoutSeconds: 600, mcpServers: [], hints: {}, mounts: [], keepSession: false, system: null } as never,
   });
 
-  test("a waiting caller gets the helper's progress lines, each once", async () => {
+  /**
+   * How many timers of a length only the poller's fallback reads have (SEEN_EVERY_MS or more) fired since this call. A wake
+   * replaces the pending one, so a reply that came by its wake fired none, however slow the machine.
+   */
+  const fallbacks = (t: TestContext): (() => number) => {
+    const real = globalThis.setTimeout;
+    let fired = 0;
+    t.mock.method(globalThis, "setTimeout", ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) =>
+      real(ms !== undefined && ms > SEEN_EVERY_MS / 2 ? (...a: unknown[]) => { fired++; fn(...a); } : fn, ms, ...args)) as typeof setTimeout);
+    return () => fired;
+  };
+
+  test("a waiting caller gets the helper's progress lines, each once", async (t) => {
+    const fellBack = fallbacks(t);
     const id = await queue();
     const lines: string[] = [];
     // On wakes (the in-process bus on SQLite): a progress line wakes the waiting call, which is not read otherwise for 30 s.
     const h = withLocalNotify(db);
     const out = awaitCall(h, id, { onProgress: (l) => void lines.push(l) });
     const lease = (await leaseFor("bob"))!;
-    for (const progress of ["reading a.rs", "reading a.rs", "reading b.rs"]) {
+    for (const [progress, shown] of [["reading a.rs", 1], ["reading a.rs", 1], ["reading b.rs", 2]] as const) {
       await heartbeat(h, lease.secret, { progress });
+      for (const end = Date.now() + 60_000; lines.length < shown && Date.now() < end;) await sleep(5);
+      // Time for a line shown twice to come.
       await sleep(60);
     }
     await done(lease.secret, "ok", h);
     assert.equal((await out).state, "done");
     assert.deepEqual(lines, ["reading a.rs", "reading b.rs"]);
+    assert.equal(fellBack(), 0, "the lines and the reply came by their wakes");
   });
 
-  test("with wakes, an awaited call is not read while a Task Runner runs it, and its submit hands its reply out once", { timeout: 20_000, skip: sqliteOnly("compares with a handle that gets no wakes") }, async () => {
-    // The wait of a call that runs for 40 poll intervals, measured in the await's own context; the submit goes through the same
-    // handle, whose notifications the bus carries.
-    const wait = async (h: typeof db) => {
+  test("with wakes, an awaited call is not read while a Task Runner runs it, and its submit hands its reply out once", { timeout: 120_000, skip: sqliteOnly("compares with a handle that gets no wakes") }, async (t) => {
+    const fellBack = fallbacks(t);
+    // The wait of a call that runs for `hold`, measured in the await's own context; the submit goes through the same handle, whose
+    // notifications the bus carries.
+    const wait = async (h: typeof db, hold: () => Promise<void>) => {
       const id = await queue();
       const out = h.meter(() => awaitCall(h, id));
       const lease = (await leaseFor("bob"))!;
-      await sleep(40 * allocation.pollMs);
+      await hold();
+      const before = fellBack();
       await submitCall(h, lease.secret, { ok: true, text: "ran long", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
       const { value, stats } = await out;
-      assert.equal(value.state === "done" && value.text, "ran long", "the submit's wake hands the reply out: the next read without it is minutes away");
+      assert.equal(value.state === "done" && value.text, "ran long");
+      assert.equal(fellBack(), before, "the submit's wake hands the reply out, not the fallback read");
       assert.equal((await db.get(db.k.selectFrom("remote_calls").select(["reply", "consumed_at"]).where("id", "=", id)))!.reply, null, "the reply was taken");
       return stats.statements;
     };
-    const woken = await wait(withLocalNotify(db));
-    const polled = await wait(db);
+    // The polled call runs until 40 reads were sent, however long this machine takes for them; the woken one runs as long.
+    let sent = 0, heldMs = 0;
+    const stop = db.observe((e) => { if (e.kind === "query") sent++; });
+    const polled = await wait(db, async () => {
+      const from = sent, began = Date.now();
+      while (sent < from + 40 && Date.now() - began < 60_000) await sleep(allocation.pollMs);
+      heldMs = Date.now() - began;
+    });
+    stop();
+    // Submitted well before the fallback read falls due.
+    const woken = await wait(withLocalNotify(db), async () => { await sleep(Math.min(heldMs, SEEN_EVERY_MS / 2)); });
     assert.ok(polled > 2 * woken, `a wait on wakes reads the call at its start and its end only: ${woken} statements, polled ${polled}`);
   });
 
-  test("with wakes, a call awaited while another call's read is minutes away is read at its first wait", { timeout: 20_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {
+  test("with wakes, a call awaited while another call's read is minutes away is read at its first wait", { timeout: 120_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async (t) => {
+    const fellBack = fallbacks(t);
     const h = withLocalNotify(db);
     const first = await queue();
     const running = awaitCall(h, first);
@@ -172,18 +203,20 @@ describe("user-local remote calls", async () => {
     assert.equal(done.id, second);
     await submitCall(h, done.secret, { ok: true, text: "already done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     const out = await awaitCall(h, second);
-    assert.equal(out.state === "done" && out.text, "already done", "the second call is read at once, not at the first call's fallback");
+    assert.equal(out.state === "done" && out.text, "already done");
+    const late = fellBack();
     await submitCall(h, lease.secret, { ok: true, text: "ran", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     assert.equal((await running).state, "done");
+    assert.equal(late, 0, "the second call is read at once, not at the first call's fallback");
   });
 
-  test("with wakes, a queued call nobody takes is withdrawn at its wait limit, not at the poller's fallback", { timeout: 20_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {
+  test("with wakes, a queued call nobody takes is withdrawn at its wait limit, not at the poller's fallback", { timeout: 120_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {
     const h = withLocalNotify(db);
     const id = await queue();
     const began = Date.now();
     await assert.rejects(awaitCall(h, id, { maxWaitMs: 400 }), WaitLimitError);
     const took = Date.now() - began;
-    assert.ok(took < 5_000, `the limit falls due on its own: withdrawn after ${took} ms, the fallback is ${SEEN_EVERY_MS} ms away`);
+    assert.ok(took < SEEN_EVERY_MS / 2, `the limit falls due on its own: withdrawn after ${took} ms, the fallback is ${SEEN_EVERY_MS} ms away`);
   });
 
   test("a lost lease that cannot be expired fails its own caller; another call's reply of the same poll is delivered", async (t) => {
@@ -235,7 +268,7 @@ describe("user-local remote calls", async () => {
     const first = (await leaseFor("bob"))!;
     await db.run(db.k.updateTable("remote_calls").set((eb) => ({ heartbeat_at: eb("heartbeat_at", "-", 3 * 60000) })).where("id", "=", first.id));
     let second = null;
-    for (let i = 0; i < 200 && !second; i++) { second = (await claimCall(db, callers.bob!, claim(), canWrite)).lease; if (!second) await sleep(5); }
+    for (const end = Date.now() + 60_000; !second && Date.now() < end;) { second = (await claimCall(db, callers.bob!, claim(), canWrite)).lease; if (!second) await sleep(5); }
     assert.equal(second!.id, first.id, "the same call, leased again");
     assert.equal(await heartbeat(db, first.secret, {}), false);
     assert.equal(await done(first.secret, "stale"), null, "the route answers 410");
@@ -253,11 +286,12 @@ describe("user-local remote calls", async () => {
 
   test("three lost leases of distinct calls of one Task Runner within two hours cool it off for a short while; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
     await db.run(db.k.insertInto("access").values({ login: "erin", role: "maintainer" }));
+    await grantWrite(db, "erin");
     const tokens = await mapSeq([1, 2], async () => (await createToken(db, "erin", "helper", { kind: "runner" })).row.id);
     const erin: Caller = { tokenId: tokens[0]!, login: "erin", role: "maintainer" };
     const other: Caller = { ...erin, tokenId: tokens[1]! };
     const mine = async () => (await claimCall(db, erin, claim(), canWrite)).lease;
-    const take = async () => { for (let i = 0; i < 200; i++) { const l = await mine(); if (l) return l; await sleep(5); } throw new Error("no lease"); };
+    const take = async () => { for (const end = Date.now() + 60_000; Date.now() < end;) { const l = await mine(); if (l) return l; await sleep(5); } throw new Error("no lease"); };
     const lose = async (id: number, now: number) => {
       // The helper heartbeat after its claim, then went quiet. One transaction: the caller's own poll expires a lost lease at the real time.
       await db.write(async () => {
@@ -425,7 +459,7 @@ describe("user-local remote calls", async () => {
     const reply = (secret: string, text: string) => submitCall(db, secret, { ok: true, text, model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 5 }, sessionId: "s1", durationMs: 10 });
     // A short limit for the call nobody takes; a long one for the call a runner takes at once, so a slow database cannot expire it before the lease (the fix turn must outlast it).
     const opts = { checkout, lint, itemTools: null, forLogin: "alice" };
-    const wait = 1000;
+    const wait = 3_000;
     try {
       await assert.rejects(askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { ...opts, firstWaitMs: 50 }), WaitLimitError, "no runner took the first call in time");
       const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { ...opts, firstWaitMs: wait });
@@ -801,7 +835,7 @@ describe("user-local remote calls", async () => {
     // The session's slot claims and leases another call (its claim lists that slot's sessions only, and the parent is not among them).
     const other = await queue();
     assert.equal((await claimCall(db, bob, { ...claim(), sessions: [], root: slot(1) }, canWrite)).lease?.id, other);
-    const o = await Promise.race([out, sleep(10_000).then(() => null)]);
+    const o = await Promise.race([out, sleep(60_000).then(() => null)]);
     if (o === null) { await withdrawCall(db, followUp, "test over", ["queued"]); await out.catch(() => {}); }
     assert.equal(o?.state, "unclaimed", "the caller asks again in a fresh session instead of waiting for the slot");
     assert.match((o as { why: string }).why, /slot holding the session/);
@@ -821,6 +855,7 @@ describe("user-local remote calls", async () => {
   test("each Task Runner of one user has room and leases up to its own Max calls at once", async () => {
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
     await db.run(db.k.insertInto("access").values({ login: "gwen", role: "maintainer" }));
+    await grantWrite(db, "gwen");
     const [two, five] = await mapSeq([2, 5], async (max) => {
       const c: Caller = { tokenId: (await createToken(db, "gwen", `runner-${max}`, { kind: "runner" })).row.id, login: "gwen", role: "maintainer" };
       await runnersApi.settings(db, req("gwen", "maintainer", { id: c.tokenId, maxCalls: max }));
@@ -832,7 +867,6 @@ describe("user-local remote calls", async () => {
       await storeStatus(db, c.tokenId, "gwen", parseStatus(status));
       await markHelperIdle(db, c, { now: Date.now(), tiers: ["top"] });
     }
-    await db.run(db.k.insertInto("repo_permissions").values({ login: "gwen", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
     assert.equal(await remoteRoom(db, 0) - before, 7, "2 and 5, not one limit for the user");
     for (let i = 0; i < 9; i++) {
       await enqueueCall(db, { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1,
@@ -888,6 +922,7 @@ describe("user-local remote calls", async () => {
     const noWrite = async () => false;
     const runner = async (login: string): Promise<Caller> => {
       await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+      await grantWrite(db, login);
       return { tokenId: (await createToken(db, login, "helper", { kind: "runner" })).row.id, login, role: "maintainer" };
     };
     const mira = await runner("mira");
