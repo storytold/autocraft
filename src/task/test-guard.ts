@@ -106,7 +106,7 @@ function rustTokenSpans(src: string): { t: string; at: number }[] | null {
     }
     const glued = lastPunctEnd === i && (COMPOUND.has(run.slice(-1) + ch) || COMPOUND.has(run.slice(-2) + ch));
     out.push(`${glued ? "~" : "p:"}${ch}`);
-    run = lastPunctEnd === i ? run + ch : ch;
+    run = lastPunctEnd === i ? run.slice(-1) + ch : ch;
     lastPunctEnd = i + 1;
     i++;
   }
@@ -117,11 +117,11 @@ function rustTokenSpans(src: string): { t: string; at: number }[] | null {
 type SideLine = { text: string; changed: boolean; line: number };
 /**
  * An attribute on one side of a hunk: `line` is the file line of its `#`, `fn` the function and `mod` the module it sits on when
- * the hunk shows it, `start` and `end` its token range (end exclusive), `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
+ * the hunk shows it, `body` its tokens, `lints` the lint paths an `allow(...)` or `expect(...)` inside it names.
  */
 type HunkAttr = {
   name: string; last: string; idents: Set<string>; inner: boolean; changed: boolean; line: number; text: string; fn: string | null; mod: string | null;
-  start: number; end: number; body: string; lints: string[];
+  body: string; lints: string[];
 };
 
 /** The two sides of each hunk of one file's patch (hunk bodies only; file headers are skipped). */
@@ -186,7 +186,7 @@ function sideAttrs(lines: SideLine[]): HunkAttr[] {
     }
     const from = code[i]!.line, to = code[Math.min(end, code.length) - 1]!.line;
     out.push({
-      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, start: i, end, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
+      name, last, idents: new Set(body.flatMap((x) => ident(x.t) ?? [])), inner, fn, mod, body: body.map((x) => x.t).join(" "), lints: lintPaths(body),
       changed: lines.slice(from, to + 1).some((l) => l.changed), line: lines[from]!.line, text: lines[from]!.text.trim().slice(0, 160),
     });
   }
@@ -299,87 +299,110 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
   return out;
 }
 
-/** The entry of a declaration without configuration attributes that a resolution may adapt or drop: in a block under plain `cfg(test)`, or in one that is no module, impl or trait. */
-export const LOOSE = "~";
+/** Whether an attribute's tokens name `cfg` or `cfg_attr` anywhere. */
+const namesCfg = (attr: { t: string }[]): boolean => attr.some((x) => /^(cfg|cfg_attr)$/.test(ident(x.t) ?? ""));
+const PAIR: Record<string, string> = { "p:)": "p:(", "p:]": "p:[", "p:}": "p:{" };
 
 /**
- * The items of a file by path: its enclosing blocks (`mod x`, a function's name, an impl's header) and its own name, joined by line
- * ends. A function is its name and a module `mod <name>`; any other item, statement or field is `~` and its first tokens; a file's
- * or block's inner configuration attributes are `#!`. Each declaration of a path has one entry, in file order: the configuration
- * attributes other than `cfg(test)` of the blocks around it and then its own, or with none of these LOOSE or "".
+ * The test modules at the root of a Rust file (`#[cfg(test)]` and no other configuration attribute) that a conflict resolution has
+ * with their whole text as the merge of both sides has them; none unless the rest holds too. No such module is missing. What else
+ * has a configuration attribute, whole and with all that opens the blocks around it, is in file order as on the one side that
+ * changed it, and none of it is there without its attribute more often than the merge has that name (`struct Keys`, `let x`). A
+ * file that does not lex, a bracket that does not match and a module name used twice leave none.
  */
-export type RustItems = Map<string, string[]>;
+export function mergedTestMods(now: string, ours: string, theirs: string, fork: string): Set<string> {
+  // A token, and a pair of earlier ids, has one id over all four files: equal ids are equal token sequences.
+  const ids = new Map<string | number, number>();
+  const id = (key: string | number): number => { const had = ids.get(key) ?? ids.size + 1; if (had > ids.size) ids.set(key, had); return had; };
+  const pair = (a: number, b: number): number => id(a * 2 ** 26 + b);
+  const chain = (tokens: { t: string }[]): number => tokens.reduce((n, x) => pair(n, id(x.t)), 0);
 
-/** The path part of the block that opens after `head`; null for one that is no item (a match, a loop). */
-function blockPart(head: Code): string | null {
-  const k = head.findIndex((x) => /^i:(fn|mod|impl|trait|struct|enum|macro_rules)$/.test(x.t));
-  if (k < 0) return null;
-  if (head[k]!.t === "i:impl") return head.slice(k).map((x) => x.t).join(" ");
-  const kind = ident(head[k]!.t), name = ident(head[kind === "macro_rules" ? k + 2 : k + 1]?.t);
-  return name === null ? null : kind === "fn" ? name : `${kind} ${name}`;
-}
-
-/** The name of what starts at `i`; null for a function or module, and for a `use`, which the compiler checks and merges often join. */
-function otherItem(code: Code, i: number): string | null {
-  if (code[i]?.t === "i:pub") i = code[i + 1]?.t === "p:(" ? closing(code, i + 1) + 1 : i + 1;
-  if (code[i]?.t === "i:use") return null;
-  const impl = code[i]?.t === "i:impl" || (code[i]?.t === "i:unsafe" && code[i + 1]?.t === "i:impl");
-  let j = i;
-  for (; j < code.length; j++) {
-    const t = code[j]!.t;
-    if (t === "p:{" || t === "p:;") break;
-    if (!impl && (t === "p:=" || t === "p:(" || t === "p:," || t === "p:}" || (t === "p::" && code[j + 1]?.t !== "~:"))) break;
-  }
-  const name = code.slice(i, j).map((x) => x.t);
-  return !impl && (name.includes("i:fn") || name.includes("i:mod")) ? null : `~${name.join(" ")}`;
-}
-
-function rustItems(code: Code, attrs: HunkAttr[]): RustItems {
-  const out: RustItems = new Map();
-  const at = new Map(attrs.map((a) => [a.start, a]));
-  const shuts = (body: string): boolean => body !== "i:cfg p:( i:test p:)";
-  /**
-   * The open brackets: `under` holds the attributes other than `cfg(test)` around what is in it, `loose` whether an item without
-   * any is LOOSE, `head` starts the item being read, and `own` holds that item's configuration attributes so far.
-   */
-  type Block = { part: string | null; brace: boolean; under: string[]; loose: boolean; head: number; own: string[] };
-  const open: Block[] = [{ part: null, brace: true, under: [], loose: false, head: 0, own: [] }];
-  const add = (name: string, own: string[]): void => {
-    const path = [...open.flatMap((b) => b.part ?? []), name].join("\n"), b = open[open.length - 1]!;
-    out.set(path, [...out.get(path) ?? [], [...b.under, ...own.toSorted()].join("\n") || (b.loose ? LOOSE : "")]);
+  const read = (src: string) => {
+    const spans = rustTokenSpans(src);
+    if (!spans) return null;
+    const code = spans.flatMap((x, line) => (/^c:/i.test(x.t) ? [] : [{ t: x.t, line }])); // line: the index in spans
+    const tests = new Map<string, number>(), bare = new Map<number, number>(), guarded = new Set<number>();
+    /** The last token of the attribute at `i`, or -1. */
+    const attrEnd = (i: number): number => {
+      const at = code[i + 1]?.t === "p:!" ? i + 2 : i + 1;
+      return code[i]?.t === "p:#" && code[at]?.t === "p:[" ? closing(code, at) : -1;
+    };
+    const testMod = (start: number): { name: string; end: number } | null => {
+      let i = start, own = "";
+      for (let end = attrEnd(i); end >= 0; i = end + 1, end = attrEnd(i)) {
+        const attr = code.slice(i, end + 1);
+        if (attr[1]!.t === "p:!") return null;
+        if (namesCfg(attr)) own += attr.map((x) => x.t).join(" ");
+      }
+      if (code[i]?.t === "i:pub") i = code[i + 1]?.t === "p:(" ? closing(code, i + 1) + 1 : i + 1;
+      const name = ident(code[i + 1]?.t), end = code[i + 2]?.t === "p:{" ? closing(code, i + 2) : code[i + 2]?.t === "p:;" ? i + 2 : -1;
+      return own === "p:# p:[ i:cfg p:( i:test p:) p:]" && code[i]?.t === "i:mod" && name !== null && end >= 0 ? { name, end } : null;
+    };
+    /** An open bracket: what is around its content, the statement being read and those before it, whether that one has a cfg; its leading name (null once ended), and whether that has one. */
+    const block = (open: string, around: number, macro: boolean) => ({ open, around, macro, seg: 0, all: 0, cfg: false, name: 0 as number | null, guard: false });
+    const open = [block("", 0, false)];
+    let rest = 0;
+    for (let i = 0; i <= code.length; i++) {
+      const b = open[open.length - 1]!, up = open[open.length - 2], t = code[i]?.t ?? "", attr = attrEnd(i), mod = up || b.seg ? null : testMod(i);
+      if (open.length > 256 || ids.size > 2 ** 23) return null;
+      const endName = (): void => {
+        if (b.name !== null && b.guard) guarded.add(b.name);
+        else if (b.name !== null) bare.set(b.name, (bare.get(b.name) ?? 0) + 1);
+        b.name = null;
+      };
+      const endSeg = (x: typeof b): void => {
+        if (x.cfg) rest = pair(pair(rest, x.around), x.seg);
+        Object.assign(x, { all: pair(x.all, x.seg), seg: 0, cfg: false });
+      };
+      if (mod) {
+        let from = code[i]!.line;
+        while (/^(c:\/\/\/|C:\/\*\*)/.test(spans[from - 1]?.t ?? "")) from--;
+        if (tests.has(mod.name)) return null;
+        tests.set(mod.name, chain(spans.slice(from, code[mod.end]!.line + 1)));
+        i = mod.end;
+      } else if (attr >= 0) {
+        const tokens = code.slice(i, attr + 1), cfg = namesCfg(tokens), a = chain(tokens);
+        i = attr;
+        if (tokens[1]!.t !== "p:!") Object.assign(b, { seg: pair(b.seg, a), ...(cfg && { cfg, name: 0, guard: true }) });
+        else {
+          Object.assign(b, { around: pair(b.around, a), all: pair(b.all, a) });
+          if (cfg && up) up.cfg = true;
+          else if (cfg) rest = pair(rest, a);
+        }
+      } else if (OPEN.has(t)) {
+        if (b.name || t === "p:{") endName();
+        open.push(block(t, pair(pair(b.around, b.seg), id(t)), b.macro || code[i - 1]?.t === "p:!" || code[i - 2]?.t === "p:!"));
+      } else if (CLOSE.has(t) || !t) {
+        if (b.name) endName();
+        endSeg(b);
+        if (!up || b.open !== PAIR[t]) { if (up || t) return null; break; }
+        open.pop();
+        up.seg = pair(up.seg, pair(id(t), b.all));
+        if (t === "p:}") Object.assign(up, { name: 0, guard: false });
+        // In a macro's body, and before what goes on with it (`else`, an operator), a block does not end the statement.
+        if (t === "p:}" && !up.macro && /^(p:#$|i:(?!(else|as)$))/.test(code[i + 1]?.t ?? "")) endSeg(up);
+      } else {
+        b.seg = pair(b.seg, id(t));
+        const next = t === "p:;" || t === "p:,";
+        if (next || /^p:[=<>]$/.test(t) || (t === "p::" && code[i + 1]?.t !== "~:")) { if (b.name) endName(); }
+        else if (b.name !== null && t !== "i:pub") b.name = pair(t === "i:fn" ? 0 : b.name, id(t));
+        if (next) Object.assign(b, { name: 0, guard: false });
+        if (t === "p:;" && !b.macro) endSeg(b);
+      }
+    }
+    const names = [...tests.keys()].map((name) => chain([{ t: "i:mod" }, { t: `i:${name}` }]));
+    if (names.some((x) => bare.has(x) || guarded.has(x))) return null;
+    return { tests, rest, bare, guarded: new Set([...guarded, ...names]) };
   };
-  for (let i = 0; i < code.length; i++) {
-    const b = open[open.length - 1]!, t = code[i]!.t, a = at.get(i);
-    if (a) {
-      // Not right after the item's start or another attribute of it: the next variant or arm, which no `;` or `}` parts.
-      if (b.head !== i) b.own = [];
-      if (gates(a) && a.inner) {
-        add("#!", [a.body]);
-        if (shuts(a.body)) b.under = [...b.under, a.body];
-        else b.loose = true;
-      } else if (gates(a)) b.own.push(a.body);
-      b.head = a.end;
-      i = a.end - 1;
-      continue;
-    }
-    if (b.head === i && (b.brace || b.own.length) && !CLOSE.has(t) && t !== "p:;") {
-      const other = otherItem(code, i);
-      if (other !== null) add(other, b.own);
-    }
-    if (OPEN.has(t)) {
-      const brace = t === "p:{", part = brace ? blockPart(code.slice(b.head, i)) : null, own = brace ? b.own : [];
-      const loose = b.loose || !/^(mod |trait |i:impl )/.test(part ?? "") || own.some((x) => !shuts(x));
-      open.push({ part, brace, under: [...b.under, ...own.filter(shuts)], loose, head: i + 1, own: [] });
-    } else if (CLOSE.has(t) && open.length > 1) {
-      open.pop();
-      if (t === "p:}") Object.assign(open[open.length - 1]!, { head: i + 1, own: [] });
-    } else if (t === "p:;" || (t === "p:," && /^(struct|enum) /.test(b.part ?? ""))) Object.assign(b, { head: i + 1, own: [] });
-    else if (t === "i:fn" || t === "i:mod") {
-      const name = ident(code[i + 1]?.t);
-      if (name !== null) add(t === "i:fn" ? name : `mod ${name}`, b.own);
-    }
-  }
-  return out;
+
+  const [n, o, t, f] = [now, ours, theirs, fork].map(read);
+  if (!n || !o || !t || !f) return new Set();
+  type Side = typeof n;
+  const merged = (of: (s: Side) => number | undefined): boolean => (of(n) === of(o) && (of(t) === of(o) || of(t) === of(f))) || (of(n) === of(t) && of(o) === of(f));
+  const count = (s: Side, name: number): number => s.bare.get(name) ?? 0;
+  const kept = merged((s) => s.rest) && [n, o, t, f].every((s) => [...s.tests.keys()].every((k) => merged((x) => x.tests.get(k)))
+    && [...s.guarded].every((k) => count(n, k) <= count(o, k) + count(t, k) - count(f, k)));
+  return new Set(kept ? n.tests.keys() : []);
 }
 
 /** What a whole Rust file holds of tests, read as rustAttrChange reads a hunk side. */
@@ -391,8 +414,6 @@ export type RustTests = {
   bodies: Map<string, string[]>;
   /** The configuration attributes on test code, `<attribute tokens>@<test function or mod name>`, or `@` with none shown. */
   cfgs: string[];
-  /** The items of the file and the configuration attributes they are under (rustItems). */
-  items: RustItems;
 };
 
 /** The tests of a whole Rust file. `testFile`: as in rustAttrChange. */
@@ -417,7 +438,7 @@ export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTest
     bodies.set(name, [...bodies.get(name) ?? [], code.slice(i + 2, close + 1).map((x) => x.t).join(" ")]);
     i = close;
   }
-  return { tests, mods, bodies, cfgs, items: rustItems(code, attrs) };
+  return { tests, mods, bodies, cfgs };
 }
 
 /** JavaScript and TypeScript sources, whose added lines the gate reads for silenced type checks and lints (nodeSilencing). */

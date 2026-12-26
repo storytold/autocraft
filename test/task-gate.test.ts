@@ -275,22 +275,12 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   // Two modules get their line, and a third loses its own: the hunk counts one added line, on a module that is right.
   const lost = "@@ -1,10 +1,8 @@\n pub mod page;\n #[cfg(test)]\n-<<<<<<< ours\n mod a_tests;\n-#[cfg(test)]\n mod c_tests;\n-=======\n+#[cfg(test)]\n mod b_tests;\n->>>>>>> theirs\n+#[cfg(test)]\n mod old_tests;\n pub fn last() {}";
   await refused({ ours: lib(a, under("c_tests"), old), theirs: lib(b, old), fork: lib(old), result: lib(a, "mod c_tests;", b, old) }, lost, "mod old_tests");
-  // One side's change undone by taking the item as the merge base had it.
-  const off = under("a_tests", "any()"), offAgain = "@@ -1,4 +1,4 @@\n pub mod page;\n-#[cfg(test)]\n+#[cfg(any())]\n mod a_tests;\n pub fn last() {}";
-  await refused({ ours: lib(off), theirs: lib(a), fork: lib(off), result: lib(off) }, offAgain, "mod a_tests");
-  await refused({ ours: lib(a), theirs: lib(off), fork: lib(off), result: lib(off) }, offAgain, "mod a_tests");
-  // An item one side deleted brought back, and one side's condition taken where both sides changed it.
+  // A module one side deleted brought back.
   const padded = (first: string, last: string) => lib(first, "pub fn mid() {}", last);
   await refused({ ours: padded(a, "mod o;"), theirs: padded("", "mod q;"), fork: padded(a, ""), result: padded(a, "mod o;\nmod q;") }, "@@ -1,2 +1,4 @@\n pub mod page;\n+#[cfg(test)]\n+mod a_tests;\n pub fn mid() {}", "mod a_tests");
-  await refused({ ours: lib(off), theirs: lib(under("a_tests", "all(test, unix)")), fork: lib(a), result: lib(off) },
-    "@@ -1,9 +1,4 @@\n pub mod page;\n-<<<<<<< ours\n #[cfg(any())]\n-=======\n-#[cfg(all(test, unix))]\n->>>>>>> theirs\n mod a_tests;\n pub fn last() {}", "mod a_tests");
-  // A test both sides compile, put under an attribute the hunk names on a module that is right: a bare name, then one of two.
-  const t = "#[test]\nfn t() {}", hiddenT = `#[cfg(windows)]\n${t}`, [wa, wb] = [under("a_tests", "windows"), under("b_tests", "windows")];
-  const hides = "@@ -1,10 +1,9 @@\n pub mod page;\n #[cfg(windows)]\n-<<<<<<< ours\n-mod a_tests;\n-=======\n-mod b_tests;\n->>>>>>> theirs\n #[test]\n fn t() {}\n+#[cfg(windows)]\n+mod a_tests;\n+#[cfg(windows)]\n+mod b_tests;\n pub fn last() {}";
-  const inY = `mod y {\n${t}\n}`;
-  for (const more of [[], [inY]]) await refused({ ours: lib(wa, t, ...more), theirs: lib(wb, t, ...more), fork: lib(t, ...more), result: lib(hiddenT, wa, wb, ...more) }, hides, "mod a_tests");
   // The whole file, or a product impl, put under an attribute; a bare test that swaps with its namesake in a module, or moves into
   // a module under an attribute.
+  const t = "#[test]\nfn t() {}", hiddenT = `#[cfg(windows)]\n${t}`;
   const swaps = shared("b_tests", "a_tests"), impl = "impl Keys {\n}", w = `#[cfg(windows)]\nmod w {\n${t}\n}`;
   await refused({ ...swapped, result: `#![cfg(windows)]\n${swapped.result}` }, swaps, "mod a_tests");
   await refused({ ours: lib(a, impl), theirs: lib(b, impl), fork: lib(impl), result: lib(b, a, `#[cfg(test)]\n${impl}`) }, swaps, "mod a_tests");
@@ -309,6 +299,11 @@ test("a conflict resolution may give a test module the cfg line one side has it 
   await wide(pair("unix", "windows"), pair("windows", "unix"));
   // An item one side deleted, brought back without its attribute.
   await wide(["#[cfg(unix)]\npub struct Product;"], ["pub struct Product;"], []);
+  // A test module that moves into an arm of a macro, or into a macro that drops it.
+  for (const into of [(x: string) => `cfg_if! {\n    if #[cfg(any())] {\n    } else {\n${x}\n    }\n}`, (x: string) => `skip! {\n${x}\n}`]) await wide([old, into("")], [into(old)]);
+  // An item with its own attribute that moves between two blocks of one name, of which one is under an attribute.
+  const step = '#[cfg(any(test, feature = "sim"))]\npub fn step() {}', inImpl = (inner: string) => `impl Keys {\n${inner}\n}`;
+  await wide([inImpl(step), `#[cfg(test)]\n${inImpl("")}`], [inImpl(""), `#[cfg(test)]\n${inImpl(step)}`]);
   // A name declared twice, whose attributes cannot be told apart, and a task that resolves no conflict.
   const twice = `mod unix {\n    mod a_tests;\n}`;
   await refused({ ...swapped, ours: lib(twice, a), result: lib(twice, b, a) }, shared("b_tests", "a_tests"), "mod a_tests");

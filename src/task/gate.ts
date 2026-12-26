@@ -15,7 +15,7 @@ import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { slugOf } from "../owners.ts";
-import { LOOSE, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
+import { mergedTestMods, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
 import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
@@ -600,10 +600,10 @@ export function testLosses(diff: GateInput["diff"]): { files: string[]; cfgs: { 
 }
 
 /** The tests a side holds over every file of ChangeContext.rust; null when a file there could not be read. */
-type Whole = { files: Map<string, string>; tests: Map<string, number>; mods: Map<string, number>; bodies: Map<string, string[]>; cfgs: Map<string, string[]>; items: Map<string, RustTests["items"]> };
+type Whole = { files: Map<string, string>; tests: Map<string, number>; mods: Map<string, number>; bodies: Map<string, string[]>; cfgs: Map<string, string[]> };
 
 function wholeAt(rust: Map<string, FileSides>, pick: (s: FileSides) => Side): Whole | null {
-  const w: Whole = { files: new Map(), tests: new Map(), mods: new Map(), bodies: new Map(), cfgs: new Map(), items: new Map() };
+  const w: Whole = { files: new Map(), tests: new Map(), mods: new Map(), bodies: new Map(), cfgs: new Map() };
   for (const [path, sides] of rust) {
     const src = pick(sides);
     if (src === "unreadable") return null;
@@ -615,7 +615,6 @@ function wholeAt(rust: Map<string, FileSides>, pick: (s: FileSides) => Side): Wh
     for (const n of t.mods) w.mods.set(n, (w.mods.get(n) ?? 0) + 1);
     for (const [n, b] of t.bodies) w.bodies.set(n, [...w.bodies.get(n) ?? [], ...b]);
     w.cfgs.set(path, t.cfgs);
-    w.items.set(path, t.items);
   }
   return w;
 }
@@ -628,7 +627,7 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
- * A conflict resolution also loses no test configuration on an item it leaves as the merge of both sides has it (asMerged).
+ * A conflict resolution also loses no test configuration on a test module it leaves as the merge of both sides has it (asMerged).
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -655,32 +654,13 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   };
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
-  /**
-   * Whether a conflict resolution leaves the function or module `target` with the configuration attributes the merge of both sides
-   * gives it: git's conflict regions share attribute lines between items, so the hunk alone shows a change where there is none. An
-   * item takes one side's attributes when the other side has the same or left them as the merge base has them. The hunk's count of
-   * equal attributes can name one item for a line another gained or lost, so every item of the file with such an attribute, its own or
-   * of a block around it, after the resolution or on a side has to pass, declaration by declaration. So has an item the resolution
-   * has fewer of outside test modules than a side: it can have gone into one. The hunk names the target without its path: not for a
-   * target with none, or whose items of that name differ.
-   */
+  const mergedMods = new Map<string, Set<string>[]>();
+  /** Whether a conflict resolution leaves the module `target` as the merge has it: git's conflict regions share attribute lines between modules, so the hunk alone shows a change where there is none. */
   const asMerged = (path: string, target: string | null): boolean => {
-    if (input.task.kind !== "conflict" || target === null || !parents.length || !commit || !base) return false;
-    const bare = (g: string): boolean => g === "" || g === LOOSE;
-    const named = [...commit.items.get(path) ?? []].filter(([k]) => k.split("\n").at(-1) === target).flatMap(([, x]) => x);
-    if (!named.length || named.some(bare) || new Set(named).size > 1) return false;
-    return parents.every((p, i) => {
-      const fork = forks[i];
-      if (!p || !fork) return false;
-      const sides = [commit, base, p, fork].map((w) => w.items.get(path));
-      return [...new Set(sides.slice(0, 3).flatMap((s) => [...s?.keys() ?? []]))].every((name) => {
-        const guards = sides.map((s) => s?.get(name));
-        const [kept, ...had] = guards.slice(0, 3).map((g) => g?.filter((x) => x === "").length ?? 0);
-        if (guards.slice(0, 3).every((g) => !g || g.every(bare)) && kept! >= Math.max(...had)) return true;
-        const [now, ours, theirs, was] = guards.map((g) => g?.join("\0"));
-        return (now === ours && (theirs === ours || theirs === was)) || (now === theirs && ours === was);
-      });
-    });
+    if (input.task.kind !== "conflict" || !target?.startsWith("mod ") || !parents.length) return false;
+    const src = (w: Whole): string => w.files.get(path) ?? "";
+    if (!mergedMods.has(path)) mergedMods.set(path, parents.map((p, i) => (commit && base && p && forks[i] ? mergedTestMods(src(commit), src(base), src(p), src(forks[i])) : new Set())));
+    return mergedMods.get(path)!.every((mods) => mods.has(target.slice(4)));
   };
   return {
     test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
