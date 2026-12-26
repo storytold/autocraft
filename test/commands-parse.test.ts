@@ -201,10 +201,10 @@ test("after a close's colon, the words are its closing comment; words that doubt
   }
   assert.deepEqual(closeOf("close: thanks"), { word: "close" }, "a tail of only thanks adds no comment");
   // A command on a later line is the router's, not part of the comment; a line of prose stays in it.
-  for (const twoCommands of ["close: fixed by #121\nmerge photocraft#5", "close: fixed by #121\n\nmerge photocraft#5", "close as not planned: out of scope\nreview photocraft#5", "close: fixed by #121\nplease merge photocraft#5", "close: fixed by #121\nmerge photocraft#5 please", "close: fixed by #121\nmerge photocraft#5, thanks", "close:\nmerge photocraft#5", "close as completed:\nmerge photocraft#5", "close:\n\nmerge photocraft#5"]) {
+  for (const twoCommands of ["close: fixed by #121\nmerge photocraft#5", "close: fixed by #121\n\nmerge photocraft#5", "close as not planned: out of scope\nreview photocraft#5", "close: fixed by #121\nplease merge photocraft#5", "close: fixed by #121\nmerge photocraft#5 please", "close: fixed by #121\nmerge photocraft#5, thanks", "close:\nmerge photocraft#5", "close as completed:\nmerge photocraft#5", "close:\n\nmerge photocraft#5", "close: fixed by #121\nask author for a sample file", "close: fixed by #121\nask the author: please attach logs", "close: fixed by #121\nplease ask author for a sample file", "close: fixed by #121\nask author or ask the reporter to attach logs", "close:\nask author for a sample file"]) {
     assert.equal(parse(twoCommands, { repo: "photocraft" }).kind, "ambiguous", twoCommands);
   }
-  for (const second of ["merge photocraft#5", "please merge photocraft#5"]) {
+  for (const second of ["merge photocraft#5", "please merge photocraft#5", "ask author for a sample file"]) {
     assert.equal(parseComment(`@autocraft close: fixed by #121\n@autocraft ${second}`, "autocraft", { repo: "photocraft" })?.kind, "ambiguous", second);
   }
   assert.deepEqual(closeOf("close:\nThe loader resumes correctly now."), { word: "close", comment: "The loader resumes correctly now." });
