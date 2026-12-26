@@ -1020,6 +1020,24 @@ test("a check that only some cars run passes when its job is skipped, unless a j
   assert.deepEqual([lands([...green, ...old, ...pick_(61, 1)]), lands([...green, ...old, ...pick_(61, 30)]), lands([...green, ...old, ...pick_(40, 1)])], [false, true, true]);
 });
 
+test("a car that fails only as the default branch does lands when a job it does not need was skipped before anything broke", () => {
+  /** A check whose attempts ended so many minutes ago. */
+  const at = (name: string, runs: Run[], ...ago: number[]) => check(name, ...runs).map((one) => ({ ...one, attempts: one.attempts.map((attempt, i) => ({ ...attempt, startedAt: NOW - (ago[i]! + 9) * MIN, endedAt: NOW - ago[i]! * MIN })) }));
+  const lands = (...checks: Check[][]) => {
+    const s = oneCar(3, [], { tips: [probed(["t1"])] });
+    s.train.expected.push({ name: "windows / test 1/2", app: "ci", usualMs: 60 * MIN, maySkip: true });
+    s.tips = [tip("car1", checks.flat()), ...s.tips.slice(1)];
+    return landings(step(s)).length === 1;
+  };
+  const red = at("test", [["t1"], ["t1"]], 40, 20), skipped = (ago: number) => at("windows", ["skipped"], ago);
+  // The summary broke only because "test" did.
+  assert.equal(lands(red, skipped(60), at("tested / CI passed", ["build", "build"], 39, 19)), true);
+  assert.deepEqual([lands(red, skipped(40)), lands(red, skipped(30)), lands(red, skipped(20))], [false, false, false], "it may stand behind a run of the broken job");
+  assert.equal(lands(red, skipped(60), at("pick", ["setup"], 60)), false, "another job broke when it was skipped");
+  assert.equal(lands(red, skipped(60), at("pick", ["cancelled"], 55)), false, "the run may have been cancelled before the skip");
+  assert.equal(lands(at("test", [["t1"], ["t1"]], 40, 0), skipped(60)), false, "the skip behind the last break may not be listed yet");
+});
+
 test("a check with paths is not needed by a car known to change none of them, unless it is there or no other check would be left", () => {
   const paths = ["book/**"], touches = [{ paths, head: "main0", any: false }];
   const lands = (o: { more?: Partial<Tip>; checks?: Check[]; only?: boolean } = {}) => {

@@ -91,16 +91,21 @@ export function attemptsFor(checks: Check[], want: Want): Attempt[] {
 }
 
 /**
- * Whether the check was skipped because this commit does not need it. A job is also skipped behind one that broke. Once that one has
- * passed in a rerun the skip is out of date, and GitHub starts or skips the job again: until then the answer is "not yet".
+ * Whether the check was skipped because this commit does not need it. A job is also skipped behind one that broke, but never before that
+ * one ended: a skip that is clearly older than every break of the checks that are still broken has nothing to do with them. Once the
+ * broken one has passed in a rerun the skip is out of date, and GitHub starts or skips the job again: until then the answer is "not yet".
  */
 export function skipCounts(checks: Check[], want: Want, now: number): "yes" | "not yet" | "no" {
   const skip = attemptsFor(checks, want).at(-1);
   if (!want.maySkip || skip?.state !== "skipped") return "no";
   const others = checks.filter((check) => check.app === want.app);
-  if (others.some(({ attempts }) => broke(attempts.findLast(finished)))) return "no";
-  const before = (attempt: Attempt) => (attempt.endedAt ?? 0) <= (skip.endedAt ?? now) + MIN_MS;
-  const repaired = others.filter(({ attempts }) => attempts.some((attempt) => broke(attempt) && before(attempt)));
+  const before = (at: number | null) => (at ?? 0) <= (skip.endedAt ?? now) + MIN_MS;
+  const broken = others.filter(({ attempts }) => broke(attempts.findLast(finished)));
+  // Cancelling a run skips its waiting jobs at once, while the running ones may take minutes to end.
+  if (broken.some(({ attempts }) => attempts.some((one) => broke(one) && before(one.state === "cancelled" ? one.startedAt : one.endedAt)))) return "no";
+  // The skip may be that of an earlier run, and the one behind this break is not listed yet.
+  if (broken.some(({ attempts }) => now - (attempts.findLast(finished)?.endedAt ?? now) < MIN_MS)) return "not yet";
+  const repaired = others.filter(({ attempts }) => attempts.some((attempt) => broke(attempt) && before(attempt.endedAt)));
   const since = Math.max(...repaired.map(({ attempts }) => attempts.at(-1)?.endedAt ?? now));
   return now - since < FOLLOWS_MS && since > (skip.endedAt ?? 0) ? "not yet" : "yes";
 }
