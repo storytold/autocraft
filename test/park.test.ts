@@ -71,7 +71,10 @@ async function setup(park: boolean) {
   // The test scale shortens the lease's idle window to about a second and nothing here heartbeats: on a loaded machine the
   // statements between the claim and the submit can outlast it. The submit is judged at the time just before the last claim.
   let claimingAt = 0;
-  const lease = async () => { claimingAt = Date.now(); return (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease!; };
+  // `at` is the claim's time: a parked call stays offered only until its caller stamp (the park's `wake_at`) plus the caller-stale
+  // window, so a test that claims after a park passes the stamp when a stall (a cold first statement on a loaded Postgres) could
+  // push the claim past it.
+  const lease = async (at: number = Date.now()) => { claimingAt = at; return (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true, at)).lease!; };
   /** The Task Runner's reply to the call it leased last. */
   const submit = async (secret: string) => await submitCall(db, secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }, claimingAt);
   return { t, db, task, run, jobId, calls, job, lease, submit, bob };
@@ -116,7 +119,7 @@ test("a task run waiting for a Task Runner parks its job; it sleeps through the 
   assert.equal((await loadRun(s.db, s.run.id))!.endedAt, null, "the run stays open");
 
   // A Task Runner takes the call: the job sleeps on, and the reply's transaction wakes it.
-  const lease = await s.lease();
+  const lease = await s.lease(Math.min(Date.now(), Date.parse(parked.wake_at!)));
   assert.equal(lease.id, call!.id);
   assert.equal((await s.job()).state, "waiting", "a running call needs nothing of its job");
   assert.deepEqual(await s.submit(lease.secret), { accepted: true });
