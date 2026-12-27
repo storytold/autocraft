@@ -16,13 +16,26 @@ test("a call past its timeout fails clearly, and the stopped worker never fails 
 
 const worker = new URL("./helpers/thread-worker.ts", import.meta.url);
 
-test('with timeFrom "start", a call\'s time counts from when it runs, not while it waits behind another call', async () => {
-  const t = new ThreadCall<{ ms: number }, number>(worker, "test", undefined, { timeoutMs: 2000, timeFrom: "start" });
+test('with timeFrom "start", a call\'s time counts from when it runs, not while it waits behind another call', async (ctx) => {
+  // The test moves the timeout's clock and ends each call itself, so a slow worker start or a busy node changes nothing.
+  ctx.mock.timers.enable({ apis: ["setTimeout"] });
+  const t = new ThreadCall<{ gate: Int32Array }, number>(worker, "test", undefined, { timeoutMs: 2000, timeFrom: "start" });
+  const held = () => new Int32Array(new SharedArrayBuffer(4));
+  const release = (gate: Int32Array, answer: number) => {
+    Atomics.store(gate, 0, answer);
+    Atomics.notify(gate, 0);
+  };
   try {
-    // The worker's start is not part of what this test measures.
-    assert.equal(await t.call({ ms: 0 }), 0);
-    // Each call takes less than the timeout; the second waits for the first, and both together take more.
-    assert.deepEqual(await Promise.all([t.call({ ms: 1200 }), t.call({ ms: 1200 })]), [1200, 1200]);
+    const [first, second] = [held(), held()];
+    const running = t.call({ gate: first });
+    const queued = t.call({ gate: second });
+    // Each call is on the worker for less than the timeout; the second waits for the first, and both together take more.
+    ctx.mock.timers.tick(1500);
+    release(first, 1);
+    assert.equal(await running, 1);
+    ctx.mock.timers.tick(1500);
+    release(second, 2);
+    assert.equal(await queued, 2);
   } finally {
     await t.close();
   }
