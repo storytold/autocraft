@@ -123,7 +123,9 @@ test("a task run's session costs statements per reply and tool call, not per pol
   // on Postgres, and about eight statements on SQLite.
   const slack = 2 * (long.stats.roundTrips > 0 ? 2 : 8);
   assert.ok(c6 + slack >= c2, `four more tool calls cost no less: ${c6} against ${c2}`);
-  assert.ok(cLong - c6 <= c6 - c2 + slack, `the long hold adds no more than four tool calls do: ${cLong} against ${c6}, and ${c6} against ${c2}`);
+  // What the four tool calls add is never below nothing: when only the six-tool run's replies came in one read each with the
+  // lease's end, c6 - c2 is negative, and as an allowance it would count that noise against the long hold a second time.
+  assert.ok(cLong - c6 <= Math.max(0, c6 - c2) + slack, `the long hold adds no more than four tool calls do: ${cLong} against ${c6}, and ${c6} against ${c2}`);
   // A cost per poll interval of the wait would grow with the hold: three times the hold costs what the hold costs.
   assert.ok(Math.abs(cLonger - cLong) <= slack, `a hold three times as long costs the same: ${cLonger} against ${cLong}`);
 });

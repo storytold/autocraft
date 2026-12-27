@@ -125,8 +125,9 @@ test("a leader that stops renewing is replaced once its lease expires; its write
     const db = await t.open();
     let standby = false;
     let b: Lease | null = null;
-    // The fence is this process's, so B writes no status while the test swaps it.
-    const bWon = elect(db, "runner", { ...RUNNING, beatMs: 600_000, url: t.target, holder: "b", replicas: 2, signal: stop.signal, onStandby: () => (standby = true) }).then((l) => (b = l));
+    // The fence is this process's, so B writes no status while the test swaps it. B's own lease and loss time are long: its
+    // lease thread starts only after the takeover, on a busy machine later than RUNNING's loss time, so only a moved epoch loses it.
+    const bWon = elect(db, "runner", { ...RUNNING, leaseMs: 600_000, lossMs: 590_000, beatMs: 600_000, url: t.target, holder: "b", replicas: 2, signal: stop.signal, onStandby: () => (standby = true) }).then((l) => (b = l));
     await sleep(1_000);
     for (const end = Date.now() + 30_000; !standby && !b; await sleep(20)) assert.ok(Date.now() < end, "the second copy read the lease within 30 s");
     assert.ok(standby && !b, "the second copy waits while the first renews");
@@ -148,8 +149,11 @@ test("a leader that stops renewing is replaced once its lease expires; its write
 
     child.kill("SIGCONT");
     assert.equal(await next(), "lost", "the thawed leader notices it no longer leads");
-    await sleep(500);
-    assert.ok(!leaseB.lost.aborted, "and the new leader keeps leading");
+    // A renewal of B's after the thaw: each moves the lease's end ahead, and none does once B has lost it.
+    const expiresMs = async () => Number((await db.prepare("SELECT expires_ms FROM leader_leases WHERE role = 'runner'").get() as { expires_ms: string }).expires_ms);
+    const thawed = await expiresMs();
+    for (const end = Date.now() + 20_000; !leaseB.lost.aborted && await expiresMs() <= thawed; await sleep(20)) assert.ok(Date.now() < end, "the new leader renewed within 20 s");
+    assert.ok(!leaseB.lost.aborted, `and the new leader keeps leading (${String((leaseB.lost.reason as Error | undefined)?.message)})`);
     await leaseB.release();
   } finally {
     setFence(null);
