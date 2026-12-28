@@ -101,6 +101,12 @@ jobs:
       cache-from: type=gha,scope=rust-stable
       cache-to: type=gha,scope=rust-stable,mode=max
       timeout-minutes: 60
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      # plus the hosts this app's build reached in the audit logs.
+      egress-policy: block
+      allowed-endpoints: >
+        deb.debian.org:80
+        release-assets.githubusercontent.com:443
 
   # Toolchain image for build and workspace pods of Node repositories, pushed as
   # docker.io/<repository>:node-24. Register its digest with
