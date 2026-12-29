@@ -115,7 +115,7 @@ export class GitKilledError extends Error {
   }
 }
 
-type GitOpts = { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number };
+type GitOpts = { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number; maxOut?: number };
 
 export class Git {
   readonly dir: string;
@@ -134,13 +134,13 @@ export class Git {
 
   /**
    * git in the bare repository; `env` adds to the locked-down environment. With `app` the credentials are
-   * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` replaces the
-   * command's time limit.
+   * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` and `maxOut` replace the
+   * command's limits of time and output.
    */
   private async command(args: string[], opts: GitOpts = {}): Promise<ExecResult> {
     const app = opts.app;
     const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
-    const start: Exec = (...a) => { this.processes++; return this.run(...a); };
+    const start: Exec = (cmd, all, o) => { this.processes++; return this.run(cmd, all, { ...o, ...(opts.maxOut !== undefined && { maxOut: opts.maxOut }) }); };
     const go = () => app
       ? start("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
       : start("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
@@ -327,10 +327,11 @@ export class Git {
 
   /**
    * The merge of `base` into `head` in memory (`git merge-tree --write-tree`, no working tree): the result tree, and the
-   * conflicted paths when it has conflicts. The tree then holds conflict markers in those files.
+   * conflicted paths when it has conflicts. The tree then holds conflict markers in those files. With `from`, only what `head`
+   * changes since that commit is merged onto `base`, whatever the two share.
    */
-  async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
-    const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
+  async mergeTreeOf(head: string, base: string, from?: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
+    const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", ...(from ? [`--merge-base=${from}`] : []), head, base]);
     // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
     if (r.signal) throw new GitKilledError(`git merge-tree failed: ${failReason(r)}`);
     if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);

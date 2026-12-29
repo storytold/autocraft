@@ -10,6 +10,7 @@ import { grantWrite } from "../helpers/writers.ts";
 import { fakeTaskRunner, reportingTaskRunner } from "../fake-runner.ts";
 import { withLocalNotify } from "../helpers/local-notify.ts";
 import { putRepos } from "../helpers/repos.ts";
+import { repairMemberPr } from "../helpers/repair-git.ts";
 import { coreOn, coreRows } from "../helpers/core.ts";
 import { setup, trainDeps } from "../helpers/queue-world.ts";
 import type { Db } from "../helpers/raw-db.ts";
@@ -380,7 +381,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k waits whose time came due.
   item: async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     const at = (ms: number): string => new Date(Date.parse(T0) + ms).toISOString();
     const health = { releasedFor: [codeVersion()], layers: {}, releases: [] };
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('core_health', ?), ('core_due_at', ?)").run(JSON.stringify(health), at(INFRA_RECHECK_MS / 2));
@@ -396,7 +397,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k tool calls, served outside the job as the pool's tool host serves them. The workspace is ready at once.
   task: async (k) => {
     const w = await (await world()).repo(), head = headOf(1), now = new Date().toISOString(), db = withLocalNotify(w.db);
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "workspace_tool_host", value: "pool" }], "test");
     await w.pr(1, { head, author: "dev1" });
     await db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
@@ -434,10 +435,10 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
       return { text: "I looked at the change.", sessionId: `s-${b.callId}` };
     }, "op", "operator", {
       helperVersion: STEER_HELPER,
-      // The runner takes a call once the job's wait has looked at it queued, so the wait's reads do not depend on which comes first.
+      // The runner takes a call once the job's wait has looked at it queued, so the wait's reads do not depend on which comes first (none while no call is queued: a claim sent just before the call was queued would take it unseen).
       claimWhen: async () => {
         const queued = await db.get(db.k.selectFrom("remote_calls").select("room_seen_at").where("state", "=", "queued").orderBy("id", "desc").limit(1));
-        return !queued || queued.room_seen_at !== null;
+        return queued != null && queued.room_seen_at !== null;
       },
     });
     const task = await insertTask(db, { item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: head }, T1);
@@ -544,7 +545,7 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
   // k PRs approved for merge whose rows missed the event that starts their work: the sweep moves each.
   sweep: async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await writeSetting(w.db, "core_v2", "1");
     for (const i of ns(k)) {
       await w.pr(i, { head: headOf(i), author: `dev${i}`, ci: "pending" });
@@ -553,6 +554,20 @@ export const WORLDS: Readonly<Record<string, (k: number) => Promise<JobWorld>>> 
     }
     await w.db.run(w.db.k.updateTable("items").set({ base_ref: "main" }).where("repo", "=", "app"));
     return { w, params: {}, did: async () => assert.equal(await count(w, `SELECT count(*) AS n FROM item_state WHERE updated_at <> '${T0}'`), k, `every PR's step ran: ${JSON.stringify((await w.rows("SELECT state, wait_kind, updated_at FROM item_state LIMIT 2")))}`) };
+  },
+
+  // k PRs sent with `batch and fix` a minute ago: the job forms their batches. The jobs that move a batch on: test/budgets/repair-jobs.test.ts.
+  repair: async (k) => {
+    const w = await (await world()).repo();
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    await writeSetting(w.db, "core_v2", "1");
+    for (const i of ns(k)) await repairMemberPr(w, i, headOf(i), null);
+    const did = async (): Promise<void> => {
+      const formed = (await w.rows("SELECT members FROM repair_batches") as { members: string }[]).flatMap((b) => JSON.parse(b.members) as unknown[]);
+      assert.equal(formed.length, k, "every PR sent is in a batch");
+      assert.equal(await count(w, "SELECT count(*) AS n FROM item_event_inbox"), k, "and is told so");
+    };
+    return { w, params: {}, did };
   },
 
   // k tasks that ended in the last week, each with its job.

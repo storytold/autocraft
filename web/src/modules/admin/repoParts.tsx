@@ -1,5 +1,6 @@
 import { useApi } from "../../api/client";
 import type { TrackedRepo } from "../../api/types";
+import { optionalMatcher } from "../../../../src/core/optional-checks.ts";
 import { Button } from "../../ui/atoms/Button";
 import { num, eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
@@ -137,7 +138,9 @@ export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {
   const api = useApi();
   const operator = r.canManage;
   const [pick, setPick] = useState("");
-  const offered = r.seenChecks.filter((c) => !r.optionalChecks.includes(c));
+  // A check a listed prefix (`sonarcloud / *`) already covers is optional already; offering it would only add a redundant entry.
+  const covered = optionalMatcher(r.optionalChecks);
+  const offered = r.seenChecks.filter((c) => !covered(c));
   const choice = offered.includes(pick) ? pick : offered[0] ?? "";
   const key = `optional:${r.name}`;
   return (

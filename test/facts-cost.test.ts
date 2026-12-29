@@ -36,8 +36,8 @@ const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toIS
  * trips are bounded too (`warmTrips`).
  */
 const BUDGET = {
-  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 87, job: { first: 134, unbound: 136, resumed: 58, wake: 42 } },
-  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 23, unbound: 31, resumed: 20, wake: 42 } },
+  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 87, job: { first: 134, unbound: 136, resumed: 58, wake: 43 } },
+  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 23, unbound: 31, resumed: 20, wake: 43 } },
 } as const;
 /** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
 const KEPT_READ = 1;
@@ -64,7 +64,7 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 async function setup(n: number, way: "loaders" | "one"): Promise<World> {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a"), author = `dev${i}`, red = i % 5 === 0;

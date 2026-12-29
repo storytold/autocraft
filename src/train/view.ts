@@ -1,10 +1,14 @@
 // What one step looks at: the line of cars with their checks read, and the small questions and answers every rule shares.
 import { createHash } from "node:crypto";
-import type { Action, Answer, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
+import type { Action, Answer, Built, Car, Commit, Entry, Job, PrRead, Snapshot, Tip, Train } from "./types.ts";
 import { baselineOf, provenBy, readChecks, sameFailure, summariesOf, testsOwnCode, type Baseline, type Cause, type Failed, type Reading, type Under } from "./checks.ts";
-import { FOR_GOOD, due, isLong } from "./retry.ts";
+import { neededOn } from "./attempts.ts";
+import { isDirect } from "./io.ts";
+import { FOR_GOOD, due, isLong, isMissing } from "./retry.ts";
 
 export const DAY_MS = 86_400_000;
+/** How sure a verdict must be to take an entry out. */
+export const CONFIDENT = 0.8;
 
 export type Placed = { car: Car; tip: Tip | undefined; reading: Reading | null };
 export type View = {
@@ -26,6 +30,45 @@ export function jobKey(job: { kind: Job["kind"]; input: object }): string {
   return `${job.kind}:${createHash("sha256").update(JSON.stringify(job.input)).digest("hex").slice(0, 32)}`;
 }
 
+/**
+ * The builds whose conflicts matter now: those on the default branch's head, or on a commit of the line. A waiting entry is tried
+ * again on every new commit, so what it conflicted with on one that is gone says nothing any more. Nor does a build that placed an entry
+ * which is out since, or stands on a car that holds one: the conflict may be with that one, and a build without it meets it if it is not.
+ * What is out stays out, so a build that stopped counting never counts again. `leaving`: the entries that go out in this step.
+ */
+export function usedBuilds({ jobs, cars, entries }: Pick<Snapshot, "jobs" | "cars" | "entries">, head: string | null, leaving: ReadonlySet<number> = new Set()): Finished[] {
+  const line = cars.filter((car) => car.kind === "train"), ground = new Set([head, ...line.flatMap((car) => [car.on, car.tip.sha])]);
+  const there = new Set(entries.flatMap(({ id, state }) => (state === "out" || leaving.has(id) ? [] : [id])));
+  const holdsGone = (car: Car | undefined): boolean => !!car && (!car.members.every((id) => there.has(id)) || holdsGone(line.find(({ id }) => id === car.parent)));
+  for (const car of line) if (holdsGone(car)) ground.delete(car.tip.sha);
+  return jobs.filter((job): job is Finished => job.kind === "build" && job.result !== null && ground.has(job.input.on) && job.result.placed.every((id) => there.has(id)));
+}
+type Finished = Extract<Job, { kind: "build" }> & { result: Built };
+/** The same for the present step. */
+export const usedNow = (v: View): Finished[] =>
+  usedBuilds(v.s, v.s.head.is === "known" ? v.s.head.value.sha : null, new Set(v.acts.flatMap((act) => (act.do === "out" ? [act.entry] : []))));
+
+type Met = { entry: number; key: string };
+type Resolving = Extract<Job, { kind: "resolution" }>;
+const isOf = ({ entry, key }: Met) => (one: Met) => one.entry === entry && one.key === key;
+const resolving = (jobs: readonly Job[], met: Met) => jobs.filter((job): job is Resolving => job.kind === "resolution" && isOf(met)(job.input) && job.result?.resolved === true);
+/** The name of a resolution in a build's input. One that came after a misfit has its own, or the same build would not be made again with it. */
+const nameOf = ({ key, input }: Resolving) => (input.after === undefined ? input.key : key);
+
+/** The last build that was given a resolution of the conflict and met it all the same: what resolved it until then does not fit. */
+export function misfit(jobs: readonly Job[], met: Met): Job | undefined {
+  const names = resolving(jobs, met).map(nameOf);
+  if (!names.length) return undefined;
+  return jobs.findLast((job) => job.kind === "build" && names.some((name) => job.input.resolutions.includes(name)) && job.result?.conflicts.some(isOf(met)));
+}
+
+/** The name of the resolution that stands for the conflict. Null: none does. */
+export function resolutionOf(jobs: readonly Job[], met: Met): string | null {
+  const since = misfit(jobs, met)?.requestedAt ?? -Infinity;
+  const last = resolving(jobs, met).findLast((job) => job.requestedAt > since);
+  return last ? nameOf(last) : null;
+}
+
 export function look(s: Snapshot, now: number): View {
   const cars: Car[] = [];
   const train = s.cars.filter((car) => car.kind === "train");
@@ -39,10 +82,13 @@ export function look(s: Snapshot, now: number): View {
   const read = (car: Car, line: Car[]): Placed => {
     const tip = s.tips.find((one) => one.sha === car.tip.sha);
     if (tip?.checks.is !== "known" || tip.pull.is !== "known") return { car, tip, reading: null };
+    // Nobody here explains, repeats or lands over what the CI of a contributor's own commit says: it passes, or the PR goes by car.
+    if (isDirect(car, s.entries)) return { car, tip, reading: { ...readChecks(tip.checks.value, tip.pull.value, neededOn(tip, s.train), new Map(), now, () => false), over: [], failed: [], unread: [], stuck: [], summariesGo: false } };
     const baseline = excused(s.tips, testsOwnCode(tip) ? line : [], s.train);
-    const reading = readChecks(tip.checks.value, tip.pull.value, s.train, baseline, now, logsGivenUp(s, tip.sha, now), summaries);
-    // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be.
-    const final = refusedForGood(s, `rerun:${tip.sha}`) !== null;
+    const reading = readChecks(tip.checks.value, tip.pull.value, neededOn(tip, s.train), baseline, now, logsGivenUp(s, tip.sha, now), summaries);
+    // GitHub refused the rerun for good, as for a check that is no Actions job: the one failure is all there will be. That a missing check
+    // cannot be started says nothing of the failed ones.
+    const final = refusedForGood(s, `rerun:${tip.sha}`) !== null && !s.waits.some((wait) => wait.what === `rerun:${tip.sha}` && isMissing(wait));
     return { car, tip, reading: final ? { ...reading, failed: reading.failed.map((one) => ({ ...one, repeated: true, final })) } : reading };
   };
   return {

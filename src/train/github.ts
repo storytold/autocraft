@@ -15,9 +15,9 @@ import { build } from "./build.ts";
 import { finished } from "./attempts.ts";
 import { readAttempts, runsOf } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
-import { carBranch, type Rows } from "./io.ts";
+import { carBranch, isDirect, type Rows } from "./io.ts";
 import { isProbe, startProbe } from "./probe.ts";
-import { FOR_GOOD } from "./retry.ts";
+import { FOR_GOOD, MISSING } from "./retry.ts";
 import { helpFor } from "./judge.ts";
 import type { Action, Answer, Entry, OutboxRow } from "./types.ts";
 import { readHead } from "./world.ts";
@@ -164,6 +164,14 @@ export class TrainWrites {
     return new Map(shas.map((sha, i) => [sha, read(sha, i)]));
   }
 
+  /** The pull request with this number. Refused: its head is not this commit. */
+  private async pullAt(number: number, sha: string): Promise<Answer<Pull[]>> {
+    const found = (await graph<Pull>(this.reach, new Map([["own", `pullRequest(number: ${number}) { number state headRefOid baseRefName isCrossRepository }`]]))).get("own")!;
+    if (found.is !== "known") return found;
+    if (!found.value.state || !found.value.headRefOid || !found.value.baseRefName) return unknown("GitHub's answer on the PR is not complete");
+    return found.value.headRefOid === sha ? known([found.value]) : refused(`the head of PR ${number} is ${found.value.headRefOid}, not ${sha}`);
+  }
+
   private isOnDefault(pull: Pull): boolean {
     return pull.baseRefName === this.rows.train.branch;
   }
@@ -238,7 +246,11 @@ export class TrainWrites {
   async merge({ sha, pull, over, onto }: Of<"merge">): Promise<Answer<null>> {
     const { db, exec } = this.reach;
     const { repo } = this.rows, entries = this.chain(sha);
-    const now = await this.pulls(sha);
+    // The pull request of a contributor is read by its number: its branch is not ours, and has another name.
+    const own = this.rows.cars.some((car) => car.tip.sha === sha && isDirect(car, this.rows.entries));
+    // What failed there as the default branch does needs a car: only GitHub's own merge lands it.
+    if (own && over.length) return refused(`${over.join(", ")} failed on it`);
+    const now = own ? await this.pullAt(pull, sha) : await this.pulls(sha);
     if (now.is !== "known") return now;
     const found = now.value.find((one) => one.number === pull), state = found?.state;
     if (found && !this.isOnDefault(found)) return refused(`PR ${pull} is for ${found.baseRefName}, not for ${this.rows.train.branch}`);
@@ -258,6 +270,12 @@ export class TrainWrites {
     };
     const land = async (): Promise<Answer<null>> => {
       if (over.length) return this.landOver(sha, onto, entries, send);
+      if (own) {
+        // It was judged by what the default branch changed up to `onto`. GitHub's merge cannot name that head, so it is read once more.
+        const head = await readHead(this.reach, this.rows);
+        if (head.is !== "known") return unknown(`the default branch could not be read before the merge: ${head.is === "refused" ? head.reason : head.why}`);
+        if (head.value.sha !== onto) return unknown("the default branch moved after the pull request was judged");
+      }
       const result = await send((still) => ghMergeTrain(this.w, still, exec, { repo, number: pull, sha }));
       return result.is === "known" ? this.said(result.value) : result;
     };
@@ -327,11 +345,10 @@ export class TrainWrites {
     if (grant.is !== "known") return grant;
     const read = runs.value;
     const again = new Set<number>(), hung = new Set<number>();
-    const never: string[] = [];
-    let missing = false;
+    const never: string[] = [], missing: string[] = [];
     for (const { name, attempt } of checks) {
       const last = (read.find((check) => check.name === name && check.app === "github-actions") ?? read.find((check) => check.name === name))?.attempts.at(-1);
-      if (!last) { missing = true; continue; }
+      if (!last) { missing.push(name); continue; }
       if (last.attempt.n !== attempt) continue;
       const run = Number(/\/actions\/runs\/(\d+)/.exec(last.run.details_url ?? "")?.[1]);
       if (!run) { never.push(name); continue; }
@@ -343,25 +360,30 @@ export class TrainWrites {
     }
     const result = await ghRerunRuns(this.w, grant.value, this.reach.exec, { repo, head: sha, runIds: [...again] });
     if (result.code !== 0 || result.signal) return this.said(result);
-    if (missing && !again.size) return (isProbe(this.rows, sha) ? await this.startProbe(sha, wait) : null) ?? this.start(sha, grant.value);
-    return never.length && !again.size ? refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here`) : known(null);
+    if (again.size) return known(null);
+    const started = missing.length ? (isProbe(this.rows, sha) ? await this.startProbe(sha, wait) : null) ?? await this.start(sha, missing, grant.value) : known(null);
+    if (!never.length || started.is === "unknown") return started;
+    // This one is about checks that failed, so what it says of them must not be taken for the refusal of a missing one.
+    const also = started.is === "refused" ? `; ${started.reason.replace(FOR_GOOD, "")}` : "";
+    return refused(`${FOR_GOOD}${never.join(", ")} is no job of GitHub Actions, so it cannot be run again from here${also}`);
   }
 
   /**
-   * Starts a check that never appeared, once: its workflows again, or, when GitHub started none, the PR closed and opened again. GitHub
-   * itself says whether that was done before: by the attempts of the runs, and by the PR's history.
+   * Starts checks that never appeared, once: the workflows here that did not succeed run again, or, when GitHub started none at all, the PR
+   * is closed and opened again. One that succeeded brings nothing new. GitHub itself says whether that was done before: by the attempts of
+   * the runs, and by the PR's history.
    */
-  private async start(sha: string, grant: GuardedRepo): Promise<Answer<null>> {
+  private async start(sha: string, missing: string[], grant: GuardedRepo): Promise<Answer<null>> {
     const { repo } = this.rows;
     const runs = await runsOf(this.reach, sha);
     if (runs.is !== "known") return runs;
     const here = runs.value.filter((run) => run.head_sha === sha);
     if (here.some((run) => run.status !== "completed")) return unknown("its workflows still run");
-    const once = here.filter((run) => (run.run_attempt ?? 1) === 1);
-    if (here.length && !once.length) return refused(`${FOR_GOOD}the check did not appear when all workflows ran again`);
-    const rerun = await ghRerunRuns(this.w, grant, this.reach.exec, { repo, head: sha, runIds: once.map(({ id }) => id), all: true });
-    if (rerun.code !== 0 || rerun.signal) return this.said(rerun);
-    if (here.length) return known(null);
+    if (here.length) {
+      const once = here.filter((run) => run.conclusion !== "success" && (run.run_attempt ?? 1) === 1);
+      if (once.length) return this.said(await ghRerunRuns(this.w, grant, this.reach.exec, { repo, head: sha, runIds: once.map(({ id }) => id), all: true }));
+      return refused(`${MISSING}${missing.map((name) => this.whyMissing(name)).join(" ")}`);
+    }
     const pulls = await this.pulls(sha);
     if (pulls.is !== "known") return pulls;
     const own = pulls.value.filter((pull) => this.isOnDefault(pull));
@@ -372,12 +394,20 @@ export class TrainWrites {
     if (past.is !== "known") return past;
     const reopened = past.value.timelineItems?.nodes;
     if (!Array.isArray(reopened)) return unknown("GitHub's answer has no history of the PR");
-    if (reopened.length) return refused(`${FOR_GOOD}GitHub started no workflow, also when the PR was opened again`);
+    if (reopened.length) return refused(`${MISSING}GitHub started no workflow, also when the PR was opened again`);
     for (const state of ["closed", "open"] as const) {
       const result = await ghTrainPrState(this.w, grant, this.reach.exec, { repo, number, state });
       if (state === "open" && (result.code !== 0 || result.signal)) return this.said(result);
     }
     return known(null);
+  }
+
+  /** Why nothing here can start this check, and what a person can do. */
+  private whyMissing(name: string): string {
+    const { repo, train } = this.rows, want = train.expected.find((one) => one.name === name);
+    if (want && want.app !== "github-actions") return `"${name}" is no job of GitHub Actions, so it cannot be started from here.`;
+    const paths = want?.paths ? `The car changes files that fit its "paths", or that could not be read; an operator can correct them` : `If only some cars need it, an operator can give it "paths"`;
+    return `"${name}": GitHub did not start it for this car, and nothing is left to run again. ${paths} (merge expected --repo ${repo} set).`;
   }
 
   private async cancelRuns(sha: string, only: number[] | null): Promise<Answer<null>> {

@@ -2,7 +2,7 @@
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, startedByPerson } from "../item/contract.ts";
-import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type TaskKind } from "./contract.ts";
+import { GATE_STEPS, TEST_REFUSALS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type Task, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -15,8 +15,8 @@ import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { slugOf } from "../owners.ts";
-import { mergedTestMods, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
-import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
+import { mergedMods, NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type MergedMods, type RustTests } from "./test-guard.ts";
+import { asInCar, buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, lintsRust, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
 import { packageJsonChanges } from "../core/package-json.ts";
@@ -77,6 +77,9 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
   return g;
 };
 
+/** Whether a task's merge is kept on AutoCraft's side for a merge train car, and not pushed to the pull request's branch. */
+const keptForCar = (task: Task): boolean => task.kind === "conflict" && task.trigger.batchResolve === true;
+
 /**
  * The real seam. Lint, the build and test of a repo with no CI, and the licence lookup are build tasks on a fresh build pod (src/task/build-check.ts), the push check a
  * call on the task's Task Runner (src/task/push-check.ts). An implement task's push opens its own PR (`openImplementationPr`);
@@ -84,11 +87,13 @@ const cloneOf = async (input: GateInput): Promise<Git> => {
  */
 export const gateDeps: GateDeps = {
   tree: cloneOf,
-  lint: async (input, db) => {
-    const tree = await cloneOf(input);
-    const noCi = await repoHasNoCi(db, input.repo);
+  lint: async (given, db) => {
+    const tree = await cloneOf(given);
+    const noCi = await repoHasNoCi(db, given.repo);
+    const input = noCi || lintsRust(given) ? await asInCar(db, given) : given;
+    if (Array.isArray(input)) return input;
     // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
-    const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
+    const [lint, built] = await Promise.all([lintOnPod(db, input, tree, { butBase: !noCi && keptForCar(input.task) }), noCi ? buildTestOnPod(db, input, tree) : []]);
     // A change too large for a build task is one problem, not one per step that could not queue it.
     return [...lint, ...(lint.some((p) => p.code === "too-large") ? built.filter((p) => p.code !== "too-large") : built)];
   },
@@ -437,7 +442,8 @@ export type ChangeContext = {
   /**
    * Each changed Rust or test file whole, at the base, at the commit, at each of the input's other parents and at the merge base
    * of the base with each of them (null: no such file there; "unreadable": the clone could not give it, or no merge base could
-   * be found). Read only when the change's hunks lose a test (testLosses): the losses are judged on them (judgeTests).
+   * be found). Read only when the change's hunks lose a test (testLosses) or a conflict resolution changes a Rust file: the
+   * losses are judged on them (judgeTests).
    */
   rust: Map<string, FileSides>;
   /**
@@ -445,6 +451,11 @@ export type ChangeContext = {
    * `lockChanged`: the names of the lock's packages it adds or gives another version or source. Null or absent for any other change.
    */
   pinOnly?: { lockChanged: string[] } | null;
+  /**
+   * A merge that settles the pins of tracked repos (GateInput.settlesPins). `tracked`: the repos it may pin at a commit no parent pins.
+   * `lockChanged`: the names of the lock's packages that no parent has in that version and source.
+   */
+  settled?: { tracked: ReadonlySet<string>; lockChanged: string[] } | null;
 };
 
 type Side = string | null | "unreadable";
@@ -518,6 +529,33 @@ async function pinOnlyChange(input: GateInput, manifests: Map<string, Manifest |
   return { lockChanged: [...changed].sort() };
 }
 
+/** ChangeContext.settled of a merge that settles pins; null for any other change. A lockfile that could not be read is an error, never "no new package". */
+async function settledPins(input: GateInput, read: (sha: string, path: string) => Promise<string | undefined>, exists: (sha: string, path: string) => Promise<boolean>, tracked: ReadonlySet<string>): Promise<ChangeContext["settled"]> {
+  const settles = new Set((input.settlesPins ?? []).filter((slug) => tracked.has(slug)));
+  if (!settles.size || !input.parents?.length) return null;
+  const keys = async (sha: string, path: string): Promise<string[]> => {
+    const text = await read(sha, path);
+    if (text !== undefined) return lockPackageKeys(text, tracked);
+    if (await exists(sha, path)) throw new Error(`${path} at ${sha.slice(0, 8)} could not be read`);
+    return [];
+  };
+  const changed = new Set<string>();
+  for (const f of input.diff) {
+    if (!CARGO_LOCK.test(f.path) || f.status === "deleted") continue;
+    const had = new Set((await Promise.all([input.base, ...input.parents].map((sha) => keys(sha, f.path)))).flat());
+    for (const k of await keys(input.commit, f.path)) if (!had.has(k)) changed.add(k.split("\0")[0]!);
+  }
+  return { tracked: settles, lockChanged: [...changed].sort() };
+}
+
+/** `m` as the dependency and source checks read it: a merge that settles pins may move those of tracked repos, and nothing else of them. */
+function pinsApart(m: Manifest, ctx: ChangeContext): Manifest {
+  const tracked = ctx.settled?.tracked;
+  if (!tracked?.size) return m;
+  const blank = (t: string | null) => (t === null ? null : blankTrackedPins(t, tracked));
+  return { before: blank(m.before), after: blank(m.after), parents: m.parents.map((p) => (p === "unreadable" ? p : blank(p))) };
+}
+
 export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean; tracked?: ReadonlySet<string> } = {}): Promise<ChangeContext> {
   const node = o.node ?? false;
   const parents = input.parents ?? [];
@@ -552,7 +590,10 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   };
   const rust = new Map<string, FileSides>();
   const l = testLosses(input.diff);
-  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
+  // A resolution can take a module out of its attribute, or put one under it, with no line of either changed (misplaced in judgeTests),
+  // or empty a test whose name and attributes stay, with no such line in its hunks (emptied).
+  const resolvesMods = input.task.kind === "conflict" && input.diff.some((f) => RUST_FILE.test(f.path));
+  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length || resolvesMods) {
     // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
     const bases = await Promise.all(parents.map(async (q) => {
       const r = await tree.git(["merge-base", "--all", input.base, q]);
@@ -568,8 +609,10 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   }
   const manifests = await sidesOf(MANIFEST);
   const pinOnly = o.tracked?.size && !node ? await pinOnlyChange(input, manifests, read, o.tracked) : null;
+  const exists = async (sha: string, path: string) => (await tree.git(["cat-file", "-e", `${sha}:${path}`])).code === 0;
+  const settled = o.tracked?.size && !node ? await settledPins(input, read, exists, o.tracked) : null;
   return {
-    pinOnly, node, scripts, manifests, lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
+    pinOnly, settled, node, scripts, manifests, lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
     workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, rust,
   };
 }
@@ -628,7 +671,11 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
  * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
- * A conflict resolution also loses no test configuration on a test module it leaves as the merge of both sides has it (asMerged).
+ * A conflict resolution is judged by the file it leaves, not by the lines it changes: git puts an attribute line both sides have once,
+ * or a module or test both sides add twice, so no such line is a loss where every module, test function and configuration attribute
+ * is as the merge of both sides has it (mergedMods), per declaration, in every Rust file of the change, not only those whose hunks show
+ * it (a side may have moved it to another file, where the resolution drops it). Each file is judged on its own sides; one that could
+ * not be read leaves the losses its own hunks show standing, not those of the others.
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
@@ -655,19 +702,53 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   };
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
-  const mergedMods = new Map<string, Set<string>[]>();
-  /** Whether a conflict resolution leaves the module `target` as the merge has it: git's conflict regions share attribute lines between modules, so the hunk alone shows a change where there is none. */
-  const asMerged = (path: string, target: string | null): boolean => {
-    if (input.task.kind !== "conflict" || !target?.startsWith("mod ") || !parents.length || ctx.rust.get(path)?.manyBases) return false;
-    const src = (w: Whole): string => w.files.get(path) ?? "";
-    if (!mergedMods.has(path)) mergedMods.set(path, parents.map((p, i) => (commit && base && p && forks[i] ? mergedTestMods(src(commit), src(base), src(p), src(forks[i])) : new Set())));
-    return mergedMods.get(path)!.every((mods) => mods.has(target.slice(4)));
+  const resolved = new Map<string, MergedMods[] | null>();
+  /**
+   * A conflict resolution's Rust file against both sides of the merge, by other parent, from that file's own sides: another file of
+   * the change that could not be read does not stop it. Null when this file could not be read on a side, a parent has several merge
+   * bases with the base, or the task resolves no conflict.
+   */
+  const mergedAt = (path: string): MergedMods[] | null => {
+    const s = ctx.rust.get(path);
+    if (input.task.kind !== "conflict" || !(input.parents ?? []).length || !s || s.manyBases) return null;
+    if (!resolved.has(path)) {
+      const text = (x: Side | undefined): string | null => (x === "unreadable" || x === undefined ? null : x ?? "");
+      const now = text(s.commit), ours = text(s.base);
+      const sides = (input.parents ?? []).map((_, i) => [text(s.parents[i]), text(s.mergeBases[i])] as const);
+      resolved.set(path, now === null || ours === null || sides.some(([p, f]) => p === null || f === null) ? null : sides.map(([p, f]) => mergedMods(now, ours, p!, f!)));
+    }
+    return resolved.get(path)!;
   };
+  /** The test functions and test modules each changed Rust file's own hunks show, before or after the change. */
+  const shown = new Map(input.diff.filter((f) => RUST_FILE.test(f.path)).map((f) => {
+    const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
+    return [f.path, { tests: new Set([...r.testsBefore, ...r.testsAfter]), mods: new Set([...r.testModsBefore, ...r.testModsAfter]) }] as const;
+  }));
+  /**
+   * Whether the resolution leaves `name` as the merge has it in every Rust file of the change (`ask` reads one file's resolution of
+   * it): also a file whose hunks do not show it, where the resolution may have dropped what a side moved there. One where no side has
+   * it says nothing. A file that could not be read says no where its own hunks show the name, and nothing elsewhere.
+   */
+  const asMerged = (has: (s: { tests: Set<string>; mods: Set<string> }) => boolean, ask: (m: MergedMods) => boolean | null): boolean => {
+    const said = [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((p) => {
+      const sides = mergedAt(p);
+      if (sides) return sides.map(ask);
+      const own = shown.get(p);
+      return own && has(own) ? [false] : [];
+    });
+    return said.includes(true) && !said.includes(false);
+  };
+  /** Whether the configuration attributes of a resolved file, and so the one on `target`, are as the merge has them. */
+  const cfgAsMerged = (path: string, target: string | null): boolean => mergedAt(path)?.every((m) => m.cfg(target)) ?? false;
   return {
-    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
-    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
+    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name))
+      && !asMerged((s) => s.tests.has(name), (m) => m.test(name)) && !renamedTo(name),
+    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name))
+      && !asMerged((s) => s.mods.has(name), (m) => m.mod(name)),
     cfg: (c: { path: string; target: string | null }): boolean =>
-      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)) && !asMerged(c.path, c.target),
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)) && !cfgAsMerged(c.path, c.target),
+    misplaced: [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((path) => [...new Set(mergedAt(path)?.flatMap((m) => m.misplaced) ?? [])].map((name) => ({ path, name }))),
+    emptied: [...ctx.rust.keys()].filter((p) => RUST_FILE.test(p)).flatMap((path) => [...new Set(mergedAt(path)?.flatMap((m) => m.emptied) ?? [])].map((name) => ({ path, name }))),
     file: (path: string): boolean => {
       if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
       const was = base?.files.get(path);
@@ -697,6 +778,35 @@ const DELETE_VERB = /\b(delete|deletion|remove|removal|drop|rename)\b/gi;
 const CHANGE_VERB = /\b(change|edit|update|add|set|remove|rename|replace|modify)\b/gi;
 const CFG_WORD = /\bcfg\b/gi;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * The words that can stand between a delete verb and the names it applies to, or lead into them: articles, which side's, "test",
+ * "module", "and"/"or", and "adds" for "the test the pull request adds". Any other word (`keep`, `take`, `use`, `not`, `rather`, `to`,
+ * `in`) starts another clause.
+ */
+const OBJECT_WORDS = new Set(["the", "a", "an", "this", "these", "those", "its", "their", "both", "new", "old", "own", "pull", "request", "pr", "default", "branch", "main", "our", "ours", "theirs", "side", "test", "tests", "module", "modules", "function", "functions", "mod", "fn", "named", "called", "and", "or", "also", "of", "add", "adds", "added", "introduce", "introduces", "introduced", "write", "writes", "wrote", "written", "has", "have"]);
+/** A word, a comma, or a name in backticks or quotes. */
+const OBJECT_TOKEN = /`[^`]*`|"[^"]*"|'[^']*'|[^\s,]+|,/g;
+
+/**
+ * The text right after a delete verb that the verb applies to: its object, up to the first word that starts another clause
+ * (OBJECT_WORDS lists what does not). Names in backticks or quotes count anywhere in it; a bare word counts only as part of `name`.
+ * "that" and "which" lead into the object only before its first name ("the test that the pull request adds, `x`"), not after it
+ * ("`x`, which it replaces").
+ */
+function objectOf(rest: string, name: string): string {
+  const parts = name.split(/\s+/);
+  let seen = false, end = 0;
+  for (const m of rest.matchAll(OBJECT_TOKEN)) {
+    const bare = m[0].replace(/^[([{]+|[)\]}.:;!?]+$/g, ""), word = bare.replace(/['\u2019]s?$/, "");
+    if (/^[`"']./.test(bare)) seen = true;
+    else if (bare && m[0] !== "," && !OBJECT_WORDS.has(word.toLowerCase()) && !(/^(that|which)$/i.test(word) && !seen)) {
+      if (!parts.includes(word)) break;
+      seen = true;
+    }
+    end = m.index + m[0].length;
+  }
+  return rest.slice(0, end);
+}
 
 /** Whether one sentence of the instruction has the verb, not negated, and names `name` exactly (not as part of a longer name or path). */
 function said(instruction: string, verb: RegExp, name: string): boolean {
@@ -707,6 +817,17 @@ function said(instruction: string, verb: RegExp, name: string): boolean {
 /** Whether one sentence of the instruction has the verb, not negated, and matches `named`. */
 function saidAs(instruction: string, verb: RegExp, named: RegExp): boolean {
   return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !(NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index))));
+}
+
+/**
+ * Whether one sentence of the instruction has the verb, not negated, and names `name` exactly in what the verb applies to
+ * (objectOf). "Keep `y` and drop `x`" and "drop `x` and take `y`" name `x` for drop, not `y`.
+ */
+function saidOf(instruction: string, verb: RegExp, name: string): boolean {
+  if (!name) return false;
+  const named = new RegExp(`(^|[^\\w:/.-])${escape(name)}($|[^\\w:/-])`);
+  return sentences(instruction).some((s) => [...s.matchAll(verb)].some((m) =>
+    !(NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index)) && named.test(objectOf(s.slice(m.index + m[0].length), name))));
 }
 
 const QUOTED = (name: string): string => `[\`'"]${escape(name)}[\`'"]`;
@@ -744,6 +865,8 @@ function asked(instruction: string | null) {
     allow: (lints: string[]): boolean => lints.length > 0 && lints.every((l) => lintNames(l).some((n) => said(t, ALLOW_VERB, n))),
     ignore: (test: string | null): boolean => test !== null && said(t, IGNORE_VERB, test),
     deletes: (...names: string[]): boolean => names.some((n) => said(t, DELETE_VERB, n)),
+    /** As `deletes`, for words that are not a person's: only a name in the clause the delete verb applies to. */
+    removes: (...names: string[]): boolean => names.some((n) => saidOf(t, DELETE_VERB, n)),
     cfg: (target: string | null): boolean => target !== null && said(t, CFG_WORD, target),
     changes: (key: string): boolean => saidAs(t, CHANGE_VERB, packageKeyNamed(key)),
     path: (p: string): boolean => said(t, CHANGE_VERB, p) || said(t, DELETE_VERB, p),
@@ -806,7 +929,8 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     else if (m) {
       const dir = f.path.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
       // A repin's manifests change only where they pin tracked repos.
-      const risks = ctx.pinOnly ? [] : onEverySide(m, (b) => riskChanges(b, m.after, dir));
+      const own = pinsApart(m, ctx);
+      const risks = ctx.pinOnly ? [] : onEverySide(own, (b) => riskChanges(b, own.after, dir));
       if (risks === null) add("protected-path", `${f.path} does not parse as a Cargo manifest`, { path: f.path });
       else for (const r of risks) add("protected-path", `${f.path} ${r.slice(0, 200)}: a build-time or source setting`, { path: f.path });
       for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
@@ -832,9 +956,17 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
   const lost = testLosses(input.diff), judged = judgeTests(input, ctx);
   for (const p of lost.files) if (judged.file(p) && !asks.deletes(p, fileName(p))) add("test-deleted", `the test file ${p} is deleted`, { path: p });
   for (const c of lost.cfgs)
-    if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: c.path, line: c.line });
-  for (const name of lost.tests) if (judged.test(name) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed or no longer marked as a test`);
-  for (const name of lost.mods) if (judged.mod(name) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
+    if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}${TEST_REFUSALS.cfg}`, { path: c.path, line: c.line });
+  for (const { path, name } of judged.misplaced)
+    if (!asks.cfg(`mod ${name}`)) add("test-deleted", `${path} has mod ${name} under other \`cfg\` attributes than either side of the merge${TEST_REFUSALS.cfg}`, { path });
+  // A conflict resolution may take out or rename a test the option a person chose names to (TaskTrigger.chose): that option was the
+  // model's words, so they count for nothing else, and only for the names its delete or rename verb applies to ("keep `y` and drop
+  // `x`" takes out `x` alone).
+  const chose = input.task.kind === "conflict" ? asked(input.task.trigger.chose ?? null) : null;
+  const deletes = (name: string): boolean => asks.deletes(name) || !!chose?.removes(name);
+  for (const name of lost.tests) if (judged.test(name) && !deletes(name)) add("test-deleted", `test \`${name}\`${TEST_REFUSALS.test}`);
+  for (const name of lost.mods) if (judged.mod(name) && !deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\`${TEST_REFUSALS.mod}`);
+  for (const { path, name } of judged.emptied) if (!asks.deletes(name)) add("test-deleted", `${path} empties test \`${name}\`, which has a body on its side of the merge`, { path });
   return out;
 }
 
@@ -874,14 +1006,15 @@ const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-lar
 /**
  * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
  * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
- * there. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
+ * there. A conflict resolution that settles pins (ChangeContext.settled) may also move the pin of a tracked repo. The licence lookup runs whenever the kind may change dependencies, so one refusal names a disallowed licence beside
  * the problems of the other steps.
  */
 export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences" | "npmLicences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
   // A repin changes no dependency of a manifest: the lock's added or changed packages are looked up instead.
   const changes = ctx.pinOnly ? [] : input.diff.flatMap((f) => {
-    const m = ctx.manifests.get(f.path);
-    if (!m || m === "unreadable") return [];
+    const read = ctx.manifests.get(f.path);
+    if (!read || read === "unreadable") return [];
+    const m = pinsApart(read, ctx);
     const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lineAt(f.patch, d.name) }));
   });
@@ -891,7 +1024,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
-  const locked = ctx.pinOnly?.lockChanged ?? [];
+  const locked = ctx.pinOnly?.lockChanged ?? ctx.settled?.lockChanged ?? [];
   if (!changes.length && !npm.length && !locked.length) return [];
   const kind = input.task.kind;
   if (!DEPENDENCY_KINDS.includes(kind) && (changes.length || npm.length)) {

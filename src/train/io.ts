@@ -3,10 +3,13 @@
 import type { Db } from "../db/index.ts";
 import type { Expected } from "./expected.ts";
 import type { Told } from "./told.ts";
-import type { Action, Answer, Job, OutboxRow, PrRead, Snapshot, Tip, Verdict } from "./types.ts";
+import type { Action, Answer, Car, Entry, Job, OutboxRow, PrRead, Snapshot, Tip, Verdict } from "./types.ts";
+
+/** Whether a commit is the head of a second PR of the repo. "Closed": all others are closed. */
+export type Shared = boolean | "closed";
 
 /** What the rows say, read in one wave. `tips` are as last stored: every commit the snapshot is to have, with the last answers. */
-export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "tips" | "verdicts" | "jobs" | "waits" | "told" | "landedToday" | "leftovers"> & {
+export type Rows = Pick<Snapshot, "train" | "entries" | "weights" | "culprits" | "cars" | "tips" | "verdicts" | "jobs" | "waits" | "told" | "landedToday" | "leftovers"> & {
   repo: string;
   /** The last complete read of each entry's PR, by entry id, and when a webhook last said that a PR changed, by PR number. */
   reads: Record<number, PrRead>; changed: Record<number, number>;
@@ -30,10 +33,15 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "culprits" | "cars" | "t
   successes: { number: number; head: string }[];
   /** The step only ends what is under way: no job is started. */
   cleaning?: true;
+  /**
+   * The entries whose own commit is read too (Snapshot.own). `shared`: it is the head of a second PR, open or "closed". `onto`: the commit of the default
+   * branch it is judged against; missing: the head.
+   */
+  asksOwn?: { entry: number; shared: Shared; onto?: string }[];
 };
 
 /** The part of the snapshot that only the outside can tell. `tips` has every tip of `Rows.tips`, read again or as it was, and the head when it has the tree that a live car stands on. */
-export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips">;
+export type Outside = Pick<Snapshot, "prs" | "head" | "rooted" | "tips" | "own">;
 
 /** What an act came to. */
 export type Result =
@@ -53,10 +61,20 @@ export type Result =
   /** The loop's own: the head, the checks a car must pass, and an invariant that did not hold. */
   | { is: "checks"; expected: Expected }
   | { is: "head"; sha: string }
+  /** Why a car whose checks pass does not land (landing.ts heldNotes), where that differs from what its row says. */
+  | { is: "note"; car: string; text: string | null }
   | { is: "violation"; text: string };
 
 /** The branch of a car, named after its tip, so that pushing it twice changes nothing. */
 export const carBranch = (sha: string): string => `autocraft-train/${sha}`;
+
+/**
+ * Whether the car is one PR at its own commit, which lands on its own CI (own.ts): every other car has a commit that was made for it. It is made
+ * as "landing", and lands or ends. Its commit, runs, branch and pull request are the contributor's: nothing here starts, cancels, explains or
+ * deletes any of them.
+ */
+export const isDirect = (car: Pick<Car, "kind" | "members" | "tip">, entries: readonly Pick<Entry, "id" | "sha">[]): boolean =>
+  car.kind === "train" && car.members.length === 1 && entries.some(({ id, sha }) => id === car.members[0] && sha === car.tip.sha);
 
 export type Store = {
   /** Null: the rows have a newer format than this code knows, so it leaves the repo alone. */
