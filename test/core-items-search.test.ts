@@ -125,3 +125,59 @@ test("updated: matches GitHub's last update by UTC day and sort:activity orders 
   assert.deepEqual([...first.numbers, ...second.numbers], [1, 3, 2], "offset pages do not overlap");
   assert.equal(second.next, null);
 });
+
+test("newest activity pages keep their place when a later item moves to the front", async () => {
+  const w = (current = await (await world()).repo());
+  for (const [number, day] of [[1, "06"], [2, "05"], [3, "05"], [4, "03"], [5, "02"]] as const) {
+    await w.issue(number);
+    await w.db.prepare("UPDATE items SET updated_at = ? WHERE number = ?").run(`2026-11-${day}T00:00:00Z`, number);
+    await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', ?, 'issue', 'idle', ?)")
+      .run(number, "2026-11-07T00:00:00Z");
+  }
+  const query = parseItemQuery("updated:>=2026-11-02 sort:activity");
+  const page = (cursor?: string) => loadCoreList(w.db, { repos: ["app"], limit: 2, query, cursor });
+  const numbers = (p: Awaited<ReturnType<typeof page>>) => p.items.map((i) => i.number);
+  const first = await page();
+  assert.deepEqual(numbers(first), [1, 3]);
+  assert.ok(first.next);
+  const legacy = await page(JSON.stringify({ offset: 2 }));
+  assert.deepEqual(numbers(legacy), [2, 4]);
+  assert.equal(legacy.next, JSON.stringify({ offset: 4 }));
+  assert.deepEqual(numbers(await page(legacy.next)), [5]);
+
+  await w.db.prepare("UPDATE items SET updated_at = ? WHERE number = ?").run("2026-11-08T00:00:00Z", 5);
+  const next = await page(first.next);
+  assert.deepEqual(numbers(next), [2, 4]);
+  assert.equal(next.next, null);
+});
+
+test("date-filtered activity pages choose boundaries among visible items", async () => {
+  const w = (current = await (await world()).repo());
+  await w.issue(1);
+  await w.pr(2);
+  await w.issue(3);
+  for (const [number, kind, day] of [[1, "issue", "05"], [2, "pr", "06"], [3, "issue", "04"]] as const) {
+    const at = `2026-11-${day}T00:00:00Z`;
+    await w.db.prepare("UPDATE items SET updated_at = ? WHERE number = ?").run(at, number);
+    await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', ?, ?, 'idle', ?)")
+      .run(number, kind, at);
+  }
+  await w.db.run(w.db.k.insertInto("main.security_findings").values({
+    repo: "app", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", state: "landing", refs: "[]", reach: "r",
+    impact: "i", fingerprint: "f", created_at: T0, updated_at: T0, fix_pr: 2,
+  }));
+
+  const query = parseItemQuery("updated:>=2026-11-02 sort:activity");
+  const page = (staff: boolean, cursor?: string) => loadCoreList(w.db, {
+    repos: ["app"], limit: 1, query, reader: { login: null, staff }, cursor,
+  });
+  const visible = await page(false);
+  assert.deepEqual(visible.items.map((i) => i.number), [1]);
+  assert.ok(visible.next);
+  assert.deepEqual((await page(false, visible.next)).items.map((i) => i.number), [3]);
+  assert.deepEqual((await page(true)).items.map((i) => i.number), [2]);
+
+  const legacy = await page(false, JSON.stringify({ offset: 1 }));
+  assert.deepEqual(legacy.items.map((i) => i.number), [1]);
+  assert.equal(legacy.next, JSON.stringify({ offset: 2 }));
+});

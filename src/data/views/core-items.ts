@@ -9,6 +9,7 @@ import type { ItemKey, ItemKind, ItemRow, ViewLabel } from "../../item/contract.
 import type { Task, TaskRun } from "../../task/contract.ts";
 import { loadItems } from "../mirror/index.ts";
 import { loadRun, loadTask } from "../task/index.ts";
+import { quietPrExpr } from "../security/fragments.ts";
 import type { ItemQuery } from "../../core/item-query.ts";
 import { coreConds, coreFacts, coreOrder, type QueryReader } from "./core-query.ts";
 
@@ -60,24 +61,32 @@ export type CoreListFilter = {
   query?: Pick<ItemQuery, "terms" | "numbers" | "sort">;
   /** Who reads, for `is:mine`, `is:asked` and the priority they may see. */
   reader?: QueryReader;
-  /** The cursor `loadCoreList` returned: after an item in the default order, or an offset in any other. */
+  /** The cursor `loadCoreList` returned: a position in the time order, or an offset for other sorts. */
   cursor?: string;
   limit: number;
 };
 
 /**
- * One page of item keys. The default order is the most recent state change first (`updated_at` desc, repo, number desc) and
- * pages by key; another sort of the query pages by offset. `next` is the cursor for the following page, or null.
+ * One page of item keys. The default order and date-filtered searches sorted by newest GitHub activity page by time, repo,
+ * and number. Other sorts page by offset. `next` is the cursor for the following page, or null.
  */
 export async function loadCoreList(db: Db, f: CoreListFilter): Promise<{ items: ItemKey[]; next: string | null }> {
   if (!f.repos.length) return { items: [], next: null };
   const q = queryDb(db);
   const r = f.reader ?? { login: null, staff: false };
   const sort = f.query?.sort ?? { by: "updated" as const, asc: false };
-  const keyed = sort.by === "updated" && !sort.asc;
+  const cur = f.cursor ? parseCursor(f.cursor) : null;
+  // Keep in-flight offset pages on their original ordering and visibility path.
+  const legacyOffset = cur && "offset" in cur;
+  const activityByKey = !legacyOffset && sort.by === "activity" && !sort.asc && f.query?.terms.some((t) => t.key === "updated" && !t.not);
+  const keyed = activityByKey || (sort.by === "updated" && !sort.asc);
+  const cursorTime = (eb: kx.AnyEb) => activityByKey ? eb.fn.coalesce("x.gh_updated", eb.val("")) : eb.ref("x.updated_at");
   const title = f.title ? `%${kx.likeEscape(f.title)}%` : null;
   const x = coreFacts(db, f.repos, r, (eb) => (title ? [kx.like(db, "i.title", eb.val(title), "\\")] : []));
-  let sel = (q.k as any).selectFrom(x.as("x")).select(["x.repo", "x.number", "x.updated_at"]);
+  let sel = (q.k as any).selectFrom(x.as("x")).select(["x.repo", "x.number"])
+    .select((eb: kx.AnyEb) => cursorTime(eb).as("cursor_at"));
+  // Date searches omit quiet PRs for viewers. Apply that visibility rule before choosing the page's cursor.
+  if (activityByKey && !r.staff) sel = sel.where((eb: kx.AnyEb) => eb.not(quietPrExpr(eb, "x.repo", "x.number")));
   if (f.kind) sel = sel.where("x.kind", "=", f.kind);
   if (f.label) sel = sel.where((eb: kx.AnyEb) => labelCond(eb, f.label as ViewLabel));
   if (f.mine) sel = sel.where((eb: kx.AnyEb) => eb.or([eb("x.started_by", "=", f.mine as string), eb("x.approved_by", "=", f.mine as string)]));
@@ -86,22 +95,21 @@ export async function loadCoreList(db: Db, f: CoreListFilter): Promise<{ items: 
     const query = f.query;
     sel = sel.where((eb: kx.AnyEb) => { const c = coreConds(db, eb, r, query); return c.length ? eb.and(c) : eb.lit(true); });
   }
-  const cur = f.cursor ? parseCursor(f.cursor) : null;
   if (cur && "at" in cur && keyed) {
     sel = sel.where((eb: kx.AnyEb) => eb.or([
-      eb("x.updated_at", "<", cur.at),
-      eb.and([eb("x.updated_at", "=", cur.at), eb("x.repo", ">", cur.repo)]),
-      eb.and([eb("x.updated_at", "=", cur.at), eb("x.repo", "=", cur.repo), eb("x.number", "<", cur.number)]),
+      eb(cursorTime(eb), "<", cur.at),
+      eb.and([eb(cursorTime(eb), "=", cur.at), eb("x.repo", ">", cur.repo)]),
+      eb.and([eb(cursorTime(eb), "=", cur.at), eb("x.repo", "=", cur.repo), eb("x.number", "<", cur.number)]),
     ]));
   }
   const offset = cur && "offset" in cur && !keyed ? cur.offset : 0;
-  const rows: { repo: string; number: number; updated_at: string }[] = await q.all(coreOrder(sel, sort).limit(f.limit + 1).offset(offset));
+  const rows: { repo: string; number: number; cursor_at: string }[] = await q.all(coreOrder(sel, sort).limit(f.limit + 1).offset(offset));
   const page = rows.slice(0, f.limit);
   const last = page[page.length - 1];
   const more = rows.length > f.limit && last;
   return {
     items: page.map((row) => ({ repo: row.repo, number: Number(row.number) })),
-    next: !more ? null : keyed ? JSON.stringify({ at: last.updated_at, repo: last.repo, number: Number(last.number) }) : JSON.stringify({ offset: offset + f.limit }),
+    next: !more ? null : keyed ? JSON.stringify({ at: last.cursor_at, repo: last.repo, number: Number(last.number) }) : JSON.stringify({ offset: offset + f.limit }),
   };
 }
 

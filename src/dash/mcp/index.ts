@@ -349,7 +349,7 @@ export const TOOLS = [
         step: { type: "string", enum: STEP_VALUES, description: "Only items whose live work is at this step, e.g. review, fix-up, merge; recommend is an item back with its recommendation." },
         label: { type: "string", maxLength: 100, description: "Only items with this GitHub label; a comma list matches any of them." },
         author: { type: "string", description: "Only items opened by this GitHub login (exact, case aside)." },
-        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort. For a viewer, quiet pull requests are left out after the page is cut, so a page can hold fewer rows than limit while `next` leads on." },
+        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort. The default newest-activity order pages by time and item key. Other sorts can return fewer visible rows than the limit when `next` is present." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
       },
