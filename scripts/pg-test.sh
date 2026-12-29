@@ -23,7 +23,7 @@ TMPFS_SIZE="${AUTOCRAFT_TEST_PG_TMPFS:-12g}"
 MEMORY="${AUTOCRAFT_TEST_PG_MEMORY:-16g}"
 # The server's max_connections (the load test runs at production's 200).
 MAX_CONNECTIONS="${AUTOCRAFT_TEST_PG_MAX_CONNECTIONS:-400}"
-DEFAULT_TESTS=(test/pg-db.test.ts test/itemtools-pg.test.ts test/pg-copy.test.ts test/kx.test.ts test/portable.test.ts test/pg-upgrade.test.ts)
+DEFAULT_TESTS=(test/pg-db.test.ts test/itemtools-pg.test.ts test/pg-copy.test.ts test/kx.test.ts test/portable.test.ts test/pg-upgrade.test.ts test/vault-revocation-race.test.ts)
 
 # Rootless Docker listens on a per-user socket; use it when DOCKER_HOST is unset and it exists.
 if [[ -z "${DOCKER_HOST:-}" && -S "/run/user/$(id -u)/docker.sock" ]]; then
