@@ -1,7 +1,9 @@
 // Writes test/fixtures/pg-upgrade.sql.gz: the whole Postgres schema of an earlier commit (tables, trigger functions, triggers,
 // scoped views and the schema stamp), for the upgrade test (test/pg-upgrade.test.ts).
 //
-//   node scripts/gen-pg-upgrade-fixture.ts <commit>
+//   node scripts/gen-pg-upgrade-fixture.ts <commit> [file]
+//
+// The file defaults to test/fixtures/pg-upgrade.sql.gz.
 //
 // It runs that commit's own schema code on a copy of its source. The columns the triggers watch come from its SQLite schema,
 // which names the same columns.
@@ -34,17 +36,18 @@ process.stdout.write([
 `;
 
 const ref = process.argv[2];
-if (!ref) throw new Error("usage: node scripts/gen-pg-upgrade-fixture.ts <commit>");
+if (!ref) throw new Error("usage: node scripts/gen-pg-upgrade-fixture.ts <commit> [file]");
+const out = process.argv[3] ? join(process.cwd(), process.argv[3]) : join(root, "test/fixtures/pg-upgrade.sql.gz");
 const commit = git("rev-parse", "--short=12", `${ref}^{commit}`).toString().trim();
 const dir = mkdtempSync(join(tmpdir(), "pg-upgrade-"));
 try {
-  execFileSync("tar", ["-x", "-C", dir], { input: git("archive", commit, "src", "package.json") });
+  execFileSync("tar", ["-x", "-C", dir], { input: git("archive", commit, "src", "web/src", "package.json") });
   symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
   writeFileSync(join(dir, "driver.ts"), DRIVER.replace("COMMIT", commit));
   const sql = execFileSync(process.execPath, ["--no-warnings", "driver.ts"], { cwd: dir, maxBuffer: 1 << 28 });
   const gz = gzipSync(sql, { level: 9 });
-  writeFileSync(join(root, "test/fixtures/pg-upgrade.sql.gz"), gz);
-  console.log(`test/fixtures/pg-upgrade.sql.gz: ${sql.length} bytes of SQL from ${commit}, ${gz.length} compressed`);
+  writeFileSync(out, gz);
+  console.log(`${out}: ${sql.length} bytes of SQL from ${commit}, ${gz.length} compressed`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

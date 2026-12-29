@@ -53,14 +53,19 @@ const snapshot = async (db: Db): Promise<Record<string, string[]>> => {
   return out;
 };
 
-test("a database of an earlier release comes to the current schema once", { skip: needsPg }, async () => {
+/**
+ * Upgrades the database a dump of an earlier schema (a gzipped SQL file in fixtures/) makes, and checks the result. `lacks`: a
+ * table the earlier schema does not have, which the upgrade must make.
+ */
+async function upgradeFrom(fixture: string, lacks?: string): Promise<void> {
   const t = await testDatabase("", "postgres", { empty: true });
   const fresh = await testDatabase("", "postgres", { empty: true });
   try {
     const pg = new (await loadPg()).Client({ connectionString: t.target });
     await pg.connect();
     try {
-      await pg.query(gunzipSync(readFileSync(new URL("fixtures/pg-upgrade.sql.gz", import.meta.url))).toString());
+      await pg.query(gunzipSync(readFileSync(new URL(fixture, import.meta.url))).toString());
+      if (lacks) assert.deepEqual((await pg.query(CATALOG)).rows.map((r) => r.o as string).filter((o) => o.startsWith(`column public.${lacks}.`)), [], `the earlier schema has no ${lacks}`);
       assert.ok(Number((await pg.query("SELECT value FROM settings WHERE key = 'schema_generation'")).rows[0].value) < PG_SCHEMA_GENERATION.generation);
       await pg.query("DELETE FROM tracked_repos");
       for (const [table, rows] of SEED) {
@@ -105,4 +110,9 @@ test("a database of an earlier release comes to the current schema once", { skip
     await t.close();
     await fresh.close();
   }
-});
+}
+
+test("a database of an earlier release comes to the current schema once", { skip: needsPg }, () => upgradeFrom("fixtures/pg-upgrade.sql.gz"));
+
+// The schema on main before this branch: its durable filing holds (discord_filing_holds) are the upgrade's to add.
+test("a database of the previous schema commit comes to the current schema once, with its filing holds table made", { skip: needsPg }, () => upgradeFrom("fixtures/pg-upgrade-previous.sql.gz", "discord_filing_holds"));
