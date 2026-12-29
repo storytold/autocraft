@@ -56,13 +56,14 @@ export function commandsText(commands: Command[]): string {
 }
 
 /**
- * What a yes to the question does: carrying the PR for a refused push that offers it (Cause `cannot` `carry`), else its
- * recommendation. A refused push asked before the offer, with nothing recommended, may still carry (carryOnYes reads the
+ * What a yes to the question does: carrying the PR for a refused push that offers it (Cause `cannot` `carry`), and running the work
+ * such a push dropped there (Cause `decision` `carry`), else its recommendation. A refused push asked before the offer, with nothing recommended, may still carry (carryOnYes reads the
  * question's rule, not its flag), so its line says that rather than "nothing".
  */
 export function yesText(question: Pick<Question, "recommendation" | "cause">): string {
   const cause = question.cause;
   if (cause.kind === "cannot" && cause.carry) return t("carry it to a pull request of AutoCraft's own");
+  if (cause.kind === "decision" && cause.carry) return t("carry it to a pull request of AutoCraft's own, then there {commands}", { commands: commandsText(question.recommendation) });
   if (cause.kind === "cannot" && (cause.rule === "fork-workflows" || cause.rule === "cannot-push") && !question.recommendation.length) return t("carry it to a pull request of AutoCraft's own when the pull request can be carried, else nothing");
   return commandsText(question.recommendation);
 }
@@ -376,6 +377,13 @@ function waitDraft(wait: Wait): Draft {
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
           return shown(said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own")));
         }
+        case "repair": return shown(d.abandoned
+          ? said(t("AutoCraft could not close this repair batch's pull request{reason}: every pull request in it went back to its own pull request, and nothing merges this one. A maintainer closes it.", { reason: d.reason ? ` (${oneLine(d.reason, 120)})` : "" }), t("Close it by hand: AutoCraft could not close it"))
+          : d.left
+          ? said(t("{members} left this repair batch: AutoCraft closes this pull request, and the others go on in a new one.", { members: d.left.map((n) => `#${n}`).join(", ") }), t("Closing: a pull request left it"))
+          : d.pr
+          ? said(t("Being fixed in #{pr}, which holds this pull request's commits and merges it; ends when that pull request lands or gives this one back.", { pr: d.pr }), t("Being fixed in #{pr}", { pr: d.pr }))
+          : said(t("Waiting for its repair batch: AutoCraft merges it with the others it was sent with on a branch of its own and opens one pull request that fixes them."), t("Being put into a repair batch")));
         case "mirror": {
           const reason = d.reason ? ` (${oneLine(d.reason.replaceAll(";", ","), 120)})` : "";
           return d.until

@@ -22,6 +22,7 @@ import { sonarPrefixSqlite } from "./db/sonar-prefix.ts";
 import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
+import { nodeTestReadsSqlite } from "./db/node-test-reads.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { repoGatesSqlite } from "./db/repo-gates.ts";
@@ -700,6 +701,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "carry", "TEXT"],
   // JSON CarriedFrom: the PR a carrying PR carries, and its author (src/item/contract.ts ItemRow.carriedFrom).
   ["item_state", "carried_from", "TEXT"],
+  // JSON Repair: the PR's place in a repair batch, as a member or as the batch's own pull request (src/item/contract.ts ItemRow.repair).
+  ["item_state", "repair", "TEXT"],
   // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
   ["item_state", "started_head", "TEXT"],
   ["item_state", "approved_head", "TEXT"],
@@ -906,6 +909,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
   ["tracked_repos", "enabled_by", "TEXT"],
   ["tracked_repos", "enabled_at", "TEXT"],
+  // The merge base of the diff a sensitive-content answer was read from (src/data/item/sensitive.ts SensitiveAnswer.mergeBase); NULL: an
+  // answer from before the column, which counts as none.
+  ["sensitive_answers", "merge_base", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -951,6 +957,8 @@ const STATE_INDEXES = [
   // item_state rows once per row it scopes, which took the label plan past the statement timeout.
   "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS main.repos_github_id ON repos(github_id)",
+  // The members and pull requests of repair batches (src/data/repair).
+  "CREATE INDEX IF NOT EXISTS main.item_state_repair ON item_state(repo, number) WHERE repair IS NOT NULL",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -976,7 +984,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 40;
+const MIGRATION_VERSION = 41;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -1175,6 +1183,8 @@ function migrateValues(db: DatabaseSync): void {
   takeoverHoursSqlite(db);
   // Build environments that stored the old default priority class give each build pod its own.
   buildClassAutoSqlite(db);
+  // Head reads stored before the node:test parser that name nothing are read again, once.
+  nodeTestReadsSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {

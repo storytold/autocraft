@@ -5,6 +5,7 @@ import { WEIGHT_DEFAULT } from "../item/contract.ts";
 import { neededOn } from "./attempts.ts";
 import { askCarChecks, heldFrom, isCarCheck, outByCheck } from "./car-check-rules.ts";
 import { askCarReads } from "./car-read-rules.ts";
+import { readIsComing, readMayStillCome, withReads } from "./car-read-verdicts.ts";
 import { askLineLook } from "./line-look-rules.ts";
 import { failuresIn, failedSince, neverRuns, provesFailure, readChecks, sameFailure, testsOwnCode, type Cause, type Failed } from "./checks.ts";
 import { clearByOtherCars, clearByRerun } from "./clear.ts";
@@ -15,7 +16,7 @@ import { finishLanding, headAgrees, land, mayLand, merge, readAgain, type Landin
 import { OWN_READ, ownLanding, tipOfOwn } from "./own.ts";
 import { overdue, settled, waitedLong } from "./retry.ts";
 import { deadCar, isBlocked, isTurned, unexplained } from "./search.ts";
-import { inTurn } from "./turns.ts";
+import { inTurn, isSuspected, onlyBelow } from "./turns.ts";
 import {
   CONFIDENT, DAY_MS, ask, baseOf, causes, codeUnder, entryOf, excused, firstSeen, isLive, jobKey, logsGivenUp, look, mayTry, nextId, no, proof, pullOf,
   proofOn, readOf, refusedForGood, rerun, resolutionOf, riders, runIsOver, tell, under, usedNow, yes, type Placed, type View,
@@ -29,7 +30,7 @@ const FLAKY_TRIES = 4;
 const triesAgain = (failed: Failed) => !failed.whole && failed.seen.length < FLAKY_TRIES && failed.attempt < 2 * FLAKY_TRIES;
 
 export function decide(s: Snapshot, now: number): Action[] {
-  const v = look(s, now);
+  const v = look(withReads(s), now);
   // The first rule that changes the line, or needs it to stay as it is, ends the turn of the others.
   [finishLanding, takeOut, land, replaceDeadCar, actOnRedCar, landOwn, formCar].some((rule) => rule(v));
   for (const { car, reading } of v.line) for (const { signature, repeats } of reading?.over ?? []) if (!repeats) tellOutside(v, car, signature);
@@ -110,6 +111,9 @@ function named(v: View, entry: Entry): Exit | null {
       if (exit) return exit;
       continue;
     }
+    // Also of a car that was replaced meanwhile: the read of its commit decides.
+    const failed = v.line.find(({ car }) => car.tip.sha === verdict.sha);
+    if ((failed && readMayStillCome(v, failed)) || readIsComing(v.s, verdict.sha, v.now)) continue;
     const cleared = entry.cleared.flatMap(failuresIn);
     const open = failuresIn(verdict.signature).filter((one) => !cleared.includes(one));
     if (!stands(v, verdict, open, entry) || onlyBelow(v, verdict, entry)) continue;
@@ -117,18 +121,6 @@ function named(v: View, entry: Entry): Exit | null {
     return culpritExit(`${signature}\n${verdict.reason} (confidence ${verdict.confidence})`, { sha, signature, source });
   }
   return null;
-}
-
-/**
- * The verdict also names an entry of the failed car itself, and this one rode in a car below. Two changes that fail only together fail
- * where the later one joins: without that one the car below is fine, and its own CI says so if it is not.
- */
-function onlyBelow(v: View, verdict: Verdict, entry: Entry): boolean {
-  if (verdict.entries.length < 2) return false;
-  const car = v.line.find(({ car }) => car.tip.sha === verdict.sha)?.car.members;
-  const built = v.s.jobs.flatMap((job) => (job.kind === "build" && job.result?.tip.sha === verdict.sha ? [job.result.placed] : []))[0];
-  const own = car ?? built ?? [];
-  return !own.includes(entry.id) && verdict.entries.some((id) => own.includes(id));
 }
 
 /**
@@ -184,7 +176,8 @@ function headFirst(v: View, line: Placed[]): boolean {
 /**
  * The same cars without what went out, in one transaction once the lowest with members is built. The members of those that are not built yet
  * wait, and formCar takes the build that is asked for here. While paused it makes no car, so the line is replaced as a whole. After a second
- * loss the bottom is halved.
+ * loss the bottom is halved. A car above the lowest may go before its run has ended, and what its verdicts name so far is not proven: that
+ * entry waits for its turn again (inTurn), or it would break the successor for all others in it.
  */
 function replace(v: View, from: number, cause: "conflict" | "member out" | "split", why: string): void {
   const placed = v.line.slice(from), old = placed.map(({ car }) => car);
@@ -194,7 +187,7 @@ function replace(v: View, from: number, cause: "conflict" | "member out" | "spli
   const first = old[0];
   if (!first || (onHead && !head)) return;
   const groups: Group[] = old.map((car, i) => ({
-    members: riders(v, car), replaces: car.id,
+    members: riders(v, car).filter((id) => i === 0 || !isSuspected(v, id, old)), replaces: car.id,
     sync: onHead ? (i === 0 && below ? head : null) : (car.sync?.sha ?? null),
     ...(isTurned(placed[i]?.tip) ? { again: car.createdAt } : {}),
   }));
@@ -269,6 +262,8 @@ function actOnRedCar(v: View): boolean {
       return own === false && !isBlocked(v, at);
     }
     if (!reading?.ended || !reading.failed.length) continue;
+    // Who goes out is not known before, and a rerun would keep the car from being replaced.
+    if (readMayStillCome(v, v.line[at]!)) return false;
     // Only summaries go on: what the failures prove can be acted on, but not a rerun, which GitHub refuses beside a job that is queued.
     if ((!reading.running || reading.summariesGo) && actOn(v, at, car)) return true;
     if (reading.unread.length || causes(v, at).some(({ cause }) => cause !== "outside" && cause !== "not reached")) return false;

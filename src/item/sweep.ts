@@ -45,6 +45,8 @@ export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | 
 export type SweepReport = {
   checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[];
   start: ItemKey | null; resumeAfter: ItemKey | null;
+  /** The items asking when the sweep began, read with its work: what the standing answers after it look at (src/item/standing.ts). */
+  asking: ItemKey[];
 };
 
 /**
@@ -137,7 +139,7 @@ export const SWEEP_DEPS: SweepDeps = {
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], start: null, resumeAfter: null };
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], start: null, resumeAfter: null, asking: [] };
   // First, so the items a lift resumes are re-run in this pass when they fall inside its slice (after `o.after`, before the time
   // slice ends); the others are re-run by the sweep that reaches them.
   await d.liftPostMergeTrips(db);
@@ -154,11 +156,12 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   };
 
   // What the sweep works on, in one wave: the rows the mirror contradicts, the tasks left running with no run, the items to re-run,
-  // the resting rows to check and the open items with no row (I1).
+  // the resting rows to check, the open items with no row (I1) and the asking ones.
   const swept = (): Promise<ItemKey[]> => d.itemsInStates(db, SWEPT_STATES);
-  const [offMirror, { stranded, pendingEnd }, found, restingFound, missing] = await db.together(() => Promise.all([
-    d.rowsOffMirror(db), d.strandedTasks(db, new Date(Date.parse(now) - STRANDED_GRACE_MS).toISOString()), swept(), d.restingRowsWithWork(db), d.openItemsWithoutRow(db, I1_CHUNK),
+  const [offMirror, { stranded, pendingEnd }, found, restingFound, missing, asking] = await db.together(() => Promise.all([
+    d.rowsOffMirror(db), d.strandedTasks(db, new Date(Date.parse(now) - STRANDED_GRACE_MS).toISOString()), swept(), d.restingRowsWithWork(db), d.openItemsWithoutRow(db, I1_CHUNK), d.itemsInStates(db, ["asking"]),
   ]));
+  report.asking = asking;
 
   // I1: open items of tracked repos with no row, by one anti-join per chunk; each chunk's rows are created before the next read.
   for (let round = 0, chunk = missing; chunk.length; chunk = await d.openItemsWithoutRow(db, I1_CHUNK)) {
@@ -419,9 +422,9 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
 
   // I4: asking exactly with one open question. A proposal (the router's reading of an unclear message) is an offer beside the
   // workflow, open in any state but parked, merged or closed, so it counts for neither. While a pushing task a person asked for
-  // is live, the item works or waits beside its one open question (src/item/next.ts besideQuestion).
+  // is live, or a repair batch takes the pull request, the item works or waits beside its one open question (src/item/next.ts besideQuestion, repairNext).
   const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
-  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && pushing.some(askedByPerson);
+  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && (pushing.some(askedByPerson) || (row.repair?.kind === "member" && row.repair.pr === null));
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
   if (row.state !== "asking" && open.length && !beside) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 
