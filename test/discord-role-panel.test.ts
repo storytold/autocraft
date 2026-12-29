@@ -64,6 +64,7 @@ test("Verify gives the role only to a linked member with a merged pull request",
   assert.match(await press("200000000000000009"), /\/autocraft account action:link/);
   assert.match(await press("200000000000000002"), /No merged pull request by newcomer/);
   assert.equal(rest.roles.length, 1);
+  assert.deepEqual(logs, [], "the panel logged nothing it should not have");
 });
 
 test("a role setting saved before the refusals existed is refused at Verify, and nothing is granted", async () => {

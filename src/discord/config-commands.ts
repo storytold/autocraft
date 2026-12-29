@@ -169,8 +169,8 @@ export function installConfigCommands(ix: Interactions, deps: ConfigDeps): void 
   config("runner-role", async (call, g) => {
     const role = call.option("role"), on = call.option("state") === "on";
     if (!g.guildId || !role) return t("Choose a role.");
-    // As the operators' path refuses it: the server's @everyone role (its id is the guild's) would let every member connect a runner.
-    if (role === g.guildId) return t("That is the server's @everyone role. Choose a role that only some members hold.");
+    // The server's @everyone role (its id is the guild's) is refused when it is turned on: every member holds it, so it would let any member connect a runner. Turning it off stays possible.
+    if (on && role === g.guildId) return t("That is the server's @everyone role. Choose a role that only some members hold.");
     // Read, check and write in one write, so two changes at once cannot drop each other's role or misstate the audit's before.
     return await db.write(async () => {
       const before = (await loadRunnerRoles(db, g.guildId!)).map((r) => r.roleId).sort();
@@ -190,23 +190,22 @@ export function installConfigCommands(ix: Interactions, deps: ConfigDeps): void 
     const state = call.option("state"), emoji = call.option("emoji")?.trim();
     if (state === undefined && !emoji) return t("Give state, emoji or both.");
     if (emoji && !validReactEmoji(emoji)) return t("The emoji must be a custom emoji name (2-32 letters, digits or underscores) or one Unicode emoji.");
-    const lines: string[] = [];
-    if (state !== undefined) {
-      const on = state === "on";
-      await db.write(async () => {
+    // Both changes and their audit rows in one write, so a failure leaves neither applied; the reply is built after it.
+    return await db.write(async () => {
+      const lines: string[] = [];
+      if (state !== undefined) {
+        const on = state === "on";
         await writeSetting(db, "discord_react", on ? "on" : "off");
         await audit(db, g.actor, on ? "discord-react-on" : "discord-react-off", null, VIA);
-      });
-      lines.push(t("Reactions are {state}.", { state: stateWord(on) }));
-    }
-    if (emoji) {
-      await db.write(async () => {
+        lines.push(t("Reactions are {state}.", { state: stateWord(on) }));
+      }
+      if (emoji) {
         await setReactEmoji(db, emoji);
         await audit(db, g.actor, "discord-react-emoji", emoji, VIA);
-      });
-      lines.push(t("The reaction emoji is {emoji}.", { emoji }));
-    }
-    return lines.join("\n");
+        lines.push(t("The reaction emoji is {emoji}.", { emoji }));
+      }
+      return lines.join("\n");
+    });
   });
 
   config("contact", async (call, g) => {
