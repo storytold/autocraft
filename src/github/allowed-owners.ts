@@ -176,6 +176,9 @@ export async function removeOwner(db: Db, by: string, login: string, app: AppSec
     if (covered) throw new AllowedOwnerError(`${row.login}'s installation covers ${covered}, so it stays an allowed owner.`);
   }
   await db.write(async () => {
+    // Checked again in this write: a filing-only repo of this owner added while GitHub was read above keeps the owner.
+    const filing = (await discord.listFilingRepos(db)).find((f) => lower(f.owner) === lower(row.login));
+    if (filing) throw new AllowedOwnerError(`${row.login} owns the filing-only repo ${filing.name}, so it stays an allowed owner.`);
     await access.removeAllowedOwner(db, row.login);
     await audit(db, by, "app-owner-remove", row.login, { accountId: row.accountId });
   });

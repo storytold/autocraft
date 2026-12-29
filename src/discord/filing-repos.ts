@@ -111,7 +111,11 @@ export async function addFilingRepo(db: Db, by: string, input: string, deps: { r
   const c = await appCoverage(owner, name, deps.mint);
   const mode: FilingMode = c.kind === "covered" ? "submit" : "link";
   const at = new Date().toISOString();
-  await saveFilingRepo(db, { owner, name, by, at, audit: { mode, ...(c.kind !== "covered" && { why: c.why }) } });
+  // The owner is checked again in the write that saves the row: an owner removed while GitHub was asked is refused here, not kept by this add.
+  await db.write(async () => {
+    if (!await ownerAllowed(db, owner)) throw new FilingRepoError(`${owner} is not an allowed owner of the GitHub App.`);
+    await saveFilingRepo(db, { owner, name, by, at, audit: { mode, ...(c.kind !== "covered" && { why: c.why }) } });
+  });
   await listRepoOwner(db, by, owner, "filing");
   return { owner, name, addedBy: by, addedAt: at, mode, ...(c.kind !== "covered" && { why: c.why }) };
 }
