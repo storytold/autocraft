@@ -151,7 +151,11 @@ export async function listRepoOwner(db: Db, by: string, owner: string, reason: "
   let acct: { id: number; login: string } | null = null;
   try { acct = app ? await accountByLogin(app, owner, deps) : null; } catch { acct = null; }
   if (acct && owners.some((o) => o.accountId === acct.id)) return;
-  await insertOwner(db, by, { login: acct?.login ?? owner, accountId: acct?.id ?? null }, { with: reason });
+  // Checked again in the write that lists the owner: a repo removed while GitHub was read takes its owner off the list for good.
+  await db.write(async () => {
+    if (!(await keptRepos(db)).some((r) => lower(r.owner) === lower(owner))) return;
+    await insertOwner(db, by, { login: acct?.login ?? owner, accountId: acct?.id ?? null }, { with: reason });
+  });
 }
 
 /**

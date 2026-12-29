@@ -8,7 +8,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { ackRemovals, AllowedOwnerError, allowedOwners, allowOwner, installationEvent, removeOwner, sweepInstallations, unackedRemovals } from "../src/github/allowed-owners.ts";
+import { ackRemovals, AllowedOwnerError, allowedOwners, allowOwner, installationEvent, listRepoOwner, removeOwner, sweepInstallations, unackedRemovals } from "../src/github/allowed-owners.ts";
 import { addFilingRepo, FilingRepoError, filingRepos, removeFilingRepo } from "../src/discord/filing-repos.ts";
 import { AppNotInstalledError } from "../src/github/install-token.ts";
 import * as access from "../src/data/access/index.ts";
@@ -149,4 +149,16 @@ test("a filing-only repo keeps its owner on the list until the repo is removed; 
   assert.equal(await removeFilingRepo(db, "op", "keepowner/kept-repo"), true);
   assert.equal(await removeOwner(db, "op", "keepowner", null), true);
   await assert.rejects(addFilingRepo(db, "op", "keepowner/later-repo", { read, mint }), (e: unknown) => e instanceof FilingRepoError && /is not an allowed owner/.test((e as Error).message));
+});
+
+test("a listing that follows a filing-only repo's removal does not bring its owner back onto the list", async () => {
+  await access.addAllowedOwners(db, [{ login: "other-owner" }, { login: "late-owner" }], "op");
+  const read = async (owner: string, name: string) => ({ owner, name, private: false, hasIssues: true, archived: false });
+  const mint = async (owner: string): Promise<string> => { throw new AppNotInstalledError(owner); };
+  await addFilingRepo(db, "op", "late-owner/late-repo", { read, mint });
+  // The repo and then its owner are removed after the add committed, before its post-commit listing reads the list.
+  assert.equal(await removeFilingRepo(db, "op", "late-owner/late-repo"), true);
+  assert.equal(await removeOwner(db, "op", "late-owner", null), true);
+  await listRepoOwner(db, "op", "late-owner", "filing", { app: null });
+  assert.equal((await allowedOwners(db)).some((o) => o.login === "late-owner"), false, "the owner stays off the list");
 });
