@@ -29,7 +29,7 @@ const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
 const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> = {}, pending: Record<string, number> = {}): RouteView => ({
   snapshot: {
     at: NOW, runners, settings: new Map(Object.entries(set).map(([l, s]) => [l, settings(s)])), cooled: new Map(), denied: new Set(),
-    leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }])), started: { live: [], prs: [] },
+    leasedByLogin: new Map(runners.map((r) => [r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }])), started: { live: [], prs: [] }, codexWorkspaces: true,
   },
   accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(Object.entries(pending)), interactivePending: new Map(), now: NOW,
 });
@@ -158,6 +158,14 @@ test("approved work binds to a shared runner first and to the approver's runner 
   assert.deepEqual([waits.ready, waits.first, waits.why], [false, "mira", "busy"]);
   // A task a person asked for goes to the shared runner first as well.
   assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
+});
+
+test("a do AutoCraft's own answer made under an approval goes to a shared runner that takes fix-ups, though the approver has no runner", () => {
+  const own = (trigger: Task["trigger"]) => ({ task: task(1, "do", { scope: "push", pushes: true, requestedBy: { login: AUTO_RULE, at: T, via: "auto" }, trigger }), row: row(1) });
+  const v = view([runner("lee")]);
+  assert.deepEqual(routed(v, own({ routeAs: "fix" })), { 1: "lee" });
+  assert.deepEqual(routed(v, own({})), {}, "a do with no kind to route as waits for its requester's runner");
+  assert.deepEqual(routed(view([runner("lee")], { lee: { skipTasks: ["fixup"] } }), own({ routeAs: "fix" })), {}, "a runner that opted out of fix-ups does not take it");
 });
 
 test("opted-in runners go by My tasks per kind, the item choice and Manual only; Fix red main covers every task of the red-main PR", () => {

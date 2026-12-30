@@ -12,7 +12,7 @@ import {
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
+import { countsAsTry, GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
 import { earlierTasksOf, earlierTasksQuery, earlierTriesOf, earlierTriesQuery, liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery, type EarlierTask, type EarlierTry } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -95,6 +95,14 @@ export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<strin
   for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) tasksFrom(await q.all(liveTasksQuery(db, part)), out);
   return out;
 }
+
+/** The tasks of `repos` in `state`, oldest first, up to `limit`, as full rows (TASK_COLS); tasksOfRows makes them Tasks. */
+export const tasksInStateQuery = (db: Db, repos: readonly string[], state: TaskState, limit: number) =>
+  queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.inList(db, "repo", [...repos])).where("state", "=", state)
+    .orderBy("created_at").orderBy("id").limit(limit);
+
+/** Task rows (TASK_COLS, as tasksInStateQuery and liveTasksQuery select them) as Tasks, in row order. */
+export const tasksOfRows = (rows: readonly unknown[]): Task[] => rows.map((r) => taskOf(r as TaskDbRow));
 
 /** The live tasks of `pairs`, oldest first (liveTasksMany's statement). */
 export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
@@ -721,10 +729,15 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
     if (!counted(t as { id: number; state: string; head_at_start: string | null; created_at: string })) continue;
+    const result = parse<TaskResult | null>(t.result as string | null, null);
+    if (t.state === "done" && !countsAsTry({ kind: t.kind as TaskKind, trigger, outcome: t.outcome as Task["outcome"], result })) {
+      // It still ends the hold of an unclean update, as below.
+      if (t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
+      continue;
+    }
     triesLeft.set(Number(t.id), Number(t.tries));
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
-    const result = parse<TaskResult | null>(t.result as string | null, null);
     const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
     if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
     if (t.kind === "update" && t.state === "done") {

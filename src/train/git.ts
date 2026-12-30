@@ -18,7 +18,7 @@ const NAMED = /not our ref ([0-9a-f]{40,64})/i;
 export class TrainGit {
   readonly git: BatchGit;
   readonly repo: string;
-  /** The fixed author and committer of every commit of the train. */
+  /** The fixed committer of every commit of the train, and the author of those that `write` is given none for. */
   readonly who: { name: string; email: string };
   readonly command: string;
   private kept = "";
@@ -81,6 +81,16 @@ export class TrainGit {
     }
   }
 
+  /** The newest commit that both histories have. */
+  async parted(a: string, b: string): Promise<Answer<Commit>> {
+    try {
+      for (const answer of (await this.have([a, b])).values()) if (answer.is !== "known") return answer;
+      return await this.commitOf((await this.git.must(["merge-base", a, b])).trim());
+    } catch (error) {
+      return unknown(error);
+    }
+  }
+
   /** Which of `shas` are in the history of `sha`, with one walk. All must be in the clone. */
   async containedIn(sha: string, shas: readonly string[]): Promise<Set<string>> {
     if (!shas.length) return new Set();
@@ -137,8 +147,8 @@ export class TrainGit {
     if (said.code === 0) this.kept = sha;
   }
 
-  write(tree: string, parents: string[], message: string, at: number): Promise<string> {
-    return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `@${Math.max(0, Math.floor(at / 1000))} +0000`);
+  write(tree: string, parents: string[], message: string, at: number, author?: { name: string; email: string }): Promise<string> {
+    return this.git.mergeCommit(tree, parents, `${message}\n`, this.who, `@${Math.max(0, Math.floor(at / 1000))} +0000`, author);
   }
   /** The tree of merging `sha` into `onto`, and whether they merge without a conflict. */
   async conflictOf(onto: string, sha: string): Promise<Answer<{ tree: string; clean: boolean }>> {

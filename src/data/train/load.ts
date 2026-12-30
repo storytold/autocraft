@@ -27,6 +27,8 @@ export type Loaded = Rows & { engine: string | null; candidates: Candidate[];
   queue: ItemRow[]; oldCars: number;
   /** Events of an earlier step that the item core has not got (deliver). */
   undelivered: boolean;
+  /** What the row of each live car in merge_batches says of it, by car id. */
+  notes: Record<string, string | null>;
   /** The checks as the last step stored them, as JSON. */
   storedChecks: string | null;
 };
@@ -37,14 +39,37 @@ const num = (v: unknown): number | null => (v === null || v === undefined ? null
 
 const toEntry = (r: R): Entry => ({
   id: Number(r.id), pr: Number(r.pr), sha: r.sha, seq: Number(r.id), admittedAt: Number(r.admitted_at), approval: { by: r.approved_by, at: Number(r.approved_at), how: r.approved_how },
-  needsPin: r.needs_pin, state: r.state, carId: r.car_id, cleared: json(r.cleared),
+  needsPin: r.needs_pin, state: r.state, carId: r.car_id, rode: r.last_car !== null, cleared: json(r.cleared),
   out: r.out_reason === null ? null : { reason: r.out_reason, evidence: r.out_evidence ?? "", failure: r.out_failure === null ? null : json(r.out_failure) },
 });
 const toCar = (r: R): Car => ({
   id: r.id, kind: r.kind, parent: r.parent || null, members: json(r.members), tip: { sha: r.tip_sha, tree: r.tip_tree }, createdAt: Number(r.created_at), replaces: r.replaces, on: r.built_on,
   sync: r.sync_sha === null ? null : { sha: r.sync_sha, tree: r.sync_tree }, pin: r.pin, base: { sha: r.base_sha, tree: r.base_tree }, state: r.state, endCause: null,
 });
+const toTip = (r: R): Tip => ({ sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) });
 const toVerdict = (r: R): Verdict => ({ sha: r.sha, signature: r.signature, cause: r.cause, entries: json(r.entries), confidence: Number(r.confidence), reason: r.reason, source: r.source, at: Number(r.at) });
+
+/** Cars under one car: more than any line is long. */
+const LINE_MAX = 20;
+/**
+ * The newest car with this commit, whether or not it still runs, with those below it that have not landed, the entries of all of them and
+ * what is known of their commits and of the default branch's under them. Null: no car had it. At most 2 round trips.
+ */
+export async function loadCar(db: Db, repo: string, sha: string): Promise<{ cars: Car[]; entries: Entry[]; tips: Tip[] } | null> {
+  const k = queryDb(db).k as any, q = queryDb(db);
+  const rows: R[] = await q.all(k.withRecursive("line", (c: any) => c.selectFrom("train_cars").selectAll().select(kx.literal(1).as("depth"))
+    .where("repo", "=", repo).where("id", "=", c.selectFrom("train_cars").select("id").where("repo", "=", repo).where("tip_sha", "=", sha).where("kind", "=", "train").orderBy("created_at", "desc").limit(1))
+    .unionAll(c.selectFrom("train_cars as below").innerJoin("line", (j: any) => j.onRef("below.id", "=", "line.parent").onRef("below.repo", "=", "line.repo")).selectAll("below").select((eb: any) => eb("line.depth", "+", kx.literal(1)).as("depth"))
+      .where("below.state", "<>", "landed").where("line.depth", "<", LINE_MAX)))
+    .selectFrom("line").selectAll().orderBy("depth", "desc"), { label: "train.goneCar" });
+  if (!rows.length) return null;
+  const cars = rows.map(toCar), trees = cars.flatMap(({ base, sync }) => [base.tree, ...(sync ? [sync.tree] : [])]);
+  const [entries, tips] = await db.together(() => Promise.all([
+    q.all(k.selectFrom("train_entries").selectAll().where("repo", "=", repo).where(kx.inList(db, "id", cars.flatMap(({ members }) => members), "bigint")).orderBy("id"), { label: "train.goneEntries" }) as Promise<R[]>,
+    q.all(k.selectFrom("train_tips").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([kx.inList(db, "sha", cars.map(({ tip }) => tip.sha)), kx.inList(db, "tree", trees)])), { label: "train.goneTips" }) as Promise<R[]>,
+  ]));
+  return { cars, entries: entries.map(toEntry), tips: tips.map(toTip) };
+}
 
 /** Null: a newer version of the service wrote the rows. */
 export async function load(db: Db, repo: string, now: number): Promise<Loaded | null> {
@@ -57,6 +82,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const verdictsOf = () => k.selectFrom("train_verdicts").where("train_verdicts.repo", "=", repo).where("train_verdicts.at", ">=", since);
   // Those thrown out as culprits in the last week whose PR has no later entry.
   const isCulprit = (eb: any) => eb.and([eb("e.out_reason", "=", "culprit"), eb("e.ended_at", ">=", now - 7 * DAY_MS), eb.not(eb.exists(eb.selectFrom("train_entries as n").select("n.id").whereRef("n.repo", "=", "e.repo").whereRef("n.pr", "=", "e.pr").whereRef("n.id", ">", "e.id")))]);
+  // The commits that those culprits went out for.
+  const culpritShas = () => k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit);
   const answered = (eb: any) => eb.or([
     eb("t.branch", "=", 1),
     eb("t.sha", "in", liveCars().select("tip_sha")),
@@ -65,9 +92,12 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     eb("t.sha", "in", k.selectFrom("train_state").select("seen_head").where("repo", "=", repo).where("seen_head", "is not", null)),
     eb("t.sha", "in", verdictsOf().select("train_verdicts.sha")),
     // The commit a culprit went out for: its rerun may still pass.
-    eb("t.sha", "in", k.selectFrom("train_entries as e").select(kx.jsonText(db, "e.out_failure", "$.sha").as("sha")).where("e.repo", "=", repo).where("e.out_failure", "is not", null).where(isCulprit)),
+    eb("t.sha", "in", culpritShas()),
   ]);
   const carPrs = () => k.selectFrom("merge_batches").select("pr_number").where("repo", "=", repo).where("train_car", "is not", null).where("pr_number", "is not", null);
+  // The pull request of an entry that a car of one was to land at its own commit has that check too, and is in no row as a car's (isDirect).
+  const entryAt = (eb: any) => eb.selectFrom("train_entries as e").select(eb.lit(1).as("one")).where("e.repo", "=", repo).whereRef("e.pr", "=", "merge_checks.number").whereRef("e.sha", "=", "merge_checks.head");
+  const isOwnPr = (eb: any) => eb.and([eb.exists(entryAt(eb).innerJoin("train_cars as c", (j: any) => j.onRef("c.repo", "=", "e.repo").onRef("c.tip_sha", "=", "e.sha"))), eb.not(eb.exists(entryAt(eb).where("e.state", "=", "landed")))]);
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
   const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, repos, told, successes] = await db.together(() => Promise.all([
     all(k.selectFrom("train_state").selectAll().where("repo", "=", repo), "state"),
@@ -76,17 +106,22 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
       isCulprit(eb),
     ])).orderBy("e.id"), "entries"),
     all(liveCars().selectAll().orderBy("created_at").orderBy("id"), "cars"),
-    all(k.selectFrom("merge_batches").select(["id", "train_car"]).where("repo", "=", repo).where((eb: any) => eb.or([eb("state", "in", ["checking", "open"]), eb("train_car", "in", liveCars().select("train_cars.id"))])), "numbers"),
+    all(k.selectFrom("merge_batches").select(["id", "train_car", "summary"]).where("repo", "=", repo).where((eb: any) => eb.or([eb("state", "in", ["checking", "open"]), eb("train_car", "in", liveCars().select("train_cars.id"))])), "numbers"),
     all(k.selectFrom("train_tips as t").selectAll().where("t.repo", "=", repo).where(answered), "tips"),
     all(verdictsOf().selectAll().orderBy("at"), "verdicts"),
     all(k.selectFrom("train_jobs").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([
       // Every job about a live entry or a live car was asked for after it. Older ones count too: when a failure was first seen in the
       // last day, and what a commit that a live car stands on came to when it was tested alone.
       eb("requested_at", ">=", since(eb)), eb.and([eb("kind", "=", "diagnosis"), eb("requested_at", ">=", now - DAY_MS)]),
+      // The read of a red car goes on when the car is gone (src/train/car-read.ts).
+      eb.and([eb("kind", "in", ["car read", "line look"]), eb("result", "is", null), eb("requested_at", ">=", now - DAY_MS)]),
+      // The read of a commit that a culprit went out for says from when its rerun could start (readWaitEnd), however old it is.
+      eb.and([eb("kind", "=", "car read"), eb("result", "is not", null), eb(kx.jsonText(db, "input", "$.sha"), "in", culpritShas())]),
       eb.and([eb("kind", "=", "build"), eb("result", "is not", null), eb(kx.jsonNum(db, "input", "$.probe"), "is not", null), eb.or([
         eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("base_sha")), eb(kx.jsonText(db, "input", "$.on"), "in", liveCars().select("sync_sha").where("sync_sha", "is not", null)),
       ])]),
-    ])).orderBy("requested_at"), "jobs"),
+      // What an ended look at the line said is of no use to a step, and there may be many (line-look.ts has what the rule needs).
+    ])).where((eb: any) => eb.or([eb("kind", "<>", "line look"), eb("result", "is", null)])).orderBy("requested_at"), "jobs"),
     all(k.selectFrom("train_waits").selectAll().where("repo", "=", repo), "waits"),
     // A notice older than a month is not told again: its row still stands, and the insert leaves it.
     all(k.selectFrom("train_outbox").selectAll().where("repo", "=", repo).where((eb: any) => eb.or([eb("made_at", ">=", now - 30 * DAY_MS), eb("made_at", ">=", since(eb)), eb("sent_at", "is", null)])).orderBy("made_at"), "outbox"),
@@ -96,13 +131,13 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     all(k.selectFrom("train_entries as e").innerJoin("item_state as s", (j: any) => j.onRef("s.repo", "=", "e.repo").onRef("s.number", "=", "e.pr").onRef("s.merge_head", "=", "e.sha"))
       .select(["e.pr", "e.sha", "e.state", "e.out_reason", "e.out_evidence", "e.ended_at"]).where("e.repo", "=", repo).where("e.state", "in", ["out", "landed"]), "ended"),
     trainItemRows(db, repo),
-    freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo)]),
+    freshConfig(db, [settingKey(REPO_SETTINGS.mergeExpected.name, repo), settingKey(REPO_SETTINGS.mergeCarCheck.name, repo), settingKey(REPO_SETTINGS.mergeCarRead.name, repo), settingKey(REPO_SETTINGS.mergeLineLook.name, repo)]),
     loadRepoGuards(db, [repo]), loadStageLimits(db, { merge: 2_000 }), countMerges(db, { since: day }),
     all(k.selectFrom("repos").select("default_branch").where("name", "=", repo), "repo"),
     all(k.selectFrom("train_told").select("version").where("repo", "=", repo).limit(1), "told"),
     // Several cars may have had one PR: a car that is made anew keeps the PR of its commit.
     all(k.selectFrom("merge_checks").select(["number", "head"]).where("repo", "=", repo).where("status", "=", "success").where("final", "=", 0)
-      .where("number", "in", carPrs()).where("number", "not in", carPrs().where("state", "=", "merged")), "successes"),
+      .where((eb: any) => eb.or([eb.and([eb("number", "in", carPrs()), eb("number", "not in", carPrs().where("state", "=", "merged"))]), isOwnPr(eb)])), "successes"),
   ]));
   const st = state[0];
   if (st && Number(st.format) > FORMAT) return null;
@@ -115,15 +150,17 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const guard = guards.get(repo), limit = limits.get("merge");
   const counted = limit?.resetAt && limit.resetAt > day ? await countMerges(db, { since: limit.resetAt }) : landed;
   const automaticOff = !guard?.merge;
-  const stored = new Map<string, Tip>(tips.map((r) => [r.sha, { sha: r.sha, tree: r.tree, ...json<Pick<Tip, "pull" | "checks" | "conflict" | "behind">>(r.answers) }]));
+  const stored = new Map<string, Tip>(tips.map((r) => [r.sha, toTip(r)]));
+  const { mergeCarCheck: carCheck, mergeCarRead: carRead, mergeLineLook: lineLook } = config.repo(repo);
   const expected: Expected = { checks: config.repo(repo).mergeExpected, required: st?.checks ? json<Expected>(st.checks).required : null };
   const train: Train = {
     version: Number(st?.version ?? 0), format: FORMAT, losses: Number(st?.losses ?? 0), branch: repos[0]?.default_branch ?? "main",
     // The pipeline off is a pause: nothing lands, and nobody goes out for it.
     paused: !!st?.violation || !guard?.pipelineOn,
-    // Two runs in flight (design section 12); whether branches must be up to date is GitHub's to say (src/train/loop.ts).
+    // Three runs in flight: with a backlog, simulated days land about a fifth more than with two, for a fifth more runs per PR. Whether branches must be up to date is GitHub's to say (src/train/loop.ts).
     // PRs that pass alone can break each other, and each such pair costs its car a run: the more PRs, the more pairs.
-    depth: 2, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
+    depth: 3, carSize: 25, expected: expected.checks, strict: { is: "unknown", why: "not read yet" }, dailyLimit: limit?.perDay ?? null,
+    ...(carCheck === "off" ? {} : { carCheck }), ...(carRead === "off" ? {} : { carRead }), ...(lineLook === "off" ? {} : { lineLook }),
   };
   // The commits the live cars stand on count too, also before anything was read of them.
   for (const { sha, tree } of lines.flatMap((c) => [c.tip, c.base, ...(c.sync ? [c.sync] : [])]))
@@ -133,7 +170,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const liveTips = new Set(lines.map((c) => c.tip.sha));
   return {
     repo, train, engine: st?.engine ?? null, violation: st?.violation ?? null, seenHead: st?.seen_head ?? null,
-    entries: every.filter((e) => isLive(e) || held.has(e.id)), culprits: every.filter((e) => e.out?.reason === "culprit" && lastOf.get(e.pr) === e.id), cars: lines, tips: [...stored.values()],
+    entries: every.filter((e) => isLive(e) || held.has(e.id)), weights: Object.fromEntries(items.map((r) => [r.item.number, r.weight])), culprits: every.filter((e) => e.out?.reason === "culprit" && lastOf.get(e.pr) === e.id), cars: lines, tips: [...stored.values()],
     verdicts: verdicts.map(toVerdict),
     jobs: jobs.map((r) => ({ key: r.key, requestedAt: Number(r.requested_at), kind: r.kind, input: json(r.input), result: r.result === null ? null : json(r.result) }) as Job),
     waits: waits.map((r) => ({ what: r.what, firstAt: Number(r.first_at), tries: Number(r.tries), nextAt: Number(r.next_at), toldAt: num(r.told_at), last: r.last === null ? null : json(r.last) })),
@@ -144,6 +181,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     changed: Object.fromEntries(changed.map((r) => [Number(r.number), Date.parse(r.updated_at)])),
     standing, expected, undelivered: told.length > 0, storedChecks: st?.checks ?? null,
     numbers: Object.fromEntries(numbers.filter((r) => r.train_car !== null).map((r) => [r.train_car, Number(r.id)])),
+    notes: Object.fromEntries(numbers.filter((r) => r.train_car !== null).map((r) => [r.train_car, r.summary])),
     oldCars: numbers.filter((r) => r.train_car === null).length, queue: items.filter((r) => r.mergeQueued), candidates: candidates(items, live, ended, automaticOff),
   };
 }
@@ -218,7 +256,9 @@ export async function proposedChecks(db: Db, repo: string): Promise<Train["expec
     // Of cars that landed together only the highest was tested to the end.
     all(k.selectFrom("train_cars as c").innerJoin("train_tips as t", (j: any) => j.onRef("t.repo", "=", "c.repo").onRef("t.sha", "=", "c.tip_sha")).select(["c.ended_at", "t.answers"])
       .where("c.repo", "=", repo).where("c.state", "=", "landed").where((eb: any) => eb.not(eb.exists(eb.selectFrom("train_cars as u").select("u.id").whereRef("u.repo", "=", "c.repo")
-        .whereRef("u.parent", "=", "c.id").where("u.state", "=", "landed").whereRef("u.ended_at", "=", "c.ended_at")))).orderBy("c.ended_at", "desc").limit(LANDINGS), "newRuns"),
+        .whereRef("u.parent", "=", "c.id").where("u.state", "=", "landed").whereRef("u.ended_at", "=", "c.ended_at"))))
+      // What ran for a contributor's pull request is not what a car runs.
+      .where((eb: any) => eb.not(eb.exists(eb.selectFrom("train_entries as e").select("e.id").whereRef("e.repo", "=", "c.repo").whereRef("e.last_car", "=", "c.id").whereRef("e.sha", "=", "c.tip_sha")))).orderBy("c.ended_at", "desc").limit(LANDINGS), "newRuns"),
     freshConfig(db, [settingKey(REPO_SETTINGS.optionalChecks.name, repo)]),
   ]));
   const landings = [...oldLandings(oldRuns), ...newRuns.map(newLanding)].filter((l) => l.checks.length).toSorted((a, b) => b.at - a.at).slice(0, LANDINGS);

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { addResolution } from "../src/data/landing/index.ts";
+import { insertQuestion } from "../src/data/item/index.ts";
 import { insertRun, moveTask, noteRun, tasksOf } from "../src/data/task/index.ts";
 import { claimWaits, jobWait } from "../src/data/train/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
@@ -154,16 +155,60 @@ test("a conflict whose sessions end without a resolution that fits goes to a per
   assert.equal((await t.sessions(1)).length, 2);
 });
 
+test("sessions that a gate could refuse for the commit they worked on count towards no limit: the conflict gets two more, and the question of one ends", async () => {
+  const t = await setup(1), base = t.car("one");
+  const ended = async (at: number, outcome: "failed" | "needs-decision" | "nothing-to-do", o: { before?: true } = {}) => {
+    const session = await t.until(`session ${at + 1}`, async () => (await t.sessions(1))[at]);
+    // As next() started them before the gate told the two apart.
+    if (o.before) await t.db.prepare("UPDATE tasks SET trigger = ? WHERE id = ?").run(JSON.stringify({ batchResolve: true, base }), session.id);
+    await t.ask(session);
+    await moveTask(t.db, session.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome, ...(outcome === "failed" && { tries: 2 }), result: { summary: "does not compile" } });
+    return session;
+  };
+  const done = t.job(1, base);
+  await ended(0, "failed", { before: true });
+  const asked = await t.until("session 2", async () => (await t.sessions(1))[1]);
+  const question = await insertQuestion(t.db, { item: { repo: "app", number: 1 }, taskId: asked.id, kind: "decision", text: "Rename it?", recommendation: [], options: [], cause: { kind: "decision", head: t.head(1), taskId: asked.id }, askedAt: new Date().toISOString(), inbox: ["mira"] });
+  await ended(1, "needs-decision", { before: true });
+  await ended(2, "nothing-to-do");
+  assert.equal((await t.db.prepare("SELECT state FROM questions WHERE id = ?").get(question.id) as { state: string }).state, "withdrawn");
+  await ended(3, "nothing-to-do");
+  assert.match(await done, /"resolved":false/);
+  assert.equal((await t.sessions(1)).length, 4);
+});
+
+test("sessions the gate refused only for their tests before it judged tests by the file count towards no limit; a refusal for anything else, or by the new judgement, counts", async () => {
+  const t = await setup(1), base = t.car("one");
+  const refused = (...problems: string[]) => `the gate refused the change 3 times: ${problems.join("; ")}`;
+  const cfg = "src/lib.rs: src/lib.rs:4 changes `#[cfg(test)]` on mod units_tests, which decides whether tests are compiled";
+  const tests = [cfg, "test module `a_tests` is removed, renamed or no longer under cfg(test)", "test `x` is removed or no longer marked as a test"];
+  const ended = async (at: number, summary: string, o: { before?: true } = {}) => {
+    const session = await t.until(`session ${at + 1}`, async () => (await t.sessions(1))[at]);
+    assert.ok(session.trigger.ownFaults && session.trigger.testsByFile, JSON.stringify(session.trigger));
+    // As next() started them before the gate judged tests by the file.
+    if (o.before) await t.db.prepare("UPDATE tasks SET trigger = ? WHERE id = ?").run(JSON.stringify({ batchResolve: true, base, ownFaults: true }), session.id);
+    await t.ask(session);
+    await moveTask(t.db, session.id, ["queued", "running"], { state: "done", at: new Date().toISOString(), outcome: "failed", tries: 1, result: { summary } });
+  };
+  const done = t.job(1, base);
+  await ended(0, refused(tests[0]!), { before: true });
+  await ended(1, refused(...tests), { before: true });
+  await ended(2, refused("src/lib.rs: src/lib.rs:3 adds `#[allow(dead_code)]`, which switches a lint off", tests[2]!), { before: true });
+  await ended(3, refused(...tests));
+  assert.match(await done, /"resolved":false/);
+  assert.equal((await t.sessions(1)).length, 4);
+});
+
 /** PR 1 as an entry that waits, and what decide and the builds make of it on a head of the default branch. */
 function waiting(t: Awaited<ReturnType<typeof setup>>) {
   const known = <T>(value: T) => ({ is: "known", value }) as const, hour = Date.now() - 3_600_000;
-  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: hour, approval: { by: "mira", at: hour, how: "person" }, needsPin: null, state: "waiting", carId: null, out: null, cleared: [] };
+  const one: Entry = { id: 1, pr: 1, sha: t.head(1), seq: 1, admittedAt: hour, approval: { by: "mira", at: hour, how: "person" }, needsPin: null, state: "waiting", carId: null, rode: false, out: null, cleared: [] };
   const jobs: Job[] = [], waits: Wait[] = [], told: string[] = [];
   const decided = async (on: string): Promise<Action[]> => {
     const tree = await t.git.git.must(["rev-parse", `${on}^{tree}`]), now = Date.now();
     return decide({
       train: { version: 1, format: 1, paused: false, losses: 0, branch: "main", depth: 2, carSize: 25, expected: [], strict: known(false), dailyLimit: null },
-      entries: [one], culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told, head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
+      entries: [one], weights: {}, culprits: [], cars: [], tips: [], verdicts: [], jobs, waits, told, head: known({ sha: on, tree }), rooted: known(true), landedToday: 0, leftovers: [],
       prs: { 1: known({ at: now, state: "open", draft: false, base: "main", head: t.head(1), hold: null, changesRequested: null, approval: "stands", newerApproval: null, commitExists: known(true), inDefault: known(false) }) },
     } as Snapshot, now);
   };

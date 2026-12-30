@@ -34,7 +34,7 @@ type Result = import("../../../src/train/io.ts").Result;
 
 const dir = process.env.REPLAY_WORKER!, REPO = "app";
 const gh = new FakeGithub(dir), db = await connectDb(process.env.REPLAY_DB!);
-installFactsDeps({ sensitive: async () => [] });
+installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
 const model = JSON.parse(readFileSync(join(dir, "model.json"), "utf8")) as Model;
 const iso = () => new Date().toISOString();
 let lines: string[] = [], steps = 0;
@@ -60,7 +60,7 @@ const calls: typeof modelCulpritCalls = {
 const resultOf = (all: readonly Result[]): string => all.map((r) => {
   if (r.is === "verdict") return `${r.verdict.cause} ${r.verdict.entries.join(", ")}`;
   if (r.is !== "job" || typeof r.result === "string") return r.is;
-  return "placed" in r.result ? `${r.result.placed.length} placed, ${r.result.contained.length} contained, conflicts of ${r.result.conflicts.map((c) => c.entry).join(", ") || "none"}` : r.result.why;
+  return "placed" in r.result ? `${r.result.placed.length} placed, ${r.result.contained.length} contained, conflicts of ${r.result.conflicts.map((c) => c.entry).join(", ") || "none"}` : "why" in r.result ? r.result.why : "answer" in r.result ? `${"causes" in r.result.answer ? r.result.answer.causes.length : r.result.answer.holdsUp.length} causes` : `${r.result.failed.length} failures`;
 }).join("; ");
 
 let working = 0, resolving = 0;

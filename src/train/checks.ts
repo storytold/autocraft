@@ -82,6 +82,16 @@ const isOfTree = (tip: Tip) => (attempt: Attempt) => finished(attempt) && (attem
 /** A rerun whose setup failed says nothing about the failure before it. */
 const provesNothing = (attempt: Attempt) => attempt.state === "failed" && result(attempt)?.stage === "setup";
 
+/**
+ * A rerun that something cancelled, or skipped behind another job, says nothing either. Twice in a row somebody means it, and one that hung
+ * would hang again.
+ */
+function brokenOff(attempts: Attempt[], hangMs: number): boolean {
+  const [before, last] = attempts.slice(-2);
+  const isOff = (attempt: Attempt | undefined) => attempt?.state === "cancelled" || attempt?.state === "skipped";
+  return isOff(last) && !isOff(before) && (last!.startedAt === null || last!.endedAt === null || last!.endedAt - last!.startedAt < hangMs);
+}
+
 /** Whether this attempt has every failure of a signature. It may have more: a signature leaves out what the default branch fails too. */
 export function hasFailure(signature: string, check: string, attempt: Attempt): boolean {
   const all = failuresIn(signatureOf(check, attempt, result(attempt)?.tests ?? []));
@@ -147,6 +157,18 @@ export function baselineOf(tips: Tip[], trees: string[], train: Train): Baseline
     }
   }
   return failures;
+}
+
+/** Every failure with a name in the last run of each commit with one of these trees, of a build too, which no car is passed over for. */
+export function namedIn(tips: Tip[], trees: string[], train: Train): string[] {
+  return trees.flatMap((tree) => train.expected.flatMap((want) => tips.flatMap((tip) => lastRuns([tip], tree, want, train, isOfTree))
+    .flatMap((attempt) => (result(attempt)?.tests ?? []).map((test) => `${want.name}\n${test}`))));
+}
+
+/** The files with an error in the last runs of these trees whose build failed (logs.ts buildErrors). */
+export function brokenIn(tips: Tip[], trees: string[], train: Train): Set<string> {
+  const ends = trees.flatMap((tree) => train.expected.flatMap((want) => lastRuns(tips, tree, want, train, isOfTree).map(result)));
+  return new Set(ends.flatMap((end) => (end?.stage === "build" ? end.tests.flatMap((error) => /^(\S+): /.exec(error)?.[1] ?? []) : [])));
 }
 
 /** Whether the last full run of this tree has all failures of a signature too. Null: it has not ended, was not read, or proves nothing. */
@@ -346,17 +368,18 @@ export function provenBy(failed: Failed, tips: Tip[], under: Under, train: Train
 
 /**
  * What became of the rerun of a failed check. "Blocked": other jobs of the commit go on, and GitHub starts no rerun beside them.
- * Null: it failed again, hangs, or could not be started for as long as a hang takes.
+ * Null: it failed again, hangs, or could not be started for as long as a hang takes. `notBefore`: the time from which a rerun may be started
+ * at the earliest, when nobody could do it before: the time for it then counts from there if that is later than the end of the checks.
  */
-export function rerunOf(signature: string, checks: Check[], train: Train, now: number, summaries: Train["expected"]): "passed" | "running" | "blocked" | "to start" | null {
+export function rerunOf(signature: string, checks: Check[], train: Train, now: number, summaries: Train["expected"], notBefore: number | null = null): "passed" | "running" | "blocked" | "to start" | null {
   const want = train.expected.find((one) => one.name === signature.split("\n")[0]);
   const all = (want && expectedCheck(checks, want)?.attempts) ?? [];
   // What came before this failure, as a skipped job or a failed setup, is no first run of it.
   const attempts = all.slice(Math.max(all.findIndex((attempt) => want && finished(attempt) && hasFailure(signature, want.name, attempt)), 0));
   const last = attempts.at(-1);
   if (!want || !last) return null;
-  const recent = (since: number) => now - since < 3 * want.usualMs;
-  const failedAgain = !provesNothing(last) || sameFailure(signature, signatureOf(want.name, last, []));
+  const hangMs = 3 * want.usualMs, recent = (since: number) => now - since < hangMs;
+  const failedAgain = !brokenOff(attempts, hangMs) && (!provesNothing(last) || sameFailure(signature, signatureOf(want.name, last, [])));
   if (attempts.length > 1 && failedAgain) {
     if (last.state === "success") return "passed";
     // One that waits for a machine does not hang.
@@ -369,5 +392,5 @@ export function rerunOf(signature: string, checks: Check[], train: Train, now: n
   // The jobs of a rerun appear one after the other: one that has begun is no hang, and brings this check too. A summary comes last.
   if (going.some((attempt) => attempt.n > 1 && !isSummary(attempt) && (attempt.startedAt === null || recent(attempt.startedAt)))) return "running";
   if (going.length) return "blocked";
-  return recent(Math.max(...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
+  return recent(Math.max(notBefore ?? 0, ...lasts.map((attempt) => attempt.endedAt ?? 0))) ? "to start" : null;
 }

@@ -1,12 +1,13 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
+import type { By, CannotRule, DroppedWork, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
 import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import type { EjectSource } from "../merge/train/types.ts";
+import type { RepinTarget } from "../data/merge/index.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
 
@@ -175,6 +176,17 @@ export type TaskTrigger = {
    */
   reviewed?: string;
   /**
+   * With `reviewed`: the base branch that pre-merge review read its diff against (TaskResult.base), which the post-merge review reads
+   * the reviewed head's diff against too, so a PR moved to another base branch since reads no other change for the one the review
+   * saw. Absent for a review that recorded none: the PR's base branch now.
+   */
+  reviewedBase?: string;
+  /**
+   * `review` of a pull request: the base branch the diff it judges was read against. Set for the run by the review's beforeRun
+   * (reviewBeforeRun) and kept in its result (TaskResult.base); not stored with the task.
+   */
+  diffBase?: string;
+  /**
    * `review` post-merge of a PR that closed after a merge train car had landed an approved version of it: that version's head. The
    * review reads what its merge landed (own-diffs.ts landedVersionDiff); the PR's newer commits did not land.
    * `landedBase`: the default branch's commit that landing was built on, for a version it fast-forwarded to with no merge commit.
@@ -205,6 +217,11 @@ export type TaskTrigger = {
    */
   chose?: string;
   /**
+   * The person's work this task of AutoCraft's own runs again under a standing yes (src/item/standing.ts): when it ends without
+   * running, that work holds the merge again (ItemRow.droppedWork), in the person's name.
+   */
+  owed?: DroppedWork;
+  /**
    * The answers people gave in their own words on the item before this task was made and since the last push by anyone but
    * AutoCraft (ItemRow.answers), without the one the instruction already holds. The session sees them beside the instruction,
    * and the gate reads them as a person's words (src/task/gate.ts mechanical).
@@ -226,7 +243,8 @@ export type TaskTrigger = {
   via?: string;
   /**
    * A task next() started that runs on the runners opted in to this kind's tasks (My tasks), as if it were one: the automatic
-   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts). Without it a `do` runs only on its requester's runner.
+   * autorepin, a `do`, runs as a fix-up (src/runner/core-route.ts); so does a `do` AutoCraft's own answer under a person's merge
+   * approval makes (src/item/standing.ts). Without it a `do` runs only on its requester's runner.
    */
   routeAs?: Exclude<TaskKind, "do">;
   /**
@@ -239,6 +257,17 @@ export type TaskTrigger = {
    * car's clean PRs, in place of the default branch head. The resolution is kept for that base (resolutions.base).
    */
   base?: string;
+  /**
+   * With `base`: the gate judges the resolution for what it does itself, not for what that commit fails by itself or for how git
+   * marked the conflict, so an end without a resolution counts against the conflict (`countsAsTry`). next() sets it on each.
+   */
+  ownFaults?: true;
+  /**
+   * With `ownFaults`: the gate judges the resolution's test modules and test functions by the file it leaves, per declaration
+   * (src/task/gate.ts judgeTests), so an end the gate refused for its tests counts against the conflict too (`countsAsTry`).
+   * next() sets it on each.
+   */
+  testsByFile?: true;
   /**
    * `conflict` next() started for an update whose clean merge of the default branch at `base` the gate refused at lint
    * (TaskResult.unclean `problems`): the lint problems of that merged tree, which the session fixes. They are untrusted output of
@@ -598,6 +627,12 @@ export type TaskResult = {
    * review covers that head in place of its start head and no delta review of the commits between them follows.
    */
   steeredTo?: string;
+  /**
+   * Review of a pull request: the base branch its diff was read against (TaskTrigger.diffBase), the comparison a later read of the
+   * reviewed head's diff must be of (the post-merge review's TaskTrigger.reviewedBase, a fix's check of what the review reported).
+   * Absent on a review from before it was recorded.
+   */
+  base?: string;
   /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
   description?: DescriptionChange;
   /**
@@ -906,6 +941,30 @@ export const infraErrorKey = (error: string): string => error.replace(/\b[0-9a-f
 export const DIFF_UNREAD_MAX = 3;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
+/**
+ * Whether a task that ended without what it was started for counts towards the tries of its kind and the sessions of its conflict.
+ * A resolution onto a car's base without `ownFaults` could be refused for that base, and its end does not say whether it was. One
+ * with `ownFaults` but without `testsByFile` that failed only because the gate refused its tests (testRefusalsOnly) was judged by
+ * the lines it changed, which refused correct resolutions: it does not count either.
+ */
+export const countsAsTry = (task: Pick<Task, "kind" | "trigger" | "outcome" | "result">): boolean => {
+  if (task.kind !== "conflict" || !task.trigger.batchResolve || task.trigger.base === undefined) return true;
+  if (task.trigger.ownFaults !== true) return false;
+  return task.trigger.testsByFile === true || task.outcome !== "failed" || !testRefusalsOnly(task.result?.summary ?? "");
+};
+/** How a session's failed end begins when the gate refused its change GATE_REFUSALS_MAX + 1 times (src/task/session.ts), before the count. */
+export const GATE_REFUSED_PREFIX = "the gate refused the change ";
+/** How the gate's test-deleted problems for a test configuration, a test function and a test module end (src/task/gate.ts mechanical). */
+export const TEST_REFUSALS = {
+  cfg: ", which decides whether tests are compiled",
+  test: " is removed or no longer marked as a test",
+  mod: " is removed, renamed or no longer under cfg(test)",
+} as const;
+/** Whether a session's failed summary is the gate's refusal and names only problems of test configurations, test functions and test modules. */
+export function testRefusalsOnly(summary: string): boolean {
+  const m = /^(?:\d+) times: ([^]+)$/.exec(summary.startsWith(GATE_REFUSED_PREFIX) ? summary.slice(GATE_REFUSED_PREFIX.length) : "");
+  return !!m && m[1]!.split("; ").every((p) => Object.values(TEST_REFUSALS).some((end) => p.trimEnd().endsWith(end)));
+}
 /** Progress stops of one task that go on from the workspace; the task's next stop counts as a failed work try. */
 export const STOPS_CONTINUED_MAX = 1;
 /**
@@ -996,6 +1055,16 @@ export type GateInput = {
    * a later try after the default branch moved merges another commit (KindModule.seed).
    */
   followsDefault?: true;
+  /**
+   * The dependency versions that a merge train car sets on this commit, a resolution for that car (src/train/pins.ts setByCar): lint, and
+   * the build and test of a repo with no CI, compile the commit with them. Every other step, and the push, take the commit as it is.
+   */
+  carPins?: RepinTarget[];
+  /**
+   * The tracked repos (`owner/name`, lower case) whose pin a conflict resolution settles (src/train/pins.ts pinDisputes): it may be at a
+   * commit neither parent pins, which src/task/kinds/conflict.ts checks, and the packages the lockfile then adds need an allowed licence.
+   */
+  settlesPins?: readonly string[];
   /** The changed files with their diff, read from the pod by the harness. */
   /**
    * `mode`: set only when the change gives the file a mode other than it had (git's `new mode`, or `new file mode` of an

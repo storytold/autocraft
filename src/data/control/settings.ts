@@ -128,6 +128,11 @@ export const SETTINGS = {
    */
   callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
+   * Whether Codex Task Runners take workspace calls (every pull request and issue task: src/remote/view.ts workspaceGap). "0" stops new
+   * leases of them to Codex at once; the calls that run go on, and waiting ones go to a Claude Task Runner or say why none takes them.
+   */
+  codexWorkspaces: reg("codex_workspaces", "bool", true, { live: true, owner: "runners" }, (r) => r !== "0" && r !== "off"),
+  /**
    * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and,
    * for a new task job, a Task Runner's room for its calls (a resumed one, woken after a park or a restart, starts without room);
    * `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active processes, with no room check. Read at
@@ -312,6 +317,12 @@ export const REPO_SETTINGS = {
   mergeEngine: reg<"old" | "shadow" | "new">("merge_engine", "text", "old", { owner: "merge", scope: "repo" }, (r) => (r === "new" || r === "shadow" ? r : "old")),
   /** The checks a car of the new train must pass: JSON [{name, app, usualMs, maySkip?, paths?}]. Without a list the new train does not run the repo. */
   mergeExpected: reg<ExpectedCheck[]>("merge_expected", "json", [], { owner: "merge", scope: "repo" }, expectedChecks),
+  /** Whether the new train checks its cars in the build pods too: `watch` only logs what that finds, `on` takes out whom it is blamed on (src/train/car-check-rules.ts). */
+  mergeCarCheck: reg<"off" | "watch" | "on">("merge_car_check", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
+  /** Whether a model says why a red car of the new train failed: `watch` stores and logs its answer, and the train does not use it. `on`: the answer also decides which PRs leave a red car (src/train/car-read-verdicts.ts). */
+  mergeCarRead: reg<"off" | "watch" | "on">("merge_car_read", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" || r === "on" ? r : "off")),
+  /** Whether a model looks at the repo's whole merge line when a car of the new train fails or landings slow down: `watch` stores its answer, and nothing uses it. */
+  mergeLineLook: reg<"off" | "watch">("merge_line_look", "text", "off", { owner: "merge", scope: "repo" }, (r) => (r === "watch" ? r : "off")),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /**
@@ -383,6 +394,9 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeEngine() { return at(REPO_SETTINGS.mergeEngine) as "old" | "shadow" | "new"; },
     get mergeExpected() { return at(REPO_SETTINGS.mergeExpected) as ExpectedCheck[]; },
+    get mergeCarCheck() { return at(REPO_SETTINGS.mergeCarCheck) as "off" | "watch" | "on"; },
+    get mergeCarRead() { return at(REPO_SETTINGS.mergeCarRead) as "off" | "watch" | "on"; },
+    get mergeLineLook() { return at(REPO_SETTINGS.mergeLineLook) as "off" | "watch"; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get reviewTakeoverHours() { return at(REPO_SETTINGS.reviewTakeoverHours) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },

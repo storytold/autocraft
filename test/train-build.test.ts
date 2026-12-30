@@ -16,7 +16,7 @@ const root = mkdtempSync(join(tmpdir(), "train-build-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const who = { name: "AutoCraft", email: "autocraft@example.com" };
 const lines = (n: number, change: Record<number, string> = {}) => Array.from({ length: n }, (_, i) => `${change[i] ?? `line ${i}`}\n`).join("");
-const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
+const help: BuildHelp = { mark: () => "", resolutions: async () => ({ is: "known", value: [] }), personOnly: () => false, author: () => undefined, pinOnly: async () => null, pins: async () => ({ is: "none" }) };
 const value = <T>(answer: Answer<T>): T => { assert.equal(answer.is, "known", JSON.stringify(answer)); return (answer as { value: T }).value; };
 let clones = 0;
 loadOwners(() => ({ rows: Array.from({ length: 20 }, (_, i) => ({ name: `repo-${i}`, owner: "acme" })), home: "acme" }));
@@ -37,7 +37,7 @@ async function clone(prs: Record<string, string>[], run: Exec = exec, command?: 
   const main = commit({ "a.txt": lines(40), "b.txt": lines(5) }, null, 0);
   const entries = prs.map((files, i): Entry => ({
     id: i + 1, pr: 100 + i, sha: commit(files, main, i + 1), seq: i + 1, admittedAt: 0, approval: { by: "a", at: 1_700_000_100_000 + i * 1000, how: "" },
-    needsPin: null, state: "waiting", carId: null, out: null, cleared: [],
+    needsPin: null, state: "waiting", carId: null, rode: false, out: null, cleared: [],
   }));
   const input: BuildInput = { on: main, sync: null, entries: entries.map((e) => e.id), probe: null, resolutions: [] };
   return { train: new TrainGit(git, name, who, command), entries, input, main, commit, at };

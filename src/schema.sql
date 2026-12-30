@@ -640,7 +640,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS sync_runs_started ON sync_runs(started_at);
--- When AutoCraft last read an item from GitHub (poll or webhook re-read): when that read started, before its first request, never later. Bookkeeping: no live topic.
+-- When AutoCraft last read an item from GitHub (poll or webhook re-read, or a review's live read that moved its base branch): when that read started, before its first request, never later. Bookkeeping: no live topic.
 CREATE TABLE IF NOT EXISTS item_reads (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
@@ -4031,9 +4031,10 @@ CREATE TABLE IF NOT EXISTS outside_reads (
 );
 
 -- The automatic merge rule's sensitive-content check of a pull request (src/core/sensitive-read.ts), one row per pull request: the newest
--- answer, and the reads since that gave none. head, base: the head and the base branch the answer was read at; rules: the version of the
+-- answer, and the reads since that gave none. head, base: the head and the base branch the answer was read at; merge_base: the commit the
+-- diff it was read from is against (NULL: stored before the column, no answer any more); rules: the version of the
 -- check's rules it was read by (sensitiveRules); reasons: JSON string[], empty when the rule may merge the head; at: when it was read;
--- all five NULL before the first answer. unread: JSON {head, base, diffs, others, error, since, at, retryAt, beside?, asks?} (src/data/item/sensitive.ts),
+-- all six NULL before the first answer. unread: JSON {head, base, diffs, others, error, since, at, retryAt, beside?, asks?} (src/data/item/sensitive.ts),
 -- NULL after an answer. barred: the heads whose answer had reasons, newest last, each followed by a space, kept while the row answers for
 -- another head, until an answer for the head has none: a merge car may still hold it after a push.
 CREATE TABLE IF NOT EXISTS sensitive_answers (
@@ -4046,6 +4047,7 @@ CREATE TABLE IF NOT EXISTS sensitive_answers (
   at TEXT,
   unread TEXT,
   barred TEXT,
+  merge_base TEXT,
   PRIMARY KEY (repo, number)
 );
 
@@ -4176,6 +4178,35 @@ CREATE TABLE IF NOT EXISTS resolutions (
 );
 CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
 CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
+-- The repair batches (src/repair): pull requests a person sent with `batch and fix`, merged together on AutoCraft's branch
+-- autocraft/repair-<id> and repaired in its own pull request `pr`. origin: what made the batch (a command, or the batch it goes on
+-- from, `parent`), one row per origin, so a repeated step makes none twice. state: building, open, ending, ended or landed. asked_by:
+-- JSON By, who approved it. members: JSON [{number, head}]; members_key the same set as sorted number@head. base: the default
+-- branch's commit it is built on; tip: its branch's commit; merged: JSON, the members tip holds. plan: JSON, how it ends, stored
+-- before it is carried out. failed: 1 when its repair failed, so the same set at the same heads is never built again. next_at: when
+-- its step is due.
+CREATE TABLE IF NOT EXISTS repair_batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  origin TEXT NOT NULL UNIQUE,
+  parent INTEGER,
+  state TEXT NOT NULL,
+  asked_by TEXT NOT NULL,
+  members TEXT NOT NULL,
+  members_key TEXT NOT NULL,
+  base TEXT,
+  tip TEXT,
+  merged TEXT NOT NULL,
+  pr INTEGER,
+  plan TEXT,
+  why TEXT,
+  failed INTEGER NOT NULL DEFAULT 0,
+  next_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS repair_batches_live ON repair_batches(next_at) WHERE state IN ('building', 'open', 'ending');
+CREATE INDEX IF NOT EXISTS repair_batches_failed ON repair_batches(repo, members_key) WHERE failed = 1;
 -- A merge train car's CI fix: the commit on the car's tip that makes the car pass a job its PRs pass alone, kept for the PR the car
 -- ended with, at its head, onto the commit before that PR's merge in the car (`base`). The car builder merges it in that PR's place.
 -- The rows of a PR go once it merges or closes.
@@ -4371,7 +4402,7 @@ CREATE TABLE IF NOT EXISTS train_cars (
   replaces TEXT,
   created_at INTEGER NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('testing', 'landing', 'landed', 'retired')),
-  end_cause TEXT CHECK (end_cause IN ('member out', 'car below replaced', 'split', 'conflict', 'probe read', 'switched off')),
+  end_cause TEXT CHECK (end_cause IN ('member out', 'car below replaced', 'split', 'conflict', 'probe read', 'switched off', 'not landed')),
   ended_at INTEGER,
   PRIMARY KEY (repo, id),
   CHECK ((state = 'retired') = (end_cause IS NOT NULL))
@@ -4394,7 +4425,7 @@ CREATE TABLE IF NOT EXISTS train_verdicts (
   repo TEXT NOT NULL,
   sha TEXT NOT NULL,
   signature TEXT NOT NULL,
-  source TEXT NOT NULL CHECK (source IN ('model', 'elimination', 'probe')),
+  source TEXT NOT NULL CHECK (source IN ('model', 'elimination', 'probe', 'check')),
   cause TEXT NOT NULL CHECK (cause IN ('entry', 'outside', 'unknown')),
   entries TEXT NOT NULL,              -- JSON [train_entries.id]
   confidence REAL NOT NULL,
@@ -4407,7 +4438,7 @@ CREATE INDEX IF NOT EXISTS train_verdicts_at ON train_verdicts(repo, at);
 CREATE TABLE IF NOT EXISTS train_jobs (
   repo TEXT NOT NULL,
   key TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis')),
+  kind TEXT NOT NULL CHECK (kind IN ('build', 'resolution', 'diagnosis', 'car check', 'car read', 'line look')),
   input TEXT NOT NULL,
   requested_at INTEGER NOT NULL,
   result TEXT,

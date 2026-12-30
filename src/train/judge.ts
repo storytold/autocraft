@@ -1,5 +1,6 @@
 // The jobs of a model: who broke a check, and how a conflict resolves. Both use the old train's: its culprit read, and the item core's
 // conflict task. An answer that does not fit the question is no answer.
+import { loadAccess } from "../data/access/index.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { resolutionsOfHeads } from "../data/landing/index.ts";
 import { jobWait, loadBlames, waitedFor } from "../data/train/index.ts";
@@ -7,12 +8,17 @@ import { askedSessions, tasksOfAll } from "../data/task/index.ts";
 import { isTrustPath } from "../core/trust-paths.ts";
 import type { ItemEvent } from "../item/contract.ts";
 import { emitTogether } from "../item/events.ts";
+import { authorOf } from "../merge/train/authors.ts";
 import { modelCulpritCalls, type CulpritCalls } from "../merge/train/culprit.ts";
-import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk } from "../merge/train/culprit-ask.ts";
+import { CULPRIT_SURE, type CulpritAnswer, type CulpritAsk, type CulpritCheck } from "../merge/train/culprit-ask.ts";
 import { slugOf } from "../owners.ts";
+import { countsAsTry } from "../task/contract.ts";
 import { isLicenceOrOwnership } from "../task/protected.ts";
 import type { Reach } from "./ask.ts";
 import { reuse, type BuildHelp, type Resolution } from "./build.ts";
+import { apart, foundLog, named, ownEntries } from "./car-blame.ts";
+import { isCarCheck } from "./car-check-rules.ts";
+import { chainOf, mergesOf } from "./chain.ts";
 import { hasFailure } from "./checks.ts";
 import { readAttempts } from "./checks-read.ts";
 import { known, refused, unknown } from "./git.ts";
@@ -39,34 +45,25 @@ const SUSPECTS = 60;
 const FETCHES = 3;
 const pause = (ms: number) => new Promise<void>((next) => setTimeout(next, ms));
 
-/** The entries that a commit holds beside the default branch, in order. */
-export function chainOf(rows: Rows, sha: string): { on: string; entries: Entry[] } | null {
-  let car = rows.cars.findLast((one) => one.tip.sha === sha);
-  if (!car) return null;
-  const ids: number[] = [];
-  let on = car.on;
-  for (; car; car = rows.cars.find((one) => one.id === car!.parent)) { ids.unshift(...car.members); on = car.on; }
-  const all = [...rows.entries, ...rows.culprits];
-  return { on, entries: ids.flatMap((id) => all.find((entry) => entry.id === id) ?? []) };
-}
-
-/** What the model said, as a verdict: only entries of the car count, and a doubt names nobody. */
+/**
+ * What the model said, as a verdict: only entries of the car count. Below CULPRIT_SURE it acts on nobody, but tells whom the model
+ * suspected most. "Outside" is a sure answer only: a low confidence in chance says that the cause is likely in the car.
+ */
 export function verdictOf(answer: CulpritAnswer | null, entries: readonly Entry[], input: Of<"diagnosis">["input"], now: number): Verdict {
   const verdict = (cause: Verdict["cause"], named: number[], confidence: number, reason: string): Verdict => ({ sha: input.sha, signature: input.signature, cause, entries: named, confidence, reason, source: "model", at: now });
   if (!answer) return verdict("unknown", [], 0, "The model's answer could not be read.");
   const named = answer.suspects.flatMap((one) => { const entry = entries.findLast((each) => each.pr === one.number); return entry ? [{ entry, ...one }] : []; });
   const sure = named.filter((one) => one.confidence >= CULPRIT_SURE);
   if (named.length < answer.suspects.length) return verdict("unknown", [], 0, "The model named a PR that is not in the car.");
-  const some = sure.length ? sure : named.toSorted((a, b) => b.confidence - a.confidence).slice(0, 1);
-  if (some.length && (sure.length || !answer.flake)) return verdict("entry", some.map((one) => one.entry.id), Math.min(...some.map((one) => one.confidence)), some.map((one) => `#${one.entry.pr}: ${one.why}`).join("\n"));
-  return answer.flake ? verdict("outside", [], answer.flake.confidence, answer.flake.why) : verdict("unknown", [], 0, "The model names no cause.");
+  const { flake } = answer;
+  if (!sure.length && flake && flake.confidence >= CULPRIT_SURE) return verdict("outside", [], flake.confidence, flake.why);
+  const some = sure.length ? sure : named.toSorted((a, b) => b.confidence - a.confidence).filter((one) => one.confidence >= (flake?.confidence ?? 0)).slice(0, 1);
+  if (some.length) return verdict("entry", some.map((one) => one.entry.id), Math.min(...some.map((one) => one.confidence)), some.map((one) => `#${one.entry.pr}: ${one.why}`).join("\n"));
+  return verdict("unknown", [], 0, flake?.why || "The model names no cause.");
 }
 
-export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosis">, calls: CulpritCalls = modelCulpritCalls): Promise<Done> {
-  const { db, git } = reach;
-  const chain = chainOf(rows, input.sha);
-  if (!chain) return unknown(`no car has the commit ${input.sha} any more`);
-  for (const answer of (await git.have([input.sha, chain.on])).values()) if (answer.is !== "known") return unknown("the commits of the car are not here");
+/** The failed steps of the check on GitHub that failed in the way asked about. */
+async function failedLog(reach: Reach, input: Of<"diagnosis">["input"]): Promise<Answer<CulpritCheck["steps"]>> {
   const runs = await readAttempts(reach, input.sha);
   if (runs.is !== "known") return runs;
   // A rerun may have failed in another way since the question was asked, and its log would answer another question.
@@ -79,29 +76,41 @@ export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosi
   }
   if (!failed) return unread ?? unknown(`GitHub shows no run of ${input.check} that failed this way`);
   const log = await failedSteps(reach, input.sha, failed, LOG_CHARS);
+  return log.is === "known" ? known(log.value.steps.map((step) => ({ job: step.job, step: step.step, tail: step.tail }))) : log;
+}
+
+export async function diagnose(reach: Reach, rows: Rows, { input }: Of<"diagnosis">, calls: CulpritCalls = modelCulpritCalls): Promise<Done> {
+  const { db, git } = reach;
+  const chain = chainOf(rows, input.sha), ofPods = isCarCheck(input.signature);
+  if (!chain) return unknown(`no car has the commit ${input.sha} any more`);
+  for (const answer of (await git.have([input.sha, chain.on])).values()) if (answer.is !== "known") return unknown("the commits of the car are not here");
+  const log = ofPods ? foundLog(rows, input.sha) : await failedLog(reach, input);
   if (log.is !== "known") return log;
-  const steps = log.value.steps.map((step) => ({ job: step.job, step: step.step, tail: step.tail.slice(-LOG_CHARS) }));
+  // A log ends with what failed; the check of the build pods gives the failures in the car's own files first.
+  const steps = log.value.map((step) => ({ ...step, tail: ofPods ? step.tail.slice(0, LOG_CHARS) : step.tail.slice(-LOG_CHARS) }));
   const text = steps.map((step) => step.tail).join("\n");
-  const merges = (await git.git.must(["log", "-z", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x1e%H%x1f%P%x1f", `${chain.on}..${input.sha}`])).split("\x1e").slice(1);
-  const made = new Map(merges.map((one) => {
-    const [commit = "", parents = "", files = ""] = one.split("\x1f");
-    return [parents.split(" ")[1], { commit, files: files.split("\0").map((path) => path.replace(/^\n/, "")).filter(Boolean) }];
-  }));
+  const merges = await mergesOf(reach, chain.on, input.sha), made = new Map(merges.map((one) => [one.merged, one]));
   const near = (files: string[]) => files.filter((path) => text.includes(path) || path.split("/").slice(0, -1).some((part) => part.length > 3 && text.includes(part))).length;
-  const suspects = chain.entries.flatMap((entry) => { const own = made.get(entry.sha); return own ? [{ entry, ...own, near: near(own.files) }] : []; }).toSorted((a, b) => b.near - a.near || b.files.length - a.files.length).slice(0, SUSPECTS);
+  const suspects = chain.entries.flatMap((entry) => { const own = made.get(entry.sha); return own ? [{ entry, commit: own.commit, files: own.files, near: near(own.files) }] : []; }).toSorted((a, b) => b.near - a.near || b.files.length - a.files.length).slice(0, SUSPECTS);
   if (!suspects.length) return known([{ is: "verdict", verdict: verdictOf({ suspects: [], flake: null }, [], input, Date.now()) }]);
   const items = await loadItems(db, suspects.map(({ entry }) => ({ repo: rows.repo, number: entry.pr })), "card");
-  const prs: CulpritAsk["prs"] = [];
+  const prs: CulpritAsk["prs"] = [], unseen = new Set<number>();
   for (const { entry, commit, files } of suspects.toSorted((a, b) => a.entry.seq - b.entry.seq)) {
     const diff = await git.git.git(["diff", "--no-renames", "--no-ext-diff", "--no-textconv", `${commit}^1`, commit]);
+    if (diff.code !== 0 || diff.signal) unseen.add(entry.id);
     prs.push({ number: entry.pr, car: 1, title: items.get(refKey(rows.repo, entry.pr))?.title ?? "", files, diff: diff.code === 0 && !diff.signal ? diff.stdout : "[diff unavailable]" });
   }
-  const id = await calls.ask(db, { ref: `${rows.repo}#${prs.map((pr) => pr.number).join("+")}`, repo: rows.repo, checks: [{ car: 1, name: input.check, steps }], prs });
+  const id = await calls.ask(db, { ref: `${rows.repo}#${prs.map((pr) => pr.number).join("+")}`, repo: rows.repo, checks: [{ car: 1, name: input.check, steps }], prs, ...(ofPods && { forgeable: true }) });
+  // The PRs below are read too, so that the model may say that the car brought the failure with it: then none of its own is named.
+  // Their log is no evidence by itself, so nobody is named whose diff the model was not shown.
+  const blamable = ofPods ? ownEntries(rows, input.sha, chain.entries, merges).filter(({ id }) => !unseen.has(id)) : suspects.map(({ entry }) => entry);
   for (;; await pause(LOOK_EVERY_MS)) {
     const read = await calls.read(db, id, prs.map((pr) => pr.number));
     if (read.state === "waiting") continue;
     if (read.state === "failed") return unknown(read.error);
-    return known([{ is: "verdict", verdict: verdictOf(read.answer, suspects.map(({ entry }) => entry), input, Date.now()) }]);
+    const verdict = verdictOf(read.answer, blamable, input, Date.now()), verdicts = ofPods ? apart(verdict, rows, chain.entries, merges) : [verdict];
+    if (ofPods) reach.log?.(`merge train ${rows.repo}: car check of ${input.sha.slice(0, 7)}: the model answered: ${named(rows, verdicts)}`);
+    return known(verdicts.map((one) => ({ is: "verdict", verdict: one })));
   }
 }
 
@@ -141,11 +150,13 @@ function resolutionsOf(reach: Reach, entries: readonly Entry[], [blamed, stored]
 const personOnly = (paths: string[]): boolean => paths.some((path) => isTrustPath(path) || isLicenceOrOwnership(path));
 
 export async function helpFor(reach: Reach, entries: readonly Entry[], job: Pick<Job, "key">): Promise<BuildHelp> {
-  const rows = await conflictRows(reach, entries), [blamed] = rows;
+  const [rows, access] = await reach.db.together(() => Promise.all([conflictRows(reach, entries), loadAccess(reach.db, [...new Set(entries.map((entry) => entry.approval.by))])]));
+  const [blamed] = rows;
   return {
     mark: (entry) => (blamed.has(entry.pr) ? `~${blamed.get(entry.pr)!.times}` : ""),
     resolutions: resolutionsOf(reach, entries, rows),
     personOnly,
+    author: (entry) => authorOf(access.get(entry.approval.by.toLowerCase())),
     pinOnly: pinOnlyOf(reach),
     pins: pinsOf(reach, job),
     log: (line) => reach.log?.(`merge train ${reach.git.repo}: ${line}`),
@@ -236,7 +247,7 @@ async function round(reach: Reach, all: readonly Conflict[], end: (one: Conflict
     // A PR has one session at a time. An ask while it works on another conflict is stored as refused without a resolution, and the
     // one it makes then counts as the answer to this conflict too. Of two conflicts that wait, the newer is asked for.
     const live = sessions.some((task) => task.state === "queued" || task.state === "running");
-    const own = sessions.filter((task) => one.bases.has(task.trigger.base ?? "") && Date.parse(task.createdAt) >= one.requestedAt);
+    const own = sessions.filter((task) => countsAsTry(task) && one.bases.has(task.trigger.base ?? "") && Date.parse(task.createdAt) >= one.requestedAt);
     const isHere = (task: (typeof sessions)[number]) => task.trigger.base === one.base;
     const here = own.filter((task) => isHere(task) && task.outcome !== null && !task.result?.carBase).length;
     const tried = own.filter((task) => asked.has(task.id)).length;

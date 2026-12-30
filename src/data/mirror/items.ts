@@ -91,7 +91,7 @@ export async function loadPrMirror(db: Db, keys: KeySource): Promise<Map<RefKey,
   return out;
 }
 
-const SENSITIVE = ["head", "base", "rules", "reasons", "at", "unread", "barred"] as const;
+const SENSITIVE = ["head", "base", "merge_base", "rules", "reasons", "at", "unread", "barred"] as const;
 
 /** loadPrMirror's statement for one chunk of keys. */
 export function prMirrorQuery(db: Db, keys: KeySource) {
@@ -180,6 +180,16 @@ export async function searchItems(db: Db, search: string, opts: { repos?: string
     ref: refKey(r.repo, r.number), score: r.score,
     ...(opts.snippets ? { snippets: [r.title_snippet, r.body_snippet].filter((x): x is string => !!x && x.includes(MARKS.open)) } : {}),
   }));
+}
+
+/** The open PRs of `repo` that change one of these files at their current head, by file. One statement. */
+export async function openPrsChanging(db: Db, repo: string, paths: readonly string[]): Promise<Map<string, number[]>> {
+  if (!paths.length) return new Map();
+  const rows = await queryDb(db).all(queryDb(db).k.selectFrom("pr_files as f")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+    .select(["f.path", "f.number"]).where("f.repo", "=", repo).where("i.kind", "=", "pr").where("i.state", "=", "OPEN").where(kx.inList(db, "f.path", [...new Set(paths)]))
+    .orderBy("f.path").orderBy("f.number"), { label: "mirror.openPrsChanging" });
+  return new Map([...Map.groupBy(rows, (row) => row.path)].map(([path, all]) => [path, all.map((row) => Number(row.number))]));
 }
 
 /**

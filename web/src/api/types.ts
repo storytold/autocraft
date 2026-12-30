@@ -1265,11 +1265,12 @@ export type TaskStep = {
   bare?: boolean;                       // run without the /target and /cache mounts
   postgres?: boolean;                   // a Postgres server runs beside the step at localhost (DATABASE_URL, PG*); build pods only
   cpuFromRequest?: boolean;             // a test runner that sets its concurrency from the CPU request (Node test scripts): sized from its CPU-seconds (src/build/pods.ts stepCpuOf)
+  cpuBurst?: boolean;                   // build pods request the environment's cpuRequest for it and limit it at several times that (src/build/pods.ts stepCpuLimitM)
   parallel?: string;                    // consecutive offline steps with one key run at the same time in build pods (the next step waits for all); other runtimes run them in order
 };
 export type TaskState = "queued" | "claimed" | "running" | "done" | "failed" | "cancelled" | "lost";
 /** `cpuMs`: the CPU time the step used (build pods only), which over `durationMs` gives its average cores. */
-/** `jobs`: the cargo job count a build pod's step ran with when AutoCraft set it from the step's CPU request. */
+/** `jobs`: the cargo job count a build pod's step ran with when AutoCraft set it from the step's CPU request or limit. */
 export type TaskResult = { step: string; exitCode: number | null; durationMs: number; timedOut: boolean; peakMemBytes?: number; cpuMs?: number; jobs?: number; oomKilled?: boolean };
 export type TaskArtifact = { name: string; bytes: number; contentType: string };
 export type BuildTask = {
@@ -1439,7 +1440,7 @@ export type { HelperInfo as RemoteHelper, Readiness as HelperReadiness, UsageWin
 /**
  * `manualOnly`: the user's Task Runners take only the calls the user picked and follow-ups of their own sessions. `tasks`: the
  * ids of `taskChoices` the runners take from the queue; every one unless the user unticked some. A choice's `about` says what
- * the task does, `models` which Claude models its calls ask for.
+ * the task does, `models` the models its prompts name.
  */
 /**
  * `taskItems`: the items the runners take work on: every item, started items only, or items the user started.

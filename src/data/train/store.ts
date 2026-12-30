@@ -85,7 +85,7 @@ export async function deliver(db: Db, repo: string, now: number): Promise<void> 
   }, { locks: [mergeDomain(repo)], pipeline: true });
 }
 
-const EJECTED_BY = { model: "model", elimination: "split", probe: "split" } as const;
+const EJECTED_BY = { model: "model", elimination: "split", probe: "split", check: "trace" } as const;
 
 async function intents(db: Db, rows: Rows, actions: Parameters<Store["intents"]>[2], now: number, told?: Told, seen: readonly Result[] = []): Promise<boolean> {
   const m = maker(db, rows.repo);
@@ -165,7 +165,7 @@ function resultStatements(m: Maker, rows: Rows, all: readonly Result[], now: num
   const gone = those(all, "branch gone").map((r) => r.sha);
   const facts = (list: readonly Tip[]) => list.map(({ sha, tree, ...answers }) => ({ sha, tree, answers: JSON.stringify(answers) }));
   const TIP = { sha: "text", tree: "text", answers: "text" } as const;
-  const pulls = changed.flatMap((t) => (t.pull.is === "known" && t.pull.value ? [{ key: t.sha, number: t.pull.value.number, opened: iso(t.pull.value.openedAt) }] : []));
+  const pulls = changed.flatMap((t) => (t.pull.is === "known" && t.pull.value && !t.pull.value.theirs ? [{ key: t.sha, number: t.pull.value.number, opened: iso(t.pull.value.openedAt) }] : []));
   const durable: Query[] = [
     ...update("train_jobs", "key", jobs.map((r) => ({ key: r.key, result: JSON.stringify(r.result) })), { key: "text", result: "text" }, (eb) => ({ result: eb.ref("v.result") }), (q) => q.where("train_jobs.result", "is", null)),
     ...insert("train_tips", pushed.map(({ sha, tree }) => ({ sha, tree, answers: JSON.stringify(UNREAD), branch: 1 })), { ...TIP, branch: "bigint" }, (oc) => oc.columns(["repo", "sha"]).doUpdateSet({ branch: 1 })),
@@ -179,6 +179,7 @@ function resultStatements(m: Maker, rows: Rows, all: readonly Result[], now: num
     ...update("merge_batches", "commit_sha", pulls, { key: "text", number: "bigint", opened: "text" }, (eb) => ({ state: eb.case().when("merge_batches.state", "=", "checking").then("open").else(eb.ref("merge_batches.state")).end(), pr_number: eb.ref("v.number"), pr_at: eb.ref("v.opened") }),
       // Also of a car that ended meanwhile: the intake knows a car's pull request by this row.
       (q) => q.where("merge_batches.train_car", "is not", null).where("merge_batches.pr_number", "is", null)),
+    ...update("merge_batches", "train_car", those(all, "note").map((r) => ({ key: r.car, text: r.text })), { key: "text", text: "text" }, (eb) => ({ summary: eb.ref("v.text") }), (q) => q.where("merge_batches.state", "in", ACTIVE)),
     ...update("train_entries", "id", those(all, "read").map((r) => ({ key: r.entry, read: JSON.stringify(r.read) })), { key: "bigint", read: "text" }, (eb) => ({ read: eb.ref("v.read") })),
     ...(checks ? [k.updateTable("train_state").set({ checks: JSON.stringify(checks.expected) }).where("repo", "=", repo)] : []),
     ...(head ? [k.updateTable("train_state").set({ seen_head: head.sha }).where("repo", "=", repo)] : []),
