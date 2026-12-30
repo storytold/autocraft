@@ -1,6 +1,6 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
-import { claimEffectIn, claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
+import { claimEffectIn, claimEffects, clearEffectError, dueEffects, insertEffects, isCappedFollowUp, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
 import { retryRows } from "../db/rows.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/item/index.ts";
@@ -34,7 +34,7 @@ export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Prom
  * The batch of one read of due rows. With `db`, its guard reads and write budget: `core`, the core switch as the run read it
  * just before (else it is read once for the round).
  */
-export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean; now?: string } = {}): OutboxBatch {
+export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean; now?: string; pauseCheckMs?: number } = {}): OutboxBatch {
   const loads = new Map<string, Promise<unknown>>();
   const memo = <T>(key: string, load: () => Promise<T>): Promise<T> => {
     const known = loads.get(key);
@@ -60,7 +60,7 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, fix: false, merge: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
-  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)), ...clock };
+  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows), o.pauseCheckMs), ...clock };
 }
 
 /** Kinds whose writes may create content on GitHub, the writes the budget paces: the round books a slot for each that makes one. */
@@ -108,6 +108,9 @@ export async function enqueue(db: Db, effects: Effect[], at: string): Promise<nu
 /** How long a claimed effect is left to its worker before another run may send it again. */
 export const EFFECT_LEASE_MS = 10 * 60_000;
 
+/** Follow-ups under the daily cap one round of a run takes before it looks for other due effects again: each may ask a model about open issues. */
+export const FOLLOW_UPS_A_ROUND = 8;
+
 /** Effects of different items one run sends at the same time; an item's own effects go one after another, in order. */
 export const EFFECTS_AT_ONCE = 4;
 
@@ -131,15 +134,15 @@ type Tally = { /** The ids of the rows sent, kept while a run goes on for the `e
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
- * effects go out at the same time, each item's one after another in id order; an item whose older effect another run holds
- * waits for it (dueEffects). A write GitHub's budget or rate limit held back stays pending until the limit frees and counts no
+ * effects go out at the same time, each item's one after another in the order of dueEffects (id order, follow-ups under
+ * the daily cap last); an item whose older effect another run holds waits for it. A write GitHub's budget or rate limit held back stays pending until the limit frees and counts no
  * try. A thrown error is retried on the series; only the writer's explicit `retry: false` is final. A failure past the last
  * retry is an `effect-failed` history line; it never changes the item's state. After `budgetMs` it takes no new effect and
  * gives back the claims it did not send. `timeUp`, asked before each row after the run's first: once true, the run likewise
  * starts no other row. The due rows it read and did not reach for either reason stay pending for the next run (`left`). `kinds`
  * narrows the run to some kinds of effect (dueEffects). Does nothing while core_v2 is off.
  */
-export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; timeUp?: () => Promise<boolean>; kinds?: { only?: readonly EffectKind[]; not?: readonly EffectKind[] } }): Promise<Tally> {
+export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; /** How long a read of a key's secondary-limit pause holds (writeBudget); a test that counts statements passes Infinity. */ pauseCheckMs?: number; timeUp?: () => Promise<boolean>; kinds?: { only?: readonly EffectKind[]; not?: readonly EffectKind[] } }): Promise<Tally> {
   const out: Tally = { sent: 0, failed: 0, retried: 0, paced: 0, left: 0 };
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return out;
   const send = o?.send ?? sendEffect;
@@ -168,15 +171,15 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   try {
     while (!over()) {
       // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
-      const waiting = new Set<string>();
-      const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
-        if (had.has(r.id)) waiting.add(itemId(r.effect.item));
-        return !waiting.has(itemId(r.effect.item));
-      });
+      const page = await dueEffects(db, clock(), o?.limit ?? 50, { ...o?.kinds, had: [...had] });
+      // Follow-ups the daily cap counts come last on a page: they go only when nothing else is due, and few at a time, so an
+      // effect that comes due meanwhile waits for those few and not for all of them.
+      const first = page.filter((r) => !isCappedFollowUp(r.effect));
+      const due = first.length ? first : page.slice(0, FOLLOW_UPS_A_ROUND);
       if (!due.length) break;
       const t = Date.parse(clock());
       for (const r of due) waited.set(r.id, t - Date.parse(r.nextAt));
-      const batch = outboxBatch(due, db, { core, now });
+      const batch = outboxBatch(due, db, { core, now, ...(o?.pauseCheckMs !== undefined && { pauseCheckMs: o.pauseCheckMs }) });
       core = undefined;
       const items = new Map<string, EffectRow[]>();
       for (const r of due) {

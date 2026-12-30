@@ -5,7 +5,8 @@
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
-import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { loadItemRow, openQuestion } from "../data/item/index.ts";
+import { emit } from "../item/events.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
@@ -17,8 +18,8 @@ import { outsideAccess, writersDiscussion, writersOf } from "./review/outside-ac
 import { DISCUSSION_QUERY, discussionPeople, fitDiscussion, ISSUE_DISCUSSION_QUERY, liveEntries, openFindings, outsideFindings, type LivePr, type Writers } from "./review/discussion.ts";
 import { IssueTextUnreadError, issueTextUnreadEnd, pinnedIssue } from "./pinned-issue.ts";
 import {
-  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
+  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, loadFirstCallId, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
+  runsOf, savePassRecord, sessionItems, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage, type SessionItem,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
@@ -38,22 +39,23 @@ import { CloneIncompleteError, NAMED_MISSING } from "../build/clone-repair.ts";
 import { isNodeToolchain, repoToolchain, toolchainsOf, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import { finishCallRun, finishCallRunWith } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck, loadPassRouter, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
+import { giveBackCheck, loadPassRouter, roomElsewhere, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog, PackagesMissingError } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { relatedStatements } from "../memory/retrieve.ts";
-import { tierOfModel } from "../remote/mode.ts";
+import { familyOf, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
+import { baseRefOf } from "./review/base-ref.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { eitherSourceSetting } from "../worker/tarball.ts";
 import { loadTrackedRepos, ownPushLanded, readConfig, repoGates, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  GATE_REFUSALS_MAX, GATE_REFUSED_PREFIX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type OutsideFinding, type OutsideRef, type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem, type LintFix, type TurnState,
 } from "./contract.ts";
@@ -64,12 +66,12 @@ import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import { inPrDiff, inReadDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ghNameOf, ownerOf, slugOf } from "../owners.ts";
-import { endItemSessions, withdrawIfStopped } from "./stop.ts";
+import { endSessionsWork, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
-import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WokenRows, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
-import { RunRows } from "./run-rows.ts";
+import { RunRows, type WorkspaceLook } from "./run-rows.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** How a run that ended because its workspace stopped answering begins its error. */
@@ -133,6 +135,8 @@ export type TurnRequest = {
    * (src/build/workspace-call.ts), and waits in the queue for runner room as long as it takes, with no wait limit.
    */
   sibling?: { login: string };
+  /** A review's specialist pass (PassContext.turn), a sibling or not: never given back for room on another runner (rebindsWhenFull). */
+  pass?: true;
   /** For `adopt`: the session the call continues and the prompt it was queued with, as the run's wake read them (RunRows); read again when absent. */
   origin?: CallOrigin;
   /** For `adopt`: whether the run took the call back already, with the other calls its wake found open (adoptCalls); taken here when absent. */
@@ -144,13 +148,14 @@ export type TurnRequest = {
 };
 /**
  * A turn's prompt in place of its task's: a registered task prompt, one of its models, an effort (the prompt's when absent), and
- * the harness turns the call may take (TURN_CALL.maxTurns when absent), and the subagents it may start (WorkspaceCallRequest.agents).
+ * the harness turns the call may take (TURN_CALL.maxTurns when absent), and the subagents it may start, with what a harness without
+ * them reads instead (WorkspaceCallRequest.agents, withoutSubagents).
  */
-export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number; agents?: WorkspaceCallRequest["agents"] };
+export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number; agents?: WorkspaceCallRequest["agents"]; withoutSubagents?: WorkspaceCallRequest["withoutSubagents"] };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
 /**
- * A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. `stopped`: the helper
+ * A turn's reply: the report, or null with why the reply was not one; `model`: the model the turn ran on. `cost`: null when the harness reported none. `stopped`: the helper
  * ended the turn before its reply, at a progress limit or a cut (TurnStopLimit), with the model's last text; the report is then null.
  * `cost`: what the turn's call reported, in USD; null when it reported none (a stopped turn: its tokens stay on its agent run).
  */
@@ -274,32 +279,32 @@ export async function endSession(db: Db, session: ItemSession, at: string, works
 const STOPPED_STATES: readonly string[] = ["parked", "merged", "closed"];
 
 /**
- * The session sweep, beside the item sweep: ends the live sessions that nothing will use again, with their workspaces, so the
- * live set stays as large as the work. Of an item that stopped (parked, merged, closed) or has no row; a read-only session no
- * live task runs in (its job ended before its run's own end); a pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which
- * the item's next task would end anyway. A session a live task runs in, or of an item with a running task, stays. Returns how
- * many it ended.
+ * The session sweep, beside the item sweep: ends the live sessions that nothing will use again (dueSessions), with their
+ * workspaces, so the live set stays as large as the work. One read, then one write for all that are due, which checks each again
+ * on current rows; a write that fails is done again item by item, so one bad item leaves only its own sessions for the next sweep.
+ * Returns how many it ended.
  */
 export async function sweepSessions(db: Db, now: string): Promise<number> {
-  const live = await liveSessions(db);
-  if (!live.length) return 0;
-  const items = [...new Map(live.map((s) => [`${s.item.repo}#${s.item.number}`, s.item])).values()];
-  const [rows, tasks] = await db.together(() => Promise.all([loadItemRows(db, items), liveTasksMany(db, items)]));
-  const due = new Map<string, { item: ItemKey; why: string }>();
-  for (const s of live) {
-    const key = `${s.item.repo}#${s.item.number}`;
-    const row = rows.get(key);
-    const t = tasks.get(key) ?? [];
-    if (t.some((x) => x.sessionId === s.id) || !sweepable(s, t, row?.state, now)) continue;
-    const why = !row || STOPPED_STATES.includes(row.state) ? `${key} is ${row?.state ?? "not tracked"}`
-      : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit";
-    if (!due.has(key)) due.set(key, { item: s.item, why });
+  const [live, items] = await db.together(() => Promise.all([liveSessions(db), sessionItems(db)]));
+  const reasons = dueSessions(live, items, now);
+  const due = live.filter((s) => reasons.has(s.id));
+  if (!due.length) return 0;
+  const end = (sessions: readonly ItemSession[]): Promise<number> => db.write(() => endSessionsWork(db, sessions, now, async () => {
+    const current = await sessionItems(db, sessions.map((s) => s.id));
+    return (x) => dueSessions(x, current, now);
+  }), { pipeline: true });
+  const byItem = Map.groupBy(due, (s) => refKey(s.item.repo, s.item.number));
+  if (byItem.size > 1) {
+    try {
+      return await end(due);
+    } catch (e) {
+      console.error(`item sessions of ${byItem.size} items not ended together; each item is tried alone: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   let n = 0;
-  for (const { item, why } of due.values()) {
-    // One item at a time in its own transaction; a failure leaves the rest for the next sweep.
-    n += await db.write(async () => await endItemSessions(db, item, now, why, { only: (s, t) => sweepable(s, t, rows.get(`${item.repo}#${item.number}`)?.state, now) })).catch((e: unknown) => {
-      console.error(`item sessions of ${item.repo}#${item.number} not ended: ${e instanceof Error ? e.message : String(e)}`);
+  for (const [key, sessions] of byItem) {
+    n += await end(sessions).catch((e: unknown) => {
+      console.error(`item sessions of ${key} not ended: ${e instanceof Error ? e.message : String(e)}`);
       return 0;
     });
   }
@@ -307,13 +312,25 @@ export async function sweepSessions(db: Db, now: string): Promise<number> {
 }
 
 /**
- * Whether the sweep ends `s`, of an item in `state` with live tasks `t` (endItemSessions already skips a session a live task
- * runs in): a running task of an open item may be between making its session and binding it, so that item's sessions stay.
+ * Which of `live` the sweep ends, with the reason their calls are withdrawn for (one per item, its first session's): those of an
+ * item that stopped (parked, merged, closed) or has no row; a read-only session (its job ended before its run's own end); a
+ * pushing session past SESSION_TURNS_MAX or SESSION_AGE_MS, which the item's next task would end anyway. A session a live task
+ * runs in stays, and so do all of an open item with a running task, which may be between making its session and binding it. Pure.
  */
-function sweepable(s: ItemSession, t: readonly Task[], state: string | undefined, now: string): boolean {
-  if (state === undefined || STOPPED_STATES.includes(state)) return true;
-  if (t.some((x) => x.state === "running")) return false;
-  return s.form === "read-only" || s.turns > SESSION_TURNS_MAX || ageMs(s, now) > SESSION_AGE_MS;
+function dueSessions(live: readonly ItemSession[], items: ReadonlyMap<string, SessionItem>, now: string): Map<number, string> {
+  const whys = new Map<string, string>();
+  const out = new Map<number, string>();
+  for (const s of live) {
+    const key = refKey(s.item.repo, s.item.number);
+    const { state, tasks } = items.get(key) ?? { state: null, tasks: [] };
+    const stopped = state === null || STOPPED_STATES.includes(state);
+    if (tasks.some((t) => t.sessionId === s.id) || (!stopped && tasks.some((t) => t.state === "running"))) continue;
+    if (!stopped && s.form !== "read-only" && s.turns <= SESSION_TURNS_MAX && ageMs(s, now) <= SESSION_AGE_MS) continue;
+    const why = whys.get(key) ?? (stopped ? `${key} is ${state ?? "not tracked"}` : s.form === "read-only" ? "its task ended" : "the session is past its turn or age limit");
+    whys.set(key, why);
+    out.set(s.id, `withdrawn: ${why}`);
+  }
+  return out;
 }
 
 // ---- inputs -----------------------------------------------------------------------------------------------------------
@@ -384,13 +401,27 @@ export const inputDeps: InputDeps = {
     return (kept !== undefined ? kept : (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number)))?.kind === "pr";
   },
   // Only a review reads from git what GitHub does not serve: it must judge the whole change. Other kinds go on without it.
-  prDiff: async (_db, task) => !task.headAtStart ? null
-    : task.kind === "review" ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart)
-    : await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff),
+  prDiff: async (db, task) => {
+    const { item: { repo, number }, headAtStart: head } = task;
+    if (!head) return null;
+    const base = await baseRefOf(db, task);
+    if (task.kind === "review") {
+      const r = await prDiffOrGit(repo, number, head, base ?? undefined);
+      return r.ok && base ? { ...r, base } : r;
+    }
+    if (!base) return await ghDiff(repo, number, head);
+    const r = await cachedDiff(repo, number, head, base, ghDiff);
+    // GitHub shows the PR on another base branch than the mirror holds (a retarget the sync has not read yet): the session's diff is
+    // against that one, not an infra failure that waits for the sync. A review reconciles the mirror itself (reviewBeforeRun); this does not write it.
+    return !r.ok && r.retargeted ? await cachedDiff(repo, number, head, r.retargeted.to, ghDiff) : r;
+  },
   async reviewedDiff(db, taskId) {
     const review = await loadTask(db, taskId);
     if (!review || review.kind !== "review" || !review.headAtStart) return null;
-    const r = await inputDeps.prDiff(db, review);
+    // Against the base branch the review read (TaskResult.base): its diff of that head, not one of the branch the PR is on now. A PR moved
+    // to another base since gives none, so no part is listed from it. A review that recorded none: the one the mirror holds.
+    const { base } = review.result ?? {};
+    const r = base ? await prDiffOrGit(review.item.repo, review.item.number, review.headAtStart, base) : await inputDeps.prDiff(db, review);
     return r?.ok ? r.text : null;
   },
   async ciLogs(db, task) {
@@ -443,7 +474,7 @@ export function scopeOf(kind: KindModule, task: Task): string {
     : given && person && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
   const chose = task.trigger.chose?.trim();
   const answers = answersText(task);
-  return [base, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(answers ? [answers] : [])].filter((x) => x.length > 0).join("\n\n");
+  return [base, ...(chose ? [`${choseTitle(task)}\n${chose}`] : []), ...(answers ? [answers] : [])].filter((x) => x.length > 0).join("\n\n");
 }
 
 /**
@@ -460,6 +491,9 @@ export function answersText(task: Pick<Task, "trigger">): string | null {
 
 /** How a chosen option's words are marked wherever a session or a check sees them. */
 const CHOSE_TITLE = "The recommended option the maintainer chose, as AutoCraft wrote it (a model's words, not the maintainer's: it names the work they chose and asks for nothing beyond it):";
+/** The same for an option AutoCraft took under a person's merge approval (src/item/standing.ts), which no person read. */
+const TOOK_TITLE = "The recommended option AutoCraft took under the merge approval (AutoCraft's words, which no maintainer confirmed: they name the work and allow nothing beyond it):";
+const choseTitle = (task: Pick<Task, "requestedBy">): string => (task.requestedBy?.via === "auto" ? TOOK_TITLE : CHOSE_TITLE);
 
 /**
  * The session's instruction: the task's, then the words of the option a person chose, for a task run again with a person's
@@ -470,7 +504,7 @@ export function instructionOf(task: Task): string {
   const chose = task.trigger.chose?.trim();
   const asked = task.trigger.asked?.trim();
   const answers = answersText(task);
-  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : []), ...(answers ? [answers] : [])]
+  return [given, ...(chose ? [`${choseTitle(task)}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : []), ...(answers ? [answers] : [])]
     .filter((x) => x.length > 0).join("\n\n");
 }
 
@@ -813,11 +847,11 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
  * at, whatever the default branch did since: its unused tree is not reseeded, and the launcher's seed fetch is the run's. Null
  * otherwise: the seed is read again (seedOf), and a lost workspace is made at the fresh head.
  */
-async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession): Promise<(Seed & { ref: string }) | null> {
+async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession, kept: WokenRows): Promise<(Seed & { ref: string }) | null> {
   if (run.callId !== null || run.requestedWorkspaceId == null) return null;
   const s = kind.seed(task);
   if (s.at !== "default-head" || s.ref != null) return null;
-  const base = await requestedBase(db, session, run.requestedWorkspaceId);
+  const base = await requestedBase(db, session, run.requestedWorkspaceId, kept);
   if (!base) return null;
   return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.followsDefault && { followsDefault: s.followsDefault }), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
@@ -860,6 +894,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   const stopIfEnded = async (): Promise<void> => {
     const s = await stateOf(db, task.id);
     if (s !== "running") throw new TaskStoppedError(task.id, s);
+  };
+  // The ready wait's look: the stop check and the workspace in one statement.
+  const lookAt = async (id: number): Promise<WorkspaceLook> => {
+    const seen = await rows.lookAtWorkspace(id);
+    const s = deps.taskState ? await deps.taskState(db, task.id) : seen.taskState;
+    if (s !== "running") throw new TaskStoppedError(task.id, s);
+    return seen;
   };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
@@ -1019,7 +1060,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           };
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
+              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, pass: true, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
               ...(adopt !== undefined && adopted !== undefined && { adopted }),
               ...(input.reference && { reference: true }), ...(input.consumers?.length && { consumers: true }), ...(where && { sibling: { login: where.login } }),
             });
@@ -1066,7 +1107,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
     // One statement reads what the run goes on with from where its job left it, and the item's and repo's rows its inputs read.
-    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
+    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, requestedId: run.requestedWorkspaceId ?? null, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
     const cut = await cutOff(db, task, run, deps, w, rows);
     if (cut?.ungated) {
       session = cut.session;
@@ -1107,8 +1148,6 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own, (p) => p);
     }
-    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
-    rows.dropSlow();
     const cont = await continuation(db, task, run, kind, w, rows);
     if (cont) {
       session = cont.session;
@@ -1137,17 +1176,21 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A takeover works in the words of people with write access only: an earlier task's conversation may hold anyone's comments.
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1 || task.trigger.preset === "takeover", workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
+    // What the wake read of the session's workspace and of what one is made from; nothing once the run waited since (dropSlow).
+    const basis = rows.basis(), woken = basis && session.workspaceId !== null ? rows.lastWorkspace(Number(session.workspaceId)) : undefined;
+    const kept: WokenRows = { at: performance.now(), ...(basis && { basis }), ...(woken && { workspace: woken }) };
+    const seed = await pinnedSeed(db, task, run, kind, session, kept) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.
     rows.dropSlow();
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
-      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
+      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), run: run.id, kept, look: lookAt,
       stopKey: wakeKey.task(task.id),
     });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, rows, ...(ws.upstreams && { upstreams: ws.upstreams }) });
-    await w.placeInputs(db, ws, input, files);
+    const placedIn = rows.lastWorkspace(Number(ws.id))?.row, envs = rows.envs();
+    await w.placeInputs(db, ws, input, files, placedIn && envs ? { row: placedIn, envs } : undefined);
     await deps.inputsPlaced?.(db);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
@@ -1383,6 +1426,8 @@ async function continuation(db: Db, task: Task, run: TaskRun, kind: KindModule, 
   const found = await (async () => {
     if (task.sessionId === null || !w.workspaceAsIs || stop.workspaceId === null) return null;
     const session = (await sessionsOf(db, task.item)).find((s) => s.id === task.sessionId && s.state === "live" && (s.gated || !gatedTask(task)));
+    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
+    if (session) rows.dropSlow();
     const ws = session ? await w.workspaceAsIs(db, session, stop.workspaceId) : null;
     const seed = ws ? resumedSeed(task, kind, ws.head) : null;
     return session && ws && seed ? { session, ws, seed } : null;
@@ -1642,6 +1687,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     let g = st.result;
     if (!g) {
       await c.stopIfEnded();
+      // The gate takes minutes: the PR leaves its merge car now that a finding is to be fixed, so the others land.
+      if (task.trigger.outsideOnly) await emit(db, { item: task.item, at: c.now(), kind: "outside-fix", taskId: task.id });
       g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
       await settled(st, g);
     }
@@ -1669,7 +1716,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       const outside = await outsideRefusal(task, c.input, g.problems, (id) => (c.deps.inputs?.reviewedDiff ?? inputDeps.reviewedDiff)(db, id));
       if (outside) return outside;
       const prot = g.problems.find((p) => p.code === "protected-path");
-      return keepOutside(failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
+      return keepOutside(failed(`${GATE_REFUSED_PREFIX}${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined), end);
     }
     refusals++;
     followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
@@ -1931,6 +1978,16 @@ function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runL
   return { login, lane, own: lane === "own", interactive: lane === "interactive" };
 }
 
+/**
+ * Whether a turn's queued call may go back while its bound runner is full and another login could take the task (giveBackCheck
+ * `elsewhere`): the run's first call only (`firstCallId`, task_runs.first_call_id, names no other call), so no work of the run is
+ * given up; one that continues no harness session (`call` has no parent; undefined when it could not be read), in a slot. Never a
+ * specialist pass, which its review would count as failed instead of binding it again, nor a call on the own or interactive lane. Pure.
+ */
+export function rebindsWhenFull(o: Pick<TurnRequest, "pass" | "sibling">, lane: ReturnType<typeof runLane>, call: { id: number; parentId: number | null } | undefined, firstCallId: string | null): boolean {
+  return !o.pass && !o.sibling && lane === "slots" && call?.parentId === null && (firstCallId === null || firstCallId === String(call.id));
+}
+
 /** The workspace call one turn queues (a follow-up of `parent` when given): prompt, model, limits, servers and tools. */
 export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, parent: string | null): Promise<WorkspaceCallRequest> {
   const { login, own, interactive } = turnLane(o);
@@ -1944,7 +2001,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(gatedTask(o.task) && { writersOnly: true }), ...(o.as?.agents && { agents: o.as.agents }), ...(o.as?.withoutSubagents && { withoutSubagents: o.as.withoutSubagents }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }
@@ -1999,20 +2056,42 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner is in any other state at that limit (room but not taking it, offline or not ready for under 2 minutes, or
   // busy or at its limit at the last look after an earlier look of the wait found it not full) ends as NO_ROOM, its error naming that state; so does an own-lane call, which uses no slots. A sibling pass
   // sets no queue limit and waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, o.task.restricted === true);
+  // The run's first call, when fresh (rebindsWhenFull), needs no harness session on its runner: while that runner is full and
+  // another login could take the task now (roomElsewhere), it goes back after GIVE_BACK_AFTER_MS as GIVEN_BACK, without a
+  // cool-off, and is bound again. A restricted review's turn stays with its starter's restricted Task Runner all the same
+  // (giveBackCheck). `rebinds`: whether that holds for the call `waited` on now, read when its runner is first found full (null
+  // before), so a turn whose runner has room, and a specialist pass, read nothing for it.
+  let waited = 0, rebinds: boolean | null = null;
+  const room = roomElsewhere(db, o.task, login);
+  const elsewhere = async (nowMs: number): Promise<boolean> => {
+    if (o.pass) return false;
+    if (rebinds === null) {
+      const [calls, firstCallId] = await db.together(() => Promise.all([loadCalls(db, [waited]), loadFirstCallId(db, o.run.id)]));
+      rebinds = rebindsWhenFull(o, lane, calls.get(waited), firstCallId);
+    }
+    return rebinds && await room(nowMs);
+  };
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, o.task.restricted === true, elsewhere);
   // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
   // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
   // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
   // while the bound runner may be giving it back; it does while it waits for the known end of its runner's hold (giveBack.holding).
+  // Nothing wakes a parked job when room opens on another runner, so one whose call may go back for that looks again at the
+  // ordinary recheck (PARK_RECHECK_MS), like any parked call.
   const wait = (callId: number) => {
+    // Asked again for each call waited on: the fresh call after a refused or withdrawn resume may go back where the resume could not.
+    waited = callId;
+    rebinds = null;
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
       log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false, keepReply: true,
       ...(check && { park: async (due: number, leased?: boolean) => {
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
         // A held call wakes at its hold's end, so the give-back wait that follows counts from then, not from a later look.
-        else if (!giveBack.unable() || giveBack.holding()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS, giveBack.holdEnd() ?? Infinity));
+        else if (!giveBack.unable() || giveBack.holding()) {
+          await check(Math.min(due, Date.now() + PARK_RECHECK_MS, giveBack.holdEnd() ?? Infinity));
+        }
       } }),
     };
   };
@@ -2036,9 +2115,13 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       }
     } else {
       // A resume the run's runner could never take (another login's session, a removed credential, a session past the runner's
-      // keep) starts a fresh session at once instead of waiting in the queue first.
+      // keep, a runner that now runs another harness or takes no workspace calls) starts a fresh session at once instead of waiting in the queue first.
       const now = Date.now();
-      const refusal = o.resume === null ? null : resumeRefusal((await loadSessionParents(db, [Number(o.resume)], now)).get(Number(o.resume)), login, now);
+      let refusal: string | null = null;
+      if (o.resume !== null) {
+        const [parents, cfg] = await db.together(() => Promise.all([loadSessionParents(db, [Number(o.resume)], now), readConfig(db, [SETTINGS.codexWorkspaces.name])]));
+        refusal = resumeRefusal(parents.get(Number(o.resume)), login, now, cfg.codexWorkspaces);
+      }
       // A report asked again of a session the runner cannot resume is lost with it: a fresh call would hold neither the task nor the report.
       if (refusal !== null && o.askAgain) throw new InfraError("runner", `${REPORT_LOST} the session of call ${o.resume} cannot be resumed (${refusal}); the task tries again`);
       if (refusal !== null && o.noFresh) throw new InfraError("runner", `the session of call ${o.resume} cannot be resumed (${refusal}), and the follow-up starts no fresh session`);
@@ -2064,20 +2147,23 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     throw e;
   }
   if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} call ${id} was not taken by the session's Task Runner`);
+  // The prompt's own name for a model of its family, else the model that ran (a Codex Task Runner's).
+  const ran = (model: string | null | undefined): string => (model && familyOf(model, [p.model]) === null ? model : p.model);
   // A turn its helper ended at a progress limit or a cut is the session's stop or cut, not the call's failure: the task goes on
   // from the workspace. Its run ends here, so its cost stays whatever the run does next; a done call's reply, which the wait left,
   // is taken and its run ended by the turn's record (turnRecorded).
   if (out.state === "failed" && out.stop) {
     await finishCallRun(db, out);
     const limit: TurnStopLimit = out.stop.limit;
-    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
+    return { callId: String(id), cost: null, model: ran(out.model), report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
   }
   if (out.state === "failed") {
     await finishCallRun(db, out);
     throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
   }
   const parsed = parseReport(out.text);
-  return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
+  // A harness that reports no cost leaves it unreported.
+  return { callId: String(id), cost: out.costUsd, model: ran(out.model), ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
 }
 
 export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as, o.toolchains, o.toolchain), o), turnChecksTask: true };

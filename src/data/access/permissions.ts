@@ -1,10 +1,11 @@
 // People's levels on repos as last read (GitHub's words in repo_permissions, capped by limits.ts) and the act rule (M03 access-a).
-import type { AliasedExpression, Expression, SqlBool } from "kysely";
+import type { AliasableExpression, AliasedExpression, Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { retryRows } from "../../db/rows.ts";
 import { GITHUB_WRITE_WORDS, levelOfGithub } from "../../permissions/github-words.ts";
-import { answerOf, loweredBelow, type RepoLevel } from "../../permissions/model.ts";
+import { answerOf, loweredBelow, type LoweredLevel, type RepoLevel } from "../../permissions/model.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import { limitCounts, limitOn } from "./limits.ts";
 import type { ActFacts, ActIdentity, ActRefusal, ActVerdict, Login, PermKey, Role, Standing } from "./types.ts";
@@ -19,18 +20,29 @@ export const HOLD_MAX = 60 * 60_000;
 /** The key of a (login, repo) pair in the maps of this file: the login lower-cased. */
 export const permKey = (login: string, repo: string): PermKey => `${login.toLowerCase()}\n${repo}`;
 
-/** A cached permission with the level an operator lowered the pair to; one of the two is set. */
-type LevelRow = { login: string | null; repo: string | null; permission: string | null; checked_at: string | null; lowered: string | null };
+/** A cached permission with the level an operator lowered the pair to and, from permissionsOfQuery, the login's cap; one of them is set. */
+type LevelRow = { login: string | null; repo: string | null; permission: string | null; checked_at: string | null; lowered: string | null; cap?: string | null };
 
-const levelOf = (r: Pick<LevelRow, "permission" | "checked_at" | "lowered">): RepoLevel => ({
+const levelOf = (r: Pick<LevelRow, "permission" | "checked_at" | "lowered" | "cap">): RepoLevel => ({
   source: r.permission !== null && r.checked_at !== null ? { level: levelOfGithub(r.permission), checkedAt: r.checked_at } : null, lowered: r.lowered as RepoLevel["lowered"],
+  ...(r.cap && { cap: r.cap as LoweredLevel }),
 });
+
+/**
+ * The most the access list leaves a login on any repo (RepoLevel.cap), over `main.access as ac` and `main.access_blocks as ab` left-joined on it:
+ * `read` for a viewer, `none` for one an operator removed. Null otherwise: a row GitHub write access added that no session confirmed
+ * lately, or a login with no row that no operator removed, says nothing of the level.
+ */
+const accessCap = (eb: kx.AnyEb): AliasableExpression<string | null> =>
+  eb.case().when("ac.role", "=", "viewer").then("read").when(eb.and([eb("ac.login", "is", null), eb("ab.login", "is not", null)])).then("none").end();
 
 /** The level of each login in `logins` (a table named `w` with columns login and repo) on its repo; rows for permissionsFrom. */
 export const permissionsOfQuery = (db: Db, logins: AliasedExpression<{ login: string | null; repo: string | null }, "w">) =>
   queryDb(db).k.selectFrom(logins).leftJoin("main.repo_permissions as p", (j) => j.onRef("p.repo", "=", "w.repo").on(kx.ciEq(db, "p.login", "w.login")))
     .leftJoin("main.repo_level_limits as l", limitOn(db, "w.login", "w.repo"))
-    .select(["w.login", "w.repo", "p.permission", "p.checked_at", "l.level as lowered"]).where((eb) => eb.or([eb("p.login", "is not", null), eb("l.login", "is not", null)]))
+    .leftJoin("main.access as ac", (j) => j.on(kx.ciEq(db, "ac.login", "w.login"))).leftJoin("main.access_blocks as ab", (j) => j.on(kx.ciEq(db, "ab.login", "w.login")))
+    .select((eb) => ["w.login", "w.repo", "p.permission", "p.checked_at", "l.level as lowered", accessCap(eb).as("cap")])
+    .where((eb) => eb.or([eb("p.login", "is not", null), eb("l.login", "is not", null), eb(accessCap(eb), "is not", null)]))
     .$castTo<LevelRow>();
 
 /** Adds permissionsOfQuery's rows to `out`, by permKey. */
@@ -39,7 +51,7 @@ export function permissionsFrom(rows: readonly LevelRow[], out = new Map<PermKey
   return out;
 }
 
-/** What is known of each pair's level: the cached permission and what an operator lowered. A pair with neither has no entry. */
+/** What is known of each pair's level: the cached permission, what an operator lowered and the access list's cap. A pair with none of them has no entry. */
 export async function loadPermissions(db: Db, pairs: readonly { login: Login; repo: string }[]): Promise<Map<PermKey, RepoLevel>> {
   const out = new Map<PermKey, RepoLevel>();
   for (const part of kx.chunks(pairs)) {
@@ -96,16 +108,17 @@ export async function loadPermissionsOfSession(db: Db, idHash: string): Promise<
   return byRepo(await queryDb(db).all(levelRows(db, (eb, t) => eb(`${t}.login`, "in", eb.selectFrom("main.sessions").select("login").where("id_hash", "=", idHash)))));
 }
 
-/** Batched upsert, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. */
+/** Batched upsert in one write, one statement per 500 rows. A pair listed twice (in any letter case of the login) keeps its last row. A row checked later than the one given stays: several reads of a pair may end out of order. */
 export async function savePermissions(db: Db, rows: { login: Login; repo: string; permission: string; checkedAt: string }[]): Promise<void> {
   const last = new Map<PermKey, (typeof rows)[number]>();
   for (const r of rows) last.set(permKey(r.login, r.repo), r);
   if (!last.size) return;
   const q = queryDb(db);
-  for (const part of kx.batches([...last.values()])) {
-    await q.run(q.k.insertInto("main.repo_permissions").values(part.map((r) => ({ login: r.login, repo: r.repo, permission: r.permission, checked_at: r.checkedAt })))
-      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["permission", "checked_at"]))));
-  }
+  // Values read from GitHub beforehand: only the rows' own locks, taken in one order.
+  const rowsByKey = [...last].sort(([x], [y]) => (x < y ? -1 : 1)).map(([, r]) => ({ login: r.login, repo: r.repo, permission: r.permission, checked_at: r.checkedAt }));
+  await retryRows(db, () => q.batch(kx.batches(rowsByKey).map((part) => q.k.insertInto("main.repo_permissions").values(part)
+    .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(kx.excluded(["permission", "checked_at"]))
+      .where((eb) => eb.or([eb("main.repo_permissions.checked_at", "is", null), eb("main.repo_permissions.checked_at", "<=", eb.ref("excluded.checked_at"))])))), { rows: true }));
 }
 
 /** Batched delete. */

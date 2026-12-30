@@ -42,7 +42,8 @@ import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { isTrustedActor, itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, approverUnreadOn, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
+import { refusedHere } from "../item/carry-accept.ts";
+import { answersQuestion, applicable, applyCommands, approverOutOn, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
@@ -210,7 +211,7 @@ const STORE: RequestStore = {
   reduceEach: async (db, events) => {
     if (events.length === 1) { await reduceItem(db, events[0]!, undefined, { afterCommit: "background" }); return; }
     const done = await reduceRound(db, events.map((e) => ({ item: e.item, events: [e], at: e.at, kind: e.kind })));
-    for (const e of events) { const r = done.get(itemId(e.item)); if (r && !r.ok) throw r.error; }
+    for (const e of events) { const r = done.get(itemId(e.item)); if (!r?.ok) throw r?.error ?? new Error(`${itemId(e.item)} was not written: too many writes failed`); }
   },
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
@@ -287,6 +288,7 @@ const NO_CHANGE_LINES: Partial<Record<RunnerWhy, () => string>> = {
   "login-refresh": () => t("Nothing runs: no shared Task Runner takes changes here, and yours is renewing its model login. Send it again in a few minutes."),
   "no-model": () => t("Nothing runs: no shared Task Runner takes changes here, and yours offers no model they need."),
   version: () => t("Nothing runs: no shared Task Runner takes changes here, and yours is too old for workspace sessions. Update it to have changes made."),
+  "codex-off": () => t("Nothing runs: no shared Task Runner takes changes here, and yours runs Codex, which takes no pull request or issue work now."),
 };
 /** Why a sender's question cannot run: neither another user's Interactive slots nor their own Task Runner can take it. */
 const NO_ANSWER_LINES: Partial<Record<RunnerWhy, () => string>> = {
@@ -295,6 +297,7 @@ const NO_ANSWER_LINES: Partial<Record<RunnerWhy, () => string>> = {
   "login-refresh": () => t("Nothing runs: no other Task Runner takes questions here, and yours is renewing its model login. Send it again in a few minutes."),
   "no-model": () => t("Nothing runs: no other Task Runner takes questions here, and yours offers no model questions need."),
   version: () => t("Nothing runs: no other Task Runner takes questions here, and yours is too old for workspace sessions. Update it to ask the model."),
+  "codex-off": () => t("Nothing runs: no other Task Runner takes questions here, and yours runs Codex, which takes no pull request or issue work now."),
 };
 const noRunnerLine = (form: "push" | "read-only", why: RunnerWhy | undefined): string =>
   (why && (form === "push" ? NO_CHANGE_LINES : NO_ANSWER_LINES)[why]?.())
@@ -417,7 +420,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "ignore": if (x.args) out.push({ word: "ignore", target: x.args }); break;
       // A written `owner/repo` is resolved to a tracked repo, and `#n` (an empty repo here) to each item's own, before it applies (resolveAfter).
       case "after": out.push({ word: "after", on: x.on.map((k) => ({ repo: k.repo ?? "", number: k.number })) }); break;
-      case "backlog": case "hold": case "resume": case "take": case "release": case "update": out.push({ word: x.word }); break;
+      case "backlog": case "hold": case "resume": case "take": case "release": case "update": case "batch-and-fix": out.push({ word: x.word }); break;
     }
   }
   const implement = out.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
@@ -616,7 +619,7 @@ const refused = (code: RefusedCode, line: string): RequestResult => ({ kind: "re
 async function questionRefusal(db: Db, s: RequestStore, req: Request, f: Facts, commands: Command[]): Promise<{ code: RefusedCode; line: string } | null> {
   const open = f.question?.state === "open" ? f.question : null;
   const gone = (q: Question): { code: RefusedCode; line: string } | null => {
-    if (q.state === "answered" && q.answer) return { code: "already-answered", line: t("{login} answered this question already. Send hold to stop the work on {ref}.", { login: q.answer.by.login, ref: refOf(f.item) }) };
+    if (q.state === "answered" && q.answer) return { code: "already-answered", line: t("{login} answered this question already. Send hold to stop the work on {ref}.", { login: q.answer.by.via === "auto" ? "AutoCraft" : q.answer.by.login, ref: refOf(f.item) }) };
     if (q.state === "withdrawn") return { code: "not-applicable", line: t("That question on {ref} was withdrawn: {why}.", { ref: refOf(f.item), why: q.withdrawn?.why ?? "" }) };
     return null;
   };
@@ -834,7 +837,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f), approverUnread: approverUnreadOn(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f), approverOut: approverOutOn(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
@@ -1007,10 +1010,10 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   const seen = facts.kind === "pr" ? headOn(req, key) : null;
   const applied = applyCommands(row, commands, by, {
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null, reason: req.text,
-    holds: holdsOf(facts), implementationPr: implementationPrOf(facts), approverUnread: approverUnreadOn(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
+    holds: holdsOf(facts), implementationPr: implementationPrOf(facts), approverOut: approverOutOn(facts), refused: refusedHere(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
   // Merge train off: a merge command, or an answer that approves a merge, is refused; an approval given before stays.
-  const approves = runs.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge))
+  const approves = runs.some((c) => c.word === "merge" || c.word === "batch-and-fix" || ((c.word === "implement" || c.word === "plan") && c.thenMerge))
     || (applied.row.approved !== null && applied.row.approved.login !== row.approved?.login);
   if (approves) {
     const off = await s.trainOff(db, key.repo);
@@ -1117,13 +1120,16 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
       // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
       // issue saying the part is on the PR while the PR never got it. Under both items' domains.
       const pr = implementationPrOf(x.facts);
+      let reply: string | undefined;
       await s.write(db, async () => {
-        await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+        const done = await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+        // The reducer read the item again: where the answer did something else than its commands say, its words are the reply.
+        reply = done.reply;
         await handToPr(db, s, x, by, now, said, req.text);
       }, [itemDomain(key), ...(pr !== null ? [itemDomain({ repo: key.repo, number: pr })] : [])]);
       recorded = true;
       const v = await s.view(db, key);
-      results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+      results.push(v ? { item: key, ok: true, commands: c.commands, line: (reply ?? c.applied.line) + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
     }
   } catch (e) {
     if (recorded && typeof e === "object" && e !== null) (e as AfterRecord).afterRecord = true;

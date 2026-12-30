@@ -22,6 +22,7 @@ import { sonarPrefixSqlite } from "./db/sonar-prefix.ts";
 import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
+import { nodeTestReadsSqlite } from "./db/node-test-reads.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { repoGatesSqlite } from "./db/repo-gates.ts";
@@ -36,6 +37,7 @@ import { inboxKeysSqlite } from "./db/inbox-keys.ts";
 import { outsideBudgetOnlySqlite } from "./db/outside-budget-only.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
+import { widenTrainKinds } from "./db/train-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
 import { backfillItemSessionsSqlite } from "./db/item-session-flags.ts";
@@ -213,6 +215,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "car_fixes", "TEXT"],
   // A red car's PRs moved to the top of the train while its failure is diagnosed (src/merge/train/failure.ts moveRed).
   ["merge_batches", "moved", "INTEGER NOT NULL DEFAULT 0"],
+  // The car of src/train this row shows (train_cars.id): the core, the queue page and the counts read cars here.
+  ["merge_batches", "train_car", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
@@ -533,6 +537,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // The row of a car of src/train.
+  "CREATE INDEX IF NOT EXISTS main.merge_batches_train_car ON merge_batches(repo, train_car) WHERE train_car IS NOT NULL",
   // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
   // answeredQuestionsSince).
   "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",
@@ -695,6 +701,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "carry", "TEXT"],
   // JSON CarriedFrom: the PR a carrying PR carries, and its author (src/item/contract.ts ItemRow.carriedFrom).
   ["item_state", "carried_from", "TEXT"],
+  // JSON Repair: the PR's place in a repair batch, as a member or as the batch's own pull request (src/item/contract.ts ItemRow.repair).
+  ["item_state", "repair", "TEXT"],
   // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
   ["item_state", "started_head", "TEXT"],
   ["item_state", "approved_head", "TEXT"],
@@ -791,9 +799,13 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
   // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
   ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
-  // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
+  // JSON MergePaused: the head a PR held out of the merge queue only by a merge pause, an unread check of its head or findings being judged was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
+  // JSON MergeRiding: the approved version of the PR that stays in its merge car after a push (src/item/contract.ts ItemRow.mergeRiding).
+  ["item_state", "merge_riding", "TEXT"],
+  // JSON MergeLanded: the approved version of a PR that is still open which a merge car landed (src/item/contract.ts ItemRow.mergeLanded).
+  ["item_state", "merge_landed", "TEXT"],
   // What the failing checks' logs a ci-fix run's session was given showed (src/task/kinds/ci-fix.ts), which a resumed run that
   // goes on in the workspace holding them takes: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was
   // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
@@ -810,6 +822,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // 1: the car's integration PR is closed or merged, or is being closed (a silent car's, a sweep's close): no new car reuses it as a
   // spare PR (src/merge/train/outside.ts prSlots), and the sweep closes it whatever waits. Set on every car row with that PR number.
   ["merge_batches", "pr_retired", "INTEGER NOT NULL DEFAULT 0"],
+  // 1: no workflow run at the ended car's tip is left to end (src/merge/train/ci.ts endRuns), so no later pass reads its runs again.
+  ["merge_batches", "runs_ended", "INTEGER NOT NULL DEFAULT 0"],
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
@@ -895,6 +909,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["tracked_repos", "enabled", "INTEGER NOT NULL DEFAULT 1"],
   ["tracked_repos", "enabled_by", "TEXT"],
   ["tracked_repos", "enabled_at", "TEXT"],
+  // The merge base of the diff a sensitive-content answer was read from (src/data/item/sensitive.ts SensitiveAnswer.mergeBase); NULL: an
+  // answer from before the column, which counts as none.
+  ["sensitive_answers", "merge_base", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -934,12 +951,14 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
   // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
-  // A credential found by its service token's client id (src/data/access/tokens.ts loadCaller).
+  // A credential found by its service token's client id (src/data/access/tokens.ts loadCredential).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_cf_client ON mcp_tokens(cf_client_hash) WHERE cf_client_hash IS NOT NULL",
   // The issue in work whose PR an item is (src/data/control/started.ts startedExpr): without it Postgres may scan the repo's
   // item_state rows once per row it scopes, which took the label plan past the statement timeout.
   "CREATE INDEX IF NOT EXISTS main.item_state_pr ON item_state(repo, pr_number) WHERE pr_number IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS main.repos_github_id ON repos(github_id)",
+  // The members and pull requests of repair batches (src/data/repair).
+  "CREATE INDEX IF NOT EXISTS main.item_state_repair ON item_state(repo, number) WHERE repair IS NOT NULL",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -965,7 +984,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 40;
+const MIGRATION_VERSION = 41;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -1164,6 +1183,8 @@ function migrateValues(db: DatabaseSync): void {
   takeoverHoursSqlite(db);
   // Build environments that stored the old default priority class give each build pod its own.
   buildClassAutoSqlite(db);
+  // Head reads stored before the node:test parser that name nothing are read again, once.
+  nodeTestReadsSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {
@@ -1303,6 +1324,7 @@ function open(path: string): DatabaseSync {
   }
   db.exec(schema);
   widenTaskKinds(db);
+  widenTrainKinds(db);
   addColumns(db);
   dropColumns(db);
   for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);

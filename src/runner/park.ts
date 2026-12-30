@@ -15,6 +15,7 @@
 // alone, and a parked job ends in its worker like a job whose step returned. Setting `runner_park` (read at the job's start) turns it on.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { scoped } from "./job-scope.ts";
+import { leaseGivenUp } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { SETTINGS, type SettingsSnapshot } from "../data/control/index.ts";
 import { parkJob as writePark, wakeDue, wakeKey, wakeKeysOf } from "../data/jobs/index.ts";
@@ -27,7 +28,7 @@ export { wakeKey } from "../data/jobs/index.ts";
 
 /** How long a wait runs in the job's process before it parks. */
 export const PARK_AFTER_MS = scaled(60_000);
-/** The longest a parked call wait sleeps before the tick wakes it to look again (a Task Runner that went away is noticed in memory). */
+/** The longest a parked call wait sleeps before the tick wakes it to look again (a Task Runner that went away is noticed in memory). No event wakes a parked first call when room opens on another runner (src/task/session.ts rebindsWhenFull), so it may go back about this long plus its give-back wait after the room opened. */
 export const PARK_RECHECK_MS = scaled(10 * 60_000);
 /**
  * The same for a call a Task Runner runs: nothing about it is noticed in memory (a lost lease is ended by any Task Runner's claim
@@ -173,6 +174,7 @@ const idsOf = (keys: readonly string[], cls: string): number[] => keys.filter((k
  * was asked). On Postgres one statement in one round trip; `look` is SQLite's reads of the same rows.
  */
 export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<"waiting" | "queued" | null> {
+  leaseGivenUp(jobId);
   const since = req.since;
   const named = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task"), builds = idsOf(req.on, "build");
   return await writePark(db, jobId, {

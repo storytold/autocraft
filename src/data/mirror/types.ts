@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { HiddenRepos } from "../control/types.ts";
+import type { SensitiveStored } from "../item/sensitive.ts";
 import type { DB } from "../../db/types.ts";
 import type { ItemShown } from "../../../web/src/api/types.ts";
 
@@ -20,7 +21,7 @@ export type ItemRef = Pick2<"repo" | "number" | "kind" | "state">;
 export type ItemLabels = ItemRef & Pick2<"url" | "labels">;
 export type ItemCard = ItemRef & Pick2<"title" | "url" | "author" | "author_type" | "labels" | "assignees" | "comments_count" | "is_draft" | "created_at" | "updated_at" | "closed_at" | "merged_at" | "merged_by" | "state_reason">;
 export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "created_at" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
-export type ItemText = ItemCard & Pick2<"body" | "author_id" | "author_association" | "additions" | "deletions" | "changed_files" | "closing_issues" | "text_refs" | "head_oid" | "embed_hash" | "class_hash" | "class_scheme">;
+export type ItemText = ItemCard & Pick2<"body" | "author_id" | "author_association" | "additions" | "deletions" | "changed_files" | "closing_issues" | "text_refs" | "head_oid" | "base_ref" | "embed_hash" | "class_hash" | "class_scheme">;
 /** Every column of `items` (no `fts`). */
 export type ItemFull = Omit<ItemRowAll, "jev_failed_hash">;
 export type ItemOf<P extends ItemPreset> = P extends "ref" ? ItemRef : P extends "labels" ? ItemLabels : P extends "card" ? ItemCard : P extends "pr" ? ItemPr : P extends "text" ? ItemText : ItemFull;
@@ -43,7 +44,8 @@ export type ItemFilter = {
 export type PrChecksRow = Omit<Selectable<DB["pr_checks"]>, "merge_state" | "rerun_at" | "ci_started_at"> & { merge_state?: string | null; rerun_at?: string | null; ci_started_at?: string | null };
 /** A checks row whose `checks` text is null when the loader was asked to read it only for a failing PR and `overall` is not "failure". */
 export type PrChecksView = Omit<PrChecksRow, "checks"> & { checks: string | null };
-export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null };
+/** `sensitive`: what is stored of the PR's sensitive-content check (sensitive_answers), read in the same statement. */
+export type PrMirror = { item: ItemOf<"pr">; checks: PrChecksView | null; sensitive: SensitiveStored };
 export type OpenPrRow = { repo: string; number: number; author: string | null; closing_issues: string | null; text_refs: string | null; title?: string | null; body?: string | null };
 /**
  * PR counts of one account under a login (`author_id` null for rows mirrored before ids were stored); `repos` are the repos of those
@@ -123,7 +125,7 @@ export type LocalPatch =
    * under the same rule as `labels`; neither moves when the mirror did not hold the item at `before`. An edit writes the row alone.
    */
   | { kind: "comment"; repo: string; number: number; comment: CommentInsert; created: boolean; updatedAt?: { before: string; after: string } }
-  | { kind: "base"; repo: string; number: number; baseRef: string; by?: string; head: string; keepDiff?: boolean }
+  | { kind: "base"; repo: string; number: number; baseRef: string; /** Written only while the mirror holds this base. */ from?: string; by?: string; head: string; keepDiff?: boolean; /** When the live GitHub read that found this base started: the item's read time moves forward to it with the base, so a read that began before it does not bring the old base back (saveItems). */ readAt?: string }
   | { kind: "live"; repo: string; number: number; pr: LivePr; at: string };
 
 export type CommentInsert = Selectable<DB["comments"]>;

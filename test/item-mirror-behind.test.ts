@@ -33,7 +33,7 @@ function gitSays(ancestors: Record<string, string[]>, asked: string[][] = []): S
 test("a question that recorded the mirror holds on the pod's base while the mirror is behind it: git is asked whether the mirror's head is an ancestor of the base", async () => {
   const w = await setup(BEHIND, { rule: "patch-unbuildable", defaultHead: POD_BASE, mirror: RUN_END });
   const asked: string[][] = [];
-  installFactsDeps({ sensitive: async () => [], startsUnder: gitSays({ [POD_BASE]: [BEHIND] }, asked) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), startsUnder: gitSays({ [POD_BASE]: [BEHIND] }, asked) });
   const f = await loadFacts(w.db, { repo: "app", number: 1 }, T1);
   assert.ok(f?.kind === "pr");
   assert.equal(f.github.mirrorBehind, POD_BASE, "the mirror's head is an ancestor of the base the pod built on");
@@ -42,7 +42,7 @@ test("a question that recorded the mirror holds on the pod's base while the mirr
 
 test("the mirror past the pod's base is not behind it: no mirrorBehind, so the question does not hold on it", async () => {
   const w = await setup(NEWER, { rule: "patch-unbuildable", defaultHead: POD_BASE, mirror: RUN_END });
-  installFactsDeps({ sensitive: async () => [], startsUnder: gitSays({ [POD_BASE]: [BEHIND] }) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), startsUnder: gitSays({ [POD_BASE]: [BEHIND] }) });
   const f = await loadFacts(w.db, { repo: "app", number: 1 }, T1);
   assert.ok(f?.kind === "pr");
   assert.equal(f.github.mirrorBehind, undefined);
@@ -51,7 +51,7 @@ test("the mirror past the pod's base is not behind it: no mirrorBehind, so the q
 test("a question stored without the mirror keeps the rule it was stored under: the mirror's lag is not read at all", async () => {
   const w = await setup(BEHIND, { rule: "patch-unbuildable", defaultHead: POD_BASE });
   const asked: string[][] = [];
-  installFactsDeps({ sensitive: async () => [], startsUnder: gitSays({ [POD_BASE]: [BEHIND] }, asked) });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), startsUnder: gitSays({ [POD_BASE]: [BEHIND] }, asked) });
   const f = await loadFacts(w.db, { repo: "app", number: 1 }, T1);
   assert.ok(f?.kind === "pr");
   assert.equal(f.github.mirrorBehind, undefined);
