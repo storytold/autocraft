@@ -53,8 +53,20 @@ type Restored = { item: ItemKey; question: number; to: string[] };
  * the current assignee's and still shown to them alone. Each move is audited (`decision-autoassign-restored`) in the same write. Run
  * by the sweep (src/item/sweep.ts). Returns the decisions it moved.
  */
-export async function restoreLapsedDecisions(db: Db, at: string, o: RestoreOptions = {}): Promise<Restored[]> {
-  return await applyLapsedRestores(db, await planLapsedRestores(db), at, o);
+export async function restoreLapsedDecisions(db: Db, at: string, o: RestoreOptions = {}, inputs?: RestoreInputs): Promise<Restored[]> {
+  return await applyLapsedRestores(db, await planLapsedRestores(db, inputs), at, o);
+}
+
+/** What a restore's plan starts from: the decision assignees by repo, and the open decisions that keep a normal inbox. */
+export type RestoreInputs = { assignees: Map<string, string>; routed: Question[] };
+
+/**
+ * The first reads of a restore's plan (restoreInputsOf), issued together: the sweep puts them in its own read wave, so a sweep whose
+ * restore has no decision to move costs no round trip of its own. 2 statements.
+ */
+export async function restoreInputsOf(db: Db): Promise<RestoreInputs> {
+  const [assignees, routed] = await Promise.all([decisionAssigneesOf(db), openQuestionsWithNormalInbox(db)]);
+  return { assignees, routed };
 }
 
 /** A decision to move back, as it was read. Where it goes is worked out when it is moved (applyLapsedRestores). */
@@ -82,8 +94,8 @@ function restoreCandidate(q: Question, assignees: ReadonlyMap<string, string>): 
  * The read half of restoreLapsedDecisions: the decisions to move back, as they are now, at most RESTORE_PER_SWEEP. Writes nothing, and
  * reads in a fixed number of waves whatever the number of decisions (the holders' access is one wave; nothing is read per decision).
  */
-export async function planLapsedRestores(db: Db): Promise<RestorePlan[]> {
-  const [assignees, routed] = await db.together(() => Promise.all([decisionAssigneesOf(db), openQuestionsWithNormalInbox(db)]));
+export async function planLapsedRestores(db: Db, inputs?: RestoreInputs): Promise<RestorePlan[]> {
+  const { assignees, routed } = inputs ?? await db.together(() => restoreInputsOf(db));
   const byId = new Map<number, Question>();
   for (const q of [...routed, ...await openQuestionsOfRepos(db, [...assignees.keys()])]) byId.set(q.id, q);
   const candidates = [...byId.values()].sort((a, b) => a.id - b.id).filter((q) => restoreCandidate(q, assignees));
