@@ -63,16 +63,23 @@ export function mergeTierChange(prev: ServedTiers, change: TierChange): ServedTi
  * Sets the tiers of `login`'s Task Runner `tokenId`, checked and audited (`runner-tiers`), with the items waiting on the user's
  * runners re-checked. Returns the stored tiers and harness, or null when `login` has no such live runner credential. A change that
  * changes nothing is not audited. Throws TierRefused for a change the owner may not make.
+ *
+ * The stored tiers are read, merged and written in one write transaction with the audit row, so two changes in flight at once
+ * each merge into what the other left (neither saves over it), and the audit's `was` is what this change actually replaced.
+ * A refusal throws out of the transaction, which then stores and audits nothing.
  */
 export async function setRunnerTiers(db: Db, login: string, tokenId: number, change: TierChange, now: number = Date.now()): Promise<{ tiers: ServedTiers; harness: HarnessId } | null> {
-  const cur = await loadRunnerTiers(db, login, tokenId, now);
-  if (!cur) return null;
-  if (cur.harness !== "claude" && cur.harness !== "codex") throw new TierRefused("this Task Runner has not reported its harness yet: start it once (autocraft work), then set its tiers");
-  checkTierChange(change, cur.harness, await acceptedModels(db));
-  const tiers = mergeTierChange(cur.tiers, change);
-  if (JSON.stringify(tiers) === JSON.stringify(cur.tiers)) return { tiers, harness: cur.harness };
-  await saveRunnerTiers(db, { tokenId, tiers });
-  await addAudit(db, [{ login, action: "runner-tiers", target: login, details: { id: tokenId, change, tiers, was: cur.tiers } }]);
-  await runnerChanged(db, login);
-  return { tiers, harness: cur.harness };
+  const out = await db.write(async (): Promise<{ tiers: ServedTiers; harness: HarnessId; changed: boolean } | null> => {
+    const cur = await loadRunnerTiers(db, login, tokenId, now);
+    if (!cur) return null;
+    if (cur.harness !== "claude" && cur.harness !== "codex") throw new TierRefused("this Task Runner has not reported its harness yet: start it once (autocraft work), then set its tiers");
+    checkTierChange(change, cur.harness, await acceptedModels(db));
+    const tiers = mergeTierChange(cur.tiers, change);
+    if (JSON.stringify(tiers) === JSON.stringify(cur.tiers)) return { tiers, harness: cur.harness, changed: false };
+    await saveRunnerTiers(db, { tokenId, tiers });
+    await addAudit(db, [{ login, action: "runner-tiers", target: login, details: { id: tokenId, change, tiers, was: cur.tiers } }]);
+    return { tiers, harness: cur.harness, changed: true };
+  });
+  if (out?.changed) await runnerChanged(db, login);
+  return out && { tiers: out.tiers, harness: out.harness };
 }

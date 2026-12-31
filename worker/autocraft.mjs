@@ -2809,7 +2809,18 @@ export const accessHeaders = (server) => {
   return c.state === "approved" && c.server === server && c.clientId && c.clientSecret ? credentialHeaders(`${c.clientId} ${c.clientSecret}`) : {};
 };
 
-/** `slot` and `root`: the macOS slot the claim named. @typedef {{ secret: string, title: string, requiredHelper: string, server: string, claimedAt: number, slot?: number, root?: string }} LeaseRecord */
+/** `slot` and `root`: the macOS slot the claim named. `pins`: the model each tier had when the claim was made (its `tiers`). @typedef {{ secret: string, title: string, requiredHelper: string, server: string, claimedAt: number, slot?: number, root?: string, pins?: Partial<Record<Tier, string>> }} LeaseRecord */
+/**
+ * Why a call's tier can no longer run the model its claim was made for, or null when it can. The owner's tiers may have changed
+ * since the claim (ClaimReply.tiers is stored as they change), so the model the runner has for the call's tier now must be the
+ * pinned one: another model, even one of another family (Sonnet for an Opus call), or none, goes back for a fresh claim.
+ * `pins` absent (a lease claimed before pins were kept): nothing to check.
+ * @param {Partial<Record<Tier, string>> | undefined} pins @param {Tier} tier @param {string | undefined} model @returns {string | null}
+ */
+export function pinMismatch(pins, tier, model) {
+  if (!pins || pins[tier] === model) return null;
+  return `the ${tier} tier runs ${model ?? "no model"} now, not the ${pins[tier] ?? "none"} its call was claimed for`;
+}
 /** @param {number | string} id */
 const leaseFile = (id) => join(configDir(), "leases", `${Number(id)}.json`);
 /** @param {number | string} id @returns {LeaseRecord | null} */
@@ -4340,7 +4351,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   updateHelperStatus((s) => withCurrentHelper({ ...(reply.reserve ? { ...s, serverReserve: reply.reserve } : s), ...(reply.tiers !== undefined && { serverTiers: reply.tiers }) }, reply.currentHelper));
   if (reply.lease) {
     /** @type {LeaseRecord} */
-    const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }) };
+    const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }), pins: tiers };
     writePrivate(leaseFile(reply.lease.id), rec);
     if (raised) {
       const again = await checkReady(cfg);
@@ -4464,6 +4475,9 @@ async function runLease(cfg, id, opt = {}) {
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
     timeoutSeconds = capOf(b);
     const model = modelsOf(adapter, cfg, readHelperStatus().serverTiers)[b.tier];
+    // The owner's tiers may have changed since this call was claimed: it runs the model its claim named, or goes back unused.
+    const moved = pinMismatch(lease.pins, b.tier, model);
+    if (moved) return await giveBack(`${moved}; the call goes back for a claim that takes the current tiers`, undefined, true);
     if (!model) return await giveBack(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`);
     let runToken = token;
     if (adapter.tokenFor) {

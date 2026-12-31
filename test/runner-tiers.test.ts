@@ -10,6 +10,7 @@ import type { Role } from "../src/dash/types.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { claimCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type Claim, type ServedTiers } from "../src/remote/protocol.ts";
+import { setRunnerTiers } from "../src/remote/tiers.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -108,6 +109,16 @@ test("an accepted change reaches the runner on its next claim, and the runner ap
   assert.equal(helper.modelsOf(helper.claudeAdapter, { tiers: { top: "sonnet" } }, named.tiers).top, "claude-opus-5-5");
 });
 
+test("a call runs the model its claim named: a tier the owner moved since, of any family, goes back unused", () => {
+  // The lease pins the models of its claim. Sonnet on an Opus call is a mismatch too, not only a different version of it.
+  const pins = { top: "opus", mid: "sonnet" } as const;
+  assert.equal(helper.pinMismatch(pins, "top", "opus"), null);
+  assert.match(String(helper.pinMismatch(pins, "top", "sonnet")), /top tier runs sonnet now, not the opus/);
+  assert.match(String(helper.pinMismatch(pins, "top", undefined)), /runs no model now/);
+  // A lease claimed before pins were kept has nothing to check against.
+  assert.equal(helper.pinMismatch(undefined, "top", "sonnet"), null);
+});
+
 test("the runner keeps its own setting for a model it cannot take as a name", () => {
   // A stored value that is no safe name is left out: the runner's own model stands.
   assert.equal(helper.modelsOf(helper.claudeAdapter, { tiers: { mid: "haiku" } }, { mid: "sonnet; rm" }).mid, "haiku");
@@ -129,6 +140,21 @@ test("each change is audited with its tiers, and a change that changes nothing i
   // A refused change is not audited either.
   assert.equal((await call(gus, "set_runner_tiers", { runner: String(id), top: "sonnet" })).result.isError, true);
   assert.equal((await auditRows()).length, before + 1);
+});
+
+test("overlapping changes to one runner both stick: each reads the stored tiers the other one left", async () => {
+  // Two setters in flight at once (two dashboard tabs, or an MCP call beside the Connect page): neither may save over the other.
+  const id = await reportingTaskRunner(db, "hal", 4, "maintainer");
+  const before = (await auditRows()).length;
+  await Promise.all([
+    setRunnerTiers(db, "hal", id, { small: null }),
+    setRunnerTiers(db, "hal", id, { mid: null }),
+  ]);
+  assert.deepEqual(await storedTiers(id), { small: null, mid: null });
+  // Each change is audited once, and the later one's audit shows the tiers the earlier one had stored.
+  const rows = (await auditRows()).slice(before);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.some((r) => /"was":\{"small":null\}/.test(String(r.details))));
 });
 
 test("the runner list shows the tiers the owner set, beside the models the runner runs", async () => {
