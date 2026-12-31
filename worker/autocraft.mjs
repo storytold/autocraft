@@ -3811,7 +3811,7 @@ export function modelsOf(adapter, cfg, served) {
   const want = { ...cfg.tiers };
   for (const [t, m] of Object.entries(served ?? {})) if (typeof m === "string" && SAFE_MODEL.test(m)) want[t] = m;
   /** @type {Record<string, string>} */
-  const models = adapter.models({ ...cfg, tiers: want });
+  const models = { ...adapter.models({ ...cfg, tiers: want }) };
   for (const [t, m] of Object.entries(served ?? {})) if (m === null) delete models[t];
   return models;
 }
@@ -4312,6 +4312,14 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
 }
 
 /**
+ * The models each claim id sent while its reply is outstanding. A repeat of the id (the reply was lost) gets the reply the server
+ * kept for it, whose lease runs the models of the first try, so the repeat sends those, not the ones the owner's tiers give now.
+ * @type {Map<string, Partial<Record<Tier, string>>>}
+ */
+const claimModelsSent = new Map();
+const CLAIM_MODELS_KEPT = 16;
+
+/**
  * Claims one call when the helper is ready (checkReady); otherwise claims nothing and says why (`held`). On macOS the claim
  * names the path root of slot `slot` (a free one when not given), which the lease keeps, and offers only that slot's sessions.
  * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released.
@@ -4328,7 +4336,11 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
   const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
   if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
-  const adapter = ready.adapter, d = ready.detected, tiers = ready.models;
+  const adapter = ready.adapter, d = ready.detected;
+  const tiers = claimModelsSent.get(requestId) ?? ready.models;
+  claimModelsSent.delete(requestId);
+  claimModelsSent.set(requestId, tiers);
+  for (const oldest of claimModelsSent.keys()) { if (claimModelsSent.size <= CLAIM_MODELS_KEPT) break; claimModelsSent.delete(oldest); }
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
   const root = n === undefined ? undefined : slotRoot(slotBase(), n);
@@ -4337,6 +4349,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   let reply;
   try {
     reply = await claimRequest(server, agentToken, claim, signal);
+    claimModelsSent.delete(requestId);
   } catch (e) {
     // Another protocol version, or a helper older than the server accepts: nothing runs until the helper is updated.
     if (e instanceof HttpError && e.status === 409) {

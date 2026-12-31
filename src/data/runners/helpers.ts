@@ -130,8 +130,9 @@ export async function saveRunnerTiers(db: Db, a: { tokenId: number; tiers: Serve
   const q = queryDb(db);
   await db.write(async () => {
     await q.run(q.k.updateTable("main.remote_helpers").set({ tiers: Object.keys(a.tiers).length ? JSON.stringify(a.tiers) : null }).where("token_id", "=", a.tokenId));
+    // After the commit, not here: inside an outer write (setRunnerTiers) a read before the commit would cache the old tiers.
+    db.afterCommit(() => dropSnapshotCache(db));
   });
-  dropSnapshotCache(db);
 }
 
 /**

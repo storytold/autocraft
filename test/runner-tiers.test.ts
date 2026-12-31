@@ -8,7 +8,9 @@ import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import type { Role } from "../src/dash/types.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
-import { claimCall, type Caller } from "../src/remote/calls.ts";
+import { claimCall, claimTiers, type Caller } from "../src/remote/calls.ts";
+import * as runnersApi from "../src/dash/api/runners.ts";
+import { HttpError } from "../src/dash/server/util.ts";
 import { PROTOCOL_VERSION, type Claim, type ServedTiers } from "../src/remote/protocol.ts";
 import { setRunnerTiers } from "../src/remote/tiers.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
@@ -162,4 +164,35 @@ test("the runner list shows the tiers the owner set, beside the models the runne
   await call(env("hana", "maintainer"), "set_runner_tiers", { runner: String(id), small: null });
   const list = await call(env("hana", "maintainer"), "list_runners", {});
   assert.match(list.result.content[0]!.text, /small[^\n]*not advertised|not advertised/);
+});
+
+test("a tier the owner took away is not eligible, even on a claim that still names its model", () => {
+  const claim = { tiers: { top: "opus", mid: "sonnet", small: "haiku" }, harness: "claude" as const };
+  const accepted = { top: ["opus"], mid: ["sonnet"], small: ["haiku"] };
+  const offered = (stored: ServedTiers) => [...claimTiers(claim, accepted, {}, stored)].sort();
+  assert.deepEqual(offered({ small: null }), ["mid", "top"]);
+  assert.deepEqual(offered({}), ["mid", "small", "top"]);
+  // A stored model is no reason to drop the tier: the claim's own model still serves it.
+  assert.deepEqual(offered({ small: "haiku" }), ["mid", "small", "top"]);
+});
+
+test("the tiers endpoint refuses empty, null and invalid input with a 400 and stores nothing", async () => {
+  const id = await reportingTaskRunner(db, "ivy", 4, "maintainer");
+  const user = { login: "ivy", role: "maintainer", canWrite: async () => true, canRead: async () => true } as never;
+  const post = (json: unknown) => runnersApi.tiers(db, { method: "POST", path: "/api/runners/tiers", params: {}, query: new URLSearchParams(), form: new URLSearchParams(), json, user, csrf: "", nonce: "" } as never);
+  const refused = (json: unknown, why: RegExp) =>
+    assert.rejects(post(json), (e: unknown) => e instanceof HttpError && e.status === 400 && why.test(e.message), JSON.stringify(json));
+  await refused(undefined, /the body must be a JSON object/);
+  await refused({ id, tiers: null }, /tiers must be an object/);
+  await refused({ id, tiers: [] }, /tiers must be an object/);
+  await refused({ id, tiers: {} }, /name at least one tier/);
+  await refused({ id, tiers: { top: 7 } }, /top: a model name/);
+  await refused({ id, tiers: { huge: "opus" } }, /unknown tier huge/);
+  await refused({ id, tiers: { small: null }, extra: 1 }, /unknown setting extra/);
+  await refused({ id: "ivy", tiers: { small: null } }, /id must be a Task Runner id/);
+  await refused({ id, tiers: { top: "x".repeat(65) } }, /a model name of up to 64 characters/);
+  assert.equal(await storedTiers(id), null);
+  // The same endpoint takes a valid null, and the stored setting reads back as it was sent.
+  await post({ id, tiers: { small: null } });
+  assert.deepEqual(await storedTiers(id), { small: null });
 });

@@ -504,9 +504,12 @@ async function claimReads(db: Db, caller: Caller, nowMs: number, requestId?: str
 const claimView = (x: Awaited<ReturnType<typeof claimReads>>, nowMs: number): { q: ReturnType<typeof orderedOf>; view: RemoteView } =>
   ({ q: orderedOf(x.queue, nowMs), view: { now: nowMs, snapshot: x.snapshot, accepted: x.accepted, floors: x.floors } });
 
-/** The tiers a claim's models serve: of an accepted family and at the minimum effort. */
-const claimTiers = (claim: Pick<Claim, "tiers" | "efforts" | "harness">, accepted: Record<Tier, string[]>, floors: Partial<Record<Tier, Effort>>): Set<Tier> =>
-  new Set((Object.keys(claim.tiers) as Tier[]).filter((t) => familyOf(claim.tiers[t]!, accepted[t]) !== null && meetsEffort(claim.efforts?.[t], floors[t], claim.harness)));
+/**
+ * The tiers a claim's models serve: of an accepted family, at the minimum effort, and not one the owner has since taken away
+ * (set_runner_tiers stores null for it). The claim's tiers are what the runner last applied, so the stored setting may be newer.
+ */
+export const claimTiers = (claim: Pick<Claim, "tiers" | "efforts" | "harness">, accepted: Record<Tier, string[]>, floors: Partial<Record<Tier, Effort>>, stored: ServedTiers = {}): Set<Tier> =>
+  new Set((Object.keys(claim.tiers) as Tier[]).filter((t) => stored[t] !== null && familyOf(claim.tiers[t]!, accepted[t]) !== null && meetsEffort(claim.efforts?.[t], floors[t], claim.harness)));
 
 /** How many queued calls the caller could claim now (same filters and eligibility as claimCall, nothing is leased), for a session's next_task. Follow-ups of a helper's own sessions are not counted. */
 export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: readonly Tier[]; models?: Partial<Record<Tier, string>> }, canWrite: (repo: string) => Promise<boolean>, nowMs: number = Date.now()): Promise<number> {
@@ -515,8 +518,9 @@ export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: rea
   const set = x.facts.settings;
   if (x.facts.cooled !== null) return 0;
   if (x.facts.leased >= x.facts.maxCalls) return 0;
-  // A tier counts when the model the helper would use for it is of an accepted family; without a model, when the tier accepts any.
-  const tiers = new Set((opts.tiers ?? TIERS).filter((t) => x.accepted[t].length > 0 && (opts.models?.[t] === undefined || familyOf(opts.models[t]!, x.accepted[t]) !== null)));
+  // A tier counts when the model the helper would use for it is of an accepted family, and the owner has not taken it away
+  // (set_runner_tiers); without a model, when the tier accepts any.
+  const tiers = new Set((opts.tiers ?? TIERS).filter((t) => x.facts.tiers[t] !== null && x.accepted[t].length > 0 && (opts.models?.[t] === undefined || familyOf(opts.models[t]!, x.accepted[t]) !== null)));
   const w = claimView(x, nowMs);
   const can = memoWrite(canWrite);
   let n = 0;
@@ -667,7 +671,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
       return { lease: null, retryAfter: coolStarted ? Math.min(CLAIM_RETRY_S, left) : left, reason: c.reason, until: c.until, reserve: set.reserve };
     };
     if (cooled && !coolStarted) return coolReply(cooled);
-    tiers = claimTiers(claim, x.accepted, x.floors);
+    tiers = claimTiers(claim, x.accepted, x.floors, f.tiers);
     if (!tiers.size && cooled) return coolReply(cooled);
     if (!tiers.size) throw new HttpError(400, `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`);
     const can = memoWrite(canWrite);
