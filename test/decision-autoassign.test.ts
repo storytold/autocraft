@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { auditLog } from "../src/dash/api/admin.ts";
+import { HOLD_MAX } from "../src/data/access/index.ts";
 import { listAudit } from "../src/data/control/index.ts";
 import { addNotes, openDecisionsOf, openQuestionsFor, loadQuestion } from "../src/data/item/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
@@ -35,8 +36,9 @@ async function people(w: World): Promise<void> {
 async function setPermission(w: World, perms: Record<string, string>): Promise<void> {
   const q = queryDb(w.db);
   for (const [login, permission] of Object.entries(perms)) {
-    await q.run(q.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at: AT })
-      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission })));
+    const checked_at = new Date().toISOString();
+    await q.run(q.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at })
+      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission, checked_at })));
   }
 }
 
@@ -92,6 +94,34 @@ test("a decision assignee must pass the reassignment test when it is set, and is
   assert.equal(await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "LEE")), true);
   assert.equal(await decisionAssigneeOf(w.db, "app"), "lee");
   assert.equal(await w.db.write(() => setDecisionAssignee(w.db, "root", "app", "lee")), false, "the same person again changes nothing");
+});
+
+test("concurrent assignments audit the setting they actually replace, and duplicate assignments are no-ops", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  assert.deepEqual(await Promise.all([setDecisionAssignee(w.db, "root", "app", "lee"), setDecisionAssignee(w.db, "root", "app", "lee")]).then((r) => r.sort()), [false, true]);
+  await Promise.all([setDecisionAssignee(w.db, "root", "app", "mia"), setDecisionAssignee(w.db, "root", "app", "ann")]);
+  const audit = await listAudit(w.db, { actions: ["decision-assignee"] });
+  assert.equal(audit.length, 3);
+  assert.equal(audit[0]!.details?.was, null);
+  for (let i = 1; i < audit.length; i++) assert.equal(audit[i]!.details?.was, audit[i - 1]!.details?.to);
+  assert.equal(await decisionAssigneeOf(w.db, "app"), audit.at(-1)!.details?.to);
+});
+
+test("an operator-added maintainer's expired write permission cannot receive sole decisions or be newly configured", async () => {
+  const w = (current = await (await world()).repo());
+  await people(w);
+  await setDecisionAssignee(w.db, "root", "app", "lee");
+  const open = await w.db.write(() => ask(w.db, ITEM, askSpec(["ann", "mia"]), AT));
+  assert.deepEqual(open.inbox, ["lee"]);
+  const expired = new Date(Date.now() - HOLD_MAX - 1000).toISOString();
+  await w.db.run(w.db.k.updateTable("main.repo_permissions").set({ checked_at: expired }).where("login", "=", "lee").where("repo", "=", "app"));
+  assert.ok((await lapsedAssigneesOf(w.db, await decisionAssigneesOf(w.db))).has("app"));
+  await assert.rejects(setDecisionAssignee(w.db, "root", "app", "lee"), /may not answer/);
+  const next = await w.db.write(() => ask(w.db, { repo: "app", number: 2 }, askSpec(["ann", "mia"]), LATER));
+  assert.deepEqual(next.inbox, ["ann", "mia"]);
+  assert.ok((await restoreLapsedDecisions(w.db, EVEN_LATER)).some((r) => r.question === open.id));
+  assert.deepEqual((await loadQuestion(w.db, open.id))?.inbox, ["ann", "mia"]);
 });
 
 test("a decision assignee who loses the access to answer falls back to the normal assignment, and the fallback is recorded", async () => {

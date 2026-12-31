@@ -1,15 +1,17 @@
 // A repo's decision assignee (REPO_SETTINGS.decisionAssignee): a person every new decision of the repo is shown to, alone, instead of
 // its normal assignees (questions.ts inboxOf). Off by default; clearing it restores the normal assignment. The person must pass the
-// reassignment's eligibility test (write access and a role above viewer, withWriteAccess) when it is set, and again when each decision
-// is asked: a person who has lost it gets the normal assignment, recorded (`decision-autoassign-lapsed`), rather than a decision queued
+// reassignment's eligibility test (write access and a role above viewer), with a permission confirmed within HOLD_MAX, when it is
+// set and again when each decision is asked: a person without a current confirmation gets the normal assignment, recorded
+// (`decision-autoassign-lapsed`), rather than a decision queued
 // to someone who cannot answer it. Decisions already open do not move, except one the assignee alone is shown when they lose it: the
 // sweep restores its normal inbox (questions.ts restoreLapsedDecisions, audited `decision-autoassign-restored`). Each auto-assignment is
 // audited (`decision-autoassign`: the item, the decision, the person and the normal assignees), and a change of the setting is audited
 // as `decision-assignee`.
 import type { Db } from "../db/index.ts";
-import { addAudit, listSettings, loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey } from "../data/control/index.ts";
-import { grantsWrite, withWriteAccess } from "../data/item/index.ts";
-import { loadAccess, loadPermissions, permKey, type PermKey } from "../data/access/index.ts";
+import { addAudit, listSettings, loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey, storedConfig } from "../data/control/index.ts";
+import { grantsWrite } from "../data/item/index.ts";
+import { HOLD_MAX, loadAccess, loadPermissions, permKey, type PermKey } from "../data/access/index.ts";
+import { answerOf } from "../permissions/model.ts";
 import { shownRepo } from "../owners.ts";
 import { t } from "../i18n/index.ts";
 import type { ItemKey } from "./contract.ts";
@@ -39,15 +41,26 @@ export async function decisionAssigneesOf(db: Db): Promise<Map<string, string>> 
   return out;
 }
 
+/** A stale positive answer is not sufficient to route a decision to a sole recipient, regardless of the user's access source. */
+function currentWrite(users: Parameters<typeof grantsWrite>[0], perms: Parameters<typeof grantsWrite>[1], repo: string, login: string, now: number): boolean {
+  return grantsWrite(users, perms, repo, login) && answerOf(perms.get(permKey(login, repo)), "act", { yesMs: HOLD_MAX, noMs: HOLD_MAX, now }) === "yes";
+}
+
+async function currentAssignee(db: Db, repo: string, login: string): Promise<string | null> {
+  const [users, perms] = await Promise.all([loadAccess(db, [login]), loadPermissions(db, [{ login, repo }])]);
+  return currentWrite(users, perms, repo, login, Date.now()) ? users.get(login.toLowerCase())!.login : null;
+}
+
 /**
  * The (login, repo) pairs, as permKey, whose login may no longer write to the repo. One wave of two statements (loadAccess and
- * loadPermissions, chunked by size), decided in memory by grantsWrite, the test withWriteAccess applies.
+ * loadPermissions, chunked by size), decided in memory by the same freshness and eligibility rule as assignment.
  */
 export async function lapsedPairsOf(db: Db, pairs: readonly { login: string; repo: string }[]): Promise<Set<PermKey>> {
   const lapsed = new Set<PermKey>();
   if (!pairs.length) return lapsed;
   const [users, perms] = await Promise.all([loadAccess(db, [...new Set(pairs.map((p) => p.login))]), loadPermissions(db, pairs)]);
-  for (const p of pairs) if (!grantsWrite(users, perms, p.repo, p.login)) lapsed.add(permKey(p.login, p.repo));
+  const now = Date.now();
+  for (const p of pairs) if (!currentWrite(users, perms, p.repo, p.login, now)) lapsed.add(permKey(p.login, p.repo));
   return lapsed;
 }
 
@@ -62,17 +75,16 @@ export async function lapsedAssigneesOf(db: Db, assignees: ReadonlyMap<string, s
  * must pass the eligibility test now: refused otherwise, and nothing changes. Returns false when nothing changed. Audited.
  */
 export async function setDecisionAssignee(db: Db, by: string, repo: string, login: string | null): Promise<boolean> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(t("{repo} is not tracked", { repo: shownRepo(repo) }));
-  let to: string | null = null;
-  if (login !== null) {
-    const [who] = await withWriteAccess(db, repo, [login]);
-    to = who ?? null;
-    if (!to) throw new Error(t("{login} may not answer for {repo}: they need write access and a role above viewer.", { login, repo }));
-  }
-  const was = await decisionAssigneeOf(db, repo);
-  if (was === to) return false;
-  await saveSettings(db, [{ key: def.name, repo, value: to }], by, { action: AUTO_ASSIGN_SET_AUDIT, target: repo, details: { to, was } });
-  return true;
+  return await db.write(async () => {
+    if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(t("{repo} is not tracked", { repo: shownRepo(repo) }));
+    const to = login === null ? null : await currentAssignee(db, repo, login);
+    if (login !== null && !to) throw new Error(t("{login} may not answer for {repo}: they need write access and a role above viewer.", { login, repo }));
+    // Read the committed setting inside the same write, bypassing any process or pass snapshot.
+    const was = (await storedConfig(db, [key(repo)])).repo(repo).decisionAssignee;
+    if (was === to) return false;
+    await saveSettings(db, [{ key: def.name, repo, value: to }], by, { action: AUTO_ASSIGN_SET_AUDIT, target: repo, details: { to, was } });
+    return true;
+  });
 }
 
 /** How a new decision of a repo with a decision assignee is shown: `to` the assignee, or null when they may no longer answer. */
@@ -82,8 +94,7 @@ export type AutoAssign = { configured: string; to: string | null; normal: string
 export async function autoAssignOf(db: Db, repo: string, normal: string[]): Promise<AutoAssign | null> {
   const configured = await decisionAssigneeOf(db, repo);
   if (!configured) return null;
-  const [who] = await withWriteAccess(db, repo, [configured]);
-  return { configured, to: who ?? null, normal };
+  return { configured, to: await currentAssignee(db, repo, configured), normal };
 }
 
 /** The actor of the auto-assignment's audit rows: the repo's decision assignee setting, not a person or the merge rule. */

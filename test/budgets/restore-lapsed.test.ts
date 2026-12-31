@@ -28,7 +28,7 @@ test("the restore of lapsed decisions costs the same at one decision as at a hun
     for (const login of ["ann", "lee", "mia"]) await addLogin(db, "root", login, "maintainer", null);
     const q = queryDb(db);
     for (const [login, permission] of [["ann", "write"], ["lee", "write"], ["mia", "maintain"]] as const) {
-      await q.run(q.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at: AT })
+      await q.run(q.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at: new Date().toISOString() })
         .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission })));
     }
     await setDecisionAssignee(db, "root", "app", "lee");

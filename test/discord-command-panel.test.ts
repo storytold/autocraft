@@ -530,8 +530,10 @@ async function roster(): Promise<void> {
   await addLogin(db, "root", { login: "vivi", role: "viewer", note: null });
   await addLogin(db, "root", { login: "kaz", role: "maintainer", note: null });
   for (const [login, permission] of [["dina", "write"], ["lucy", "write"], ["milo", "write"], ["vivi", "write"], ["kaz", "read"]] as const) {
-    await db.run(db.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at: OLD })
-      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission, checked_at: OLD })));
+    // The destination assignee has a recently confirmed permission; keep the actors' old fixtures for the live checks.
+    const checked_at = login === "milo" ? new Date().toISOString() : OLD;
+    await db.run(db.k.insertInto("main.repo_permissions").values({ login, repo: "app", permission, checked_at })
+      .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet({ permission, checked_at })));
   }
 }
 
