@@ -6975,7 +6975,7 @@ export const CLI_COMMANDS = [
  * refused to a Task Runner credential, the one these commands use; find_related_items has no command yet.
  * `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items", "worker_status", "worker_claim", "worker_heartbeat", "worker_release", "worker_submit"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 

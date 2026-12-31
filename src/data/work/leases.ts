@@ -1,0 +1,95 @@
+// Queries of the worker tools' leases and submissions (worker_leases, worker_submissions; src/work/leases.ts says what they mean).
+// Queries only: the lifecycle and its checks are in src/work/leases.ts, and every write runs inside the caller's db.write.
+import type { Db } from "../../db/index.ts";
+import { queryDb } from "../../db/query-db.ts";
+
+export type LeaseRow = {
+  id: number; repo: string; number: number; token_id: number; login: string; purpose: string; secret_hash: string; state: string;
+  claimed_at: string; heartbeat_at: string; expires_at: string; ended_at: string | null; end_reason: string | null; progress: string | null;
+};
+export type NewLease = Pick<LeaseRow, "repo" | "number" | "token_id" | "login" | "purpose" | "secret_hash" | "claimed_at" | "heartbeat_at" | "expires_at">;
+export type SubmissionRow = { id: number; lease_id: number; token_id: number; login: string; summary: string | null; patch_sha256: string | null; state: string; created_at: string };
+
+const LEASE_COLS = ["id", "repo", "number", "token_id", "login", "purpose", "secret_hash", "state", "claimed_at", "heartbeat_at", "expires_at", "ended_at", "end_reason", "progress"] as const;
+const SUBMISSION_COLS = ["id", "lease_id", "token_id", "login", "summary", "patch_sha256", "state", "created_at"] as const;
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+/** The newest lease of a work unit, live or ended: it holds the unit only while its state is `active`. */
+export async function latestLease(db: Db, repo: string, number: number): Promise<LeaseRow | null> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("repo", "=", repo).where("number", "=", number).orderBy("id", "desc").limit(1))) ?? null;
+}
+
+/** One lease by its id (the fencing token). */
+export async function leaseById(db: Db, id: number): Promise<LeaseRow | null> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("id", "=", id))) ?? null;
+}
+
+/** A new lease; returns its id, which is the fencing token of the unit. */
+export async function insertLease(db: Db, row: NewLease): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.insertInto("worker_leases").values({ ...row, state: "active" }).returning("id"));
+  return Number(r!.id);
+}
+
+/** Ends an active lease with `state`, only while it is still active and unexpired at `nowMs`: a stale holder's end writes nothing. */
+export async function endLease(db: Db, id: number, state: "submitted" | "released", reason: string, nowMs: number): Promise<boolean> {
+  const q = queryDb(db);
+  const at = iso(nowMs);
+  return Number((await q.run(q.k.updateTable("worker_leases").set({ state, ended_at: at, end_reason: reason })
+    .where("id", "=", id).where("state", "=", "active").where("expires_at", ">", at))).changes) === 1;
+}
+
+/** Moves an active, unexpired lease's expiry and records its progress line; false (nothing written) when it is no longer live. */
+export async function touchLease(db: Db, id: number, nowMs: number, expiresAt: string, progress: string | null): Promise<boolean> {
+  const q = queryDb(db);
+  const at = iso(nowMs);
+  return Number((await q.run(q.k.updateTable("worker_leases").set({ heartbeat_at: at, expires_at: expiresAt, ...(progress !== null && { progress }) })
+    .where("id", "=", id).where("state", "=", "active").where("expires_at", ">", at))).changes) === 1;
+}
+
+/** Ends an expired lease that is still marked active: its unit is free for the next claim. */
+export async function expireLease(db: Db, id: number, nowMs: number): Promise<boolean> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("worker_leases").set({ state: "expired", ended_at: iso(nowMs), end_reason: "no heartbeat" })
+    .where("id", "=", id).where("state", "=", "active").where("expires_at", "<=", iso(nowMs)))).changes) === 1;
+}
+
+/** Stores a submission for a lease; nothing reads it but people. */
+export async function insertSubmission(db: Db, row: { lease_id: number; token_id: number; login: string; summary: string | null; patch: string | null; patch_sha256: string | null; created_at: string }): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.insertInto("worker_submissions").values({ ...row, state: "stored" }).returning("id"));
+  return Number(r!.id);
+}
+
+/** Active leases whose credential is gone (deleted, or expired past its time): they end `revoked`, and are returned for the audit. */
+export async function endLeasesOfGoneTokens(db: Db, nowMs: number): Promise<LeaseRow[]> {
+  const q = queryDb(db);
+  const at = iso(nowMs);
+  return await q.all(q.k.updateTable("worker_leases").set({ state: "revoked", ended_at: at, end_reason: "credential ended" })
+    .where("state", "=", "active")
+    .where("token_id", "not in", q.k.selectFrom("mcp_tokens").select("id").where("expires_at", ">", at))
+    .returning(LEASE_COLS));
+}
+
+/** The leases of one credential, newest first. */
+export async function leasesOf(db: Db, tokenId: number, limit: number): Promise<LeaseRow[]> {
+  const q = queryDb(db);
+  return await q.all(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("token_id", "=", tokenId).orderBy("id", "desc").limit(limit));
+}
+
+/** Submissions of the given leases. */
+export async function submissionsOf(db: Db, leaseIds: number[]): Promise<SubmissionRow[]> {
+  if (!leaseIds.length) return [];
+  const q = queryDb(db);
+  return await q.all(q.k.selectFrom("worker_submissions").select(SUBMISSION_COLS).where("lease_id", "in", leaseIds).orderBy("id", "desc"));
+}
+
+/** How many leases started since `sinceMs` ended in each state: the pilot's counts for worker_status (no ids, no secrets). */
+export async function countsSince(db: Db, sinceMs: number): Promise<{ state: string; n: number }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("worker_leases").select(["state"]).select((eb) => eb.fn.countAll().as("n"))
+    .where("claimed_at", ">=", iso(sinceMs)).groupBy("state"));
+  return rows.map((r) => ({ state: r.state, n: Number(r.n) }));
+}

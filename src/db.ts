@@ -885,6 +885,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["mcp_tokens", "cf_client_hash", "TEXT"],
   // ms since epoch: when a Task Runner was last given a service token to move to; another is given only UPGRADE_RETRY_MS later.
   ["mcp_tokens", "cf_offered_at", "INTEGER"],
+  // 1: a connector token for the worker tools (src/work/leases.ts). Never with can_answer; its lifetime is MCP_WORK_TOKEN_TTL.
+  ["mcp_tokens", "can_work", "INTEGER NOT NULL DEFAULT 0"],
   // JSON AutoReviewMark: the repo's automatic review of the PR was decided, once (src/item/contract.ts ItemRow.autoReview).
   ["item_state", "auto_review", "TEXT"],
   // When a sync last saw the PR marked ready for review (src/item/contract.ts ItemRow.readyAt).
