@@ -304,7 +304,7 @@ async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: Ef
   for (const id of e.runIds) {
     // A failed AutoCraft CI check runs again in AutoCraft's build pods; nothing is written to GitHub until its check is.
     if (id === CI_RERUN_ID) {
-      const r = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR);
+      const r = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR, undefined, { acceptRecent: true });
       if ("refused" in r) throw new Error(`${itemId(e.item)}: ${r.refused}`);
       rerun.push(id);
       continue;
@@ -330,7 +330,7 @@ async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: Effect
   if (!("off" in r) && r.waiting.length) throw new InfraError("github", `${itemId(e.item)}: run ${r.waiting.join(", ")} is still being cancelled; it is rerun on the next send`);
   const workflows = "off" in r ? { runs: 0, cancelled: [], rerun: [] } : { runs: r.runs, cancelled: r.cancelled, rerun: r.rerun };
   if (!ours) return workflows;
-  const ci = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR);
+  const ci = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR, undefined, { acceptRecent: true });
   if ("refused" in ci) {
     if ("off" in r) throw failed(`${itemId(e.item)}: the CI runs at ${e.head.slice(0, 8)} were not restarted`, r.off);
     return { ...workflows, ours: true };

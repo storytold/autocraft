@@ -84,6 +84,22 @@ test("a CI rerun is refused to a reader without write access, and names what it 
   assert.equal((await refusal(ciRerunRoute(db, as("maintainer", true, { target: "app" }))))?.status, 400, "a target names a pull request or the default branch");
 });
 
+test("a manual CI rerun refuses closed PRs and switched-off repositories before it resets the run", async () => {
+  const db = await instance();
+  const head = "a".repeat(40);
+  await db.prepare("INSERT INTO items (repo, number, kind, state, title, author, head_oid, head_ref, created_at, updated_at) VALUES ('app', 9, 'pr', 'OPEN', 'PR', 'lee', ?, 'fix', ?, ?)").run(head, T, T);
+  await insertCiRun(db, { repo: "app", number: 9, head, taskId: null, at: T });
+  const request = () => ciRerunRoute(db, as("maintainer", true, { target: "app#9" }));
+  assert.match((await refusal(request()))!.message, /CI is turned off/);
+  await setCiRoute(db, as("maintainer", true, { name: "app", on: true }));
+  await db.run(db.k.updateTable("tracked_repos").set({ enabled: 0 }).where("name", "=", "app"));
+  assert.match((await refusal(request()))!.message, /disabled in AutoCraft/);
+  await db.run(db.k.updateTable("tracked_repos").set({ enabled: 1 }).where("name", "=", "app"));
+  await db.run(db.k.updateTable("items").set({ state: "CLOSED" }).where("repo", "=", "app").where("number", "=", 9));
+  assert.match((await refusal(request()))!.message, /not an open pull request/);
+  assert.equal((await actions(db, "ci-rerun")).length, 0);
+});
+
 test("a rerun of a running run is refused while its task started under a minute ago, and allowed after", async () => {
   const db = await instance();
   const taskId = await createTask(db, { step: "ci", repo: "app", headSha: "abcdef0123456789abcdef0123456789abcdef01", plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60 }] });
@@ -92,6 +108,10 @@ test("a rerun of a running run is refused while its task started under a minute 
   const t = { repo: "app", number: 0, head: "abcdef0123456789abcdef0123456789abcdef01" };
   const soon = await rerunCi(db, t, "fred", new Date(queuedAt + 1000).toISOString());
   assert.ok("refused" in soon && /try again/.test(soon.refused), "a second rerun right away is refused");
+  const resumed = await rerunCi(db, t, "pipeline", new Date(queuedAt + 1000).toISOString(), { acceptRecent: true });
+  assert.ok(!("refused" in resumed), "a retried pipeline effect can continue when CI has already restarted");
+  assert.equal((await loadTasks(db, [taskId])).get(taskId)!.state, "queued", "the fresh task was not cancelled");
+  assert.equal((await actions(db, "ci-rerun")).length, 0, "accepting the fresh run did not report a new rerun");
   const later = await rerunCi(db, t, "fred", new Date(queuedAt + RERUN_COOLDOWN_MS + 1000).toISOString());
   assert.ok(!("refused" in later), "a rerun after the cooldown goes ahead");
 });
