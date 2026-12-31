@@ -181,3 +181,25 @@ test("turning the panel off answers every open request off and grants none, what
   for (const id of ["r1", "r2", "r3"]) assert.equal((await db.get(db.k.selectFrom("main.discord_role_grants").select("result").where("id", "=", id)))?.result, "off", "an answer is not changed");
   members.clear();
 });
+
+test("a panel reconfigured while a deferred request checks its role grants neither the old nor the new role", async () => {
+  granted.length = 0;
+  const at = new Date(now).toISOString();
+  for (const id of ["changed-1", "changed-2"]) await db.run(db.k.insertInto("main.discord_role_grants").values({ id, user_sealed: keys.sealText(USER, `discord_role_grants:${id}`), user_hash: keys.hash("author", USER), login: "merger", requested_at: at }));
+  const nextRole = "100000000000000004";
+  let checked = false;
+  const racing: RoleRest = { ...rest, async guildRole() {
+    if (!checked) {
+      checked = true;
+      await setRoleConfig(db, "test", { channelId: CHANNEL, roleId: nextRole });
+    }
+    return { permissions: "0", managed: false };
+  } };
+  try {
+    assert.equal(await runRoleGrants(db, keys, racing, (l) => assert.fail(l), () => now), 2);
+    assert.deepEqual(granted, [], "no role was granted under the changed configuration");
+    for (const id of ["changed-1", "changed-2"]) assert.equal((await db.get(db.k.selectFrom("main.discord_role_grants").select("result").where("id", "=", id)))?.result, "changed");
+  } finally {
+    await setRoleConfig(db, "test", { channelId: CHANNEL, roleId: ROLE });
+  }
+});

@@ -29,7 +29,8 @@ class FakeRest implements DiscordRest {
   async pinMessage() {}
   async addMemberRole(guild: string, user: string, role: string) { this.roles.push({ guild, user, role }); }
   async memberRoles() { return [] as string[]; }
-  async guildRole() { return { permissions: "0", managed: false }; }
+  beforeGuildRole: (() => Promise<unknown>) | undefined;
+  async guildRole() { await this.beforeGuildRole?.(); return { permissions: "0", managed: false }; }
   async interactionCallback(_i: string, _t: string, _type: number, _data?: CallbackData) {}
   async editInteractionResponse(_a: string, _t: string, body: EditBody) { this.edits.push(body); }
   async overwriteGuildCommands(_a: string, _g: string, _c: CommandDef[]) {}
@@ -83,4 +84,17 @@ test("a role setting saved before the refusals existed is refused at Verify, and
   await legacy(ROLE);
   assert.match(await press("200000000000000001"), /contributor role/);
   assert.equal(rest.roles.length, 2);
+});
+
+test("Verify does not grant a role if the panel is turned off while Discord checks that role", async () => {
+  clock += 11 * 60_000;
+  const count = rest.roles.length;
+  rest.beforeGuildRole = () => setRoleConfig(db, "test", null);
+  try {
+    assert.match(await press("200000000000000001"), /contributor role changed/);
+    assert.equal(rest.roles.length, count, "the old role was not granted");
+  } finally {
+    rest.beforeGuildRole = undefined;
+    await setRoleConfig(db, "test", { channelId: CHANNEL, roleId: ROLE });
+  }
 });

@@ -15,13 +15,14 @@ import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
 import { RestError, type MessageBody } from "./rest.ts";
 import { WindowLimits } from "./window-limit.ts";
-import { deleteSetting, setting, settings, writeSetting } from "../data/control/index.ts";
+import { deleteSetting, setting, settings, settingsQuery, writeSetting } from "../data/control/index.ts";
 import { finishRoleGrant, listOpenRoleGrants, loadChannelGuilds, pruneOpenRoleGrants, type RoleGrant } from "../data/discord/index.ts";
 import { countMergedByAccount } from "../data/mirror/index.ts";
 import { loadReporterSealed } from "../data/access/index.ts";
 import { AppReadError, readEnv, trackedOwner } from "../github/read.ts";
 import { t } from "../i18n/index.ts";
 import type { Db } from "../db/index.ts";
+import { queryDb } from "../db/query-db.ts";
 
 /**
  * The Discord role of the Community Managers, who change AutoCraft's Discord settings from Discord (src/discord/config-commands.ts).
@@ -56,6 +57,13 @@ export async function roleConfig(db: Db): Promise<RoleConfig | null> {
   if (!channelId || !roleId) return null;
   const ch = (await loadChannelGuilds(db, [channelId])).get(channelId);
   return ch ? { channelId, guildId: ch.guildId, roleId } : null;
+}
+
+/** Read both stored settings directly, without a snapshot. A channel ID identifies its guild immutably. */
+async function roleSettingsMatch(db: Db, cfg: RoleConfig): Promise<boolean> {
+  const rows = await queryDb(db).all(settingsQuery(db, [ROLE_CHANNEL_KEY, ROLE_ID_KEY]));
+  const stored = new Map(rows.map((r) => [r.key, r.value]));
+  return stored.get(ROLE_CHANNEL_KEY) === cfg.channelId && stored.get(ROLE_ID_KEY) === cfg.roleId;
 }
 
 export async function rolePanelState(db: Db): Promise<RolePanelState | null> {
@@ -214,23 +222,28 @@ export function watchRolePanel(db: Db, rest: RoleRest, log: (l: string) => void,
 
 /**
  * What a role request from the /verify pages came to: granted; already (the member had the role); not-member (the user is not in
- * the panel's server); forbidden (the bot may not manage the role); failed; off (no role is configured); unsafe-role (the role
+ * the panel's server); forbidden (the bot may not manage the role); failed; off (no role is configured); changed (the panel was
+ * reconfigured during the request, so nothing was granted); unsafe-role (the role
  * grants permissions or belongs to an integration, so it is not given).
  */
-export type GrantResult = "granted" | "already" | "not-member" | "forbidden" | "failed" | "off" | "unsafe-role";
+export type GrantResult = "granted" | "already" | "not-member" | "forbidden" | "failed" | "off" | "changed" | "unsafe-role";
 
 const grantAad = (id: string): string => `discord_role_grants:${id}`;
 
-async function grantOne(keys: DiscordKeys, rest: RoleRest, log: (l: string) => void, cfg: RoleConfig | null, g: RoleGrant): Promise<{ result: GrantResult; user: string | null }> {
+async function grantOne(db: Db, keys: DiscordKeys, rest: RoleRest, log: (l: string) => void, cfg: RoleConfig | null, g: RoleGrant): Promise<{ result: GrantResult; user: string | null }> {
   if (!cfg) return { result: "off", user: null };
   const userId = keys.openText(g.userSealed, grantAad(g.id));
   if (!userId) return { result: "failed", user: null };
   const user = keys.hash("author", userId);
   try {
     const roles = await rest.memberRoles(cfg.guildId, userId);
-    if (roles === null) return { result: "not-member", user };
-    if (roles.includes(cfg.roleId)) return { result: "already", user };
+    if (roles === null || roles.includes(cfg.roleId)) {
+      if (!await roleSettingsMatch(db, cfg)) return { result: "changed", user };
+      return { result: roles === null ? "not-member" : "already", user };
+    }
     await checkRoleSafe(rest, cfg);
+    // The configuration may have changed during the Discord reads. Do not grant the old role or retarget the request.
+    if (!await roleSettingsMatch(db, cfg)) return { result: "changed", user };
     await rest.addMemberRole(cfg.guildId, userId, cfg.roleId, `Contributor verification: ${g.login} has a merged pull request`);
     return { result: "granted", user };
   } catch (e) {
@@ -261,7 +274,7 @@ export async function runRoleGrants(db: Db, keys: DiscordKeys, rest: RoleRest, l
   for (;;) {
     const open = await listOpenRoleGrants(db, GRANT_PAGE);
     for (const g of open) {
-      const { result, user } = await grantOne(keys, rest, log, cfg, g);
+      const { result, user } = await grantOne(db, keys, rest, log, cfg, g);
       const finished = await db.write(async () => {
         if (!await finishRoleGrant(db, g.id, result, new Date(now()).toISOString())) return false;
         await audit(db, g.login, "discord-role-verify", g.login, { result, ...(user && { user }), from: "web" });
@@ -391,6 +404,11 @@ export function installRolePanel(ix: Interactions, deps: RolePanelDeps): void {
     }
     try {
       await checkRoleSafe(rest, cfg);
+      // Check the settings again after the GitHub and Discord reads, immediately before the grant.
+      if (!await roleSettingsMatch(db, cfg)) {
+        await record(login, "changed", m.via);
+        return void (await call.edit({ content: t("The contributor role changed while you verified. Please start again.") }));
+      }
       await rest.addMemberRole(cfg.guildId, userId, cfg.roleId, `Contributor verification: ${login} has a merged pull request`);
     } catch (e) {
       if (e instanceof UnsafeRoleError) {
