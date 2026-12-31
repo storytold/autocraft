@@ -15,14 +15,13 @@ import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
 import { RestError, type MessageBody } from "./rest.ts";
 import { WindowLimits } from "./window-limit.ts";
-import { deleteSetting, setting, settings, settingsQuery, writeSetting } from "../data/control/index.ts";
+import { deleteSetting, setting, settings, settingRowsFresh, writeSetting } from "../data/control/index.ts";
 import { finishRoleGrant, listOpenRoleGrants, loadChannelGuilds, pruneOpenRoleGrants, type RoleGrant } from "../data/discord/index.ts";
 import { countMergedByAccount } from "../data/mirror/index.ts";
 import { loadReporterSealed } from "../data/access/index.ts";
 import { AppReadError, readEnv, trackedOwner } from "../github/read.ts";
 import { t } from "../i18n/index.ts";
 import type { Db } from "../db/index.ts";
-import { queryDb } from "../db/query-db.ts";
 
 /**
  * The Discord role of the Community Managers, who change AutoCraft's Discord settings from Discord (src/discord/config-commands.ts).
@@ -61,8 +60,7 @@ export async function roleConfig(db: Db): Promise<RoleConfig | null> {
 
 /** Read both stored settings directly, without a snapshot. A channel ID identifies its guild immutably. */
 async function roleSettingsMatch(db: Db, cfg: RoleConfig): Promise<boolean> {
-  const rows = await queryDb(db).all(settingsQuery(db, [ROLE_CHANNEL_KEY, ROLE_ID_KEY]));
-  const stored = new Map(rows.map((r) => [r.key, r.value]));
+  const stored = await settingRowsFresh(db, [ROLE_CHANNEL_KEY, ROLE_ID_KEY]);
   return stored.get(ROLE_CHANNEL_KEY) === cfg.channelId && stored.get(ROLE_ID_KEY) === cfg.roleId;
 }
 
