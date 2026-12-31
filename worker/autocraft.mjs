@@ -44,7 +44,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createGunzip, gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.18.0";
+export const HELPER_VERSION = "1.19.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -103,7 +103,7 @@ export const ROUTES = {
 export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** @typedef {(typeof ENCODINGS)[number]} Encoding */
 /** @typedef {{ encoding: Encoding, body: string }} Envelope  `body`: base64 of the gzip of the plain JSON body */
-/** @typedef {({ lease: null, retryAfter: number, reserve: Reserve, reason?: string, until?: number, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number } | { lease: { id: number, secret: string, title: string, requiredHelper: string }, reserve: Reserve, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number }) & { currentHelper?: string, maxCalls?: number }} ClaimReply */
+/** @typedef {({ lease: null, retryAfter: number, reserve: Reserve, reason?: string, until?: number, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number } | { lease: { id: number, secret: string, title: string, requiredHelper: string }, reserve: Reserve, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number }) & { currentHelper?: string, maxCalls?: number, tiers?: Partial<Record<Tier, string | null>> }} ClaimReply */
 /** @typedef {"ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh"} Readiness */
 /** @typedef {{ usedPercent: number, resetsAt: string | null }} UsageWindow */
 /** @typedef {{ fiveHour: UsageWindow | null, weekly: UsageWindow | null, at: string }} UsageReading */
@@ -3742,6 +3742,7 @@ const helperStatusFile = () => join(cacheDir(), "status.json");
  * @property {UsageReading} [usage]
  * @property {Reserve} [reserve]  the effective reserve
  * @property {Reserve} [serverReserve]
+ * @property {Partial<Record<Tier, string | null>>} [serverTiers]  the tiers the owner set (ClaimReply.tiers, as of the last claim reply): see modelsOf
  * @property {string} [currentHelper]  the runner version the server serves, from its last status or claim reply; absent from an older server
  * @property {{ version: string, at: number, reason: string }} [refused]  the server refused this helper version
  * @property {{ at: number, from: string, to: string }} [update]  the last update `work` or `update` made
@@ -3786,6 +3787,24 @@ const holdNow = (s, now) => (s.hold && alive(s.hold.pid) && (s.hold.until === nu
  * @property {number} [maxTimeoutSeconds]  claims take only calls of at most this timeout (Claim.maxTimeoutSeconds)
  */
 
+/** A model name the owner's tiers may give: what the server checks too, so nothing odd reaches a harness's command line. */
+const SAFE_MODEL = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+
+/**
+ * The models this runner runs per tier (adapter.models): config.json "tiers" over the harness's default, then the owner's tiers
+ * the server last sent (ClaimReply.tiers, kept as serverTiers): a model replaces its tier's, and null takes the tier away.
+ * @param {Adapter} adapter @param {Config} cfg @param {Partial<Record<Tier, string | null>> | undefined} served @returns {Partial<Record<Tier, string>>}
+ */
+export function modelsOf(adapter, cfg, served) {
+  /** @type {Record<string, string>} */
+  const want = { ...cfg.tiers };
+  for (const [t, m] of Object.entries(served ?? {})) if (typeof m === "string" && SAFE_MODEL.test(m)) want[t] = m;
+  /** @type {Record<string, string>} */
+  const models = adapter.models({ ...cfg, tiers: want });
+  for (const [t, m] of Object.entries(served ?? {})) if (m === null) delete models[t];
+  return models;
+}
+
 /**
  * Works out whether the helper may claim now, keeps it in the status file and reports it to the server when it changed or
  * the last report is STATUS_EVERY_MS old. `get`: whether it may download the harness (Adapter.ensure).
@@ -3800,7 +3819,7 @@ async function checkReady(cfg, opt = {}) {
   /** @type {Adapter | undefined} */
   let adapter;
   try { adapter = adapterOf(cfg); } catch { /* reported below */ }
-  let models = adapter ? adapter.models(cfg) : { ...cfg.tiers };
+  let models = adapter ? modelsOf(adapter, cfg, prev.serverTiers) : { ...cfg.tiers };
   let base = { reserve, reading: null, models, ...(adapter && { adapter }) };
   const problem = platformProblem();
   const hold = holdNow(prev, now);
@@ -3817,7 +3836,7 @@ async function checkReady(cfg, opt = {}) {
     let unprepared = null;
     if (adapter.prepare && d.bin && d.version && d.loggedIn && !old) {
       try { unprepared = await adapter.prepare(cfg, d.bin, d.version); } catch (e) { unprepared = msg(e); }
-      models = adapter.models(cfg);
+      models = modelsOf(adapter, cfg, prev.serverTiers);
       base = { ...base, models };
     }
     if (without) st = { ...base, readiness: "harness-missing", until: null, reason: without };
@@ -4317,7 +4336,8 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   }
   const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
   // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
-  updateHelperStatus((s) => withCurrentHelper(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply.currentHelper));
+  // The owner's tiers (set_runner_tiers) take effect from the next check of readiness, so the next claim runs them.
+  updateHelperStatus((s) => withCurrentHelper({ ...(reply.reserve ? { ...s, serverReserve: reply.reserve } : s), ...(reply.tiers !== undefined && { serverTiers: reply.tiers }) }, reply.currentHelper));
   if (reply.lease) {
     /** @type {LeaseRecord} */
     const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }) };
@@ -4443,7 +4463,7 @@ async function runLease(cfg, id, opt = {}) {
     // A bundle of the wrong shape is the server's fault, the same for every helper: the call fails rather than circling.
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
     timeoutSeconds = capOf(b);
-    const model = adapter.models(cfg)[b.tier];
+    const model = modelsOf(adapter, cfg, readHelperStatus().serverTiers)[b.tier];
     if (!model) return await giveBack(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`);
     let runToken = token;
     if (adapter.tokenFor) {
@@ -5929,7 +5949,7 @@ async function cmdTry(argv) {
   if ("problem" in t) throw new Error(t.problem);
   const token = t.token;
   if (!d.bin || !token) throw new Error(`${adapter.id} binary or login missing`);
-  const model = adapter.models(cfg)[b.tier];
+  const model = modelsOf(adapter, cfg, readHelperStatus().serverTiers)[b.tier];
   if (!model) throw new Error(`no ${adapter.id} model for the ${b.tier} tier${adapter.missingModels ? `: ${adapter.missingModels(cfg)[b.tier]}` : ""}`);
   const mac = process.platform === "darwin";
   const held = mac ? (() => { const n = i >= 0 ? Number(argv[i + 1]) : 0; const r = Number.isInteger(n) ? takeSlot(slotBase(), n) : null; if (!r) throw new Error(`slot ${argv[i + 1] ?? 0} is busy or not a slot number`); return { n, release: r }; })() : null;
@@ -6026,7 +6046,7 @@ async function cmdDoctor() {
       try { updateHelperStatus((s) => ({ ...s, updateSource: { path: updated, at: Date.now() } })); } catch (e) { console.log(`warn the update source was not recorded: ${msg(e)}`); }
     }
   }
-  const tiers = Object.entries(adapter.models(cfg)), noModel = Object.entries(adapter.missingModels?.(cfg) ?? {});
+  const tiers = Object.entries(modelsOf(adapter, cfg, readHelperStatus().serverTiers)), noModel = Object.entries(adapter.missingModels?.(cfg) ?? {});
   check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tier has a model: add "tiers" with ${adapter.id} model ids to the config`);
   for (const [t, why] of noModel) console.log(`warn no calls of the ${t} tier: ${why}`);
   for (const n of adapter.modelNotes?.(cfg) ?? []) console.log(`warn ${n}`);
@@ -6884,8 +6904,10 @@ const OPERATOR_WHY = () => "only operators see and set agents' per-login limits 
  * `lists`: the command that lists the valid values, which a usage error prints; `jsonFormat`: --json asks the tool for
  * `format: "json"` and prints its text as it is, without the MCP result around it.
  * Options not named here pass through as `--<argument>`. Help is built from these entries (see COMMAND_DOCS).
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], optional?: string[], rest?: string, images?: boolean, jsonFormat?: true, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], optional?: string[], rest?: string, images?: boolean, jsonFormat?: true, flags?: Record<string, string>, files?: Record<string, string>, values?: Record<string, Record<string, unknown>>, why?: (has: Set<string>) => string }} CliCommand
  */
+/** The words a tier's flag takes besides a model: none (no such tier is advertised) and own (the runner's own setting). */
+const TIER_WORDS = { none: null, own: "" };
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
   { path: ["queue"], tool: "list_merge_queue", usage: "[--repo R] [--limit N] [--cursor C]", summary: "each PR's state, weight, car and what it waits for, and each repository's cars with their CI minutes left", example: `autocraft queue --repo designcraft` },
@@ -6949,6 +6971,7 @@ export const CLI_COMMANDS = [
   { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },
   { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one", example: `autocraft runners rename 3 "laptop"` },
   { path: ["runners", "settings"], tool: "set_runner_settings", args: ["runner"], usage: "<id|name> --max-calls N", summary: "set one's Max calls at once: the most calls it runs together (1 to 64)", example: `autocraft runners settings laptop --max-calls 6` },
+  { path: ["runners", "tiers"], tool: "set_runner_tiers", args: ["runner"], values: { top: TIER_WORDS, mid: TIER_WORDS, small: TIER_WORDS }, usage: "<id|name> [--top M] [--mid M] [--small M]", summary: "set the model a tier runs on one of your Task Runners: M is a model of its harness (opus, sonnet or haiku; Codex: astra, sol or luna), none advertises no such tier, and own gives the tier back to the runner's own setting", example: `autocraft runners tiers laptop --small none` },
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
   { path: ["limits"], tool: "list_agent_limits", usage: "[--format json]", summary: "agents' per-login limits: the instance settings for live workspaces and build pods at once, and each login an operator set its own for", why: OPERATOR_WHY, needs: N_OPERATOR },
   { path: ["limits", "set"], tool: "set_agent_limits", args: ["login"], usage: "<login> [--workspaces N] [--builds N]", summary: "set one login's own limit of live agent workspaces or agent build pods at once (0 clears it: the instance setting applies); audited", why: OPERATOR_WHY, needs: N_OPERATOR_COMMAND, example: `autocraft limits set kiri-n --workspaces 2 --builds 2` },
@@ -7137,6 +7160,9 @@ export function parseToolArgs(tool, argv, cmd) {
   const positional = [];
   /** @param {string} key @param {string} raw */
   const typed = (key, raw) => {
+    // A word the command gives its own value for (`values`: a tier's none or own) is that value, not text.
+    const word = cmd?.values?.[key];
+    if (word && Object.hasOwn(word, raw)) return word[raw];
     const p = props[key], t = typeOf(p);
     const bad = (/** @type {string} */ why) => new UsageError(`${cmd?.args?.includes(key) ? `<${key}>` : flagOf(key)}: ${why}`);
     /** @param {any} spec @param {string} v */

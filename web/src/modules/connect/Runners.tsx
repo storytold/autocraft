@@ -2,6 +2,7 @@ import { CaretDownIcon, KeyIcon, PencilSimpleIcon, PlusIcon, TerminalWindowIcon 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
+import { MODEL_FAMILIES, TIER_NAMES, type Tier } from "../../../../src/remote/protocol.ts";
 import { useApi, useQuery } from "../../api/client";
 import { useUser } from "../../shell/UserContext";
 import type { HelperReadiness, LoginScopes, RunnerInfo, UsageWindow } from "../../api/types";
@@ -9,6 +10,7 @@ import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { Input } from "../../ui/atoms/Input";
+import { Select } from "../../ui/atoms/Select";
 import { Switch } from "../../ui/atoms/Switch";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block } from "../../ui/molecules/Block";
@@ -271,6 +273,67 @@ function MaxCallsField({ r, name, onSaved }: { r: RunnerInfo; name: string; onSa
   );
 }
 
+const TIER_TITLE: Record<Tier, string> = { top: "Top tier", mid: "Mid tier", small: "Small tier" };
+/** The select values for a tier's own setting and for a tier that advertises no model. */
+const OWN_SETTING = "own";
+const NOT_ADVERTISED = "none";
+
+/**
+ * The model each tier of the runner runs, as its owner sets it (set_runner_tiers): one of the harness's families, not advertised,
+ * or the runner's own setting. Saved on each change; the server checks the family against what the tier accepts.
+ */
+function TiersField({ r }: { r: RunnerInfo }) {
+  const api = useApi();
+  const write = useWrite({ latestOnly: true });
+  const families = r.harness ? MODEL_FAMILIES[r.harness] : [];
+  const stored = (tier: Tier): string => {
+    const v = r.tiers[tier];
+    return v === undefined ? OWN_SETTING : v === null ? NOT_ADVERTISED : v;
+  };
+  // A selection shows as chosen until the runner's list shows the saved value; a failed save shows the stored one again.
+  const [chosen, setChosen] = useState<Partial<Record<Tier, string>>>({});
+  useEffect(() => setChosen({}), [r.tiers]);
+  const change = (tier: Tier, next: string) => {
+    setChosen((c) => ({ ...c, [tier]: next }));
+    void write.run("tiers", async () => {
+      try {
+        await api.runners.setTiers(r.tokenId, { [tier]: next === OWN_SETTING ? "" : next === NOT_ADVERTISED ? null : next });
+      } catch (e) {
+        setChosen((c) => {
+          const rest = { ...c };
+          delete rest[tier];
+          return rest;
+        });
+        throw e;
+      }
+    });
+  };
+  return (
+    <fieldset className="flex flex-col gap-2 text-sm text-ink/80">
+      <legend className="mb-1">{t("Models per tier")}</legend>
+      {TIER_NAMES.map((tier) => (
+        <label key={tier} className="flex items-center gap-3 max-sm:justify-between">
+          <span>{t(TIER_TITLE[tier])}</span>
+          <Select
+            size="sm"
+            value={chosen[tier] ?? stored(tier)}
+            onChange={(e) => change(tier, e.target.value)}
+            aria-label={t(TIER_TITLE[tier])}
+            className="w-40"
+          >
+            <option value={OWN_SETTING}>{t("The runner's own setting")}</option>
+            <option value={NOT_ADVERTISED}>{t("Not advertised")}</option>
+            {families.map((f) => (
+              <option key={f} value={f}>{modelLabel(f)}</option>
+            ))}
+          </Select>
+        </label>
+      ))}
+      <ErrorLine error={write.error} />
+    </fieldset>
+  );
+}
+
 /** Inline rename: the name in an input with Save and Cancel; 1 to 64 characters. */
 function RenameForm({ r, name, onDone }: { r: RunnerInfo; name: string; onDone: (renamed?: string) => void }) {
   const api = useApi();
@@ -391,6 +454,7 @@ function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean
         <div className="space-y-3 border-t border-line px-3 py-3">
           {r.fresh && r.readiness !== "ready" && r.reason && <p className="text-xs text-ink/65">{r.reason}</p>}
           <MaxCallsField r={r} name={name} onSaved={setMaxSaved} />
+          <TiersField r={r} />
           <div className="text-xs text-ink/55">
             {dotted([
               r.harness && harnessText(r.harness, r.models.top),

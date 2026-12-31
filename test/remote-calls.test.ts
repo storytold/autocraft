@@ -390,7 +390,7 @@ describe("user-local remote calls", async () => {
     await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { reserve: { fiveHour: 95, weekly: 10 } })), /0 to 90/);
     await assert.rejects(userSettings.setSettings(db, req("eve", "viewer", { reserve: { fiveHour: 30, weekly: 30 } })), /viewers/);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'usage-reserve' AND login = 'bob'").get());
-    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "and the runner's Max calls at once, 4 until set");
+    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4, tiers: {} }, "and the runner's Max calls at once, 4 until set");
     assert.equal(await remoteRoom(db, 0), 0, "an idle helper that never reported ready");
     const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 35, weekly: 10 }, usage: { fiveHour: { usedPercent: 70, resetsAt: null }, weekly: null, at: new Date().toISOString() } };
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "ready" }));
@@ -700,7 +700,7 @@ describe("user-local remote calls", async () => {
     const small = await q("classify.haiku", "small");
     assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, lint, "the lint check before the older Opus review");
     assert.equal((await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite)).lease?.id, small, "the fast lane takes the small call, not the review");
-    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "nothing else fits the fast lane");
+    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4, tiers: {} }, "nothing else fits the fast lane");
 
     const bobMax = (maxCalls: unknown) => runnersApi.settings(db, req("bob", "maintainer", { id: callers.bob!.tokenId, maxCalls }));
     await assert.rejects(bobMax(0), /1 to 64/);

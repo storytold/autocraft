@@ -62,6 +62,22 @@ export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 export type HarnessId = "claude" | "codex";
 
+/**
+ * The model names a harness's owner may set per tier (set_runner_tiers): each family name, and the full ids of its family.
+ * A model must be one of these and of a family its tier accepts (the `remote_models` setting).
+ */
+export const MODEL_FAMILIES: Record<HarnessId, readonly string[]> = { claude: ["opus", "sonnet", "haiku"], codex: ["astra", "sol", "luna"] };
+export const MODEL_ID: Record<HarnessId, RegExp> = { claude: /^claude-(opus|sonnet|haiku)-\d[a-z0-9.-]*$/, codex: /^gpt-\d+(\.\d+)*-(astra|sol|luna)$/ };
+/**
+ * A Task Runner's tiers as its owner set them: the model it runs for each tier; `null` where it advertises no such tier. A tier
+ * left out keeps the runner's own setting (config.json "tiers", else its default).
+ */
+export type ServedTiers = Partial<Record<Tier, string | null>>;
+/** The tiers, in order. */
+export const TIER_NAMES: readonly Tier[] = ["top", "mid", "small"];
+/** The most characters of a model name a tier may be given. */
+export const MODEL_NAME_MAX = 64;
+
 /** What a helper offers when it asks for work. */
 export type Claim = {
   protocol: number;
@@ -146,6 +162,11 @@ export type ClaimReply = ({ lease: null; /** Seconds to wait before the next cla
    * together, read again from every reply. A server without the field leaves it out; the helper then runs one call at a time.
    */
   maxCalls?: number;
+  /**
+   * The tiers the owner set for this Task Runner (ServedTiers, set_runner_tiers or the Connect page): the runner applies them on
+   * its next claim, over its own setting, and reports the models it runs in its status. A server without the field leaves it out.
+   */
+  tiers?: ServedTiers;
 };
 
 /**
@@ -211,7 +232,10 @@ export type HelperInfo = {
   /** The last status report or claim (ISO time), null when the token was never used by a helper. */
   lastSeen: string | null;
   harness: HarnessId | null;
+  /** The models the runner runs per tier, as it last reported them (what it actually runs). */
   models: Partial<Record<Tier, string>>;
+  /** The tiers the owner set for it (ServedTiers): {} while it has none, so the runner runs its own setting. */
+  tiers: ServedTiers;
   reserve: Reserve | null;
   usage: UsageReading | null;
   slots: number | null;

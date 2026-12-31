@@ -12,6 +12,8 @@ import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
 import { MAX_RESERVE, userReserve } from "../../remote/reserve.ts";
 import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
+import { parseTierChange, TIERS_HELPER } from "../../remote/tiers.ts";
+import { olderVersion } from "../../remote/view.ts";
 import { parseItemRef, writtenKey } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
@@ -43,7 +45,7 @@ import { IDLE_PARK_MS } from "../../build/workspace-launch.ts";
 import { audit } from "../audit.ts";
 import { listHelpers } from "../../remote/helpers.ts";
 import { isTier, TIERS } from "../../remote/mode.ts";
-import { HEARTBEAT_S, STEER_TEXT_MAX, toolContent, type HarnessId, type Tier } from "../../remote/protocol.ts";
+import { HEARTBEAT_S, MODEL_NAME_MAX, STEER_TEXT_MAX, TIER_NAMES, toolContent, type HarnessId, type ServedTiers, type Tier } from "../../remote/protocol.ts";
 import { steerByUser, steersByUser } from "../../remote/steer.ts";
 import type { ToolImage } from "../../build/workspace-tools.ts";
 import { HttpError } from "../server/util.ts";
@@ -667,6 +669,20 @@ export const RUNNER_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false, required: ["runner", "max_calls"],
       properties: { runner: { type: "string", description: "The Task Runner's id or name, as list_runners shows them." }, max_calls: { type: "integer", minimum: 1, maximum: MAX_CALLS_MAX } },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "set_runner_tiers",
+    description: "Sets the model one of your user's Task Runners runs for each tier, as the Connect page's tiers do. Give top, mid and/or small: a model of the runner's harness (Claude: opus, sonnet, haiku or a full id such as claude-opus-5-5; Codex: astra, sol, luna or a full id such as gpt-6.3-astra) from a family its tier accepts (the remote_models setting). null advertises no such tier, so the runner takes none of its calls; \"\" gives the tier back to the runner's own setting (its config.json, or the default). A tier you leave out keeps its setting. The runner applies the change on its next claim, without a restart, and list_runners then shows the models it runs. Name the runner by its id or its name from list_runners.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["runner"],
+      properties: {
+        runner: { type: "string", description: "The Task Runner's id or name, as list_runners shows them." },
+        top: { type: ["string", "null"], maxLength: MODEL_NAME_MAX, description: "The model for the top tier, null for none, or \"\" for the runner's own setting." },
+        mid: { type: ["string", "null"], maxLength: MODEL_NAME_MAX, description: "The model for the mid tier, null for none, or \"\" for the runner's own setting." },
+        small: { type: ["string", "null"], maxLength: MODEL_NAME_MAX, description: "The model for the small tier, null for none, or \"\" for the runner's own setting." },
+      },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -1371,7 +1387,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; reassign_decision to move an item's open decision to another person (its assignee, an operator or a maintainer may; the new assignee needs write access to the repository, and the decision leaves the old assignee's list); my_items, search_items, find_related_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. export_items, which no page does, gives a repository's items in large pages to a dashboard that mirrors AutoCraft. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; reassign_decision to move an item's open decision to another person (its assignee, an operator or a maintainer may; the new assignee needs write access to the repository, and the decision leaves the old assignee's list); my_items, search_items, find_related_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings, set_runner_tiers and revoke_runner for their Task Runners. export_items, which no page does, gives a repository's items in large pages to a dashboard that mirrors AutoCraft. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 /**
@@ -2268,13 +2284,22 @@ async function cancelTaskTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return failed.length ? { text: `${head}\nCould not cancel: ${failed.join("; ")}.`, isError: true } : { text: head };
 }
 
+/** The tiers the owner set for a runner, as list_runners shows them (null: none set, so the runner runs its own setting). */
+const tiersText = (t: ServedTiers): string | null => {
+  const parts = TIER_NAMES.filter((k) => k in t).map((k) => `${k} ${t[k] ?? "not advertised"}`);
+  return parts.length ? parts.join(", ") : null;
+};
+
 const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult => {
   const n = r.runners.filter((h) => h.taskRunner).length;
   const cli = r.runners.length - n;
-  return show(`${n} Task Runner${n === 1 ? "" : "s"}, ${cli} CLI login${cli === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => ({
-    id: h.tokenId, kind: h.taskRunner ? "task runner" : "cli login", label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
-    harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
-  })));
+  return show(`${n} Task Runner${n === 1 ? "" : "s"}, ${cli} CLI login${cli === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => {
+    const tiers = tiersText(h.tiers);
+    return {
+      id: h.tokenId, kind: h.taskRunner ? "task runner" : "cli login", label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
+      harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, ...(tiers !== null && { tiers }), agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
+    };
+  }));
 };
 
 /** list_runners: GET /api/runners. */
@@ -2291,20 +2316,46 @@ async function renameRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return { text: `Renamed Task Runner ${a.id as number}.\n\n${runnersText(r).text}` };
 }
 
-/** set_runner_settings: POST /api/runners/settings, the runner named by its id or by its name (one of the user's runners, any case). */
-async function setRunnerSettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  requireCommands(env);
-  const a = args(raw, { runner: "text", max_calls: "count" }, ["runner", "max_calls"]);
-  const user = await env.user(true);
-  const name = String(a.runner).trim();
+/** The id of one of the user's Task Runners, named by its id or its label (any case): BadArgs when none or more than one has it. */
+async function ownRunnerId(env: McpEnv, user: Awaited<ReturnType<McpEnv["user"]>>, runner: string): Promise<number> {
+  const name = runner.trim();
   const mine = (await runnersApi.list(env.db, reqOf(user))).runners;
   const byId = /^\d{1,15}$/.test(name) ? mine.filter((h) => h.tokenId === Number(name)) : [];
   const found = byId.length ? byId : mine.filter((h) => (h.label ?? "").toLowerCase() === name.toLowerCase());
   if (!found.length) throw new BadArgs(`you have no Task Runner with the id or name ${JSON.stringify(name)}; list_runners shows them`);
   if (found.length > 1) throw new BadArgs(`${found.length} of your Task Runners are named ${JSON.stringify(name)}: name it by its id (${found.map((h) => h.tokenId).join(", ")})`);
-  const id = found[0]!.tokenId;
+  return found[0]!.tokenId;
+}
+
+/** set_runner_settings: POST /api/runners/settings, the runner named by its id or by its name (one of the user's runners, any case). */
+async function setRunnerSettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const a = args(raw, { runner: "text", max_calls: "count" }, ["runner", "max_calls"]);
+  const user = await env.user(true);
+  const id = await ownRunnerId(env, user, String(a.runner));
   const r = await runnersApi.settings(env.db, reqOf(user, { method: "POST", json: { id, maxCalls: a.max_calls } }));
   return { text: `Task Runner ${id} runs up to ${a.max_calls as number} calls at once.\n\n${runnersText(r).text}` };
+}
+
+const TIER_KEYS = ["top", "mid", "small"] as const;
+/** A tier's setting as the tool says it: a model, not advertised (null), or the runner's own setting (absent). */
+const tierText = (v: string | null | undefined): string => v === undefined ? "its own setting" : v === null ? "not advertised" : v;
+
+/** set_runner_tiers: POST /api/runners/tiers, for one of the user's Task Runners (named as set_runner_settings names it). */
+async function setRunnerTiersTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  // args() drops null values, and a null is a tier's "not advertised": the tiers are read from the object as they are.
+  const a = args(raw, { runner: "text", top: "text", mid: "text", small: "text" }, ["runner"]);
+  const given = Object.fromEntries(TIER_KEYS.filter((t) => Object.hasOwn(raw as object, t)).map((t) => [t, (raw as Record<string, unknown>)[t]]));
+  let change;
+  try { change = parseTierChange(given); } catch (e) { throw new BadArgs((e as Error).message); }
+  const user = await env.user(true);
+  const id = await ownRunnerId(env, user, String(a.runner));
+  const r = await runnersApi.tiers(env.db, reqOf(user, { method: "POST", json: { id, tiers: change } }));
+  const mine = r.runners.find((h) => h.tokenId === id);
+  const set = TIER_KEYS.map((t) => `${t}: ${tierText(mine?.tiers[t])}`).join(", ");
+  const old = mine?.helperVersion && olderVersion(mine.helperVersion, TIERS_HELPER) ? ` This Task Runner runs ${mine.helperVersion}, which keeps its own setting until it is updated to ${TIERS_HELPER} or newer.` : "";
+  return { text: `Task Runner ${id} tiers: ${set}. It applies them on its next claim; the models it runs are shown once it has claimed.${old}\n\n${runnersText(r).text}` };
 }
 
 /** revoke_runner: POST /api/runners/revoke. */
@@ -2508,6 +2559,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "list_runners": return await listRunners(env, raw);
       case "rename_runner": return await renameRunner(env, raw);
       case "set_runner_settings": return await setRunnerSettings(env, raw);
+      case "set_runner_tiers": return await setRunnerTiersTool(env, raw);
       case "revoke_runner": return await revokeRunner(env, raw);
       case "list_agent_limits": return await listAgentLimits(env, raw);
       case "set_agent_limits": return await setAgentLimitsTool(env, raw);
@@ -2583,7 +2635,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_runner_tiers", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2643,6 +2695,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   cancel_task: ["POST /api/tasks/:id/cancel"],
   rename_runner: ["POST /api/runners/rename"],
   set_runner_settings: ["POST /api/runners/settings"],
+  set_runner_tiers: ["POST /api/runners/tiers"],
   revoke_runner: ["POST /api/runners/revoke"],
   set_agent_limits: ["POST /api/access/limits"],
   lower_access: ["POST /api/access/lower"],

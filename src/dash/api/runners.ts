@@ -14,6 +14,7 @@ import { approveLogin, denyLogin, normalizeCode, pendingLogin } from "../../remo
 import { loadHelpers } from "../../data/runners/index.ts";
 import { loadRunnerTokenOf, renameRunner } from "../../data/access/index.ts";
 import { parseMaxCalls, setRunnerMaxCalls } from "../../remote/max-calls.ts";
+import { parseTierChange, setRunnerTiers, TierRefused } from "../../remote/tiers.ts";
 import type { HelperInfo, PendingRunnerLogin, RunnersReply } from "../../remote/protocol.ts";
 import type { RunnerAdded } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
@@ -124,6 +125,19 @@ export async function settings(db: Db, req: Req): Promise<RunnersReply> {
   let max: number;
   try { max = parseMaxCalls(b.maxCalls); } catch (e) { throw new HttpError(400, (e as Error).message); }
   if (!await setRunnerMaxCalls(db, req.user.login, b.id as number, max)) throw new HttpError(404, "you have no such Task Runner");
+  return await list(db, req);
+}
+
+/** Sets a Task Runner's tiers: `tiers` maps top, mid and/or small to a model, null (advertise no such tier) or "" (its own setting). Only your own runners. */
+export async function tiers(db: Db, req: Req): Promise<RunnersReply> {
+  const b = body(req);
+  if (!Number.isInteger(b.id)) throw new HttpError(400, "id must be a Task Runner id");
+  for (const k of Object.keys(b)) if (k !== "id" && k !== "tiers") throw new HttpError(400, `unknown setting ${k}`);
+  let change;
+  try { change = parseTierChange(b.tiers); } catch (e) { throw new HttpError(400, (e as Error).message); }
+  let out;
+  try { out = await setRunnerTiers(db, req.user.login, b.id as number, change); } catch (e) { if (e instanceof TierRefused) throw new HttpError(400, e.message); throw e; }
+  if (!out) throw new HttpError(404, "you have no such Task Runner");
   return await list(db, req);
 }
 

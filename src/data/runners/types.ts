@@ -1,5 +1,5 @@
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier } from "../../remote/protocol.ts";
+import type { HelperStatus, Machine, Readiness, Reserve, ServedTiers, TaskBundle, Tier } from "../../remote/protocol.ts";
 
 export type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier };
 import type { RefKey } from "../mirror/types.ts";
@@ -109,6 +109,8 @@ export type RunnerRow = {
   interactiveLane?: boolean | null;
   /** The runner's Max calls at once (remote_helpers.max_calls, DEFAULT_MAX_CALLS when unset): the most leases it holds outside the own lane. */
   maxCalls: number;
+  /** The tiers the owner set for the runner (remote_helpers.tiers, ServedTiers); absent or {} when none. */
+  tiers?: ServedTiers;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
   /**
@@ -169,7 +171,7 @@ export type LiveLease = {
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;
-  harness: string | null; models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; slots: number | null; machine: Machine | null;
+  harness: string | null; models: Partial<Record<Tier, string>>; tiers: ServedTiers; reserve: Reserve | null; usage: unknown; slots: number | null; machine: Machine | null;
   helperVersion: string | null; createdAt: string; expiresAt: string; canAgent: boolean; canAnswer: boolean; cooledUntil: string | null; cooledReason: string | null;
   /** Calls running now and the last error, as the helper last reported them. */
   busy: number | null; lastError: { text: string; at: string } | null;
@@ -184,6 +186,8 @@ export type ClaimFacts = {
   role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings;
   /** The calling runner's Max calls at once, and its leases outside the own lane; the user's interactive-lane leases. */
   maxCalls: number; leased: number; interactive: number;
+  /** The tiers the owner set for the calling runner (ServedTiers): sent back in the claim reply. */
+  tiers: ServedTiers;
   signature: string; orphan: { id: number; runId: number | null; leaseSecretHash: string | null } | null; liveness: { alive: boolean; since: number };
   lost: number[]; gone: number[];
 };

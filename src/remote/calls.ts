@@ -27,7 +27,7 @@ import type { ClaimFacts, LiveLease, PollRow, QueueSnapshot, RefusalRetry, Runne
 import { familyOf, isEffort, isTier, meetsEffort, modelsOf, REMOTE_MODELS_KEY, TIERS } from "./mode.ts";
 import { expectTranscript, storeCallTranscript, takeTranscript, transcriptAwaited, transcriptsOn } from "../transcripts/index.ts";
 import { addLiveEvents, pruneLiveEvents } from "../transcripts/live.ts";
-import { ACCEPTED_PROTOCOLS, CLAIM_ID_TTL_S, LAST_TEXT_CAP, ROUTES, TRANSCRIPT_MAX, TRANSCRIPT_WAIT_S, type Claim, type ClaimReply, type Effort, type HarnessId, type Heartbeat, type HeartbeatReply, type Release, type Reserve, type Submit, type SubmitReply, type TaskBundle, type Tier } from "./protocol.ts";
+import { ACCEPTED_PROTOCOLS, CLAIM_ID_TTL_S, LAST_TEXT_CAP, ROUTES, TRANSCRIPT_MAX, TRANSCRIPT_WAIT_S, type Claim, type ClaimReply, type Effort, type HarnessId, type Heartbeat, type HeartbeatReply, type Release, type Reserve, type ServedTiers, type Submit, type SubmitReply, type TaskBundle, type Tier } from "./protocol.ts";
 import type { TurnStopLimit } from "../task/contract.ts";
 import { claimReposOf } from "./my-repos.ts";
 import { skipsIn, taskOfStep } from "./my-tasks.ts";
@@ -586,7 +586,11 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
   const live = hold ? () => !hold.ticket.gone && !hold.waits.closed : () => true;
   // Every reply carries the runner's Max calls at once as the latest try read it: the helper runs up to that many calls. Set on the
   // reply itself, which keeps how long it was held (claim-wait.ts heldMsOf).
-  const answer = async (r: ClaimReply): Promise<ClaimReply> => Object.assign(r, { maxCalls: await c.maxCalls(nowMs) }, claim.interactiveLane ? { interactiveSlots: c.slots() } : {});
+  // The runner's owner's tiers ride along with its Max calls at once (set_runner_tiers): the runner applies them on its next claim.
+  const answer = async (r: ClaimReply): Promise<ClaimReply> => {
+    const served = await c.served(nowMs);
+    return Object.assign(r, { maxCalls: served.maxCalls, tiers: served.tiers }, claim.interactiveLane ? { interactiveSlots: c.slots() } : {});
+  };
   const first = await c.attempt(nowMs, { quick: false, live });
   if (first) return await answer(first);
   await c.idle(nowMs);
@@ -602,7 +606,7 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
  * nothing to take and no reason to give.
  */
 async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (repo: string) => Promise<boolean>, nowMs: number):
-  Promise<{ reply: ClaimReply } | { attempt: ClaimTry; idle: (nowMs: number) => Promise<void>; empty: (nowMs: number, held: boolean) => Promise<EmptyReply>; slots: () => number; maxCalls: (nowMs: number) => Promise<number> }> {
+  Promise<{ reply: ClaimReply } | { attempt: ClaimTry; idle: (nowMs: number) => Promise<void>; empty: (nowMs: number, held: boolean) => Promise<EmptyReply>; slots: () => number; served: (nowMs: number) => Promise<{ maxCalls: number; tiers: ServedTiers }> }> {
   if (olderVersion(claim.helperVersion, REQUIRED_HELPER)) throw new HttpError(409, `helper ${claim.helperVersion} is older than ${REQUIRED_HELPER}, the oldest this server accepts; download the current helper from ${ROUTES.helper}`);
   // The first try's wave carries the repeat's orphan lease and the expiry's lost and gone calls. A repeat the dashboard no
   // longer remembers (it restarted in between): the lease the first claim took cannot be given out again, as only its secret's
@@ -624,7 +628,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   // What the latest full try took, for a quick try's look at the queue.
   let tiers = new Set<Tier>(), repos: ReadonlySet<string> | null = null, accepted: Record<Tier, string[]> | null = null, floors: Partial<Record<Tier, Effort>> = {};
   // The user's settings as the latest full try read them, and when.
-  let last: { at: number; reserve: Reserve; slots: number; maxCalls: number } | null = null;
+  let last: { at: number; reserve: Reserve; slots: number; maxCalls: number; tiers: ServedTiers } | null = null;
   // Calls the latest try could have taken but for their time limit (Claim.maxTimeoutSeconds): the claim then counts as no
   // idle helper's, so other runners do not pass over those calls for it, and its empty reply says why.
   let tooLong = 0;
@@ -643,7 +647,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     pending = null;
     const f = x.facts, set = f.settings;
     const slots = lane ? slotsOf(set, caller.role) : 0;
-    last = { at: now, reserve: set.reserve, slots, maxCalls: f.maxCalls };
+    last = { at: now, reserve: set.reserve, slots, maxCalls: f.maxCalls, tiers: f.tiers };
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
     accepted = x.accepted;
@@ -731,7 +735,11 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
       ...(!tooLong && unable && { reason: `${unable} queued workspace call${unable === 1 ? "" : "s"} not taken: this Task Runner (${claim.helperVersion}) ${needs}` }),
       ...(tooLong && { reason: `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than the ${Math.max(0, Math.floor((claim.maxTimeoutSeconds! * 1000 - (now - nowMs)) / 60_000))} min this Task Runner's harness login has before its refresh` }) }),
     slots: () => last?.slots ?? 0,
-    maxCalls: async (now) => last?.maxCalls ?? (await runners.loadClaimFacts(db, caller, { now })).maxCalls,
+    served: async (now) => {
+      if (last) return { maxCalls: last.maxCalls, tiers: last.tiers };
+      const f = await runners.loadClaimFacts(db, caller, { now });
+      return { maxCalls: f.maxCalls, tiers: f.tiers };
+    },
   };
 }
 
