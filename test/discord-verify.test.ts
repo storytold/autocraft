@@ -13,7 +13,7 @@ import { DiscordKeys } from "../src/discord/keys.ts";
 import type { DiscordRest, EditBody } from "../src/discord/rest.ts";
 import { createLinkCode, loginOf } from "../src/discord/links.ts";
 import { COMMUNITY_MANAGER_ROLE, ROLE_ID_KEY, runRoleGrants, setRoleConfig, type RoleRest } from "../src/discord/role-panel.ts";
-import { saveChannels } from "../src/data/discord/index.ts";
+import { saveChannels, setRunnerRoles } from "../src/data/discord/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -153,6 +153,25 @@ test("a role setting saved before the refusals existed is refused on the deferre
   assert.deepEqual((await go("GET", "/verify/status", cookie)).r.json, { result: "unsafe-role" });
 
   await legacy(ROLE);
+  await flowAs("merger");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 1);
+  assert.deepEqual(granted, [{ guild: GUILD, user: USER, role: ROLE }]);
+});
+
+test("a contributor role that also admits a restricted Task Runner is refused on the deferred grant; once it no longer does, the same role grants", async () => {
+  const logs: string[] = [];
+  await db.write(async () => { await writeSetting(db, ROLE_ID_KEY, ROLE); });
+  await setRunnerRoles(db, GUILD, [ROLE]);
+  granted.length = 0;
+  const { cookie, githubUrl } = await throughDiscord();
+  const code = github.issueCode("merger", param(githubUrl, "code_challenge"), param(githubUrl, "redirect_uri"));
+  assert.equal((await go("GET", `/verify/callback?code=${code}&state=${param(githubUrl, "state")}`, cookie)).r.redirect, "/verify/done");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => logs.push(l), () => now), 1);
+  assert.deepEqual(granted, [], "nothing was granted");
+  assert.match(logs.join("\n"), /connect a Task Runner/);
+  assert.deepEqual((await go("GET", "/verify/status", cookie)).r.json, { result: "unsafe-role" });
+
+  await setRunnerRoles(db, GUILD, []);
   await flowAs("merger");
   assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 1);
   assert.deepEqual(granted, [{ guild: GUILD, user: USER, role: ROLE }]);

@@ -16,7 +16,7 @@ import { loginOf } from "./links.ts";
 import { RestError, type MessageBody } from "./rest.ts";
 import { WindowLimits } from "./window-limit.ts";
 import { deleteSetting, setting, settings, settingRowsFresh, writeSetting } from "../data/control/index.ts";
-import { finishRoleGrant, listOpenRoleGrants, loadChannelGuilds, pruneOpenRoleGrants, type RoleGrant } from "../data/discord/index.ts";
+import { finishRoleGrant, isRunnerRole, listOpenRoleGrants, loadChannelGuilds, pruneOpenRoleGrants, type RoleGrant } from "../data/discord/index.ts";
 import { countMergedByAccount } from "../data/mirror/index.ts";
 import { loadReporterSealed } from "../data/access/index.ts";
 import { AppReadError, readEnv, trackedOwner } from "../github/read.ts";
@@ -91,6 +91,7 @@ export async function setRoleConfig(db: Db, actor: string, cfg: { channelId: str
   if (!ch) throw new RoleConfigError("the bot has not reported that channel");
   const refused = refusedRole(roleId, ch.guildId);
   if (refused) throw new RoleConfigError(refused);
+  if (await isRunnerRole(db, ch.guildId, roleId)) throw new RoleConfigError(RUNNER_ROLE_REFUSED);
   await db.write(async () => {
     await writeSetting(db, ROLE_CHANNEL_KEY, channelId);
     await writeSetting(db, ROLE_ID_KEY, roleId);
@@ -132,14 +133,18 @@ export function refusedRole(roleId: string, guildId: string): string | null {
   return null;
 }
 
+/** Why a role that lets its members connect a restricted Task Runner may not be the contributor role (Verify would admit them). */
+const RUNNER_ROLE_REFUSED = "that role lets its members connect a Task Runner, and Verify would give it to anyone with a merged pull request";
+
 /**
  * The contributor role may carry no permission and no integration: Verify hands it to anyone with a merged pull request, so a
- * role that grants rights would be a way into the server's moderation. Throws UnsafeRoleError otherwise, and before any REST call
- * for a role refusedRole turns away.
+ * role that grants rights would be a way into the server's moderation. It may not be a role that admits a restricted Task Runner
+ * either, whatever the panel was set to before. Throws UnsafeRoleError otherwise, and before any REST call for a role refused here.
  */
-async function checkRoleSafe(rest: RoleRest, cfg: RoleConfig): Promise<void> {
+async function checkRoleSafe(db: Db, rest: RoleRest, cfg: RoleConfig): Promise<void> {
   const refused = refusedRole(cfg.roleId, cfg.guildId);
   if (refused) throw new UnsafeRoleError(refused);
+  if (await isRunnerRole(db, cfg.guildId, cfg.roleId)) throw new UnsafeRoleError(RUNNER_ROLE_REFUSED);
   const role = await rest.guildRole(cfg.guildId, cfg.roleId);
   if (!role) throw new UnsafeRoleError("the server has no role with that id");
   if (role.managed) throw new UnsafeRoleError("that role belongs to an integration");
@@ -168,7 +173,7 @@ export async function ensureRolePanel(db: Db, rest: RoleRest, log: (l: string) =
   const body = rolePanelMessage();
   try {
     try {
-      await checkRoleSafe(rest, cfg);
+      await checkRoleSafe(db, rest, cfg);
     } catch (e) {
       if (!(e instanceof UnsafeRoleError)) throw e;
       // No panel for a role that grants rights: the posted one goes, and the Discord page shows why.
@@ -239,7 +244,7 @@ async function grantOne(db: Db, keys: DiscordKeys, rest: RoleRest, log: (l: stri
       if (!await roleSettingsMatch(db, cfg)) return { result: "changed", user };
       return { result: roles === null ? "not-member" : "already", user };
     }
-    await checkRoleSafe(rest, cfg);
+    await checkRoleSafe(db, rest, cfg);
     // The configuration may have changed during the Discord reads. Do not grant the old role or retarget the request.
     if (!await roleSettingsMatch(db, cfg)) return { result: "changed", user };
     await rest.addMemberRole(cfg.guildId, userId, cfg.roleId, `Contributor verification: ${g.login} has a merged pull request`);
@@ -401,7 +406,7 @@ export function installRolePanel(ix: Interactions, deps: RolePanelDeps): void {
       return void (await call.edit({ content: t("No merged pull request by {login} was found in our repositories.", { login }) }));
     }
     try {
-      await checkRoleSafe(rest, cfg);
+      await checkRoleSafe(db, rest, cfg);
       // Check the settings again after the GitHub and Discord reads, immediately before the grant.
       if (!await roleSettingsMatch(db, cfg)) {
         await record(login, "changed", m.via);

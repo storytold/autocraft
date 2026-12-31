@@ -250,6 +250,19 @@ test("turning off a runner channel or a runner role ends the restricted Task Run
   await config("runner-role", MANAGER, { ...asManager, options: [opt("role", ROLE, 8), opt("state", "off")] });
 });
 
+test("the contributor role panel refuses a role that admits a Task Runner, and writes nothing", async () => {
+  const RUNNER = "900000000000000400";
+  await setRunnerRoles(db, GUILD, [RUNNER]);
+  try {
+    const said = await config("role-panel", MANAGER, { ...asManager, options: [opt("state", "on"), opt("role", RUNNER, 8)] });
+    assert.match(said, /connect a Task Runner, and Verify would give it/);
+    await assert.rejects(setRoleConfig(db, "op", { channelId: DEV, roleId: RUNNER }), RoleConfigError);
+    assert.equal(await roleConfig(db), null, "no panel is set");
+  } finally {
+    await setRunnerRoles(db, GUILD, []);
+  }
+});
+
 test("the contributor role panel refuses the Community Managers' role on both paths, and writes nothing", async () => {
   const said = await config("role-panel", MANAGER, { ...asManager, options: [opt("state", "on"), opt("role", COMMUNITY_MANAGER_ROLE, 8)] });
   assert.match(said, /Community Managers' role: Verify would give it to anyone/);
