@@ -183,7 +183,9 @@ export const HEARTBEAT_S = 30;
 export const PREPARE_MAX_S = 15 * 60;
 /** How long the server remembers a claim's `requestId` and its reply. */
 export const CLAIM_ID_TTL_S = 300;
-const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE_MAX_S * 1000), CLAIM_ID_TTL_MS = scaled(CLAIM_ID_TTL_S * 1000);
+const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE_MAX_S * 1000);
+/** CLAIM_ID_TTL_S in milliseconds (scaled as the other timings are). */
+export const CLAIM_ID_TTL_MS = scaled(CLAIM_ID_TTL_S * 1000);
 /** @typedef {{ inputTokens: number, outputTokens: number, cacheReadTokens?: number, cacheWriteTokens?: number }} Usage */
 /** @typedef {{ name: string, args: string, resultBytes: number | null, isError: boolean, startedAt?: string, endedAt?: string }} SubmitTool */
 /**
@@ -4312,12 +4314,30 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
 }
 
 /**
- * The models each claim id sent while its reply is outstanding. A repeat of the id (the reply was lost) gets the reply the server
- * kept for it, whose lease runs the models of the first try, so the repeat sends those, not the ones the owner's tiers give now.
- * @type {Map<string, Partial<Record<Tier, string>>>}
+ * The models each claim id sent while its reply is outstanding, and when its first try was sent. A repeat of the id (the reply was
+ * lost) gets the reply the server kept for it, whose lease runs the models of the first try, so the repeat sends those, not the ones
+ * the owner's tiers give now. The server keeps that reply for CLAIM_ID_TTL_S, so the models are kept as long.
+ * @type {Map<string, { at: number, models: Partial<Record<Tier, string>> }>}
  */
 const claimModelsSent = new Map();
 const CLAIM_MODELS_KEPT = 16;
+
+/**
+ * The models a claim with id `requestId` sends now (see claimModelsSent): the first try's while the id is within CLAIM_ID_TTL_MS of
+ * that try, else `models`. Records the id as sent at the end of the map (a repeat keeps its first try's time), drops the entries the
+ * TTL has passed, and keeps at most CLAIM_MODELS_KEPT.
+ * @param {Map<string, { at: number, models: Partial<Record<Tier, string>> }>} sent @param {string} requestId @param {Partial<Record<Tier, string>>} models @param {number} now
+ * @returns {Partial<Record<Tier, string>>}
+ */
+export function claimModelsFor(sent, requestId, models, now) {
+  const first = sent.get(requestId);
+  const kept = first && now - first.at < CLAIM_ID_TTL_MS ? first : { at: now, models };
+  for (const [id, e] of sent) if (now - e.at >= CLAIM_ID_TTL_MS) sent.delete(id);
+  sent.delete(requestId);
+  sent.set(requestId, kept);
+  for (const oldest of sent.keys()) { if (sent.size <= CLAIM_MODELS_KEPT) break; sent.delete(oldest); }
+  return kept.models;
+}
 
 /**
  * Claims one call when the helper is ready (checkReady); otherwise claims nothing and says why (`held`). On macOS the claim
@@ -4337,10 +4357,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
   if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
   const adapter = ready.adapter, d = ready.detected;
-  const tiers = claimModelsSent.get(requestId) ?? ready.models;
-  claimModelsSent.delete(requestId);
-  claimModelsSent.set(requestId, tiers);
-  for (const oldest of claimModelsSent.keys()) { if (claimModelsSent.size <= CLAIM_MODELS_KEPT) break; claimModelsSent.delete(oldest); }
+  const tiers = claimModelsFor(claimModelsSent, requestId, ready.models, Date.now());
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
   const root = n === undefined ? undefined : slotRoot(slotBase(), n);
@@ -4401,7 +4418,7 @@ const STOPPING = "stopped on the helper";
  * @param {Config} cfg @param {number} id @param {{ signal?: AbortSignal, slotHeld?: boolean }} [opt]
  * @returns {Promise<RunStatus>}
  */
-async function runLease(cfg, id, opt = {}) {
+export async function runLease(cfg, id, opt = {}) {
   const lease = readLease(id);
   /** @param {RunStatus["state"]} state @param {string} line @param {RunHold} [hold] @param {boolean} [noStrike] @returns {RunStatus} */
   const end = (state, line, hold, noStrike) => { /** @type {RunStatus} */ const s = { state, line: redact(line), at: Date.now(), ...(hold && { hold }), ...(noStrike && { noStrike: true }) }; writeStatus(id, s); if (state !== "running") dropLease(id); return s; };

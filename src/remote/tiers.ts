@@ -75,6 +75,8 @@ export async function setRunnerTiers(db: Db, login: string, tokenId: number, cha
     if (cur.harness !== "claude" && cur.harness !== "codex") throw new TierRefused("this Task Runner has not reported its harness yet: start it once (autocraft work), then set its tiers");
     checkTierChange(change, cur.harness, await acceptedModels(db));
     const tiers = mergeTierChange(cur.tiers, change);
+    // Checked after the merge: a runner with no tier advertised takes no calls at all, whichever change would leave it so.
+    if (TIER_NAMES.every((t) => tiers[t] === null)) throw new TierRefused("every tier would be not advertised, so this Task Runner would take no calls: keep one tier a model, or give one back with \"\"");
     if (JSON.stringify(tiers) === JSON.stringify(cur.tiers)) return { tiers, harness: cur.harness, changed: false };
     await saveRunnerTiers(db, { tokenId, tiers });
     await addAudit(db, [{ login, action: "runner-tiers", target: login, details: { id: tokenId, change, tiers, was: cur.tiers } }]);

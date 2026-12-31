@@ -60,21 +60,32 @@ export function servedTiersOf(raw: string | null | undefined): ServedTiers {
   return out;
 }
 
+/**
+ * The models a runner offers: the ones it reported, less the tiers the owner set to null. The owner's null is not advertised at once,
+ * though the runner keeps reporting its model until it applies the change on its next claim, so the reported model is not offered.
+ */
+export function offeredModels(reported: Partial<Record<Tier, string>>, tiers: ServedTiers): Partial<Record<Tier, string>> {
+  const out = { ...reported };
+  for (const t of TIER_NAMES) if (tiers[t] === null) delete out[t];
+  return out;
+}
+
 /** A credential row as a `RunnerRow`; the lease counts are filled by the caller. */
 export function runnerRowOf(r: Credential): RunnerRow {
   const reported = r.reported_at === null || Number(r.reported_at) === 0 ? null : Number(r.reported_at);
   const has = reported !== null;
   const restricted = Number(r.restricted) === 1;
+  const tiers = servedTiersOf(r.tiers);
   return {
     // A restricted Task Runner has no role: no rule that takes calls for a role counts it (src/remote/restricted.ts).
     tokenId: Number(r.id), login: r.login, role: restricted ? null : (r.role as Role | null) ?? null, ...(restricted && { restricted: true as const }), label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
     createdAt: r.created_at, expiresAt: r.expires_at, canAgent: Number(r.can_agent) === 1, canAnswer: Number(r.can_answer) === 1,
     readiness: has ? (r.readiness as Readiness) : null, until: has ? r.until : null, reason: has ? r.reason : null, harness: has ? r.harness : null,
-    models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
+    models: has ? offeredModels(json<Partial<Record<Tier, string>>>(r.models, {}), tiers) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
     reportedAt: reported, slots: r.slots === null ? null : Number(r.slots), busy: r.busy === null ? null : Number(r.busy), lastError: has ? r.last_error : null,
     idleClaimAt: r.idle_claim_at === null ? null : Number(r.idle_claim_at), idleTiers: json<Tier[] | null>(r.idle_tiers, null),
     loginRenewsAt: r.login_renews_at === null ? null : Number(r.login_renews_at), interactiveLane: has && r.interactive_lane !== null ? Number(r.interactive_lane) === 1 : null,
-    maxCalls: maxCallsOf(r.max_calls), tiers: servedTiersOf(r.tiers), leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
+    maxCalls: maxCallsOf(r.max_calls), tiers, leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
   };
 }
 
