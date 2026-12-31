@@ -22,6 +22,7 @@ import { isChat, queuedHead } from "./next.ts";
 import { reduceEvents, reduceRound, stateOf } from "./reduce.ts";
 import { lateReads, roundSize, type LateReads, type PageLoad, type RoundOutcome } from "./batch.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
+import { restoreInputsOf, restoreLapsedDecisions, type RestoreInputs } from "./questions.ts";
 import { expireTrips } from "../data/control/index.ts";
 import { currentScope, JobEndedError } from "../runner/job-scope.ts";
 
@@ -102,6 +103,10 @@ export type SweepDeps = {
   liftPostMergeTrips: (db: Db) => Promise<string[]>;
   /** Clears the manual breaks whose expiry has passed (src/data/control/trips.ts). */
   expireTrips: (db: Db) => Promise<{ key: string; reason: string }[]>;
+  /** Puts back the normal inbox of open decisions whose sole assignee may no longer answer (src/item/questions.ts). */
+  restoreLapsedDecisions: (db: Db, at: string, inputs: RestoreInputs) => Promise<unknown[]>;
+  /** What that restore starts from, read in the sweep's wave (restoreInputsOf, src/item/questions.ts). */
+  restoreInputs: (db: Db) => Promise<RestoreInputs>;
   /** Open mirror items of tracked repos with no row (I1), at most `limit`. */
   openItemsWithoutRow: typeof itemData.openItemsWithoutRow;
   /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
@@ -122,7 +127,7 @@ export const SWEEP_DEPS: SweepDeps = {
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
   preloadFactsMany: (db, items, now, o) => preloadFactsMany(db, items, now, { ...o, page: true }),
   recheckRound: (db, items, at, o) => reduceRound(db, items.map((item) => ({ item, events: [], at, kind: "sweep" })), undefined, { ownIfLoadFails: true, ...o }),
-  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), expireTrips: (db) => expireTrips(db), rowsOffMirror: itemData.rowsOffMirror,
+  mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), expireTrips: (db) => expireTrips(db), restoreLapsedDecisions: (db, at, inputs) => restoreLapsedDecisions(db, at, {}, inputs), restoreInputs: restoreInputsOf, rowsOffMirror: itemData.rowsOffMirror,
   strandedTasks: taskData.strandedTasks,
   reduceEvents: (db, events, took) => reduceEvents(db, events, undefined, { took }),
 };
@@ -156,12 +161,16 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   };
 
   // What the sweep works on, in one wave: the rows the mirror contradicts, the tasks left running with no run, the items to re-run,
-  // the resting rows to check, the open items with no row (I1) and the asking ones.
+  // the resting rows to check, the open items with no row (I1), the asking ones, and what the restore of lapsed decisions starts from.
   const swept = (): Promise<ItemKey[]> => d.itemsInStates(db, SWEPT_STATES);
-  const [offMirror, { stranded, pendingEnd }, found, restingFound, missing, asking] = await db.together(() => Promise.all([
+  const [offMirror, { stranded, pendingEnd }, found, restingFound, missing, asking, restoreIn] = await db.together(() => Promise.all([
     d.rowsOffMirror(db), d.strandedTasks(db, new Date(Date.parse(now) - STRANDED_GRACE_MS).toISOString()), swept(), d.restingRowsWithWork(db), d.openItemsWithoutRow(db, I1_CHUNK), d.itemsInStates(db, ["asking"]),
+    d.restoreInputs(db),
   ]));
   report.asking = asking;
+  // An open decision whose sole assignee lost the access to answer it goes back to the normal inbox, so it is not stranded. Its inputs
+  // are the wave's: nothing the wave reads is a decision's inbox, and the restore re-reads the decisions it moves before it writes.
+  await d.restoreLapsedDecisions(db, now, restoreIn);
 
   // I1: open items of tracked repos with no row, by one anti-join per chunk; each chunk's rows are created before the next read.
   for (let round = 0, chunk = missing; chunk.length; chunk = await d.openItemsWithoutRow(db, I1_CHUNK)) {

@@ -25,7 +25,7 @@ export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, claimKept, findInbox, hasStoredEvents, inboxEventState, itemsWithPending, inboxDue, inboxTries, mergeEventsKept, releaseFailedInbox, removeInbox, removeInboxEvents, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { loadSensitive, saveSensitive, type SensitiveAnswer, type SensitiveRow, type SensitiveStored, type SensitiveUnread } from "./sensitive.ts";
-export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
+export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteLoginsOfItems, noteParticipants, unreadNotes, unrepliedMessages, grantsWrite, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
   if (text === null || text === undefined) return fallback;
@@ -879,7 +879,7 @@ type QuestionDbRow = {
   id: number | string; repo: string; number: number | string; kind: string; text: string; recommendation: string; options: string; cause: string;
   task_id: number | string | null; asked_at: string; inbox: string; state: string;
   answered_by: string | null; answered_at: string | null; answered_via: string | null; answer_text: string | null; answer_commands: string | null;
-  withdrawn_at: string | null; withdrawn_why: string | null;
+  withdrawn_at: string | null; withdrawn_why: string | null; normal_inbox: string | null;
 };
 const QUESTION_COLS = kx.cols("questions");
 
@@ -889,6 +889,7 @@ function questionOf(r: QuestionDbRow): Question {
     recommendation: parse<Command[]>(r.recommendation, []), options: parse<QuestionOption[]>(r.options, []), cause: parse<Cause>(r.cause, null as never),
     taskId: r.task_id === null ? null : Number(r.task_id), askedAt: r.asked_at, inbox: parse<string[]>(r.inbox, []), state: r.state as Question["state"],
   };
+  if (r.normal_inbox !== null) q.normalInbox = parse<string[]>(r.normal_inbox, []);
   const answeredBy = by(r.answered_by, r.answered_at, r.answered_via);
   if (answeredBy) q.answer = { by: answeredBy, text: r.answer_text ?? "", commands: parse<Command[]>(r.answer_commands, []) };
   if (r.withdrawn_at !== null) q.withdrawn = { at: r.withdrawn_at, why: r.withdrawn_why ?? "" };
@@ -944,6 +945,32 @@ export async function answeredQuestionsSince(db: Db, repo: string, kind: Questio
   return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
+/** The questions with these ids, in any state, as they are now. 1 statement. */
+export async function loadQuestionsByIds(db: Db, ids: readonly number[]): Promise<Question[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where(kx.inList(db, "id", ids, "bigint")).orderBy("id"),
+    { label: "item.loadQuestionsByIds" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
+/** The open questions of any of `repos`, oldest first. 1 statement. */
+export async function openQuestionsOfRepos(db: Db, repos: readonly string[]): Promise<Question[]> {
+  if (!repos.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.inList(db, "repo", repos)).orderBy("id"),
+    { label: "item.openQuestionsOfRepos" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
+/** The open questions that keep a normal inbox from a decision assignee (normal_inbox set), oldest first, in any repo. 1 statement. */
+export async function openQuestionsWithNormalInbox(db: Db): Promise<Question[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where("normal_inbox", "is not", null).orderBy("id"),
+    { label: "item.openQuestionsWithNormalInbox" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
 /** The open questions of `kind` in `repo`, oldest first. 1 statement. */
 export async function openQuestionsIn(db: Db, repo: string, kind: Question["kind"]): Promise<Question[]> {
   const q = queryDb(db);
@@ -959,10 +986,11 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
     const r = await q.get(q.k.insertInto("main.questions").values({
       repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
       cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
+      normal_inbox: q0.normalInbox === undefined ? null : json(q0.normalInbox),
     }).returning("id"));
     // As the table gives it back (questionOf): its JSON columns read back as JSON reads them.
     const back = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), id: Number(r?.id), state: "open" } satisfies Question;
+    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), ...(q0.normalInbox ? { normalInbox: back(q0.normalInbox) } : {}), id: Number(r?.id), state: "open" } satisfies Question;
   });
 }
 
@@ -982,12 +1010,46 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
 
 /**
  * Sets an open question's inbox (who it is shown to) when it is still open and its inbox is `from`, as stored: the compare keeps a
- * reassignment that raced another from overwriting it. False when it did not move. Inside the caller's write (reassignDecision).
+ * reassignment that raced another from overwriting it. It also clears the normal inbox kept for a decision assignee (normal_inbox), so
+ * a decision that has been moved by hand, or put back, is never restored again by the sweep. False when it did not move. Inside the
+ * caller's write (reassignDecision, applyLapsedRestores).
+ *
+ * `fromNormal` is the normal inbox the caller read with the question: null when none was kept, an array when one was. When given, the
+ * move also requires the stored normal inbox to be that, so a question reassigned away and back (same inbox, normal inbox now cleared)
+ * is not moved by a read taken before the reassignment. Omitted, only the inbox is compared.
  */
-export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[]): Promise<boolean> {
+export async function moveOpenQuestion(db: Db, id: number, from: readonly string[], inbox: readonly string[], fromNormal?: readonly string[] | null): Promise<boolean> {
   const q = queryDb(db);
-  return (await q.run(q.k.updateTable("main.questions").set({ inbox: json(inbox) })
-    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from)))).changes === 1;
+  let move = q.k.updateTable("main.questions").set({ inbox: json(inbox), normal_inbox: null })
+    .where("id", "=", id).where("state", "=", "open").where("inbox", "=", json(from));
+  if (fromNormal === null) move = move.where("normal_inbox", "is", null);
+  else if (fromNormal !== undefined) move = move.where("normal_inbox", "=", json(fromNormal));
+  return (await q.run(move)).changes === 1;
+}
+
+/** One move of moveOpenQuestions: the question, the inbox and normal inbox it was read with (`fromNormal` null: none kept), and its new inbox. */
+export type QuestionMove = { id: number; from: readonly string[]; fromNormal: readonly string[] | null; inbox: readonly string[] };
+
+/**
+ * moveOpenQuestion of many questions in one statement: each moves only while it is still open with the inbox and normal inbox it
+ * was read with, and clears its normal inbox as moveOpenQuestion does. Returns the ids that moved; a question another write changed
+ * since it was read is left as it is. Inside the caller's write.
+ */
+export async function moveOpenQuestions(db: Db, moves: readonly QuestionMove[]): Promise<Set<number>> {
+  const out = new Set<number>();
+  if (!moves.length) return out;
+  const q = queryDb(db);
+  const v = kx.valuesTable(db, moves.map((m) => ({ qid: m.id, was: json(m.from), was_normal: json(m.fromNormal), to_inbox: json(m.inbox) })),
+    { qid: "bigint", was: "text", was_normal: "text", to_inbox: "text" }, "v");
+  const done = await q.all(q.k.updateTable("main.questions").from(v)
+    // to_inbox is always set; COALESCE only gives the NOT NULL column a non-null expression.
+    .set((eb) => ({ inbox: eb.fn.coalesce(eb.ref("v.to_inbox"), eb.val("[]")), normal_inbox: null }))
+    .whereRef("id", "=", "v.qid").where("state", "=", "open").whereRef("inbox", "=", "v.was")
+    // json(null) is "null": a question with no normal inbox kept matches only when none is stored.
+    .where((eb) => eb.or([eb.and([eb("normal_inbox", "is", null), eb(eb.ref("v.was_normal"), "=", "null")]), eb("normal_inbox", "=", eb.ref("v.was_normal"))]))
+    .returning("id"), { label: "item.moveOpenQuestions" });
+  for (const r of done) out.add(Number(r.id));
+  return out;
 }
 
 /** Open questions whose inbox names the login, oldest first. */

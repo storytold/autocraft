@@ -81,6 +81,24 @@ export async function loadConversationsOfItem(db: Db, repo: string, number: numb
   return rows.map((r) => conversationOf(r as ConversationDbRow));
 }
 
+/**
+ * The conversations of several items, by `repo#number`, each in loadConversationsOfItem's order. 1 statement, however many items.
+ * An item with none is absent.
+ */
+export async function conversationsOfItems(db: Db, items: readonly (readonly [string, number])[]): Promise<Map<Ref, ConversationRow[]>> {
+  const out = new Map<Ref, ConversationRow[]>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.chat_conversations").select(CONVERSATION_COLS).where(kx.refIn(db, "main.chat_conversations", items))
+    .orderBy("is_main", "desc").orderBy("id"), { label: "chat.conversationsOfItems" });
+  for (const r of rows.map((x) => conversationOf(x as ConversationDbRow))) {
+    const k = keyOf(r.repo!, r.number!);
+    const list = out.get(k);
+    if (list) list.push(r); else out.set(k, [r]);
+  }
+  return out;
+}
+
 /** The messages of each conversation in time order (`at`, then id); with `sinceId`, only those with a larger id. A conversation with none is absent. */
 export async function loadMessages(db: Db, conversationIds: number[], sinceId?: number): Promise<Map<number, ChatMessageRow[]>> {
   const out = new Map<number, ChatMessageRow[]>();
