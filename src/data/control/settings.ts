@@ -169,10 +169,10 @@ export const SETTINGS = {
    */
   agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
-   * Whether the worker tools take new leases (worker_claim, src/work/leases.ts): "off" is the disable switch, and claims are
-   * refused at once. Heartbeats, releases and submissions still run, so the holders of live leases end cleanly. Read at each claim.
+   * Whether the worker tools take new leases (worker_claim, src/work/leases.ts). Off until an operator turns it on ("on"), and "off"
+   * refuses new claims at once. Heartbeats, releases and submissions still run, so the holders of live leases end cleanly. Read at each claim.
    */
-  workerClaims: reg("worker_claims", "bool", true, { live: true, owner: "mcp" }, (r) => r !== "off"),
+  workerClaims: reg("worker_claims", "bool", false, { live: true, owner: "mcp" }, (r) => r === "on"),
   /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
    * runs a cargo check, clippy, test or `fmt --check` on another node, from a snapshot of the working tree over that node's warm

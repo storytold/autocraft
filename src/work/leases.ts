@@ -14,6 +14,7 @@ import { sha256hex } from "../dash/server/crypto.ts";
 import { HttpError } from "../dash/server/util.ts";
 import { audit } from "../dash/audit.ts";
 import { PATCH_MAX_BYTES, patchProblem } from "../worker/patch.ts";
+import { shownRef } from "../owners.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import * as data from "../data/work/leases.ts";
 
@@ -30,7 +31,8 @@ export type Unit = { repo: string; number: number };
 const SECRET_PREFIX = "wkl_";
 const UNIQUE_VIOLATION = /unique|23505/i;
 const iso = (ms: number): string => new Date(ms).toISOString();
-export const unitName = (u: Unit): string => `${u.repo}#${u.number}`;
+/** The unit as people see it: the repo as the app shows it, then its number. */
+export const unitName = (u: Unit): string => shownRef(u.repo, u.number);
 
 /** A lease's state as its holder sees it: an active lease past its expiry reads `expired`, though nothing has written that yet. */
 export const effectiveState = (l: { state: string; expires_at: string }, nowMs: number): string =>
@@ -38,9 +40,11 @@ export const effectiveState = (l: { state: string; expires_at: string }, nowMs: 
 
 /**
  * Takes the unit for `who`, unless a live lease holds it. An expired lease still marked active is ended first (the requeue), in the
- * same write. `off` when the operator switched claims off (SETTINGS.workerClaims); nothing is written then.
+ * same write. The credential's eligibility is read in that same write: it must still exist, be unexpired, carry the work scope, and
+ * its login must still be an operator or maintainer, so a credential revoked or demoted since the caller's checks takes nothing.
+ * `off` when the operator switched claims off (SETTINGS.workerClaims); nothing is written then.
  */
-export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, nowMs = Date.now()): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean } | { ok: false; reason: "off" | "held" }> {
+export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, nowMs = Date.now()): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean } | { ok: false; reason: "off" | "held" | "ineligible" }> {
   if (!(await readConfig(db, [SETTINGS.workerClaims.name])).workerClaims) return { ok: false, reason: "off" };
   const secret = `${SECRET_PREFIX}${randomBytes(32).toString("base64url")}`;
   const at = iso(nowMs);
@@ -48,6 +52,8 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
   const name = unitName(unit);
   try {
     return await db.write(async () => {
+      const cred = await data.liveWorkCredential(db, who.tokenId, nowMs);
+      if (!cred || (cred.role !== "operator" && cred.role !== "maintainer")) return { ok: false as const, reason: "ineligible" as const };
       const last = await data.latestLease(db, unit.repo, unit.number);
       let requeued = false;
       if (last?.state === "active") {

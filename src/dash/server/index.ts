@@ -76,6 +76,7 @@ import { STDIN_MAX_BYTES } from "../../build/workspace-tool-specs.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
+import { PATCH_MAX_BYTES } from "../../worker/patch.ts";
 import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate, useBranding } from "./util.ts";
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
@@ -87,6 +88,8 @@ export const SESSION_COOKIE = "__Host-craft_session";
 const AUTHORIZE_PREFIX = "authorize:";
 const STATE_COOKIE = "__Host-craft_oauth";
 const BODY_LIMIT = 64 * 1024;
+/** A work token's MCP message: a worker_submit carries a patch of up to PATCH_MAX_BYTES, which JSON escaping can grow to six times (a control character is \u00XX). */
+const WORK_BODY_LIMIT = 6 * PATCH_MAX_BYTES;
 /** A helper's submit carries the whole reply (a patch can be large). */
 export const SUBMIT_BODY_LIMIT = 8 * 1024 * 1024;
 /** A transcript upload: src/remote/protocol.ts TRANSCRIPT_MAX characters of base64 (gzip barely shrinks them, so as an Envelope they arrive a little larger). */
@@ -961,7 +964,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
-      msg = await readJson(req, caller.canAnswer && caller.mayUseWorkspaces && caller.role !== "viewer" ? MCP_BODY_LIMIT : BODY_LIMIT);
+      msg = await readJson(req, caller.canWork ? WORK_BODY_LIMIT : caller.canAnswer && caller.mayUseWorkspaces && caller.role !== "viewer" ? MCP_BODY_LIMIT : BODY_LIMIT);
     } catch (e) {
       if (e instanceof HttpError) return reply(e.status, rpcError(e.status === 400 ? -32700 : -32600, e.message));
       throw e;

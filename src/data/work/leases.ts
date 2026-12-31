@@ -20,6 +20,15 @@ export async function latestLease(db: Db, repo: string, number: number): Promise
   return (await q.get(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("repo", "=", repo).where("number", "=", number).orderBy("id", "desc").limit(1))) ?? null;
 }
 
+/** A work credential that is still live (not deleted, not expired, with the work scope): its login's role, else null. Read inside the claim's write. */
+export async function liveWorkCredential(db: Db, tokenId: number, nowMs: number): Promise<{ login: string; role: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login")
+    .select(["t.login as login", "a.role as role"])
+    .where("t.id", "=", tokenId).where("t.can_work", "=", 1).where("t.expires_at", ">", iso(nowMs)));
+  return r ? { login: String(r.login), role: r.role === null ? null : String(r.role) } : null;
+}
+
 /** One lease by its id (the fencing token). */
 export async function leaseById(db: Db, id: number): Promise<LeaseRow | null> {
   const q = queryDb(db);

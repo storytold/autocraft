@@ -5,8 +5,11 @@
 import type { McpEnv, ToolResult } from "./index.ts";
 import { HttpError } from "../server/util.ts";
 import * as work from "../../work/leases.ts";
+import { loadTrackedRepos } from "../../data/control/index.ts";
+import { keyOfWritten } from "../../owners.ts";
 
-const REPO_AS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9._-]{1,100}$/;
+/** A repo as list_repos shows it: owner/name, or a bare name for a home repo. */
+const REPO_AS = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/)?[A-Za-z0-9._-]{1,100}$/;
 const SHADOW = "Shadow pilot: nothing is published. A submission is stored as data for a person to read, and no GitHub write is made.";
 
 export const WORKER_TOOLS = [
@@ -18,11 +21,11 @@ export const WORKER_TOOLS = [
   },
   {
     name: "worker_claim",
-    description: "Take a work unit (an item) for this token's user. Returns the lease id (its fencing token) and the lease secret, shown once. Refused while another live lease holds the item; an expired lease is taken over. Operators and maintainers with write access to the repo only.",
+    description: "Take a work unit (an item) for this token's user. Returns the lease id (its fencing token) and the lease secret, shown once. Refused while another live lease holds the item; an expired lease is taken over. Operators and maintainers with write access to a tracked repo only.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "number", "purpose"],
       properties: {
-        repo: { type: "string", maxLength: 200, description: "owner/name, as list_repos shows it" },
+        repo: { type: "string", maxLength: 200, description: "owner/name, or a bare name for a home repo, as list_repos shows it" },
         number: { type: "integer", minimum: 1, maximum: 10000000, description: "The item's number" },
         purpose: { type: "string", enum: [...work.PURPOSES], description: "What the lease is for: a label, not a permission" },
       },
@@ -117,7 +120,7 @@ const REFUSAL: Record<work.Refusal, string> = {
 
 /** A worker_* tool's reply. A refusal is an error result, never a success text. Only the work scope reaches here (callTool). */
 export async function workerTool(env: McpEnv, name: string, raw: unknown): Promise<ToolResult> {
-  if (!env.work || !env.token) throw new HttpError(403, "the worker tools need a work token: make one on the Connect page, with Work ticked");
+  if (!env.work || !env.token) throw new HttpError(403, "the worker tools need a work token: an operator or maintainer makes one with work set (POST /api/mcp/tokens with work: true)");
   const who: work.Holder = { tokenId: env.token.id, login: (await env.user(false)).login };
   switch (name) {
     case "worker_status": {
@@ -133,14 +136,16 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
       if (!(work.PURPOSES as readonly unknown[]).includes(o.purpose)) throw bad(`"purpose" must be one of ${work.PURPOSES.join(", ")}`);
       const user = await env.user(true);
       if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers take work");
-      const slug = repo.toLowerCase();
-      if (!(await user.canWrite(slug))) throw new HttpError(403, `no write access to ${slug}`);
-      const unit = { repo: slug, number: n as number };
+      // The repo's key, as permissions and the tracked repos are keyed; a repo AutoCraft does not track is refused by name.
+      const key = keyOfWritten(repo);
+      if (!(await loadTrackedRepos(env.db)).has(key)) throw bad(`"${repo}" is not a repository AutoCraft tracks`);
+      if (!(await user.canWrite(key))) throw new HttpError(403, `no write access to ${repo}`);
+      const unit = { repo: key, number: n as number };
       const out = await work.claimUnit(env.db, who, unit, o.purpose as work.Purpose);
       if (!out.ok) {
-        return out.reason === "off"
-          ? { text: "New claims are switched off (the worker_claims setting). Heartbeats, releases and submissions still run.", isError: true }
-          : { text: `${work.unitName(unit)} is held by a live lease; try again after its expiry.`, isError: true };
+        if (out.reason === "off") return { text: "New claims are switched off (the worker_claims setting). Heartbeats, releases and submissions still run.", isError: true };
+        if (out.reason === "ineligible") throw new HttpError(403, "this credential no longer takes work: it was revoked, expired, or its login is no longer an operator or maintainer");
+        return { text: `${work.unitName(unit)} is held by a live lease; try again after its expiry.`, isError: true };
       }
       return { text: [
         `Lease ${out.lease} on ${work.unitName(unit)} (fencing token: the lease id; a later lease of this item has a larger one).`,

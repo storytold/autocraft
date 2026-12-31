@@ -152,9 +152,13 @@ export async function revokeToken(db: Db, login: string, id: number, kind: Token
   });
 }
 
-/** Ends every token of a login (it left the access list). Their helper rows go with `runners.deleteOrphanHelpers`. */
+/** Ends every token of a login (it left the access list, or its session was revoked). Their helper rows go with `runners.deleteOrphanHelpers`; their live worker leases end in the same write. */
 export async function endTokens(db: Db, login: string): Promise<number> {
-  return await access.endTokens(db, [login]);
+  return await db.write(async () => {
+    const ended = await access.endTokens(db, [login]);
+    if (ended) await work.endLeasesOfGoneTokens(db, Date.now());
+    return ended;
+  });
 }
 
 /** Ends a login's answering connector tokens and takes answering from its runners (its role was lowered); the rest stay. */

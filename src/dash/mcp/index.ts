@@ -2443,9 +2443,6 @@ async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return { text: `${head}\n\nChanges from the active text:\n${diffText(r.diff)}`, ...(!r.ok && { isError: true }) };
 }
 
-/** The tools a work token is offered and allowed: the reads of every connector, and the worker tools (src/dash/mcp/work.ts). */
-const WORK_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKER_TOOLS].map((t) => t.name));
-
 async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolResult> {
   // Checked at the call as well as at the listing: a work token reaches no command, setting, revoke or workspace tool.
   if (env.work && !WORK_CREDENTIAL_NAMES.has(String(name))) return { text: `this credential has the work scope, which reaches the read tools and the worker_* tools only; ${String(name)} is not offered to it`, isError: true };
@@ -2625,6 +2622,12 @@ export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | 
 /** Every tool the server may offer, whoever asks: the CLI maps each one or lists it as MCP-only (test/autocraft-cli-layout.test.ts). */
 const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS, ...ACCESS_LIMIT_TOOLS, ...DISCORD_TOOLS, ...WORKER_TOOLS];
 export const ALL_TOOL_NAMES: readonly string[] = ALL_TOOLS.map((t) => t.name);
+/**
+ * The read tools a work token is offered and allowed: every read-only tool, except the workspace tools (they run commands on build
+ * environments) and the Task Runner's own (next_task, task_status), plus the worker tools (src/dash/mcp/work.ts).
+ */
+const WORK_READ_TOOLS_ALL = ALL_TOOLS.filter((t) => t.annotations.readOnlyHint === true && !WORKSPACE_TOOL_NAMES.has(t.name) && t.name !== "next_task" && t.name !== "task_status");
+const WORK_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([...WORK_READ_TOOLS_ALL, ...WORKER_TOOLS].map((t) => t.name));
 /** The tools that write: their annotations say so. */
 const WRITE_TOOLS: ReadonlySet<string> = new Set(ALL_TOOLS.filter((t) => t.annotations.readOnlyHint === false).map((t) => t.name));
 
@@ -2675,7 +2678,7 @@ export async function handleMcp(env: McpEnv, msg: Msg): Promise<Reply | null> {
   if (env.work) return mcpReply({
     name: "autocraft", title: "AutoCraft",
     instructions: INSTRUCTIONS + WORK_INSTRUCTIONS,
-    tools: [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKER_TOOLS], call: (name, raw) => callTool(env, name, raw),
+    tools: [...WORK_READ_TOOLS_ALL, ...WORKER_TOOLS], call: (name, raw) => callTool(env, name, raw),
   }, msg);
   // The workspace tools run command lines on the build environments: they need a credential that sends commands and the
   // workspaces permission (operators and maintainers have it unless an operator turned it off), and are listed only where a kubernetes environment takes workspaces; each call checks again.
