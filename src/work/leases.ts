@@ -14,8 +14,8 @@ import { sha256hex } from "../dash/server/crypto.ts";
 import { HttpError } from "../dash/server/util.ts";
 import { audit } from "../dash/audit.ts";
 import { PATCH_MAX_BYTES, patchProblem } from "../worker/patch.ts";
-import { shownRef } from "../owners.ts";
-import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { shownRef, shownRepo } from "../owners.ts";
+import { loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, SETTINGS, settingKey, storedConfig } from "../data/control/index.ts";
 import * as data from "../data/work/leases.ts";
 
 /** How long a lease lasts after its holder's last call (a claim or a heartbeat). */
@@ -40,20 +40,24 @@ export const effectiveState = (l: { state: string; expires_at: string }, nowMs: 
 
 /**
  * Takes the unit for `who`, unless a live lease holds it. An expired lease still marked active is ended first (the requeue), in the
- * same write. The credential's eligibility is read in that same write: it must still exist, be unexpired, carry the work scope, and
- * its login must still be an operator or maintainer, so a credential revoked or demoted since the caller's checks takes nothing.
- * `off` when the operator switched claims off (SETTINGS.workerClaims); nothing is written then.
+ * same write. Everything a claim depends on is read in that same write, so a change made since the caller's checks counts: the
+ * operator's switch (SETTINGS.workerClaims, `off`), the credential's eligibility (it must still exist, be unexpired, carry the work
+ * scope, and its login must still be an operator or maintainer: `ineligible`), and the repo's opt-in (REPO_SETTINGS.workerLane,
+ * `lane-off`, off by default). Nothing is written when a claim is refused.
  */
-export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, nowMs = Date.now()): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean } | { ok: false; reason: "off" | "held" | "ineligible" }> {
-  if (!(await readConfig(db, [SETTINGS.workerClaims.name])).workerClaims) return { ok: false, reason: "off" };
+export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, nowMs = Date.now()): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean } | { ok: false; reason: "off" | "held" | "ineligible" | "lane-off" }> {
   const secret = `${SECRET_PREFIX}${randomBytes(32).toString("base64url")}`;
   const at = iso(nowMs);
   const ends = iso(nowMs + WORK_LEASE_MS);
   const name = unitName(unit);
   try {
     return await db.write(async () => {
+      // The table, not a snapshot the request may hold: a switch or opt-in changed a moment ago counts (freshConfig's rule for a guard).
+      const c = await storedConfig(db, [SETTINGS.workerClaims.name, settingKey(REPO_SETTINGS.workerLane.name, unit.repo)]);
+      if (!c.workerClaims) return { ok: false as const, reason: "off" as const };
       const cred = await data.liveWorkCredential(db, who.tokenId, nowMs);
       if (!cred || (cred.role !== "operator" && cred.role !== "maintainer")) return { ok: false as const, reason: "ineligible" as const };
+      if (!c.repo(unit.repo).workerLane) return { ok: false as const, reason: "lane-off" as const };
       const last = await data.latestLease(db, unit.repo, unit.number);
       let requeued = false;
       if (last?.state === "active") {
@@ -138,13 +142,33 @@ export async function endLeasesOfGoneTokens(db: Db, nowMs = Date.now()): Promise
   return ended.length;
 }
 
-/** The caller's own leases with their submissions, the switch, and the counts of the last day (no ids, no secrets). */
+/**
+ * Sets whether a tracked repo is opted in to worker claims (REPO_SETTINGS.workerLane). Audited as `worker-lane-setting`; false when
+ * nothing changed. Who may call it is the caller's to check (operators: src/dash/api/admin.ts).
+ */
+export async function setWorkerLane(db: Db, by: string, repo: string, on: boolean): Promise<boolean> {
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
+  if ((await storedConfig(db, [settingKey(REPO_SETTINGS.workerLane.name, repo)])).repo(repo).workerLane === on) return false;
+  await saveSettings(db, [{ key: REPO_SETTINGS.workerLane.name, repo, value: on ? "on" : null }], by, { action: "worker-lane-setting", target: repo, details: { lane: on ? "on" : "off" } });
+  return true;
+}
+
+/** The tracked repos opted in to worker claims, by name (read in one go; a repo that is no longer tracked is left out). */
+export async function lanesOn(db: Db): Promise<string[]> {
+  const tracked = [...(await loadTrackedRepos(db)).keys()].sort();
+  if (!tracked.length) return [];
+  const c = await readConfig(db, tracked.map((r) => settingKey(REPO_SETTINGS.workerLane.name, r)));
+  return tracked.filter((r) => c.repo(r).workerLane);
+}
+
+/** The caller's own leases with their submissions, the switch, the opted-in repos, and the counts of the last day (no ids, no secrets). */
 export async function statusOf(db: Db, who: Holder, nowMs = Date.now()) {
   const claims = (await readConfig(db, [SETTINGS.workerClaims.name])).workerClaims;
   const mine = await data.leasesOf(db, who.tokenId, 20);
   const subs = await data.submissionsOf(db, mine.map((l) => Number(l.id)));
   return {
     claims,
+    lanes: (await lanesOn(db)).map((r) => shownRepo(r)),
     mine: mine.map((l) => ({
       lease: Number(l.id), unit: unitName({ repo: l.repo, number: Number(l.number) }), purpose: l.purpose, state: effectiveState(l, nowMs),
       expiresAt: l.expires_at, progress: l.progress, submissions: subs.filter((s) => Number(s.lease_id) === Number(l.id)).length,

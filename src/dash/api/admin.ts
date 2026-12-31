@@ -31,6 +31,7 @@ import { allVisibleRepos, hiddenRepos, scanRepos, visibleRepos } from "./visible
 import { may, reposWith } from "../repo-access.ts";
 import type { Db } from "../../db/index.ts";
 import { readConfig, setting, SETTINGS } from "../../data/control/index.ts";
+import { lanesOn, setWorkerLane } from "../../work/leases.ts";
 import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type MergeSettingsPatch } from "../../merge/settings.ts";
 import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { EngineRefused, mergeEngineOf, setMergeEngine } from "../../train/engine.ts";
@@ -302,10 +303,11 @@ export async function repoSettings(db: Db, req: Req): Promise<TrackedRepo> {
 /** Every known repo, or the named one, with its settings: one wave whatever the number of repos (and one before it for the tracked names outside a read request, which shares them). */
 async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]> {
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
-  const [rows, mainFix, plans, optional, seen, shown, switches, repoSw] = await db.together(() => Promise.all([
+  const [rows, mainFix, plans, optional, seen, shown, switches, repoSw, lanes] = await db.together(() => Promise.all([
     listAll(db, only), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
-    loadRepoSwitches(db, tracked),
+    loadRepoSwitches(db, tracked), lanesOn(db),
   ]));
+  const optedIn = new Set(lanes);
   return await Promise.all(rows.map(async (r): Promise<TrackedRepo> => {
     const t = !!r.tracked;
     const c = countPlan(plans.get(r.name) ?? []);
@@ -322,6 +324,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
       canSwitch,
       canManage: canSwitch,
       buildFeatures: t ? shown.map((feature) => ({ feature, on: switches(feature, r.name) })) : [],
+      workerLane: t && optedIn.has(r.name),
     };
   }));
 }
@@ -358,6 +361,20 @@ export async function buildFeatureSwitch(db: Db, req: Req): Promise<TrackedRepo>
   if (!isFeature(b.feature)) throw new HttpError(400, "feature is not a build feature");
   if (typeof b.on !== "boolean") throw new HttpError(400, "on must be true or false");
   await switchFeature(db, req, b.feature, b.on, name);
+  return await oneRepo(db, req, name);
+}
+
+/**
+ * One tracked repo's worker-claim opt-in (src/work/leases.ts setWorkerLane, off by default): who may switch it is who may switch the
+ * repo's other switches (maySwitch). It is the gate a claim reads first, so the repo page and the API show the same value.
+ */
+export async function workerLaneSwitch(db: Db, req: Req): Promise<TrackedRepo> {
+  const b = body(req);
+  const name = await repoNamed(b.name);
+  if (typeof b.on !== "boolean") throw new HttpError(400, "on must be true or false");
+  if (!(await loadTrackedRepos(db, [name])).has(name)) throw new HttpError(404, `${shownRepo(name)} is not tracked`);
+  if (!await maySwitch(req, name)) throw new HttpError(403, "only an operator, or a maintainer with write access to the repo, opts it in to worker claims");
+  if (!await setWorkerLane(db, req.user.login, name, b.on)) throw new HttpError(409, `worker claims are already ${b.on ? "on" : "off"} for ${shownRepo(name)}`);
   return await oneRepo(db, req, name);
 }
 

@@ -157,6 +157,8 @@ export interface Api {
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
+    /** Opts a tracked repo in to worker claims (operators, and maintainers with write access to it); off by default. */
+    setWorkerLane(name: RepoName, on: boolean): Promise<TrackedRepo>;
     /** The repo's trusted users: GitHub users who may send only review, investigate and fix-up from comments. Whoever runs the repo. */
     trustedUsers(name: RepoName): Promise<TrustedUser[]>;
     /** Adds a GitHub login (resolved to its user id now) and returns the new list. */
@@ -174,8 +176,8 @@ export interface Api {
   /** The signed-in user's own MCP Connector tokens: maintainers and operators make them; anyone lists and revokes their own. */
   mcp: {
     tokens(): Promise<McpTokens>;
-    /** `answer`: the token's agent may also send commands, and it lasts 7 days. */
-    create(label: string, answer?: boolean): Promise<McpTokenCreated>;
+    /** `answer`: the token's agent may also send commands, and it lasts 7 days. `work`: a work token for the worker tools only (7 days; never with `answer`). */
+    create(label: string, answer?: boolean, work?: boolean): Promise<McpTokenCreated>;
     revoke(id: number): Promise<McpTokens>;
     /** Replaces a bearer token with a Cloudflare Access service token on the same credential; the old value stops working. */
     replace(id: number): Promise<McpTokenCreated>;

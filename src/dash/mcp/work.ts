@@ -15,7 +15,7 @@ const SHADOW = "Shadow pilot: nothing is published. A submission is stored as da
 export const WORKER_TOOLS = [
   {
     name: "worker_status",
-    description: "Your work leases: each one's id, unit (repo#number), purpose, state (active, expired, submitted, released or revoked), expiry, last progress line and submissions. Also whether new claims are switched on and the counts of the last day. Read-only.",
+    description: "Your work leases: each one's id, unit (repo#number), purpose, state (active, expired, submitted, released or revoked), expiry, last progress line and submissions. Also whether new claims are switched on, the repositories opted in to claims (lanes), and the counts of the last day. Read-only.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -145,6 +145,7 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
       if (!out.ok) {
         if (out.reason === "off") return { text: "New claims are switched off (the worker_claims setting). Heartbeats, releases and submissions still run.", isError: true };
         if (out.reason === "ineligible") throw new HttpError(403, "this credential no longer takes work: it was revoked, expired, or its login is no longer an operator or maintainer");
+        if (out.reason === "lane-off") return { text: `${work.unitName(unit)}: its repository is not opted in to worker claims (the worker_lane setting, off by default). An operator turns it on.`, isError: true };
         return { text: `${work.unitName(unit)} is held by a live lease; try again after its expiry.`, isError: true };
       }
       return { text: [

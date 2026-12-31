@@ -232,9 +232,8 @@ async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Pro
  * logins of the restricted Task Runner credentials that went (their posting authorization goes with them: dropPostingAuthorization).
  */
 export async function pruneTokens(db: Db): Promise<string[]> {
-  const logins = await access.pruneTokens(db, Date.now());
-  await db.write(() => work.endLeasesOfGoneTokens(db, Date.now()));
-  return logins;
+  // The worker leases of the credentials that went end in the same write as their deletion (one write, no window between).
+  return await access.pruneTokens(db, Date.now(), () => work.endLeasesOfGoneTokens(db, Date.now()));
 }
 
 /**

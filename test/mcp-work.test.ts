@@ -2,18 +2,20 @@
 // only, over HTTP; a claim takes a tracked repo the caller may write, and its eligibility is read in the claim's write; a lease is
 // owner-bound, expires without a write, is taken over under a larger fencing token, and submits as data that publishes nothing;
 // revoking the credential, or ending its login's tokens, ends its leases; the operator's switch (off by default) stops new claims.
+// A repo takes claims only once it is opted in (the worker_lane setting, off by default), read in the claim's write. The HTTP
+// tests drive the same routes a connector and the dashboard use: the lifecycle over /mcp, and the opt-in over /api.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin, setRole } from "../src/access.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
-import { createToken, endTokens, revokeToken } from "../src/dash/mcp/tokens.ts";
+import { createToken, endTokens, pruneTokens, revokeToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
-import { writeSetting } from "../src/data/control/settings.ts";
-import { claimUnit, heartbeat, release, submit, unitName, WORK_LEASE_MS, type Holder, type Unit } from "../src/work/leases.ts";
+import { REPO_SETTINGS, settingKey, writeSetting } from "../src/data/control/settings.ts";
+import { claimUnit, heartbeat, release, setWorkerLane, submit, unitName, WORK_LEASE_MS, type Holder, type Unit } from "../src/work/leases.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { grantWrite } from "./helpers/writers.ts";
 import { ownersOnly, TEST_OWNER, trackRepo } from "./helpers/repos.ts";
@@ -24,17 +26,26 @@ const dir = mkdtempSync(join(SCRATCH, "mcp-work-"));
 const permsFile = join(dir, "perms.json");
 writeFileSync(permsFile, "{}");
 const db = await connectDb(join(dir, "dash.db"));
+const provider = new FakeProvider(permsFile);
+// The id GitHub would give a login: the one the fake provider signs it in with (admin.test.ts does the same).
+const githubUserId = async (l: string): Promise<number> => {
+  const id = 5000 + l.length;
+  provider.ids.set(l.toLowerCase(), id);
+  return id;
+};
 const server = await startServer({
   config: loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: join(dir, "dash.db"), AUTOCRAFT_DEV_PERMS: permsFile }),
-  db, provider: new FakeProvider(permsFile), routes: apiRoutes({ githubUserId: async () => null }),
+  db, provider, routes: apiRoutes({ githubUserId }),
 });
 after(async () => {
   await server.close();
   await db.close();
 });
-ownersOnly({ app: TEST_OWNER, elsewhere: TEST_OWNER });
-await trackRepo(db, "app");
-await trackRepo(db, "elsewhere");
+ownersOnly({ app: TEST_OWNER, elsewhere: TEST_OWNER, shelf: TEST_OWNER, racing: TEST_OWNER });
+for (const r of ["app", "elsewhere", "shelf", "racing"]) await trackRepo(db, r);
+// The repos the direct claims below use are opted in, as an operator's switch leaves them; `elsewhere` stays closed (the default).
+const laneKey = (repo: string): string => settingKey(REPO_SETTINGS.workerLane.name, repo);
+for (const r of ["app", "expire", "fence", "revoke", "sweep", "switch"]) await writeSetting(db, laneKey(r), "on");
 
 const HOUR = 3_600_000;
 const REPO = `${TEST_OWNER}/app`; // the home owner's tracked repo
@@ -288,4 +299,229 @@ test("the operator's switch refuses new claims; the live holder still heartbeats
   assert.equal((await heartbeat(db, who(t), claim.lease, claim.secret, null)).ok, true, "a live holder still heartbeats");
   await writeSetting(db, "worker_claims", "on");
   assert.equal((await claimUnit(db, who(await tokenOf()), unitOf("switch", 6), "test")).ok, true, "claims resume when the switch is on");
+});
+
+const past = (): string => new Date(Date.now() - 1000).toISOString();
+const leasesIn = async (repo: string) => await db.all(db.k.selectFrom("worker_leases").select(["id", "state"]).where("repo", "=", repo));
+
+test("a repo is closed to claims until an operator opts it in: a claim there writes nothing, the opt-in is per repo, and status lists the open repos", async () => {
+  const t = await tokenOf({ write: false }); // writes `elsewhere` only
+  const refused = await call(t.token, "worker_claim", { repo: "elsewhere", number: 1, purpose: "explore" });
+  assert.equal(refused.isError, true);
+  assert.match(textOf(refused), /not opted in to worker claims/);
+  assert.deepEqual(await leasesIn("elsewhere"), [], "no lease was written");
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("elsewhere", 2), "explore"), { ok: false, reason: "lane-off" });
+
+  assert.equal(await setWorkerLane(db, "op", "elsewhere", true), true);
+  assert.equal(await setWorkerLane(db, "op", "elsewhere", true), false, "opting in twice changes nothing");
+  assert.equal((await call(t.token, "worker_claim", { repo: "elsewhere", number: 1, purpose: "explore" })).isError, undefined, "the opted-in repo takes a claim");
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("shelf", 1), "explore"), { ok: false, reason: "lane-off" }, "another repo's opt-in does not open this one");
+
+  const status = JSON.parse(/\{[\s\S]*\}/.exec(textOf(await call(t.token, "worker_status", {})))![0]!);
+  assert.ok(status.lanes.includes("elsewhere"), "status names the opted-in repo");
+  assert.ok(!status.lanes.includes("shelf"), "and not the closed one");
+
+  const held = await claimUnit(db, who(t), unitOf("elsewhere", 3), "test");
+  assert.ok(held.ok);
+  if (!held.ok) return;
+  assert.equal(await setWorkerLane(db, "op", "elsewhere", false), true);
+  assert.deepEqual(await claimUnit(db, who(await tokenOf()), unitOf("elsewhere", 4), "test"), { ok: false, reason: "lane-off" }, "a closed repo takes no new claim");
+  assert.equal((await heartbeat(db, who(t), held.lease, held.secret, null)).ok, true, "a live holder still heartbeats after the opt-out");
+  assert.ok((await auditOf("elsewhere")).some((x) => x.action === "worker-lane-setting"), "the opt-in is audited");
+  await assert.rejects(setWorkerLane(db, "op", "not-tracked", true), /not tracked/);
+});
+
+/** A dashboard session as a browser keeps it: the sign-in cookie, and the CSRF token the API's writes send (admin.test.ts's client). */
+class Session {
+  jar = new Map<string, string>();
+  csrf = "";
+  async send(method: "GET" | "POST", path: string, body?: unknown): Promise<{ status: number; location: string | null; json: Json }> {
+    const headers: Record<string, string> = { cookie: [...this.jar].map(([k, v]) => `${k}=${v}`).join("; "), accept: "application/json" };
+    if (method === "POST") headers["x-csrf-token"] = this.csrf;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const init: RequestInit = { method, headers, redirect: "manual" };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const r = await fetch(new URL(path, server.url), init);
+    for (const c of r.headers.getSetCookie()) {
+      const [kv] = c.split(";");
+      this.jar.set(kv!.slice(0, kv!.indexOf("=")), kv!.slice(kv!.indexOf("=") + 1));
+    }
+    this.csrf = r.headers.get("x-csrf-token") ?? this.csrf;
+    const text = await r.text();
+    return { status: r.status, location: r.headers.get("location"), json: text ? JSON.parse(text) : undefined };
+  }
+}
+async function signedIn(login: string): Promise<Session> {
+  const s = new Session();
+  const start = await s.send("GET", "/auth/signin?return_to=/");
+  const auth = await s.send("GET", `${start.location}&login=${login}`);
+  const done = await s.send("GET", auth.location!);
+  assert.equal(done.status, 303, `sign-in of ${login}`);
+  await s.send("GET", "/api/me");
+  return s;
+}
+
+test("the opt-in over HTTP: a maintainer with write access opts a tracked repo in and out; the repo list shows it; a viewer, a maintainer without write, or a bad body is refused", async () => {
+  await addLogin(db, "cli", "lane-maint", "maintainer", null);
+  await grantWrite(db, "lane-maint", ["shelf"]);
+  await addLogin(db, "cli", "lane-view", "viewer", null);
+  await addLogin(db, "cli", "lane-other", "maintainer", null);
+  await grantWrite(db, "lane-other", ["elsewhere"]);
+  const maint = await signedIn("lane-maint");
+  const view = await signedIn("lane-view");
+  const other = await signedIn("lane-other");
+  const path = "/api/repos/worker-lane";
+
+  assert.equal((await view.send("POST", path, { name: "shelf", on: true })).status, 403, "a viewer cannot");
+  assert.equal((await other.send("POST", path, { name: "shelf", on: true })).status, 403, "a maintainer without write to the repo cannot");
+  assert.equal((await maint.send("POST", path, { name: "shelf", on: "yes" })).status, 400, "on must be true or false");
+  assert.equal((await maint.send("POST", path, { name: "shelf" })).status, 400, "on is required");
+  assert.equal((await maint.send("POST", path, { name: "not-tracked", on: true })).status, 404, "an untracked repo is not found");
+
+  const on = await maint.send("POST", path, { name: "shelf", on: true });
+  assert.equal(on.status, 200);
+  assert.equal(on.json.workerLane, true, "the reply is the repo as the page shows it");
+  assert.equal((await maint.send("POST", path, { name: "shelf", on: true })).status, 409, "already on is refused, nothing changes");
+  const list = (await maint.send("GET", "/api/repos/all")).json as { name: string; workerLane: boolean }[];
+  assert.equal(list.find((r) => r.name === "shelf")?.workerLane, true, "the repo list shows the opt-in");
+
+  const off = await maint.send("POST", path, { name: "shelf", on: false });
+  assert.equal(off.json.workerLane, false);
+  assert.equal((await other.send("POST", path, { name: "shelf", on: false })).status, 403, "the same rule turns it off");
+  assert.ok((await auditOf("shelf")).filter((x) => x.action === "worker-lane-setting").length >= 2, "each change is audited");
+});
+
+test("the lease lifecycle over HTTP: claim, heartbeat, submit; the ended lease refuses every later call and writes nothing", async () => {
+  const t = await tokenOf();
+  const claim = await call(t.token, "worker_claim", { repo: REPO, number: 31, purpose: "fix-draft" });
+  assert.equal(claim.isError, undefined, textOf(claim));
+  const lease = leaseId(textOf(claim));
+  const secret = field(textOf(claim), "secret");
+  assert.equal((await call(t.token, "worker_heartbeat", { lease, secret, progress: "reading" })).isError, undefined);
+  const sub = await call(t.token, "worker_submit", { lease, secret, summary: "done", patch: "" });
+  assert.equal(sub.isError, undefined, textOf(sub));
+  assert.equal((await leaseRow(lease))!.state, "submitted");
+  const stored = await db.get(db.k.selectFrom("worker_submissions").select("patch").where("lease_id", "=", lease));
+  assert.equal(stored?.patch ?? null, null, "an empty patch is no patch");
+
+  const audits = (await auditOf(unitName({ repo: "app", number: 31 }))).length;
+  const before = await leaseRow(lease);
+  for (const [name, args] of [["worker_heartbeat", { lease, secret }], ["worker_release", { lease, secret }], ["worker_submit", { lease, secret, summary: "again" }]] as const) {
+    const r = await call(t.token, name, args);
+    assert.equal(r.isError, true, `${name} after the end is refused`);
+    assert.match(textOf(r), /has ended/);
+  }
+  assert.deepEqual(await leaseRow(lease), before, "the ended lease is untouched");
+  assert.equal((await auditOf(unitName({ repo: "app", number: 31 }))).length, audits, "no audit entry for the refused calls");
+});
+
+test("an expired lease over HTTP: its holder's call is refused and writes nothing; the next claim takes the unit over and the old holder stays refused", async () => {
+  const old = await tokenOf();
+  const next = await tokenOf();
+  const claim = await call(old.token, "worker_claim", { repo: REPO, number: 32, purpose: "reproduce" });
+  const lease = leaseId(textOf(claim));
+  const secret = field(textOf(claim), "secret");
+  await db.run(db.k.updateTable("worker_leases").set({ expires_at: past() }).where("id", "=", lease));
+  const before = await leaseRow(lease);
+
+  const late = await call(old.token, "worker_heartbeat", { lease, secret, progress: "late" });
+  assert.equal(late.isError, true);
+  assert.match(textOf(late), /expired/);
+  assert.deepEqual(await leaseRow(lease), before, "the expired lease is untouched");
+
+  const taken = await call(next.token, "worker_claim", { repo: REPO, number: 32, purpose: "reproduce" });
+  assert.equal(taken.isError, undefined, textOf(taken));
+  assert.match(textOf(taken), /taken over/);
+  assert.ok(leaseId(textOf(taken)) > lease, "the new lease has the larger fencing token");
+  assert.equal((await leaseRow(lease))!.state, "expired");
+
+  const stale = await call(old.token, "worker_submit", { lease, secret, summary: "stale" });
+  assert.equal(stale.isError, true);
+  assert.match(textOf(stale), /has ended/);
+});
+
+test("a revoked credential is refused over HTTP at once; its lease ends, and the unit is free to claim", async () => {
+  const t = await tokenOf();
+  const claim = await call(t.token, "worker_claim", { repo: REPO, number: 33, purpose: "explore" });
+  const lease = leaseId(textOf(claim));
+  const secret = field(textOf(claim), "secret");
+  assert.equal(await revokeToken(db, t.login, t.id, "connector"), true);
+
+  const r = await post(t.token, "tools/call", { name: "worker_heartbeat", arguments: { lease, secret } });
+  assert.equal(r.status, 401, "the revoked token is no longer accepted");
+  assert.equal((await leaseRow(lease))!.state, "revoked");
+  const next = await tokenOf();
+  assert.equal((await call(next.token, "worker_claim", { repo: REPO, number: 33, purpose: "explore" })).isError, undefined, "the unit is free");
+});
+
+test("pruning a credential past its expiry ends its live leases in the same write; a live credential's lease stays live", async () => {
+  const gone = await tokenOf();
+  const kept = await tokenOf();
+  const g = await claimUnit(db, who(gone), unitOf("sweep", 7), "explore");
+  const k = await claimUnit(db, who(kept), unitOf("sweep", 8), "explore");
+  assert.ok(g.ok && k.ok);
+  if (!g.ok || !k.ok) return;
+  await db.run(db.k.updateTable("mcp_tokens").set({ expires_at: past() }).where("id", "=", gone.id));
+
+  assert.deepEqual(await pruneTokens(db), [], "no restricted runner login went");
+  assert.equal(await db.get(db.k.selectFrom("mcp_tokens").select("id").where("id", "=", gone.id)) ?? null, null, "the expired credential is deleted");
+  assert.equal((await leaseRow(g.lease))!.state, "revoked", "its lease ended with it");
+  assert.equal((await leaseRow(k.lease))!.state, "active", "the live credential's lease is untouched");
+  assert.ok((await auditOf(unitName(unitOf("sweep", 7)))).some((x) => x.action === "worker-revoke"), "the end is audited");
+});
+
+test("two claims of one unit at once: one takes it, the other is refused, and one lease is written", async () => {
+  const a = await tokenOf();
+  const b = await tokenOf();
+  const [x, y] = await Promise.all([claimUnit(db, who(a), unitOf("app", 51), "explore"), claimUnit(db, who(b), unitOf("app", 51), "explore")]);
+  assert.equal([x, y].filter((r) => r.ok).length, 1, "exactly one claim wins");
+  assert.deepEqual([x, y].find((r) => !r.ok), { ok: false, reason: "held" });
+  assert.equal((await db.all(db.k.selectFrom("worker_leases").select("id").where("repo", "=", "app").where("number", "=", 51))).length, 1);
+});
+
+test("an opt-out racing a claim: the claim lands only while the repo is still open, and a refused claim writes nothing", async () => {
+  assert.equal(await setWorkerLane(db, "op", "racing", true), true);
+  const t = await tokenOf();
+  const [claim, closed] = await Promise.all([claimUnit(db, who(t), unitOf("racing", 1), "explore"), setWorkerLane(db, "op", "racing", false)]);
+  assert.equal(closed, true);
+  const rows = await leasesIn("racing");
+  if (claim.ok) assert.equal(rows.length, 1, "a claim that landed is one lease");
+  else {
+    assert.deepEqual(claim, { ok: false, reason: "lane-off" });
+    assert.equal(rows.length, 0, "a refused claim wrote nothing");
+  }
+});
+
+test("empty, null and invalid arguments are refused for every worker tool, with nothing written and the live lease untouched", async () => {
+  const t = await tokenOf();
+  const ok = await call(t.token, "worker_claim", { repo: REPO, number: 61, purpose: "explore" });
+  const lease = leaseId(textOf(ok));
+  const secret = field(textOf(ok), "secret");
+  const leasesBefore = await countOf("worker_leases");
+  const subsBefore = await countOf("worker_submissions");
+  const refused: [string, unknown, RegExp][] = [
+    ["worker_claim", null, /repo/],
+    ["worker_claim", [], /arguments must be an object/],
+    ["worker_claim", { repo: "", number: 62, purpose: "explore" }, /repo/],
+    ["worker_claim", { repo: REPO, number: 0, purpose: "explore" }, /item number/],
+    ["worker_claim", { repo: REPO, number: "62", purpose: "explore" }, /item number/],
+    ["worker_claim", { repo: REPO, number: 62.5, purpose: "explore" }, /item number/],
+    ["worker_claim", { repo: REPO, number: 62, purpose: "" }, /purpose/],
+    ["worker_claim", { repo: REPO, number: 62, purpose: "explore", extra: 1 }, /unknown argument "extra"/],
+    ["worker_heartbeat", { lease: 0, secret }, /lease/],
+    ["worker_heartbeat", { lease: "1", secret }, /lease/],
+    ["worker_heartbeat", { lease, secret: "" }, /secret/],
+    ["worker_heartbeat", { lease, secret, progress: "x".repeat(201) }, /progress/],
+    ["worker_release", { lease, secret, reason: "x".repeat(201) }, /reason/],
+    ["worker_submit", { lease, secret, summary: "   " }, /summary/],
+    ["worker_submit", { lease, secret, summary: "ok", patch: 5 }, /patch/],
+  ];
+  for (const [name, args, re] of refused) {
+    const r = await call(t.token, name, args);
+    assert.equal(r.isError, true, `${name} ${JSON.stringify(args)} is refused`);
+    assert.match(textOf(r), re);
+  }
+  assert.equal(await countOf("worker_leases"), leasesBefore, "no lease was written");
+  assert.equal(await countOf("worker_submissions"), subsBefore, "no submission was stored");
+  assert.equal((await leaseRow(lease))!.state, "active", "the live lease is untouched");
 });

@@ -65,7 +65,7 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
 
   let next = 3;
   let tokens: McpToken[] = [
-    { id: 2, label: "claude code", kind: "connector", canAnswer: false, canRun: false, createdAt: new Date(NOW - 3 * DAY).toISOString(), lastUsedAt: new Date(NOW - 40 * MIN).toISOString(), expiresAt: new Date(NOW + 87 * DAY).toISOString() },
+    { id: 2, label: "claude code", kind: "connector", canAnswer: false, canWork: false, canRun: false, createdAt: new Date(NOW - 3 * DAY).toISOString(), lastUsedAt: new Date(NOW - 40 * MIN).toISOString(), expiresAt: new Date(NOW + 87 * DAY).toISOString() },
   ];
   const settles = me.role !== "viewer";
   const list = () => ({ tokens: structuredClone(tokens), max: 5, path: "/mcp", answering: true });
@@ -173,12 +173,14 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
     },
     mcp: {
       tokens: () => wait(list()),
-      async create(label, answer = false) {
+      async create(label, answer = false, work = false) {
         if (me.role === "viewer") throw new Error("viewers cannot make agent tokens");
         if (answer && !settles) throw new Error("only operators and maintainers make tokens that send commands");
+        if (work && !settles) throw new Error("only operators and maintainers make work tokens");
+        if (work && answer) throw new Error("a work token cannot also send commands");
         if (tokens.length >= 5) throw new Error("you have 5 connector tokens; revoke one first");
         const id = next++;
-        tokens = [{ id, label: label.trim() || null, kind: "connector", canAnswer: answer, canRun: false, createdAt: new Date(NOW).toISOString(), lastUsedAt: null, expiresAt: new Date(NOW + (answer ? 7 : 90) * DAY).toISOString() }, ...tokens];
+        tokens = [{ id, label: label.trim() || null, kind: "connector", canAnswer: answer, canWork: work, canRun: false, createdAt: new Date(NOW).toISOString(), lastUsedAt: null, expiresAt: new Date(NOW + (answer || work ? 7 : 90) * DAY).toISOString() }, ...tokens];
         changed();
         return wait({ ...list(), id, ...service(id) });
       },

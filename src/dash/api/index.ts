@@ -264,6 +264,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/repos/:repo/switch", async (db, req) => await adm.repoSwitch(db, req, req.params.repo!)),
     post("/api/repos/:repo/switch", async (db, req) => await adm.flipRepoSwitch(db, req, req.params.repo!)),
     post("/api/repos/build-feature", adm.buildFeatureSwitch),
+    post("/api/repos/worker-lane", adm.workerLaneSwitch),
     post("/api/repos/merge-settings", adm.setMergeSettings),
     post("/api/repos/merge-dry-run", adm.setMergeDryRunRoute),
     { method: "POST", pattern: "/api/repos/merge-engine", operator: true, handler: ok(adm.setMergeEngineRoute) },
