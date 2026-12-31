@@ -623,6 +623,11 @@ export async function settingFresh(db: Db, key: string): Promise<string | undefi
   return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
 }
 
+/** The rows of `keys` in one read directly from the table, bypassing process and request snapshots. */
+export async function settingRowsFresh(db: Db, keys: readonly string[]): Promise<Map<string, string | null>> {
+  return new Map((await queryDb(db).all(settingsQuery(db, keys))).map((r) => [r.key, r.value] as const));
+}
+
 /** The stored values of `keys` in one read; keys without a row are left out. */
 export async function settings(db: Db, keys: string[]): Promise<Map<string, string>> {
   const snap = await servedOf(db, keys);

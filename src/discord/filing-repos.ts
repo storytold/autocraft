@@ -111,7 +111,11 @@ export async function addFilingRepo(db: Db, by: string, input: string, deps: { r
   const c = await appCoverage(owner, name, deps.mint);
   const mode: FilingMode = c.kind === "covered" ? "submit" : "link";
   const at = new Date().toISOString();
-  await saveFilingRepo(db, { owner, name, by, at, audit: { mode, ...(c.kind !== "covered" && { why: c.why }) } });
+  // The owner is checked again in the write that saves the row: an owner removed while GitHub was asked is refused here, not kept by this add.
+  await db.write(async () => {
+    if (!await ownerAllowed(db, owner)) throw new FilingRepoError(`${owner} is not an allowed owner of the GitHub App.`);
+    await saveFilingRepo(db, { owner, name, by, at, audit: { mode, ...(c.kind !== "covered" && { why: c.why }) } });
+  });
   await listRepoOwner(db, by, owner, "filing");
   return { owner, name, addedBy: by, addedAt: at, mode, ...(c.kind !== "covered" && { why: c.why }) };
 }
@@ -159,11 +163,16 @@ export async function modesOf(filing: FilingRepo[], app: boolean, covers: (owner
 
 /**
  * Removes a filing-only repo, `owner/name` or a bare name of the home owner's: owner and name must both match. Returns whether it
- * was on the list. Audited as `discord-filing-remove`.
+ * was on the list. Audited as `discord-filing-remove`. Refused (FilingRepoError) while a filing into that repo runs, in any process: the
+ * draft was checked against the list as it stood, so the list does not change under it; try again once it has ended.
  */
 export async function removeFilingRepo(db: Db, by: string, input: string): Promise<boolean> {
   const { owner, name } = splitSlug(input.trim());
-  return owner !== null && !!await removeFiling(db, by, owner, name);
+  if (owner === null) return false;
+  // A filing holds the repo under `owner/name` (a filing-only draft) or under its bare name (a draft of the home owner's); either refuses.
+  const removed = await removeFiling(db, by, owner, name, [`${owner}/${name}`.toLowerCase(), name.toLowerCase()]);
+  if (removed === "held") throw new FilingRepoError(`${owner}/${name} is being filed into right now; remove it once that filing has ended.`);
+  return !!removed;
 }
 
 /** The bot's select holds this many repos. */

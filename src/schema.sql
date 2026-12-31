@@ -435,6 +435,16 @@ CREATE TABLE IF NOT EXISTS discord_filed (
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS discord_filed_at ON discord_filed (at);
+-- Filings from Discord running now (src/data/discord/filing.ts holdFiling): a removal of their repo from the filing-only list is refused
+-- while a row holds it, from any process. `until` is when a hold lapses unless its filing ends first; a crashed filing's row holds nothing after it.
+-- `token` is the hold's own id: a filing releases only the row carrying its token, so a hold that lapsed and was taken again is not released by the old filing.
+CREATE TABLE IF NOT EXISTS discord_filing_holds (
+  draft TEXT PRIMARY KEY,  -- sha256 of the reporter, the repo, the title and the body; the draft text is not kept
+  repo TEXT NOT NULL,      -- the destination the draft is checked against, lowercase (`owner/name` or a filing-only name)
+  until TEXT NOT NULL,
+  token TEXT NOT NULL      -- random per hold (src/discord/file-issue.ts heldFiling)
+);
+CREATE INDEX IF NOT EXISTS discord_filing_holds_until ON discord_filing_holds (until);
 -- Counters of the public issue flow, for the Discord page's usage: one row per event, no text and no Discord ids. Rows older than 8 days are pruned.
 CREATE TABLE IF NOT EXISTS discord_events (
   at TEXT NOT NULL,

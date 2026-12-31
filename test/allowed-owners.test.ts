@@ -8,7 +8,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { ackRemovals, AllowedOwnerError, allowedOwners, allowOwner, installationEvent, removeOwner, sweepInstallations, unackedRemovals } from "../src/github/allowed-owners.ts";
+import { ackRemovals, AllowedOwnerError, allowedOwners, allowOwner, installationEvent, listRepoOwner, removeOwner, sweepInstallations, unackedRemovals } from "../src/github/allowed-owners.ts";
+import { addFilingRepo, FilingRepoError, filingRepos, removeFilingRepo } from "../src/discord/filing-repos.ts";
+import { AppNotInstalledError } from "../src/github/install-token.ts";
+import * as access from "../src/data/access/index.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -122,4 +125,40 @@ test("enforcement removes only installations it may, matching accounts by id", a
   await ackRemovals(db, "op");
   assert.equal(await installationEvent(db, "installation", { action: "created", installation: { id: 9, account: { login: "elsewhere", id: 900 } } }, { app, apiBase, log }), true);
   assert.equal((await unackedRemovals(db, Date.now() + 1000)).length, 0);
+});
+
+// A filing-only add reads GitHub between its owner check and its save; these tests remove or add the owner inside that gap.
+test("an owner removed while its filing-only add reads GitHub is not kept by that add: the add is refused and the removal stands", async () => {
+  await access.addAllowedOwners(db, [{ login: "raceowner" }], "op");
+  const read = async (owner: string, name: string) => ({ owner, name, private: false, hasIssues: true, archived: false });
+  const mint = async (owner: string): Promise<string> => {
+    await removeOwner(db, "op", "raceowner", null);
+    throw new AppNotInstalledError(owner);
+  };
+  await assert.rejects(addFilingRepo(db, "op", "raceowner/gap-repo", { read, mint }), (e: unknown) => e instanceof FilingRepoError && /is not an allowed owner/.test((e as Error).message));
+  assert.equal((await filingRepos(db)).some((r) => r.name === "gap-repo"), false, "no filing row was written");
+  assert.equal((await allowedOwners(db)).some((o) => o.login === "raceowner"), false, "the removal stands");
+});
+
+test("a filing-only repo keeps its owner on the list until the repo is removed; then the owner can go, and a new filing-only add under it is refused", async () => {
+  await access.addAllowedOwners(db, [{ login: "keepowner" }], "op");
+  const read = async (owner: string, name: string) => ({ owner, name, private: false, hasIssues: true, archived: false });
+  const mint = async (owner: string): Promise<string> => { throw new AppNotInstalledError(owner); };
+  await addFilingRepo(db, "op", "keepowner/kept-repo", { read, mint });
+  await assert.rejects(removeOwner(db, "op", "keepowner", null), (e: unknown) => e instanceof AllowedOwnerError && /filing-only repo kept-repo/.test((e as Error).message));
+  assert.equal(await removeFilingRepo(db, "op", "keepowner/kept-repo"), true);
+  assert.equal(await removeOwner(db, "op", "keepowner", null), true);
+  await assert.rejects(addFilingRepo(db, "op", "keepowner/later-repo", { read, mint }), (e: unknown) => e instanceof FilingRepoError && /is not an allowed owner/.test((e as Error).message));
+});
+
+test("a listing that follows a filing-only repo's removal does not bring its owner back onto the list", async () => {
+  await access.addAllowedOwners(db, [{ login: "other-owner" }, { login: "late-owner" }], "op");
+  const read = async (owner: string, name: string) => ({ owner, name, private: false, hasIssues: true, archived: false });
+  const mint = async (owner: string): Promise<string> => { throw new AppNotInstalledError(owner); };
+  await addFilingRepo(db, "op", "late-owner/late-repo", { read, mint });
+  // The repo and then its owner are removed after the add committed, before its post-commit listing reads the list.
+  assert.equal(await removeFilingRepo(db, "op", "late-owner/late-repo"), true);
+  assert.equal(await removeOwner(db, "op", "late-owner", null), true);
+  await listRepoOwner(db, "op", "late-owner", "filing", { app: null });
+  assert.equal((await allowedOwners(db)).some((o) => o.login === "late-owner"), false, "the owner stays off the list");
 });

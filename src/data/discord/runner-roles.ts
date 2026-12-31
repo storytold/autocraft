@@ -72,6 +72,13 @@ export async function changeRunnerRole(db: Db, guildId: string, roleId: string, 
     .onConflict((oc) => oc.columns(["guild_id", "role_id"]).doNothing()).returning("role_id"));
 }
 
+/** Whether `roleId` of `guildId` is one of the roles that allow connecting a restricted Task Runner. */
+export async function isRunnerRole(db: Db, guildId: string, roleId: string): Promise<boolean> {
+  const q = queryDb(db);
+  return !!await q.get(q.k.selectFrom("main.discord_runner_roles").select("role_id")
+    .where("guild_id", "=", guildId).where("role_id", "=", roleId).limit(1));
+}
+
 /** Whether any channel allows `/autocraft runner` commands and any role is allowed: with either missing, nobody can connect. */
 export async function runnerConnectConfigured(db: Db): Promise<boolean> {
   const q = queryDb(db);

@@ -49,7 +49,7 @@ test("a filing-only repo is offered and filed into as the app under its owner, a
     mint: async (owner, repo) => { minted.push(`${owner}/${repo}`); return "ghs_install"; },
     exec: (async (_cmd, args) => { ran.push({ args }); return { code: 0, stdout: args[1] === "create" ? "https://github.com/example-studio/sketchpad/issues/7701\n" : "", stderr: "" }; }) as NonNullable<FileHooks["exec"]>,
   };
-  const ask = { reporter: "rep", reporterName: "@ana_1", repo: "sketchpad", title: "Brush lags", body: "Large brushes lag on a 4K canvas.", kind: "bug" as const, drafted: false };
+  const ask = { reporter: "rep", reporterName: "@ana_1", repo: "sketchpad", destination: "example-studio/sketchpad", title: "Brush lags", body: "Large brushes lag on a 4K canvas.", kind: "bug" as const, drafted: false };
   assert.equal((await fileAsBot({ db, log: () => {} }, ask, bot)).status, "filed");
   assert.ok(ran.every((r) => r.args[r.args.indexOf("--repo") + 1] === "example-studio/sketchpad"), "the issue and its label go to the filing owner's repo");
   assert.ok(minted.length > 0 && minted.every((m) => m === "example-studio/sketchpad"));
@@ -88,4 +88,26 @@ test("a hidden tracked repo is not offered or filed into, but stays tracked and 
   assert.equal((await offerState(db)).repos.find((r) => r.name === "lumen")?.offered, false);
   await setOffered(db, "op", "lumen", true);
   assert.ok((await botRepos(db)).some((r) => r.name === "lumen"));
+});
+
+test("a draft writes only to the repo the reporter chose: after the catalog names another owner's repo of that name, Submit for me refuses and calls GitHub for nothing", async () => {
+  await addFilingRepo(db, "op", "example-studio/canvas", { read, mint });
+  const ran: string[][] = [];
+  const bot: Pick<FileHooks, "judge"> & { mint: (owner: string, repo: string) => Promise<string>; exec: NonNullable<FileHooks["exec"]> } = {
+    judge: { jev: async () => 0.05, haiku: async () => false },
+    mint: async () => "ghs_install",
+    exec: (async (_cmd, args) => { ran.push(args); return { code: 0, stdout: "https://github.com/x/canvas/issues/5\n", stderr: "" }; }) as NonNullable<FileHooks["exec"]>,
+  };
+  const ask = { reporter: "rep9", reporterName: "@ben_2", repo: "canvas", destination: "example-studio/canvas", title: "Pan stutters", body: "Panning stutters on Linux.", kind: "bug" as const, drafted: false };
+  // The catalog changes while the draft is live: the same name, another owner.
+  await removeFilingRepo(db, "op", "example-studio/canvas");
+  await addFilingRepo(db, "op", "another-org/canvas", { read, mint });
+  const refused = await fileAsBot({ db, log: () => {} }, ask, bot);
+  assert.equal(refused.status, "refused");
+  assert.match((refused as { reason: string }).reason, /has changed since you chose it/);
+  assert.equal(ran.length, 0, "no GitHub call: nothing was filed anywhere");
+  // A draft that showed the repo the catalog now names files there, and only there.
+  assert.equal((await fileAsBot({ db, log: () => {} }, { ...ask, destination: "another-org/canvas" }, bot)).status, "filed");
+  assert.ok(ran.length > 0 && ran.every((a) => a[a.indexOf("--repo") + 1] === "another-org/canvas"));
+  await removeFilingRepo(db, "op", "another-org/canvas");
 });

@@ -12,8 +12,9 @@ import { Interactions } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import type { DiscordRest, EditBody } from "../src/discord/rest.ts";
 import { createLinkCode, loginOf } from "../src/discord/links.ts";
-import { runRoleGrants, setRoleConfig, type RoleRest } from "../src/discord/role-panel.ts";
-import { saveChannels } from "../src/data/discord/index.ts";
+import { COMMUNITY_MANAGER_ROLE, ROLE_ID_KEY, runRoleGrants, setRoleConfig, type RoleRest } from "../src/discord/role-panel.ts";
+import { saveChannels, setRunnerRoles } from "../src/data/discord/index.ts";
+import { writeSetting } from "../src/data/control/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -38,10 +39,12 @@ const deps: VerifyDeps = {
   check: async (_db, who) => ({ merged: who.login === "merger", via: "search" }),
 };
 const granted: { guild: string; user: string; role: string }[] = [];
+// Members' roles by user id (default none); every user the bot asks about is recorded.
+const members = new Map<string, string[] | null>(), reads: string[] = [];
 const rest: RoleRest = {
   async createMessage() { return { id: "m" }; }, async editMessage() {}, async deleteMessage() {}, async pinMessage() {},
   async addMemberRole(guild, user, role) { granted.push({ guild, user, role }); },
-  async memberRoles() { return []; },
+  async memberRoles(_guild, user) { reads.push(user); return members.has(user) ? members.get(user)! : []; },
   async guildRole() { return { permissions: "0", managed: false }; },
 };
 
@@ -134,4 +137,88 @@ test("every open request is carried out, not only the first page", async () => {
   }
   assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 25);
   assert.equal(granted.length, 25);
+});
+
+test("a role setting saved before the refusals existed is refused on the deferred grant too; an ordinary one still grants", async () => {
+  const logs: string[] = [];
+  const legacy = (roleId: string) => db.write(async () => { await writeSetting(db, ROLE_ID_KEY, roleId); });
+  await legacy(COMMUNITY_MANAGER_ROLE);
+  granted.length = 0;
+  const { cookie, githubUrl } = await throughDiscord();
+  const code = github.issueCode("merger", param(githubUrl, "code_challenge"), param(githubUrl, "redirect_uri"));
+  assert.equal((await go("GET", `/verify/callback?code=${code}&state=${param(githubUrl, "state")}`, cookie)).r.redirect, "/verify/done");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => logs.push(l), () => now), 1);
+  assert.deepEqual(granted, [], "nothing was granted");
+  assert.match(logs.join("\n"), /is not given/);
+  assert.deepEqual((await go("GET", "/verify/status", cookie)).r.json, { result: "unsafe-role" });
+
+  await legacy(ROLE);
+  await flowAs("merger");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 1);
+  assert.deepEqual(granted, [{ guild: GUILD, user: USER, role: ROLE }]);
+});
+
+test("a contributor role that also admits a restricted Task Runner is refused on the deferred grant; once it no longer does, the same role grants", async () => {
+  const logs: string[] = [];
+  await db.write(async () => { await writeSetting(db, ROLE_ID_KEY, ROLE); });
+  await setRunnerRoles(db, GUILD, [ROLE]);
+  granted.length = 0;
+  const { cookie, githubUrl } = await throughDiscord();
+  const code = github.issueCode("merger", param(githubUrl, "code_challenge"), param(githubUrl, "redirect_uri"));
+  assert.equal((await go("GET", `/verify/callback?code=${code}&state=${param(githubUrl, "state")}`, cookie)).r.redirect, "/verify/done");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => logs.push(l), () => now), 1);
+  assert.deepEqual(granted, [], "nothing was granted");
+  assert.match(logs.join("\n"), /connect a Task Runner/);
+  assert.deepEqual((await go("GET", "/verify/status", cookie)).r.json, { result: "unsafe-role" });
+
+  await setRunnerRoles(db, GUILD, []);
+  await flowAs("merger");
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 1);
+  assert.deepEqual(granted, [{ guild: GUILD, user: USER, role: ROLE }]);
+});
+
+test("turning the panel off answers every open request off and grants none, whatever the member's roles; a request made once it is set again is granted", async () => {
+  granted.length = 0;
+  reads.length = 0;
+  const at = new Date(now).toISOString();
+  const request = (id: string, user: string) => db.run(db.k.insertInto("main.discord_role_grants").values({ id, user_sealed: keys.sealText(user, `discord_role_grants:${id}`), user_hash: keys.hash("author", user), login: "merger", requested_at: at }));
+  const HAS = "400000000000000001", OUTSIDE = "400000000000000002", PLAIN = "400000000000000003", LATER = "400000000000000004";
+  members.set(HAS, [ROLE]);
+  members.set(OUTSIDE, null);
+  for (const [id, user] of [["r1", HAS], ["r2", OUTSIDE], ["r3", PLAIN]] as const) await request(id, user);
+
+  await setRoleConfig(db, "test", null);
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 3);
+  assert.deepEqual(granted, [], "nothing was granted");
+  assert.deepEqual(reads, [], "no member was looked up while the panel is off");
+  for (const id of ["r1", "r2", "r3"]) assert.equal((await db.get(db.k.selectFrom("main.discord_role_grants").select("result").where("id", "=", id)))?.result, "off");
+
+  await setRoleConfig(db, "test", { channelId: CHANNEL, roleId: ROLE });
+  await request("r4", LATER);
+  assert.equal(await runRoleGrants(db, keys, rest, (l) => assert.fail(l), () => now), 1);
+  assert.deepEqual(granted, [{ guild: GUILD, user: LATER, role: ROLE }]);
+  for (const id of ["r1", "r2", "r3"]) assert.equal((await db.get(db.k.selectFrom("main.discord_role_grants").select("result").where("id", "=", id)))?.result, "off", "an answer is not changed");
+  members.clear();
+});
+
+test("a panel reconfigured while a deferred request checks its role grants neither the old nor the new role", async () => {
+  granted.length = 0;
+  const at = new Date(now).toISOString();
+  for (const id of ["changed-1", "changed-2"]) await db.run(db.k.insertInto("main.discord_role_grants").values({ id, user_sealed: keys.sealText(USER, `discord_role_grants:${id}`), user_hash: keys.hash("author", USER), login: "merger", requested_at: at }));
+  const nextRole = "100000000000000004";
+  let checked = false;
+  const racing: RoleRest = { ...rest, async guildRole() {
+    if (!checked) {
+      checked = true;
+      await setRoleConfig(db, "test", { channelId: CHANNEL, roleId: nextRole });
+    }
+    return { permissions: "0", managed: false };
+  } };
+  try {
+    assert.equal(await runRoleGrants(db, keys, racing, (l) => assert.fail(l), () => now), 2);
+    assert.deepEqual(granted, [], "no role was granted under the changed configuration");
+    for (const id of ["changed-1", "changed-2"]) assert.equal((await db.get(db.k.selectFrom("main.discord_role_grants").select("result").where("id", "=", id)))?.result, "changed");
+  } finally {
+    await setRoleConfig(db, "test", { channelId: CHANNEL, roleId: ROLE });
+  }
 });

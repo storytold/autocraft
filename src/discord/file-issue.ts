@@ -1,6 +1,7 @@
 // Filing a drafted issue from Discord under the person's own GitHub account: the reporter sign-in, the junk check and
 // the limits. The Discord flow (src/discord/issue-new.ts) calls fileIssue() when the person presses File it.
 // The reporter's token set is kept by src/discord/reporter.ts; the sign-in routes are src/dash/server/reporter-signin.ts.
+import { createHash, randomUUID } from "node:crypto";
 import { jevAvailable } from "../agents/jev.ts";
 import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { envVar } from "../env.ts";
@@ -20,7 +21,7 @@ import { jevJunk, junkBand, junkState, parseJunk, type JunkAsk } from "./junk-as
 import { failReporter, forgetReporterRow, newReporterState, reporterToken } from "./reporter.ts";
 import type { Db } from "../db/index.ts";
 import { countAudit } from "../data/control/index.ts";
-import { filingRefusal, loadFilingCounts, releaseFiling, reserveFiling, setFiledNumber, setFoundNumber } from "../data/discord/index.ts";
+import { filingRefusal, FILING_HOLD_MS, holdFiling, loadFilingCounts, releaseFiling, releaseFilingHold, reserveFiling, setFiledNumber, setFoundNumber } from "../data/discord/index.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
 import { BOT_FILED_MARK, DISCORD_TAKE_WAIT_MS } from "./limits.ts";
 
@@ -128,7 +129,35 @@ async function secretsOf(db: Db, env = process.env): Promise<{ box: TokenBox; pr
 const recordFiled = async (db: Db, s: { slot: number; repo: string; login: string; reporter: string }, made: FiledIssue): Promise<void> =>
   made.found === undefined ? await setFiledNumber(db, s.slot, made.number) : await setFoundNumber(db, { ...s, since: made.found, number: made.number });
 
+/** Refused while the same draft is already being filed by a press of this person: the second press files nothing. */
+export const ALREADY_FILING = "This draft is already being filed.";
+
+/**
+ * The draft and its destination are held in the database for the whole filing (discord_filing_holds), so a second press of the same draft
+ * is refused and the destination cannot leave the list under it, from any process. A filing that crashed lapses its hold after
+ * FILING_HOLD_MS. Draft text is hashed; it is not kept.
+ */
+async function heldFiling<T extends { status: string }>(db: Db, req: { reporter: string; repo: string; title: string; body: string }, destination: string, run: () => Promise<T>): Promise<T | { status: "refused"; reason: string }> {
+  const draft = createHash("sha256").update(JSON.stringify([req.reporter, req.repo.toLowerCase(), req.title, req.body])).digest("hex");
+  const token = randomUUID();
+  const now = Date.now();
+  const held = await holdFiling(db, { draft, repo: destination.toLowerCase(), token, nowIso: new Date(now).toISOString(), untilIso: new Date(now + FILING_HOLD_MS).toISOString() });
+  if (!held) return { status: "refused", reason: ALREADY_FILING };
+  try {
+    return await run();
+  } finally {
+    // A release that fails leaves the row to lapse on its own (FILING_HOLD_MS); the filing's answer stands and the error does not replace it.
+    await releaseFilingHold(db, draft, token).catch(() => {});
+  }
+}
+
 export async function fileIssue(deps: FileDeps, req: FileRequest, hooks: FileHooks = {}): Promise<FileResult> {
+  const title = req.title.replace(/\s+/g, " ").trim();
+  const body = req.body.trim();
+  return await heldFiling(deps.db, { reporter: req.reporter, repo: req.repo, title, body }, req.repo, () => fileIssueHeld(deps, req, hooks));
+}
+
+async function fileIssueHeld(deps: FileDeps, req: FileRequest, hooks: FileHooks): Promise<FileResult> {
   const { db, log } = deps;
   const now = (hooks.now ?? Date.now)();
   const title = req.title.replace(/\s+/g, " ").trim();
@@ -200,6 +229,8 @@ export async function forgetReporter(db: Db, reporter: string): Promise<boolean>
 // ---- Submit for me: the GitHub App files the draft ---------------------------------------------------------------
 
 export type BotRequest = FileRequest & {
+  /** The repo the draft showed, `owner/name` (botSlug when the reporter chose it). The write goes only there: a catalog entry that now names another repo refuses. */
+  destination: string;
   /** The Discord name the issue credits (display name, else user name). */
   reporterName: string;
   /** Whether a model wrote the draft: it decides the note line. */
@@ -232,12 +263,16 @@ export async function botRefusal(db: Db, reporter: string, repo: string, now: nu
 
 /** "Submit for me": the GitHub App files the draft, crediting the Discord reporter. Same limits (counted per Discord person) and junk check as fileIssue. */
 export async function fileAsBot(deps: FileDeps, req: BotRequest, hooks: Pick<FileHooks, "exec" | "now" | "judge"> & { mint?: (owner: string, repo: string) => Promise<string> } = {}): Promise<BotResult> {
-  const { db, log } = deps;
-  const now = (hooks.now ?? Date.now)();
   const title = req.title.replace(/\s+/g, " ").trim();
   const body = req.body.trim();
   if (!title || !body) return { status: "refused", reason: "The title and the description must not be empty." };
   if (title.length > TITLE_MAX) return { status: "refused", reason: "The title is too long." };
+  return await heldFiling(deps.db, { reporter: req.reporter, repo: req.repo, title, body }, req.destination, () => fileAsBotHeld(deps, req, hooks, title, body));
+}
+
+async function fileAsBotHeld(deps: FileDeps, req: BotRequest, hooks: Pick<FileHooks, "exec" | "now" | "judge"> & { mint?: (owner: string, repo: string) => Promise<string> }, title: string, body: string): Promise<BotResult> {
+  const { db, log } = deps;
+  const now = (hooks.now ?? Date.now)();
   const why = await botRefusal(db, req.reporter, req.repo, now);
   if (why) return { status: "refused", reason: why };
   // The slot is reserved in one statement that counts the limits again, so parallel presses never pass a limit together; every failure below frees it.
@@ -253,6 +288,8 @@ export async function fileAsBot(deps: FileDeps, req: BotRequest, hooks: Pick<Fil
     if (junk === "unknown") return { status: "refused", reason: JUNK_UNKNOWN };
     const g = await guardBotFiling(db, req.repo);
     if ("refused" in g) return { status: "refused", reason: "Filing from Discord is not set up." };
+    // Revalidated here, after the last await before the write: the guard's owner and name are the repo the write goes to.
+    if (`${g.owner}/${g.ghName}`.toLowerCase() !== req.destination.toLowerCase()) return { status: "refused", reason: "The repo for this draft has changed since you chose it, so nothing was filed. Start again with /autocraft report." };
     const run = hooks.exec ?? defaultExec;
     const w = { db, login: "discord", now: () => now, ...(hooks.mint && { mint: hooks.mint }) };
     const note: Note = req.drafted ? { by: "model", kind: "issue", model: "haiku" } : { by: "fixed" };

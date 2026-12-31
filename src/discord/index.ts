@@ -22,6 +22,7 @@ import { forgetLink } from "./links.ts";
 import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
 import { installRunnerCommands, watchRunnerMembers } from "./runner-connect.ts";
+import { installConfigCommands } from "./config-commands.ts";
 import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
 import { Alerts, installAlertCommands, type DmRest } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
@@ -135,6 +136,7 @@ export function installInteractions(ix: Interactions, d: InteractionDeps): void 
   installSearchCommands(ix, { db, keys, search });
   installAccountCommands(ix, { db, keys });
   installRunnerCommands(ix, { db, keys, baseUrl });
+  installConfigCommands(ix, { db, keys });
   installPanel(ix, db, installIssueNew(ix, { db, keys, search, log }));
   installAlertCommands(ix, d.alerts);
   installRolePanel(ix, { db, keys, rest: d.rest, log, baseUrl, ...(d.roleCheck && { check: d.roleCheck }) });
@@ -329,7 +331,8 @@ async function discord(args: string[]): Promise<void> {
     console.log(r.mode === "submit" ? `the Discord bot files into ${r.owner}/${r.name} as the GitHub App (Submit for me)`
       : `the Discord bot offers ${r.owner}/${r.name} link only (${(r.why ?? "the GitHub App does not cover it").replace(/\.$/, "")}): drafts get only the GitHub link until the app covers it`);
   } else if (sub === "filing" && a === "remove" && b) {
-    if (!await removeFilingRepo(db, "cli", b)) die(`${b} is not a filing-only repo`);
+    const removed = await removeFilingRepo(db, "cli", b).catch((e: Error) => die(e instanceof FilingRepoError ? e.message : `removing failed: ${e.message}`));
+    if (!removed) die(`${b} is not a filing-only repo`);
     console.log(`the Discord bot no longer files into ${b}`);
   } else if (sub === "offer" && a === "list") {
     const o = await offerState(db);

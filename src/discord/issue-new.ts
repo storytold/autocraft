@@ -70,6 +70,8 @@ export async function dropIssueTexts(db: Db, all = false): Promise<void> {
 type Session = {
   /** `repo`: the name the bot offers the repo by (botRepo); `shown`: how people and models see it (botShown). */
   user: string; repo: string; shown: string; repoUrl: string; expires: number;
+  /** The repo the person chose, `owner/name` (botSlug): the draft, its link and Submit for me all go there; set with `repo`, never changed after. */
+  destination: string;
   title: string; description: string;
   matches: Match[]; questions: FollowUpId[]; capped: boolean;
   /** The follow-up questions call started at submit: `chosen` is set when it ends; kept in memory with the session only. */
@@ -221,7 +223,7 @@ export class IssueNew {
     if (!call.userId) return void (await call.reply({ content: "Something went wrong. Try again in a moment." }));
     const sid = randomBytes(6).toString("base64url");
     this.#sessions.set(sid, {
-      user: call.userId, repo: "", shown: "", repoUrl: "", expires: this.#now() + SESSION_MS,
+      user: call.userId, repo: "", shown: "", repoUrl: "", destination: "", expires: this.#now() + SESSION_MS,
       title: "", description: "", matches: [], questions: [], capped: false, answers: [], stage: "form", calls: 0, kind: kind ?? "bug", chosen: kind, filing: false, counted: false,
       drafted: false, bot: false, name: call.userName ?? "", attachments: [],
     });
@@ -252,7 +254,7 @@ export class IssueNew {
     if (!repo || !description) return void (await call.edit({ content: "Pick an app and describe the problem. Start again with /autocraft report." }));
     const userKey = keys.hash("author", s.user), channelKey = keys.hash("channel", call.interaction.channel_id ?? "?");
     if (!this.#d.search.allow(userKey, channelKey)) return void (await call.edit({ content: "Too many searches just now. Try again in a minute." }));
-    s.repo = repo.name; s.shown = botShown(repo); s.repoUrl = `https://github.com/${botSlug(repo)}`;
+    s.repo = repo.name; s.shown = botShown(repo); s.repoUrl = `https://github.com/${botSlug(repo)}`; s.destination = botSlug(repo);
     s.description = description; s.title = titleOf(description);
     s.attachments = this.#store ? (call.files().screenshots ?? []).slice(0, MAX_SCREENSHOTS).map((a) => ({ url: a.url, filename: a.filename, contentType: a.content_type ?? "", size: Number(a.size) || 0 })) : [];
     await recordEvent(db, "started", this.#d.log, this.#now());
@@ -455,7 +457,7 @@ export class IssueNew {
       const repo = s.bot ? await botRepo(this.#d.db, s.repo) : null;
       if (!s.bot || (repo?.filingOnly && !(await (this.#d.covers ?? appCovers)(repo.owner, repo.name)).covered)) return void (await linkReply(LINK_ONLY));
       const r = await (this.#d.fileBot ?? fileAsBot)({ db: this.#d.db, log }, {
-        reporter: keys.hash("author", s.user), reporterName: s.name || call.userName || "", repo: s.repo, title: s.draft.title, body: s.draft.body, kind: s.kind, drafted: s.drafted, junkChecked: !s.edited,
+        reporter: keys.hash("author", s.user), reporterName: s.name || call.userName || "", repo: s.repo, destination: s.destination, title: s.draft.title, body: s.draft.body, kind: s.kind, drafted: s.drafted, junkChecked: !s.edited,
         ...(attach && { attach }),
       });
       if (r.status === "filed") {

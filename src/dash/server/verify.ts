@@ -129,6 +129,7 @@ function resultTexts(login: string): Record<string, string> {
     forbidden: t("AutoCraft can't give the contributor role yet. A server admin needs to let it manage that role."),
     failed: t("Discord did not accept the change. Try again in a few minutes."),
     off: t("The contributor role is not set up on this server."),
+    changed: t("The contributor role changed while you verified. Please start again."),
     "unsafe-role": t("The contributor role is not set up on this server."),
     pending: t("Your request is in: the role will appear in Discord shortly."),
   };

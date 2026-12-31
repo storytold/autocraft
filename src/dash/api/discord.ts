@@ -249,7 +249,7 @@ export async function removeFiling(db: Db, req: Req): Promise<DiscordSetup> {
   operator(req);
   const repo = body(req).repo;
   if (typeof repo !== "string") throw new HttpError(400, "repo is required");
-  if (!await removeFilingRepo(db, req.user.login, repo)) throw new HttpError(404, "not a filing-only repo");
+  if (!await removeFilingRepo(db, req.user.login, repo).catch((e: unknown) => { throw e instanceof FilingRepoError ? new HttpError(409, e.message) : e; })) throw new HttpError(404, "not a filing-only repo");
   return await setupOf(db);
 }
 

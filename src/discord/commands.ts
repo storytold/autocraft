@@ -135,6 +135,7 @@ function helpSections(): string[] {
       t("`/autocraft status` alone shows counts for the public repos"),
     ],
     [`**${t("Commands")}** ${t("(linked account with write access)")}`, ...atHelp(), ...doHelp()],
+    [`**${t("Community Managers")}**`, t("`/autocraft config` sets this channel's switches and AutoCraft's Discord settings; no AutoCraft login is needed")],
     [
       `**${t("Your account")}**`,
       t("`/autocraft account action:link code:<code>` links your AutoCraft login (code: Link Discord in the dashboard menu)"),

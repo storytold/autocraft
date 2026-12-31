@@ -151,7 +151,11 @@ export async function listRepoOwner(db: Db, by: string, owner: string, reason: "
   let acct: { id: number; login: string } | null = null;
   try { acct = app ? await accountByLogin(app, owner, deps) : null; } catch { acct = null; }
   if (acct && owners.some((o) => o.accountId === acct.id)) return;
-  await insertOwner(db, by, { login: acct?.login ?? owner, accountId: acct?.id ?? null }, { with: reason });
+  // Checked again in the write that lists the owner: a repo removed while GitHub was read takes its owner off the list for good.
+  await db.write(async () => {
+    if (!(await keptRepos(db)).some((r) => lower(r.owner) === lower(owner))) return;
+    await insertOwner(db, by, { login: acct?.login ?? owner, accountId: acct?.id ?? null }, { with: reason });
+  });
 }
 
 /**
@@ -176,6 +180,9 @@ export async function removeOwner(db: Db, by: string, login: string, app: AppSec
     if (covered) throw new AllowedOwnerError(`${row.login}'s installation covers ${covered}, so it stays an allowed owner.`);
   }
   await db.write(async () => {
+    // Checked again in this write: a filing-only repo of this owner added while GitHub was read above keeps the owner.
+    const filing = (await discord.listFilingRepos(db)).find((f) => lower(f.owner) === lower(row.login));
+    if (filing) throw new AllowedOwnerError(`${row.login} owns the filing-only repo ${filing.name}, so it stays an allowed owner.`);
     await access.removeAllowedOwner(db, row.login);
     await audit(db, by, "app-owner-remove", row.login, { accountId: row.accountId });
   });
