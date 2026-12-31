@@ -525,3 +525,42 @@ test("empty, null and invalid arguments are refused for every worker tool, with 
   assert.equal(await countOf("worker_submissions"), subsBefore, "no submission was stored");
   assert.equal((await leaseRow(lease))!.state, "active", "the live lease is untouched");
 });
+
+test("a demoted holder's lease ends at its next call: heartbeat and submit are refused, nothing is stored, and the unit is free", async () => {
+  const t = await tokenOf();
+  await setWorkerLane(db, "op", "elsewhere", true);
+  const unit = unitOf("elsewhere", 50);
+  const claim = await claimUnit(db, who(t), unit, "explore");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  await setRole(db, "cli", t.login, "viewer");
+  assert.deepEqual(await heartbeat(db, who(t), claim.lease, claim.secret, "still going"), { ok: false, reason: "ended" }, "a demoted holder cannot keep its lease");
+  assert.deepEqual(await submit(db, who(t), claim.lease, claim.secret, { summary: "late", patch: null }), { ok: false, reason: "ended" }, "nor hand a result over");
+  assert.equal((await leaseRow(claim.lease))!.state, "revoked");
+  assert.equal((await db.all(db.k.selectFrom("worker_submissions").select("id").where("lease_id", "=", claim.lease))).length, 0, "no submission was stored");
+  assert.equal((await claimUnit(db, who(await tokenOf()), unit, "explore")).ok, true, "the unit is free for a new claim");
+});
+
+test("a claim takes over a lease whose holder was demoted, without waiting for its expiry", async () => {
+  const t = await tokenOf();
+  await setWorkerLane(db, "op", "elsewhere", true);
+  const unit = unitOf("elsewhere", 51);
+  const claim = await claimUnit(db, who(t), unit, "explore");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  await setRole(db, "cli", t.login, "viewer");
+  const next = await claimUnit(db, who(await tokenOf()), unit, "explore");
+  assert.equal(next.ok, true, "the unit is taken over at once, while the old lease is still within its expiry");
+  if (!next.ok) return;
+  assert.equal(next.requeued, true);
+  assert.ok(next.lease > claim.lease, "under a larger fencing token");
+  assert.equal((await leaseRow(claim.lease))!.state, "revoked");
+  assert.deepEqual(await heartbeat(db, who(t), claim.lease, claim.secret, null), { ok: false, reason: "ended" }, "the demoted holder is refused after the takeover");
+});
+
+test("two opt-ins of one repo at once: one changes it, the other sees it already on", async () => {
+  await setWorkerLane(db, "op", "elsewhere", false);
+  const results = await Promise.all([setWorkerLane(db, "op", "elsewhere", true), setWorkerLane(db, "op", "elsewhere", true)]);
+  assert.deepEqual([...results].sort(), [false, true]);
+});
+

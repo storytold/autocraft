@@ -58,6 +58,13 @@ export async function touchLease(db: Db, id: number, nowMs: number, expiresAt: s
     .where("id", "=", id).where("state", "=", "active").where("expires_at", ">", at))).changes) === 1;
 }
 
+/** Ends an active lease as revoked, whatever its expiry: its holder no longer takes work (demoted, or its login gone). False when it is not active. */
+export async function revokeLease(db: Db, id: number, nowMs: number, reason: string): Promise<boolean> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("worker_leases").set({ state: "revoked", ended_at: iso(nowMs), end_reason: reason })
+    .where("id", "=", id).where("state", "=", "active"))).changes) === 1;
+}
+
 /** Ends an expired lease that is still marked active: its unit is free for the next claim. */
 export async function expireLease(db: Db, id: number, nowMs: number): Promise<boolean> {
   const q = queryDb(db);
