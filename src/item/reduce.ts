@@ -3,6 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { approverConfirmed, AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, holdsMerge, itemId, JUDGING_HOLD_MS, proposalOf, repairBranch, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
+import { WORKFLOWS_REASON } from "../core/rules.ts";
 import type { Command } from "../commands/contract.ts";
 import { acceptedOnYes, carries, carriesOnYes, carryCtx, carryOffered, refusalLasts, refusedHere, type CarryCtx } from "./carry-accept.ts";
 import type { Ask, By, Carry, Cause, DroppedRefusal, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
@@ -1252,7 +1253,8 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
         carryOut(it, task, block.detail, at, { kind: "cannot", rule: refused, detail: block.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX, ...(block.onHead && { onHead: true as const }) });
         return;
       }
-      if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
+      const stops = fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX });
+      if (!stops && !branchRefused(block.rule, block.detail)) return;
       // A refusal a person's yes would carry (the yes accepts the refused head) offers the carry as its recommendation.
       const offer = refused !== null && carriesOnYes(row, task, refused, carry);
       const cause = cannotCause(task, block, defaultHead);
@@ -1534,6 +1536,14 @@ function carryOnYes(it: Intent, f: Facts | null, q: Question | null | undefined,
 }
 
 /**
+ * GitHub refused the push for the branch itself, so no part of a fix can go there: it is asked whatever parts fixStops lists.
+ * A workflow refusal (`fork-workflows`, or WORKFLOWS_REASON on another branch) refuses only the change that holds the workflow files.
+ */
+function branchRefused(rule: CannotBlock["rule"], detail: string): boolean {
+  return rule === "cannot-push" && detail !== WORKFLOWS_REASON;
+}
+
+/**
  * A person's yes to the question of work a push refused for good dropped (Cause `decision` `carry`), or the same work sent in the
  * recommendation's words: it accepts the refused head as a yes to the refusal itself does (carryOnYes) and carries the PR. The work
  * the answer queued goes with it. A yes that cannot carry any more says why, and sends nothing while the push is still refused.
@@ -1623,7 +1633,9 @@ function carryRefused(it: Intent, c: Carry, why: string): void {
     updateRefused(it, c.task, r.model, r.landing, why);
     return;
   }
-  if (c.task.trigger.outsideOnly || !fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
+  if (c.task.trigger.outsideOnly) return;
+  const stops = fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft });
+  if (!stops && !branchRefused(r.rule, r.detail)) return;
   const block: CannotBlock = { rule: r.rule, detail: r.detail, ...(r.onHead && { onHead: true as const }) };
   it.asks.push({ kind: "cannot", text: `${cannotText(block, c.task)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id, ...(r.onHead && { onHead: true as const }) } });
 }
@@ -2202,7 +2214,7 @@ function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean)
  * review recommended them (the full review's recommendation, or a pre-merge finding in a file the PR changes) are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
  * - `cannot` (only a person can clear what stops it): recommended parts alone ask nothing; beside other parts, a fix with a try
  *   left (`triesLeft`) goes on with those only, so a blocker that needs the file asks then (the file may have been needed only
- *   for a part now listed).
+ *   for a part now listed). A refused branch is asked all the same (branchRefused).
  * - `failed-twice`: asks about the other parts only. AutoCraft's own fault (`own`) is tried again under new code (Tries.own), so
  *   its recommended parts stay planned and it asks.
  * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
