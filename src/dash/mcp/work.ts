@@ -162,7 +162,7 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
       // An operator holds every repo's permission by its role (src/dash/repo-access.ts `may`), so only a maintainer's write is checked live.
       const user = await env.user(true);
       if (snap.role === "maintainer" && !(await user.canWrite(key))) throw new HttpError(403, `no write access to ${repo}`);
-      const out = await work.claimUnit(env.db, who, unit, o.purpose as work.Purpose, Date.now(), { writable: true, snap });
+      const out = await work.claimUnit(env.db, who, unit, o.purpose as work.Purpose, Date.now, { writable: true, snap });
       if (!out.ok) {
         if (out.reason === "off") return { text: "New claims are switched off (the worker_claims setting). Heartbeats, releases and submissions still run.", isError: true };
         if (out.reason === "ineligible") throw new HttpError(403, "this credential no longer takes work: it was revoked, expired, or its login is no longer an operator or maintainer");

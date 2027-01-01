@@ -61,6 +61,13 @@ export type Refusal = "unknown" | "ended" | "expired" | "head-moved" | "lost";
 export type Lost = "item moved" | "item closed" | "repo untracked" | "permission withdrawn" | "permission expired" | "no identity";
 export type Holder = { tokenId: number; login: string };
 export type Unit = { repo: string; number: number };
+/**
+ * The clock a lease call reads. A call reads it twice: once when it begins (the early refusal, and the admission's grant age), and
+ * once inside its write, which is the one authoritative clock for that call: every lease check, mutation and new expiry in the write
+ * uses it, so a call that began before a lease's expiry and commits after it is refused as expired, and a claim that began while the
+ * holder was live takes over once the lease has expired at its commit. Injected, so a test can set both readings.
+ */
+export type Clock = () => number;
 /** Why a claim is refused. Nothing is written for any of them. */
 export type ClaimRefusal = "off" | "held" | "ineligible" | "lane-off" | "no-write" | "permission-expired" | "untracked" | "no-item" | "closed" | "item-changed" | "head-moved" | "no-head" | "permission-changed";
 /**
@@ -162,17 +169,18 @@ async function storedAdmission(db: Db, who: Holder, unit: Unit, nowMs: number): 
  * present and at the head the snapshot saw, and a PR at a valid head. The lease stores the item's kind and head, so the fencing
  * identity is the exact item that was admitted. Nothing is written when a claim is refused.
  */
-export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, nowMs = Date.now(), admission?: Admission): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean; head: string | null } | { ok: false; reason: ClaimRefusal }> {
+export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, clock: Clock = Date.now, admission?: Admission): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean; head: string | null } | { ok: false; reason: ClaimRefusal }> {
   const secret = `${SECRET_PREFIX}${randomBytes(32).toString("base64url")}`;
-  const at = iso(nowMs);
-  const ends = iso(nowMs + WORK_LEASE_MS);
   const name = unitName(unit);
   // Read before the write, so a change made while the caller checked its write access is seen inside the write.
-  const pre = admission ?? await storedAdmission(db, who, unit, nowMs);
+  const began = clock();
+  const pre = admission ?? await storedAdmission(db, who, unit, began);
   try {
     return await db.write(async () => {
-      // The write's own clock, read inside the lock: a grant's freshness is judged when the write lands, not when the claim began.
-      const committed = Date.now();
+      // The write's own clock, read inside the lock: the one clock for every check, the takeover and the new lease's expiry below.
+      const committed = clock();
+      const at = iso(committed);
+      const ends = iso(committed + WORK_LEASE_MS);
       // The table, not a snapshot the request may hold: a switch or opt-in changed a moment ago counts (freshConfig's rule for a guard).
       const c = await storedConfig(db, [SETTINGS.workerClaims.name, settingKey(REPO_SETTINGS.workerLane.name, unit.repo)]);
       if (!c.workerClaims) return { ok: false as const, reason: "off" as const };
@@ -195,17 +203,17 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
       const last = await data.latestLease(db, unit.repo, unit.number);
       let requeued = false;
       if (last?.state === "active") {
-        const live = Date.parse(last.expires_at) > nowMs;
+        const live = Date.parse(last.expires_at) > committed;
         const lost = lostBy(last, await snapshotUnit(db, last.login, unit), committed);
         if (!lost && live && (await takesWork(db, Number(last.token_id), committed))) return { ok: false as const, reason: "held" as const };
         if (lost) {
-          await data.revokeLease(db, last.id, nowMs, lost);
+          await data.revokeLease(db, last.id, committed, lost);
           await audit(db, who.login, "worker-revoke", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker", reason: lost, head: last.head_oid, nowHead: now.item.head_oid });
         } else if (live) {
-          await data.revokeLease(db, last.id, nowMs, "holder no longer takes work");
+          await data.revokeLease(db, last.id, committed, "holder no longer takes work");
           await audit(db, who.login, "worker-revoke", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker" });
         } else {
-          await data.expireLease(db, last.id, nowMs);
+          await data.expireLease(db, last.id, committed);
           await audit(db, who.login, "worker-expire", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker" });
         }
         requeued = true;
@@ -227,12 +235,15 @@ const sameHash = (a: string, b: string): boolean => {
   return x.length === y.length && timingSafeEqual(x, y);
 };
 
-/** The live lease a call proves: its id, secret and credential all match, and it is active and unexpired. Reads only. */
-async function holderOf(db: Db, who: Holder, lease: number, secret: string, nowMs: number): Promise<{ ok: true; row: data.LeaseRow } | { ok: false; reason: Refusal }> {
+/**
+ * The live lease a call proves at `at`: its id, secret and credential all match, and it is active and unexpired at `at`. Reads only.
+ * Called once before a call's write (at the call's begin clock, for an early refusal) and again inside the write (at its commit clock).
+ */
+async function holderAt(db: Db, who: Holder, lease: number, secret: string, at: number): Promise<{ ok: true; row: data.LeaseRow } | { ok: false; reason: Refusal }> {
   const row = await data.leaseById(db, lease);
   if (!row || Number(row.token_id) !== who.tokenId || !sameHash(row.secret_hash, sha256hex(secret))) return { ok: false, reason: "unknown" };
   if (row.state !== "active") return { ok: false, reason: "ended" };
-  if (Date.parse(row.expires_at) <= nowMs) return { ok: false, reason: "expired" };
+  if (Date.parse(row.expires_at) <= at) return { ok: false, reason: "expired" };
   return { ok: true, row };
 }
 
@@ -264,75 +275,81 @@ async function endIfLost(db: Db, who: Holder, row: data.LeaseRow, nowMs: number)
 }
 
 /**
- * Moves the holder's expiry on and records its progress line. An expired lease is refused before anything is written. The unit is read
- * inside the write: a lease that has lost its unit ends (`head-moved` for a moved head, else `lost`), and its holder's progress line is
- * not written.
+ * Moves the holder's expiry on and records its progress line. The lease is proved before the write at the begin clock, and again
+ * inside it at the commit clock: a lease that expired in between writes nothing, and is refused `expired`. The unit is read inside
+ * the write too: a lease that has lost its unit ends (`head-moved` for a moved head, else `lost`), and its progress line is not written.
  */
-export async function heartbeat(db: Db, who: Holder, lease: number, secret: string, progress: string | null, nowMs = Date.now()): Promise<{ ok: true; expiresAt: string } | { ok: false; reason: Refusal }> {
-  const found = await holderOf(db, who, lease, secret, nowMs);
+export async function heartbeat(db: Db, who: Holder, lease: number, secret: string, progress: string | null, clock: Clock = Date.now): Promise<{ ok: true; expiresAt: string } | { ok: false; reason: Refusal }> {
+  const found = await holderAt(db, who, lease, secret, clock());
   if (!found.ok) return found;
-  const ends = iso(nowMs + WORK_LEASE_MS);
-  const outcome = await db.write(async (): Promise<"ok" | Refusal> => {
-    // The write's own clock: a credential's expiry, and a grant's confirmation age, are judged when the write lands.
-    const committed = Date.now();
+  return await db.write(async (): Promise<{ ok: true; expiresAt: string } | { ok: false; reason: Refusal }> => {
+    // The write's own clock: every check, the touch and the new expiry below use it.
+    const committed = clock();
+    const inside = await holderAt(db, who, lease, secret, committed);
+    if (!inside.ok) return inside;
     if (!(await takesWork(db, who.tokenId, committed))) {
-      await revokeOfNoWork(db, who, found.row, committed);
-      return "ended";
+      await revokeOfNoWork(db, who, inside.row, committed);
+      return { ok: false, reason: "ended" };
     }
-    const lost = await endIfLost(db, who, found.row, committed);
-    if (lost !== null) return lost === "ended" ? "ended" : lost === "item moved" ? "head-moved" : "lost";
-    return (await data.touchLease(db, lease, nowMs, ends, progress)) ? "ok" : "ended";
+    const lost = await endIfLost(db, who, inside.row, committed);
+    if (lost !== null) return { ok: false, reason: lost === "ended" ? "ended" : lost === "item moved" ? "head-moved" : "lost" };
+    const ends = iso(committed + WORK_LEASE_MS);
+    return (await data.touchLease(db, lease, committed, ends, progress)) ? { ok: true, expiresAt: ends } : { ok: false, reason: "ended" };
   });
-  return outcome === "ok" ? { ok: true, expiresAt: ends } : { ok: false, reason: outcome };
 }
 
-/** Gives the unit up. An expired lease is not written to: it is already over. */
-export async function release(db: Db, who: Holder, lease: number, secret: string, reason: string, nowMs = Date.now()): Promise<{ ok: true } | { ok: false; reason: Refusal }> {
-  const found = await holderOf(db, who, lease, secret, nowMs);
+/** Gives the unit up. An expired lease, at the write's own clock, is not written to: it is already over. */
+export async function release(db: Db, who: Holder, lease: number, secret: string, reason: string, clock: Clock = Date.now): Promise<{ ok: true } | { ok: false; reason: Refusal }> {
+  const found = await holderAt(db, who, lease, secret, clock());
   if (!found.ok) return found;
   const done = await db.write(async () => {
-    const committed = Date.now();
+    const committed = clock();
+    const inside = await holderAt(db, who, lease, secret, committed);
+    if (!inside.ok) return inside.reason;
     if (!(await takesWork(db, who.tokenId, committed))) {
-      await revokeOfNoWork(db, who, found.row, committed);
-      return false;
+      await revokeOfNoWork(db, who, inside.row, committed);
+      return "ended" as const;
     }
-    const ended = await data.endLease(db, lease, "released", reason, nowMs);
-    if (ended) await audit(db, who.login, "worker-release", unitName(found.row), { lease, tokenId: who.tokenId, via: "mcp-worker", shadow: true });
-    return ended;
+    const ended = await data.endLease(db, lease, "released", reason, committed);
+    if (ended) await audit(db, who.login, "worker-release", unitName(inside.row), { lease, tokenId: who.tokenId, via: "mcp-worker", shadow: true });
+    return ended ? "ok" as const : "ended" as const;
   });
-  return done ? { ok: true } : { ok: false, reason: "ended" };
+  return done === "ok" ? { ok: true } : { ok: false, reason: done };
 }
 
 /**
  * Stores what the holder submitted as data and ends the lease, in one write. Shadow: nothing is published from it. The patch is
  * checked the way a build task's patch is (src/worker/patch.ts): its size, and no symlinks, binary content or paths outside the tree.
  * When the lease has lost its unit (lostBy) since the claim, the result is stored as `stale-head`, apart from current results; `lost`
- * says why (an old head, a closed item, an untracked repo, a withdrawn authority, or no identity).
+ * says why (an old head, a closed item, an untracked repo, a withdrawn authority, or no identity). An expired lease at the commit clock
+ * stores nothing, as in heartbeat.
  */
-export async function submit(db: Db, who: Holder, lease: number, secret: string, input: { summary: string; patch: string | null }, nowMs = Date.now()): Promise<{ ok: true; submission: number; stale: boolean; lost: Lost | null } | { ok: false; reason: Refusal }> {
+export async function submit(db: Db, who: Holder, lease: number, secret: string, input: { summary: string; patch: string | null }, clock: Clock = Date.now): Promise<{ ok: true; submission: number; stale: boolean; lost: Lost | null } | { ok: false; reason: Refusal }> {
   if (input.patch !== null) {
     if (Buffer.byteLength(input.patch) > PATCH_MAX_BYTES) throw new HttpError(400, "patch is larger than 1 MiB; a larger change cannot be submitted");
     const problem = patchProblem(input.patch);
     if (problem) throw new HttpError(400, `patch refused: ${problem}`);
   }
-  const found = await holderOf(db, who, lease, secret, nowMs);
+  const found = await holderAt(db, who, lease, secret, clock());
   if (!found.ok) return found;
   const patchSha = input.patch === null ? null : sha256hex(input.patch);
-  const done = await db.write(async () => {
-    const committed = Date.now();
+  const done = await db.write(async (): Promise<{ ok: true; submission: number; lost: Lost | null } | { ok: false; reason: Refusal }> => {
+    const committed = clock();
+    const inside = await holderAt(db, who, lease, secret, committed);
+    if (!inside.ok) return inside;
     if (!(await takesWork(db, who.tokenId, committed))) {
-      await revokeOfNoWork(db, who, found.row, committed);
-      return null;
+      await revokeOfNoWork(db, who, inside.row, committed);
+      return { ok: false, reason: "ended" };
     }
-    const snap = await standingOf(db, found.row);
-    const lost = lostBy(found.row, snap, committed);
-    const ended = await data.endLease(db, lease, "submitted", lost ? `submitted after it lost its unit: ${lost}` : "submitted", nowMs);
-    if (!ended) return null;
-    const submission = await data.insertSubmission(db, { lease_id: lease, token_id: who.tokenId, login: who.login, summary: input.summary, patch: input.patch, patch_sha256: patchSha, created_at: iso(nowMs), state: lost ? "stale-head" : "stored" });
-    await audit(db, who.login, "worker-submit", unitName(found.row), { lease, submission, head: found.row.head_oid, nowHead: snap.item?.head_oid ?? null, stale: lost !== null, lost, tokenId: who.tokenId, patchBytes: input.patch === null ? 0 : Buffer.byteLength(input.patch), patchSha256: patchSha, via: "mcp-worker", shadow: true });
-    return { submission, lost };
+    const snap = await standingOf(db, inside.row);
+    const lost = lostBy(inside.row, snap, committed);
+    const ended = await data.endLease(db, lease, "submitted", lost ? `submitted after it lost its unit: ${lost}` : "submitted", committed);
+    if (!ended) return { ok: false, reason: "ended" };
+    const submission = await data.insertSubmission(db, { lease_id: lease, token_id: who.tokenId, login: who.login, summary: input.summary, patch: input.patch, patch_sha256: patchSha, created_at: iso(committed), state: lost ? "stale-head" : "stored" });
+    await audit(db, who.login, "worker-submit", unitName(inside.row), { lease, submission, head: inside.row.head_oid, nowHead: snap.item?.head_oid ?? null, stale: lost !== null, lost, tokenId: who.tokenId, patchBytes: input.patch === null ? 0 : Buffer.byteLength(input.patch), patchSha256: patchSha, via: "mcp-worker", shadow: true });
+    return { ok: true, submission, lost };
   });
-  return done === null ? { ok: false, reason: "ended" } : { ok: true, submission: done.submission, stale: done.lost !== null, lost: done.lost };
+  return done.ok ? { ok: true, submission: done.submission, stale: done.lost !== null, lost: done.lost } : done;
 }
 
 /** Ends the active leases whose credential is gone. Run inside the write that removed the credential. */

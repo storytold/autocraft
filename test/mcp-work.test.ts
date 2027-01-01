@@ -24,7 +24,7 @@ import { startServer, WORK_BODY_LIMIT } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { REPO_SETTINGS, settingKey, writeSetting } from "../src/data/control/settings.ts";
 import { PATCH_MAX_BYTES } from "../src/worker/patch.ts";
-import { claimUnit, heartbeat, release, setWorkerLane, snapshotUnit, statusOf, submit, unitName, WORK_LEASE_MS, type Holder, type Unit } from "../src/work/leases.ts";
+import { claimUnit, heartbeat, release, setWorkerLane, snapshotUnit, statusOf, submit, unitName, WORK_LEASE_MS, type Clock, type Holder, type Unit } from "../src/work/leases.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { grantWrite } from "./helpers/writers.ts";
 import { ownersOnly, TEST_OWNER, trackRepo } from "./helpers/repos.ts";
@@ -61,6 +61,13 @@ for (const r of ["app", "expire", "fence", "revoke", "sweep", "switch"]) await w
 await db.run(db.k.insertInto("items").values(CLAIMED_REPOS.flatMap((repo) => Array.from({ length: 200 }, (_, i) => ({ repo, number: i + 1, kind: "issue", state: "OPEN" })))));
 
 const HOUR = 3_600_000;
+/** A clock that reads `ms` at every reading: a lease call's begin and commit clock, both set by the test. */
+const fixed = (ms: number): Clock => () => ms;
+/** A clock that reads the given instants in turn, then the last again: a call's begin reading, then its commit reading. */
+const ticks = (...ms: number[]): Clock => {
+  let i = 0;
+  return () => ms[Math.min(i++, ms.length - 1)]!;
+};
 const REPO = `${TEST_OWNER}/app`; // the home owner's tracked repo
 type Tok = { id: number; login: string; token: string; expiresAt: string };
 let seq = 0;
@@ -210,29 +217,29 @@ test("an expired lease writes nothing when its holder calls; the next claim take
   const next = await tokenOf();
   const t0 = Date.now() + HOUR;
   const unit = unitOf("expire", 3);
-  const first = await claimUnit(db, who(old), unit, "explore", t0);
+  const first = await claimUnit(db, who(old), unit, "explore", fixed(t0));
   assert.equal(first.ok, true);
   if (!first.ok) return;
   const before = await leaseRow(first.lease);
   const auditBefore = (await auditOf(unitName(unit))).length;
 
   const late = t0 + WORK_LEASE_MS + 1;
-  assert.deepEqual(await heartbeat(db, who(old), first.lease, first.secret, "late", late), { ok: false, reason: "expired" });
-  assert.deepEqual(await submit(db, who(old), first.lease, first.secret, { summary: "late", patch: null }, late), { ok: false, reason: "expired" });
-  assert.deepEqual(await release(db, who(old), first.lease, first.secret, "late", late), { ok: false, reason: "expired" });
+  assert.deepEqual(await heartbeat(db, who(old), first.lease, first.secret, "late", fixed(late)), { ok: false, reason: "expired" });
+  assert.deepEqual(await submit(db, who(old), first.lease, first.secret, { summary: "late", patch: null }, fixed(late)), { ok: false, reason: "expired" });
+  assert.deepEqual(await release(db, who(old), first.lease, first.secret, "late", fixed(late)), { ok: false, reason: "expired" });
   assert.deepEqual(await leaseRow(first.lease), before, "the expired lease is untouched");
   assert.equal((await auditOf(unitName(unit))).length, auditBefore, "no audit entry for the refused calls");
 
-  const taken = await claimUnit(db, who(next), unit, "explore", late);
+  const taken = await claimUnit(db, who(next), unit, "explore", fixed(late));
   assert.equal(taken.ok, true);
   if (!taken.ok) return;
   assert.equal(taken.requeued, true, "the unit was requeued");
   assert.ok(taken.lease > first.lease, "the new lease's fencing token is larger");
   assert.equal((await leaseRow(first.lease))!.state, "expired", "the old lease is ended by the takeover");
 
-  assert.deepEqual(await heartbeat(db, who(old), first.lease, first.secret, null, late + 1), { ok: false, reason: "ended" }, "the old holder is refused after the takeover");
-  assert.deepEqual(await submit(db, who(old), first.lease, first.secret, { summary: "stale", patch: null }, late + 1), { ok: false, reason: "ended" });
-  assert.equal((await heartbeat(db, who(next), taken.lease, taken.secret, null, late + 1)).ok, true, "the new holder is live");
+  assert.deepEqual(await heartbeat(db, who(old), first.lease, first.secret, null, fixed(late + 1)), { ok: false, reason: "ended" }, "the old holder is refused after the takeover");
+  assert.deepEqual(await submit(db, who(old), first.lease, first.secret, { summary: "stale", patch: null }, fixed(late + 1)), { ok: false, reason: "ended" });
+  assert.equal((await heartbeat(db, who(next), taken.lease, taken.secret, null, fixed(late + 1))).ok, true, "the new holder is live");
 });
 
 test("fencing: a stale holder's submission is refused, and only the live holder's is stored", async () => {
@@ -240,13 +247,13 @@ test("fencing: a stale holder's submission is refused, and only the live holder'
   const next = await tokenOf();
   const t0 = Date.now() + HOUR;
   const unit = unitOf("fence", 9);
-  const first = await claimUnit(db, who(old), unit, "fix-draft", t0);
+  const first = await claimUnit(db, who(old), unit, "fix-draft", fixed(t0));
   const late = t0 + WORK_LEASE_MS + 1;
-  const taken = await claimUnit(db, who(next), unit, "fix-draft", late);
+  const taken = await claimUnit(db, who(next), unit, "fix-draft", fixed(late));
   assert.ok(first.ok && taken.ok);
   if (!first.ok || !taken.ok) return;
-  assert.equal((await submit(db, who(old), first.lease, first.secret, { summary: "stale result", patch: null }, late)).ok, false);
-  assert.equal((await submit(db, who(next), taken.lease, taken.secret, { summary: "live result", patch: null }, late + 1)).ok, true);
+  assert.equal((await submit(db, who(old), first.lease, first.secret, { summary: "stale result", patch: null }, fixed(late))).ok, false);
+  assert.equal((await submit(db, who(next), taken.lease, taken.secret, { summary: "live result", patch: null }, fixed(late + 1))).ok, true);
   const stored = await db.all(db.k.selectFrom("worker_submissions").select(["lease_id", "summary"]).where("lease_id", "in", [first.lease, taken.lease]));
   assert.deepEqual(stored.map((s) => [Number(s.lease_id), s.summary]), [[taken.lease, "live result"]], "only the live holder's submission is stored");
 });
@@ -632,7 +639,7 @@ test("admission: a repo withdrawn between the snapshot and the write takes nothi
   const snap = await snapshotUnit(db, t.login, unit);
   assert.equal(snap.tracked, true);
   assert.deepEqual(await removeTrackedRepo(db, "withdrawn", "cli"), true);
-  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now(), { writable: true, snap }), { ok: false, reason: "untracked" });
+  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now, { writable: true, snap }), { ok: false, reason: "untracked" });
   assert.deepEqual(await leaseRowsOf("withdrawn", 1), [], "no lease was written");
 });
 
@@ -642,7 +649,7 @@ test("admission: a permission changed between the snapshot and the write takes n
   const unit = unitOf("app", 420);
   const snap = await snapshotUnit(db, t.login, unit);
   await savePermissions(db, [{ login: t.login, repo: "app", permission: "read", checkedAt: "2999-01-01T00:00:00.000Z" }]);
-  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now(), { writable: true, snap }), { ok: false, reason: "permission-changed" });
+  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now, { writable: true, snap }), { ok: false, reason: "permission-changed" });
   assert.deepEqual(await leaseRowsOf("app", 420), []);
 });
 
@@ -651,13 +658,13 @@ test("admission: a closed item, a moved head and a missing item each take nothin
   await seedItem("app", 421, { state: "OPEN" });
   const closedSnap = await snapshotUnit(db, t.login, unitOf("app", 421));
   await db.run(db.k.updateTable("items").set({ state: "CLOSED" }).where("repo", "=", "app").where("number", "=", 421));
-  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 421), "explore", Date.now(), { writable: true, snap: closedSnap }), { ok: false, reason: "closed" });
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 421), "explore", Date.now, { writable: true, snap: closedSnap }), { ok: false, reason: "closed" });
 
   await db.run(db.k.updateTable("items").set({ state: "OPEN" }).where("repo", "=", "app").where("number", "=", 421));
   await seedItem("app", 422, { kind: "pr", head: oid("aaa111") });
   const movedSnap = await snapshotUnit(db, t.login, unitOf("app", 422));
   await setHead(422, oid("bbb222"));
-  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 422), "fix-draft", Date.now(), { writable: true, snap: movedSnap }), { ok: false, reason: "head-moved" });
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 422), "fix-draft", Date.now, { writable: true, snap: movedSnap }), { ok: false, reason: "head-moved" });
 
   assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 423), "explore"), { ok: false, reason: "no-item" }, "no item with that number");
   await seedItem("shelf", 424);
@@ -689,8 +696,8 @@ test("admission: two valid claims of different units at once both take, each wit
   await seedItem("app", 440, { kind: "pr", head: oid("440") });
   await seedItem("app", 441, { kind: "pr", head: oid("441") });
   const [x, y] = await Promise.all([
-    claimUnit(db, who(a), unitOf("app", 440), "explore", Date.now(), { writable: true, snap: await snapshotUnit(db, a.login, unitOf("app", 440)) }),
-    claimUnit(db, who(b), unitOf("app", 441), "explore", Date.now(), { writable: true, snap: await snapshotUnit(db, b.login, unitOf("app", 441)) }),
+    claimUnit(db, who(a), unitOf("app", 440), "explore", Date.now, { writable: true, snap: await snapshotUnit(db, a.login, unitOf("app", 440)) }),
+    claimUnit(db, who(b), unitOf("app", 441), "explore", Date.now, { writable: true, snap: await snapshotUnit(db, b.login, unitOf("app", 441)) }),
   ]);
   assert.equal(x.ok, true);
   assert.equal(y.ok, true);
@@ -792,7 +799,7 @@ test("the current role decides: an operator demoted to maintainer takes work onc
   await db.run(db.k.updateTable("access").set({ role: "operator" }).where("login", "=", op.login));
   const snap = await snapshotUnit(db, op.login, unitOf("app", 483));
   await db.run(db.k.updateTable("access").set({ role: "maintainer" }).where("login", "=", op.login));
-  assert.deepEqual(await claimUnit(db, who(op), unitOf("app", 483), "explore", Date.now(), { writable: true, snap }), { ok: false, reason: "permission-changed" }, "admission bound to the operator role is not the maintainer's");
+  assert.deepEqual(await claimUnit(db, who(op), unitOf("app", 483), "explore", Date.now, { writable: true, snap }), { ok: false, reason: "permission-changed" }, "admission bound to the operator role is not the maintainer's");
   assert.deepEqual(await leaseRowsOf("app", 483), [], "nothing was written");
 
   await setRole(db, "cli", op.login, "viewer");
@@ -940,7 +947,7 @@ test("the commit reads a maintainer's confirmation at the write's own clock: a l
   const unit = unitOf("app", 513);
   const snap = await snapshotUnit(db, t.login, unit);
   await setChecked(t.login, "app", "2000-01-01T00:00:00.000Z");
-  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now(), { writable: true, snap }), { ok: false, reason: "permission-expired" });
+  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now, { writable: true, snap }), { ok: false, reason: "permission-expired" });
   assert.deepEqual(await leaseRowsOf("app", 513), [], "nothing was written");
 });
 
@@ -950,7 +957,7 @@ test("a grant's freshness is read at the write's own clock, not when the claim b
   const confirmed = Date.now() - PERM_READ_TTL - 1_000; // GitHub confirmed the grant just past the read window, by now
   await setChecked(t.login, "app", new Date(confirmed).toISOString());
   const began = confirmed + 1_000; // the claim began inside the window
-  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 514), "explore", began), { ok: false, reason: "permission-expired" });
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 514), "explore", ticks(began, Date.now())), { ok: false, reason: "permission-expired" });
   assert.deepEqual(await leaseRowsOf("app", 514), [], "nothing was written");
 });
 
@@ -1103,10 +1110,93 @@ test("a credential's expiry is read at the write's own clock: a claim, heartbeat
   await db.run(db.k.updateTable("mcp_tokens").set({ expires_at: new Date(Date.now() - 1_000).toISOString() }).where("id", "=", o.id));
   const began = Date.now() - 60_000;
 
-  assert.deepEqual(await claimUnit(db, who(o), unitOf("app", 535), "explore", began), { ok: false, reason: "ineligible" }, "a claim is refused at the write's clock");
-  assert.deepEqual(await heartbeat(db, who(o), a.lease, a.secret, null, began), { ok: false, reason: "ended" }, "a heartbeat is refused at the write's clock");
+  assert.deepEqual(await claimUnit(db, who(o), unitOf("app", 535), "explore", ticks(began, Date.now())), { ok: false, reason: "ineligible" }, "a claim is refused at the write's clock");
+  assert.deepEqual(await heartbeat(db, who(o), a.lease, a.secret, null, ticks(began, Date.now())), { ok: false, reason: "ended" }, "a heartbeat is refused at the write's clock");
   assert.equal((await leaseRow(a.lease))!.state, "revoked");
-  assert.deepEqual(await submit(db, who(o), b.lease, b.secret, { summary: "late", patch: null }, began), { ok: false, reason: "ended" }, "a submit is refused at the write's clock");
+  assert.deepEqual(await submit(db, who(o), b.lease, b.secret, { summary: "late", patch: null }, ticks(began, Date.now())), { ok: false, reason: "ended" }, "a submit is refused at the write's clock");
   assert.equal((await leaseRow(b.lease))!.state, "revoked");
   assert.equal((await db.all(db.k.selectFrom("worker_submissions").select("id").where("lease_id", "=", b.lease))).length, 0, "no submission was stored");
+});
+
+// The begin and commit boundary: a call reads the clock when it begins and again inside its write. The lease is judged at the
+// write's own reading, so a call that began while its lease was live and commits after the expiry writes nothing.
+test("a heartbeat begun before its lease expired, and committed after, writes nothing: the progress line, the expiry and the audit stay as they were", async () => {
+  const t = await tokenOf();
+  const unit = unitOf("expire", 30);
+  const t0 = Date.now() + HOUR;
+  const claim = await claimUnit(db, who(t), unit, "explore", fixed(t0));
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  const before = await leaseRow(claim.lease);
+  const auditBefore = (await auditOf(unitName(unit))).length;
+  const expiry = t0 + WORK_LEASE_MS;
+  assert.deepEqual(await heartbeat(db, who(t), claim.lease, claim.secret, "late line", ticks(expiry - 1, expiry + 1)), { ok: false, reason: "expired" });
+  assert.deepEqual(await leaseRow(claim.lease), before, "the expired lease keeps its progress line and expiry");
+  assert.equal((await auditOf(unitName(unit))).length, auditBefore, "no audit entry for the refused heartbeat");
+});
+
+test("a release begun before its lease expired, and committed after, ends nothing: the lease stays as it was and is not released", async () => {
+  const t = await tokenOf();
+  const unit = unitOf("expire", 32);
+  const t0 = Date.now() + HOUR;
+  const claim = await claimUnit(db, who(t), unit, "explore", fixed(t0));
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  const before = await leaseRow(claim.lease);
+  const expiry = t0 + WORK_LEASE_MS;
+  assert.deepEqual(await release(db, who(t), claim.lease, claim.secret, "done", ticks(expiry - 1, expiry + 1)), { ok: false, reason: "expired" });
+  assert.deepEqual(await leaseRow(claim.lease), before, "the expired lease is not marked released");
+  assert.equal((await auditOf(unitName(unit))).filter((a) => a.action === "worker-release").length, 0, "no release audit entry");
+});
+
+test("a submit begun before its lease expired, and committed after, stores nothing: no submission, and the lease is not ended", async () => {
+  const t = await tokenOf();
+  const unit = unitOf("expire", 33);
+  const t0 = Date.now() + HOUR;
+  const claim = await claimUnit(db, who(t), unit, "fix-draft", fixed(t0));
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  const before = await leaseRow(claim.lease);
+  const stored = await countOf("worker_submissions");
+  const expiry = t0 + WORK_LEASE_MS;
+  assert.deepEqual(await submit(db, who(t), claim.lease, claim.secret, { summary: "late result", patch: null }, ticks(expiry - 1, expiry + 1)), { ok: false, reason: "expired" });
+  assert.equal(await countOf("worker_submissions"), stored, "no submission was stored");
+  assert.deepEqual(await leaseRow(claim.lease), before, "the expired lease is not ended by the submit");
+});
+
+test("a claim begun while the holder's lease was live takes the unit over when it commits after that lease expired; the new expiry runs from the commit", async () => {
+  const old = await tokenOf();
+  const next = await tokenOf();
+  const unit = unitOf("expire", 34);
+  const t0 = Date.now() + HOUR;
+  const first = await claimUnit(db, who(old), unit, "explore", fixed(t0));
+  assert.ok(first.ok);
+  if (!first.ok) return;
+  const expiry = t0 + WORK_LEASE_MS;
+  const began = expiry - 1;
+  const committed = expiry + 5_000;
+  const taken = await claimUnit(db, who(next), unit, "explore", ticks(began, committed));
+  assert.ok(taken.ok, "the claim is not held by the lease that expired before its commit");
+  if (!taken.ok) return;
+  assert.equal(taken.requeued, true, "the expired lease was taken over");
+  assert.equal((await leaseRow(first.lease))!.state, "expired", "the old lease ends as expired");
+  assert.ok(Date.parse(taken.expiresAt) > committed, "the new lease runs past the commit clock");
+  assert.ok(Date.parse(taken.expiresAt) > began + WORK_LEASE_MS, "its expiry is set at the commit, later than the begin clock would give");
+});
+
+test("a heartbeat begun and committed while its lease is live extends it from the commit clock, not from when the call began", async () => {
+  const t = await tokenOf();
+  const unit = unitOf("expire", 35);
+  const t0 = Date.now() + HOUR;
+  const claim = await claimUnit(db, who(t), unit, "explore", fixed(t0));
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  const began = t0 + 60_000;
+  const committed = t0 + 5 * 60_000;
+  const beat = await heartbeat(db, who(t), claim.lease, claim.secret, "still going", ticks(began, committed));
+  assert.equal(beat.ok, true);
+  if (!beat.ok) return;
+  assert.ok(Date.parse(beat.expiresAt) > committed + WORK_LEASE_MS - 1, "the expiry is a lease's length past the commit");
+  assert.ok(Date.parse(beat.expiresAt) > began + WORK_LEASE_MS, "later than the begin clock alone would give");
+  assert.equal((await leaseRow(claim.lease))!.progress, "still going");
 });
