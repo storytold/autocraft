@@ -136,6 +136,7 @@ export class Rig {
 
   async setupDb() {
     this.db = (await import(join(ROOT, "src/db.ts"))).connect(this.dbPath);
+    this.appDb = await (await import(join(ROOT, "src/db/open.ts"))).dbFor(this.db);
     const mode = await import(join(ROOT, "src/remote/mode.ts"));
     const tokens = await import(join(ROOT, "src/dash/mcp/tokens.ts"));
     this.repos = Array.from({ length: this.o.repos }, (_, i) => `rigrepo${i + 1}`);
@@ -144,7 +145,7 @@ export class Rig {
     for (let i = 0; i < this.o.users; i++) {
       const login = `rig-user-${String(i + 1).padStart(2, "0")}`;
       this.db.prepare("INSERT OR REPLACE INTO main.access (login, role, added_by, added_at) VALUES (?, 'maintainer', 'rig', ?)").run(login, now);
-      const { token, row } = tokens.createToken(this.db, login, "rig", { kind: "runner" });
+      const { token, row } = await tokens.createToken(this.appDb, login, "rig", { kind: "runner" });
       this.users.push({ login, token, tokenId: row.id });
     }
     this.refreshPermissions();
@@ -313,6 +314,6 @@ export class Rig {
     await this.stopDashboard();
     await this.proxy.stop();
     this.ledgerServer.close();
-    try { this.db.close(); } catch { /* ignore */ }
+    try { if (this.appDb) await this.appDb.close(); else this.db?.close(); } catch { /* ignore */ }
   }
 }
