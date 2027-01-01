@@ -18,6 +18,7 @@ import { scheduleCore } from "./core-schedule.ts";
 import { applyProposals, AUTOPILOT_USER, failureDelayMs, isEnabled, KEY_ENABLED, loadPlanDue, planDue, type Detected } from "./autopilot.ts";
 import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
+import { pruneUnpushed } from "../build/clone-commit.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
@@ -56,7 +57,7 @@ const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, saveLaneState, setPids, taskJobItems, type QueuedJob } from "../data/jobs/index.ts";
+import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, loadStepDurations, saveLaneState, setPids, taskJobItems, type QueuedJob } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState } from "../data/mirror/index.ts";
 import { refreshReadIdentity } from "../github/read.ts";
@@ -507,7 +508,10 @@ export class Runner {
     ]));
     this.admitCfg = { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit };
     this.jobHost = cfg.jobHost;
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg, jobHost: cfg.jobHost, workerRoom };
+    // The sweep's deadline follows its recent run times (src/runner/deadlines.ts): read only when a sweep waits to start.
+    const sweepMs = jobs.queued.some((j) => j.step === "sweep") ? (await loadStepDurations(db, ["sweep"])).get("sweep") ?? [] : undefined;
+    const limits: DeadlineLimits = { sessionCapMinutes: cfg.sessionCapMinutes, ...(sweepMs ? { sweepMs } : {}) };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg, jobHost: cfg.jobHost, workerRoom };
   }
 
   /** A querier the runner keeps for its life: the test's, else a mirror Client keeping SYNC_RESERVE. */
@@ -697,6 +701,11 @@ export class Runner {
       } catch (e) {
         this.o.log(`prune web errors: ${(e as Error).message}`);
       }
+      try {
+        await pruneUnpushed(this.db, t);
+      } catch (e) {
+        this.o.log(`prune unpushed commits: ${(e as Error).message}`);
+      }
     }
   }
 
@@ -815,7 +824,7 @@ export class Runner {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         // Woken right after it parked: its earlier process has not been reaped, or its end not recorded, yet.
         if (this.host.mine(q.id)) continue;
-        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
+        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id), ...(q.step === "merge" ? { mergeBeside: running.filter((j) => j.step === "task" || j.step === "merge").length } : {}) };
         // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
         // readings, commands and the core's other short jobs.
         const verdict = admit(adm, procs(), job);

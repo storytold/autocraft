@@ -8,7 +8,7 @@ import type { ExecResult } from "../src/github/exec.ts";
 import { AUTO_RULE, type View } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
-import { postMergeSuccess, queueMergeCheckEffects, SUCCESS_GRACE_MS, wantedCheck, writeMergeCheck } from "../src/merge/check.ts";
+import { landingCheck, queueMergeCheckEffects, SUCCESS_GRACE_MS, wantedCheck, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
 import { claimEffects, dueEffects } from "../src/data/effects/index.ts";
 import { installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
@@ -25,7 +25,7 @@ type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; h
 /** Tracked repo "app" with its merge check on and PR #1 queued for a direct merge at HEAD, the item core on. */
 async function setup(): Promise<World> {
   const w = (current = await (await world()).repo());
-  installFactsDeps({ sensitive: async () => [] });
+  installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
   await w.pr(1, { head: HEAD });
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
   await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
@@ -168,7 +168,9 @@ test("a queue pass replaces a pending write, and a stale in-progress write does 
   const g = await guardRepo(w.db, "app", "merge", "pipeline", undefined, { members: [{ ok: true }] });
   assert.ok(!("refused" in g));
   const later = Date.parse("2026-01-03T00:00:00Z");
-  assert.deepEqual(await postMergeSuccess(w.db, { db: w.db, login: "merge", mint: async () => "installation-token", now: () => later }, g, exec, { repo: "app", number: 1, head: HEAD, text: "Merging" }), { ok: true });
+  const check = landingCheck(w.db, { db: w.db, login: "merge", mint: async () => "installation-token", now: () => later }, g, exec, await loadMergeCheck(w.db, "app", 1), { repo: "app", number: 1, head: HEAD, text: "Merging" });
+  assert.deepEqual(await check.post(), { ok: true });
+  await saveMergeCheck(w.db, check.now()!);
   const sent = calls.length;
   const [r] = await sendDue(w, exec);
   assert.equal(r?.posted, false);

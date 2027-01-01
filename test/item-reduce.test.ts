@@ -22,7 +22,7 @@ import type { EnvRecord } from "../src/data/build/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
-import { ensureItemRow, itemsWaitingOn, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, itemsWaitingOn, liveSignature, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadTask, loadTaskRuns, moveTask, runsOf, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
@@ -72,6 +72,14 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async (_db, item) => structuredClone(s.rows.get(itemId(item)) ?? null),
     lockItemRowApplied: async (_db, item, keys) => ({ row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))) }),
+    lockItemRowsApplied: async (_db, items) => new Map(items.map(({ item, keys }) => [itemId(item), { row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))), live: liveSignature(liveOf(item)), question: null }])),
+    loadItemRows: async (_db, items) => new Map(items.flatMap((item) => { const r = s.rows.get(itemId(item)); return r ? [[itemId(item), structuredClone(r)] as const] : []; })),
+    eventsApplied: async (_db, keyed) => new Set(keyed.filter(({ item, key: k }) => s.lines.some((l) => l.item === itemId(item) && l.key === k)).map(({ item, key: k }) => `${itemId(item)}:${k}`)),
+    preloadFactsMany: async (db, items, now) => {
+      const facts = new Map((await Promise.all(items.map(async (item) => [itemId(item), await deps.loadFacts!(db, item, now)] as const))).flatMap(([id, f]) => (f ? [[id, f] as const] : [])));
+      const rows = new Map(items.flatMap((item) => { const r = s.rows.get(itemId(item)); return r ? [[itemId(item), structuredClone(r)] as const] : []; }));
+      return { facts, pre: { g: { rows, live: new Map(items.map((item) => [itemId(item), structuredClone(liveOf(item))])), openQuestions: new Map() }, kept: null, headRead: new Map() } } as never;
+    },
     ensureItemRow: async (_db, item, kind) => { const r = rowOf(item.number, { item, kind }); s.rows.set(itemId(item), r); return r; },
     writeItemRow: async (_db, row, version) => {
       const cur = s.rows.get(itemId(row.item));
@@ -147,6 +155,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     preloadFacts: async () => null,
     trackedRepos: async () => [],
     endItemSessions: async () => 0,
+    stopWork: async () => 0,
   };
   return { s, deps };
 }
@@ -235,7 +244,7 @@ test("someone else's push on top of a running review steers it once the step com
       s.head = head;
       return reduceItem(db, { item: key(1), at: at(1), key: `head:${head}`, kind: "head-moved", head, own: false, pusher: "lee" }, {
         ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(starts), stopTasks: async () => {},
-        steerReviews: async (d, _item, ids, h) => { steered.push({ ids: [...ids], head: h, outside: !d.inTransaction() }); },
+        steerReviews: async (d, steers) => { for (const x of steers) steered.push({ ids: [...x.taskIds], head: x.head, outside: !d.inTransaction() }); },
       });
     };
     await run("h2", ["h1"]);
@@ -817,6 +826,34 @@ test("an approved PR does not merge without the work a person asked for: it asks
   }
 });
 
+test("a person's dropped work AutoCraft sent again holds the merge again, in their name, when a push cancels the retry or it fails", async () => {
+  const db = await migratedDb();
+  try {
+    const by = { login: "mira", at: T0, via: "github" as const };
+    const dropped = [{ by: "mira", words: "rework the parser", why: "it failed", at: T0 }, { by: "mira", words: "rename the flag", why: "it failed", at: T0 }];
+    const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } } as unknown as Question;
+    const applied = applyCommands(rowOf(1, { goal: "merge", started: by, approved: by, acceptedHead: "h1", droppedWork: dropped }),
+      dropped.map((d) => ({ word: "do" as const, instructions: d.words, form: "push" as const, chosen: true as const })), { login: AUTO_RULE, at: at(1), via: "auto" }, { question, head: "h1", live: { pushing: null, readOnly: [] } });
+    assert.ok(!applied.row.droppedWork, "the retry runs first");
+    for (const how of ["pushed", "failed"] as const) {
+      const { s, deps } = world([applied.row], next);
+      const retry = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      if (how === "pushed") {
+        s.head = "h2";
+        await reduceItem(db, { item: key(1), at: at(2), kind: "head-moved", head: "h2", own: false, pusher: "lee" }, { ...deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(), stopTasks: async () => {} });
+        assert.equal(s.tasks.get(retry.id)!.state, "cancelled");
+      } else {
+        Object.assign(s.tasks.get(retry.id)!, { state: "running", tries: 1 });
+        s.runs.set(50, { id: 50, taskId: retry.id, try: 2, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), gate: [], turns: 0, cost: 0, transcript: null, end: { end: "outcome", outcome: "failed", why: "it failed" } });
+        await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: retry.id, runId: 50 }, { ...deps, retryRule: () => ({ type: "failed-twice", tries: 2, why: "it failed" }) });
+      }
+      assert.ok(s.rows.get(itemId(key(1)))!.droppedWork?.some((d) => d.by === "mira" && d.words === "rework the parser"), `${how}: also with more of AutoCraft's retries queued`);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 test("work asked after an update waits on the question the update's conflict asked, and runs once the answer's merge lands", () => {
   const by = { login: "mira", at: at(1), via: "github" as const };
   const applied = applyCommands(rowOf(5), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
@@ -1027,7 +1064,8 @@ test("a part a person's answer leaves out is dropped: no fix-up makes it and no 
   assert.deepEqual([four?.state, four?.droppedBy], ["dropped", "mira"]);
   assert.equal(answered.row.parts.find((p) => p.n === 5)?.state, "planned", "a part the person's words do not name is not dropped");
   // A session no person asked for drops nothing.
-  assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy: null }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
+  for (const requestedBy of [null, { login: AUTO_RULE, at: at(1), via: "auto" as const }])
+    assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
 
   // A later fix-check that still finds part 4 missing neither plans it again nor counts it as a failure.
   const check: Task = { ...base, id: 10, kind: "review", scope: "fix-check", pushes: false, instruction: null, requestedBy: null, trigger: { fixTask: 8, parts: [4, 5] }, headAtStart: "h3" };
@@ -1212,7 +1250,7 @@ test("a hold of a queued PR wakes the merge pass, which takes it out of its car;
     };
     // The landed PR had no conflict resolutions and no car fixes.
     deps.resolutionBranches = async () => [];
-    deps.carFixesEnded = async () => [];
+    deps.carFixesOf = async () => ({ landed: [], any: false });
     const leaves = () => s.effects.filter((e) => e.kind === "leave-merge");
 
     await reduceItem(db, { item: key(1), at: at(1), key: "comment:h1", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "hold" }], text: "hold" }, deps);
@@ -1310,11 +1348,37 @@ test("Try again on a failed-twice review of an issue started with review, implem
   assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "issue", `the review runs again: ${JSON.stringify(n)}`);
 });
 
+test("the core takes a standing answer only at the head and under the approval it was judged with, and leaves the question open otherwise", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const approved = rowOf(1, { state: "asking", goal: "merge", started: by, approved: by, acceptedHead: "h1" });
+  const question = { id: 9, item: key(1), kind: "decision", state: "open", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" } };
+  const refused = (over: Partial<ItemRow>, head = "h1", merge: object = { approverCanWrite: true, approverWriteKnown: true }, github: object = {}) => {
+    const row = { ...approved, ...over };
+    const f = { kind: "pr", item: key(1), row, question, github: { head, state: "open", author: "lee", ...github }, live: { pushing: null, readOnly: [] }, ci: {}, review: {}, merge, tries: {} } as unknown as Facts;
+    const event: ItemEvent = { item: key(1), at: at(3), kind: "answer", by: { login: AUTO_RULE, at: at(3), via: "auto", head: "h1" }, questionId: 9, text: "", commands: [{ word: "hold" }] };
+    return applyIntent(row, event, { facts: f, fns: { applyCommands, retryRule: () => ({ type: "failed-twice" as const, tries: 2, why: "" }) } }).refused;
+  };
+  assert.equal(refused({}), null);
+  assert.ok(refused({}, "h2"), "the author pushed");
+  assert.ok(refused({}, "h1", { approverCanWrite: true }), "the stored check of the approver's access is gone");
+  assert.ok(refused({ acceptedHead: "h0" }), "the head is not accepted");
+  assert.ok(refused({ goal: null, approved: null }), "the approval was taken back");
+  assert.ok(refused({ parked: { kind: "hold", by: "mira", at: at(2) } }), "a person held it");
+  assert.ok(refused({}, "h1", undefined, { draft: true }), "the author made it a draft");
+  assert.ok(refused({}, "h1", undefined, { state: "closed" }), "it was closed");
+});
+
 test("Try again on a failed-twice do or plan task carries the instruction it reruns with, and a task with none carries a yes", () => {
   const base = { scope: "push" as const, trigger: {}, headAtStart: "fff0000" };
   const doAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar" }, 7);
   assert.deepEqual(doAsk.options?.[0]?.commands, doAsk.recommendation, "a do's Try again is its own command");
   assert.ok(doAsk.recommendation.some((c) => c.word === "do" && c.instructions === "rename foo to bar"));
+  const choseAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "mira chose the recommended option of the open question.", trigger: { chose: "keep both sides" } }, 7);
+  assert.ok(choseAsk.options?.[0]?.commands.some((c) => c.word === "do" && c.instructions === "keep both sides" && c.chosen), "work a chosen option described is what runs again, still marked as a model's words");
+  // A task an answer ran again with the option keeps its own instruction beside the choice: its Try again runs it as it was.
+  const rerunAsk = failedTwiceAsk({ ...base, kind: "do", instruction: "rename foo to bar\n\nmira chose the recommended option of the open question.", trigger: { chose: "keep both sides", asked: "Which side?" } }, 7);
+  assert.deepEqual(rerunAsk.options?.[0]?.commands, [{ word: "answer", instructions: "keep both sides", chosen: true }], "an answer runs the task again with its instruction and the option beside it");
+  assert.ok(!rerunAsk.recommendation.some((c) => c.word === "do"), "no `do` of the option's words alone");
   const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
   assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
   assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);
@@ -1493,6 +1557,89 @@ const queuedFix = (o: Partial<Task> = {}): Task => ({
   outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null, ...o,
 });
 
+/** The task of a question on PR 7, which a runner answers. */
+const chatOf = (o: Partial<Task> = {}): Task => ({ ...queuedFix(), id: 51, kind: "do", scope: "read-only", pushes: false, instruction: "why?", trigger: {}, requestedBy: MIRA, state: "running", ...o });
+
+/** PR 7 in merge car 3 with the real next(); `call.live` says whether its landing's merge call still runs. */
+function ridingWorld(ci: Partial<PrFacts["ci"]>) {
+  const inCar = { kind: "ci", ref: "batch:3", since: T0, detail: { head: "h1", running: 0, total: 0, batch: 3 } } as Wait;
+  const { s, deps } = world([rowOf(7, { state: "waiting", goal: "merge", approved: MIRA, started: MIRA, acceptedHead: "h1", wait: inCar, mergeQueued: { head: "h1", at: T0 } })], next);
+  const call = { live: true };
+  const base = deps.loadFacts!;
+  deps.loadFacts = async (db, item, now, d) => {
+    const f = await base(db, item, now, d);
+    if (!f) return null;
+    const facts = prFactsOf({ row: f.row, live: f.live, now });
+    return {
+      ...facts, ci: { ...facts.ci, ...ci }, review: { ...facts.review, finalCovered: true },
+      merge: { ...facts.merge, batch: { id: 3, ref: "car-3", head: "h1" }, inFlight: f.row.mergeStarted && call.live ? { head: "h1", since: T0 } : null },
+    };
+  };
+  deps.applyCommands = (r, commands, by) => {
+    const parked = commands.some((c) => c.word === "hold") ? { kind: "hold" as const, by: by.login, at: by.at } : null;
+    return { row: { ...r, parked }, tasks: [], effects: [], cancel: [], queuedBehind: null, line: "applied" };
+  };
+  return { s, deps, call, stored: () => s.rows.get(itemId(key(7)))! };
+}
+
+test("a landing that did not go through leaves a PR in its car beside a running question or its own pending CI; a hold during it does not", async () => {
+  const db = await testDb();
+  try {
+    const started = { kind: "merge-started" as const, item: key(7), head: "h1", call: { by: "batch" as const, batch: 3 } };
+    const refused = { kind: "refused" as const, item: key(7), head: "h1", reason: "HTTP 502", canClear: true, batch: 3 };
+    const send = async (w: ReturnType<typeof ridingWorld>, min: number, event: typeof started | typeof refused) => await reduceItem(db, { item: key(7), at: at(min), kind: "merge-event", event }, w.deps);
+    const command = async (w: ReturnType<typeof ridingWorld>, min: number, word: "hold" | "resume") =>
+      await reduceItem(db, { item: key(7), at: at(min), key: `comment:${min}`, kind: "command", by: { ...MIRA, at: at(min) }, commands: [{ word } as Command], text: word }, w.deps);
+    const pending = { state: "pending" as const, running: 2 };
+    for (const why of ["a question runs", "its own CI is pending"] as const) {
+      const w = ridingWorld(why === "a question runs" ? {} : pending);
+      if (why === "a question runs") w.s.tasks.set(51, chatOf());
+
+      assert.equal((await send(w, 1, started)).after, "working", why);
+      await send(w, 2, refused);
+      assert.deepEqual([w.stored().state, w.stored().mergeQueued?.head], ["waiting", "h1"], `${why}: GitHub refused the push`);
+
+      await send(w, 3, started);
+      w.call.live = false;
+      await recheckItem(db, key(7), at(4), "recheck", { deps: w.deps });
+      assert.equal(w.stored().mergeQueued?.head, "h1", `${why}: the call was lost`);
+      assert.equal(w.s.effects.filter((e) => e.kind === "leave-merge").length, 0, `${why}: nothing takes it out of its car`);
+    }
+
+    const w = ridingWorld(pending);
+    await send(w, 1, started);
+    await command(w, 2, "hold");
+    await send(w, 3, refused);
+    assert.deepEqual([w.stored().state, w.stored().mergeQueued], ["parked", null], "a hold during the call takes it out");
+    await command(w, 4, "resume");
+    assert.equal(w.stored().mergeQueued, null, "and once resumed it waits for its own CI");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a question a runner answers when the PR lands or closes is answered; other live work ends", async () => {
+  const db = await testDb();
+  try {
+    for (const how of ["merged", "closed"] as const) {
+      const { s, deps } = world([rowOf(7, { state: "working", goal: "merge", approved: MIRA, started: MIRA, acceptedHead: "h1" })], () => ({ type: "done", state: how, why: how }));
+      Object.assign(deps, { resolutionBranches: async () => [], carFixesOf: async () => ({ landed: [], any: false }), stopTasks: async () => {} } satisfies Partial<ReduceDeps>);
+      s.tasks.set(51, chatOf());
+      s.tasks.set(52, chatOf({ id: 52, state: "queued" }));
+      s.tasks.set(53, chatOf({ id: 53, kind: "review", scope: "full" }));
+      await reduceItem(db, how === "merged" ? { item: key(7), at: at(1), key: "merged:7", kind: how, sha: "m1", by: null } : { item: key(7), at: at(1), key: "closed:7", kind: how, by: null }, deps);
+      assert.deepEqual([51, 52, 53].map((id) => s.tasks.get(id)!.state), ["running", "cancelled", "cancelled"], how);
+
+      s.runs.set(9, { id: 9, taskId: 51, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(0), endedAt: at(2), end: { end: "outcome", outcome: "replied", result: { summary: "answered", reply: "Because." } }, gate: [], turns: 1, cost: 0, transcript: null });
+      const r = await reduceItem(db, { item: key(7), at: at(2), kind: "run-ended", taskId: 51, runId: 9 }, deps);
+      assert.equal(r.after, how);
+      assert.ok(s.effects.some((e) => e.kind === "comment" && e.body === "Because."), `${how}: the answer is posted`);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 test("a woken wait's narrow check agrees with next() over the full facts while it holds and once it ends", () => {
   // item: an issue's open implementation PR, then merged; a blocker that is open, then landed.
   const impl = (state: "open" | "merged") => issueFactsOf({ implementationPr: { number: 2, state } });
@@ -1537,7 +1684,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   });
   const aheadOf = (r: RunnerRow): AheadView => ({
     view: {
-      snapshot: { at: NOW_MS, runners: [r], settings: new Map(), cooled: new Map(), denied: new Set(), leasedByLogin: new Map([[r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] } },
+      snapshot: { at: NOW_MS, runners: [r], settings: new Map(), cooled: new Map(), denied: new Set(), leasedByLogin: new Map([[r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] }, codexWorkspaces: true },
       accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(), interactivePending: new Map(), now: NOW_MS,
     },
     order: [],

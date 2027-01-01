@@ -9,11 +9,11 @@ import { loadItemRow } from "../../data/item/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { exec, fixupDir } from "../../github/git.ts";
 import { BatchGit } from "../../merge/batch-git.ts";
-import { jobInput, locksOf, pinnedTree, pinsAt, readLockTask, REPIN_STEP, targetOf } from "../../merge/train/repin.ts";
+import { lockTask, locksOf, pinnedTree, pinsAt, readLockTask, targetOf } from "../../merge/train/repin.ts";
 import { READERS } from "../../deps/reader.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { repoToolchain } from "../../build/toolchain-choice.ts";
-import { awaitBuildTask, gateTaskOnce } from "../build-check.ts";
+import { awaitBuildTask, GateCannot, gateTaskOnce } from "../build-check.ts";
 import { commitDiff } from "../workspace.ts";
 import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { t } from "../../i18n/index.ts";
@@ -64,11 +64,10 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
     if (!branch) throw new InfraError("github", `the default branch of ${repo} is not in the mirror yet`);
     const root = await git.fetchMain(ownerOf(repo), ghNameOf(repo), branch);
-    const job = await jobInput({ git, root, toolchain: (await repoToolchain(db, repo)).toolchain }, head, { targets });
+    const job = await lockTask({ repo, git, root, toolchain: (await repoToolchain(db, repo)).toolchain }, head, { targets });
     if ("why" in job) return failed(t("Nothing was repinned: {why}.", { why: job.why }));
     const locks = locksOf({ targets });
-    const id = await gateTaskOnce(db, { step: REPIN_STEP, repo, headSha: root, baseSha: root, requires: { os: "linux", toolchains: [job.toolchain] }, plan: job.steps, patch: job.patch },
-      async (n) => (await readLockTask(db, n, locks, log)).state === "passed");
+    const id = await gateTaskOnce(db, { ...job, number: task.item.number }, async (n) => (await readLockTask(db, n, locks, log)).state === "passed");
     await awaitBuildTask(db, id);
     const lock = await readLockTask(db, id, locks, log);
     if (lock.state === "running") throw new InfraError("lint", `the lockfile rebuild in build task ${id} ended without a result`);
@@ -89,6 +88,10 @@ export async function runRepin(db: Db, task: Task, run: TaskRun, deps: RepinRunD
     const why = t("Nothing was pushed: the gate refused the repin at {step}: {problems}", { step: g.step, problems: g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ") });
     return { end: "outcome", outcome: "failed", why, result: { summary: why, reply: why }, ...(g.cannot && { cannot: g.cannot }) };
   } catch (e) {
+    if (e instanceof GateCannot) {
+      const why = t("Nothing was repinned: {why}.", { why: e.cannot.detail });
+      return { end: "outcome", outcome: "failed", why, result: { summary: why, reply: why }, cannot: e.cannot };
+    }
     return harnessError(e, task);
   }
 }

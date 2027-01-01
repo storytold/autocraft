@@ -61,7 +61,16 @@ test("the pre-merge review is due after AutoCraft's change, and covers the head 
   // A CI fix after it owes a new pre-merge review; a quiet PR gets none.
   const ciFix = pushed(8, "ci-fix", "d", "e");
   assert.deepEqual(at("e", [...tasks, laterChecked, ciFix]), { due: true, covered: false });
+  // A conflict merge keeps the cover, except one that ran on an option AutoCraft took for itself (no person read that option); a plain
+  // update or conflict merge AutoCraft took for itself carries no option and keeps it.
+  const conflict = (via: "github" | "auto", chose?: string) => pushed(9, "conflict", "b", "c", { requestedBy: { login: via === "auto" ? "automatic merge rule" : "mira", at: full.createdAt, via }, ...(chose ? { trigger: { chose } } : {}) });
+  assert.equal(at("c", [full, fix, fixChecked, pre, conflict("github")])?.covered, true);
+  assert.equal(at("c", [full, fix, fixChecked, pre, conflict("auto")])?.covered, true);
+  assert.equal(at("c", [full, fix, fixChecked, pre, conflict("auto", "Keep both sides.")])?.covered, false);
   assert.equal(reviewFacts(row(), "b", [full, fix, fixChecked], ownEdges([], [full, fix, fixChecked]), null, true).preMerge, undefined);
+  // The base branch the newest covering review read its diff against comes with the cover.
+  const read = (id: number, base: string) => task(id, { scope: "pre-merge", headAtStart: "b", state: "done", outcome: "replied", result: { summary: "", base } });
+  assert.deepEqual(at("b", [full, fix, fixChecked, read(4, "main"), read(9, "release")]), { due: true, covered: true, base: "release" });
 });
 
 test("CI reads transient only when every failing check timed out or was cancelled, and optional checks do not count", () => {
@@ -188,7 +197,7 @@ test("loadFacts populates ci.tests from parsed head logs and keeps check:<name> 
   const w = await (await world()).repo();
   const head = "1562".padEnd(40, "a");
   try {
-    installFactsDeps({ sensitive: async () => [] });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
     await w.pr(1, { head, ci: "failure" });
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
     await w.db.prepare("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = 1").run(
@@ -229,6 +238,48 @@ test("loadFacts populates ci.tests from parsed head logs and keeps check:<name> 
     installFactsDeps({});
     w.close();
   }
+});
+
+/**
+ * An approved merge PR whose stored checks at its head say `checksDraft` and whose item row says `itemDraft`, then an item read
+ * that began after the checks were fetched with `readDraft`: its facts and next().
+ */
+async function draftAfterRead(checksDraft: number, itemDraft: number, readDraft: number) {
+  const { installFactsDeps, loadFacts } = await import("../src/item/facts.ts");
+  const { loadItems, saveItems } = await import("../src/data/mirror/index.ts");
+  const { T0, world } = await import("./world-db.ts");
+  const w = await (await world()).repo();
+  const head = "2194".padEnd(40, "a");
+  try {
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }) });
+    await w.pr(1, { head });
+    await w.db.prepare("UPDATE items SET base_ref = 'main', is_draft = ? WHERE repo = 'app' AND number = 1").run(itemDraft);
+    await w.db.prepare("UPDATE pr_checks SET is_draft = ? WHERE repo = 'app' AND number = 1").run(checksDraft);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
+      VALUES ('app', 1, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`).run(T0, head, T0);
+    // The checks were fetched at T1 (world-db); the item read begins a day later.
+    const stored = (await loadItems(w.db, [{ repo: "app", number: 1 }], "full")).get("app#1")!;
+    await saveItems(w.db, [{ repo: "app", kind: "pr", detail: "full", row: { ...stored, is_draft: readDraft }, comments: [] }], { readAt: "2026-01-03T00:00:00Z" });
+    const f = await loadFacts(w.db, { repo: "app", number: 1 }, "2026-01-03T00:01:00Z");
+    assert.ok(f && f.kind === "pr");
+    const ready = { first: "op", ready: true };
+    return { draft: f.github.draft, next: next({ ...f, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, pods: { workspace: true, build: true } }) };
+  } finally {
+    installFactsDeps({});
+    w.close();
+  }
+}
+
+test("a PR marked ready after its checks were read as a draft goes on (#2194)", async () => {
+  const { draft, next: n } = await draftAfterRead(1, 1, 0);
+  assert.equal(draft, false);
+  assert.ok(!(n.type === "wait" && n.why === "Draft: waits until marked ready"), JSON.stringify(n));
+});
+
+test("a PR turned into a draft after its checks were read as ready waits for its author (#2194)", async () => {
+  const { draft, next: n } = await draftAfterRead(0, 0, 1);
+  assert.equal(draft, true);
+  assert.ok(n.type === "wait" && n.wait.kind === "author" && n.wait.detail.what === "ready", JSON.stringify(n));
 });
 
 test("a push do that answered the review's recommendation owes a fix-check, and counts as made once it is checked", () => {

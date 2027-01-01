@@ -225,7 +225,7 @@ test("read_item with refresh asks again when the read under way at the call ends
       await db.run(db.k.deleteFrom("main.sync_requests"));
     });
   })();
-  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 2 })).text);
+  const r = data((await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 6 })).text);
   await drain;
   assert.equal(r.fresh, false);
   assert.equal(r.refreshQueued, true);
@@ -239,7 +239,7 @@ test("read_item queues no second read when the one it queued ends without a copy
     while (!(await requests()).length) await new Promise((r) => setTimeout(r, 50));
     await db.run(db.k.deleteFrom("main.sync_requests"));
   })();
-  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 2 });
+  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 30 });
   await drain;
   assert.equal(r.isError, true);
   assert.match(r.text, /finished without a copy/);
@@ -252,8 +252,9 @@ test("read_item stops waiting for its refresh when the client goes away, and say
   const ac = new AbortController();
   setTimeout(() => ac.abort(), 300);
   const started = Date.now();
-  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 10 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
-  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  // The wait it would make is the longest the tool allows (30 s); the bound is a third of it, for a loaded runner (CI took 4.3 s here).
+  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 30 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
+  assert.ok(Date.now() - started < 10_000, `waited ${Date.now() - started} ms`);
   assert.equal(r.isError, false, r.text);
   assert.equal(data(r.text).fresh, false);
   assert.equal(data(r.text).refreshQueued, true);

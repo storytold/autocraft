@@ -108,6 +108,23 @@ export async function removeLaneState(db: Db, keys: { kind: LaneStateKind; step:
   return (await q.run(q.k.deleteFrom("lane_state").where(kx.tupleIn(db, ["kind", "step", "repo"], keys.map((k) => [k.kind, k.step, k.repo ?? ""]), ["text", "text", "text"])))).changes;
 }
 
+/**
+ * Changes marks in one round trip: `drop`'s go, `put`'s are stored (each key at most once), and with `only`, every mark of that step
+ * goes whose repo is not in `keep`.
+ */
+export async function changeMarks(db: Db, o: { put?: readonly { step: string; repo: string; value: string }[]; drop?: readonly { step: string; repo: string }[]; only?: { step: string; keep: readonly string[] } }): Promise<void> {
+  const q = queryDb(db);
+  const at = nowIso();
+  const { put = [], drop = [], only } = o;
+  const changes = [
+    ...kx.batches([...drop]).map((part) => q.k.deleteFrom("lane_state").where(kx.tupleIn(db, ["kind", "step", "repo"], part.map((d) => ["mark", d.step, d.repo]), ["text", "text", "text"]))),
+    ...(only ? [q.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", only.step).$if(only.keep.length > 0, (b) => b.where("repo", "not in", [...only.keep]))] : []),
+    ...kx.batches([...put]).map((part) => q.k.insertInto("lane_state").values(part.map((p) => ({ kind: "mark", step: p.step, repo: p.repo, value: p.value, job_id: null, at })))
+      .onConflict((oc) => oc.columns(["kind", "step", "repo"]).doUpdateSet(kx.excluded(["value", "job_id", "at"])))),
+  ];
+  if (changes.length) await retryRows(db, () => q.batch(changes, { rows: true }));
+}
+
 /** State rows of the kinds (all without `kinds`), keyed "kind|step|repo". */
 export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Map<string, LaneStateRow>> {
   if (kinds && !kinds.length) return new Map();
@@ -128,14 +145,17 @@ export const CORE_SWEEP_MARK = "core_sweep";
  * had. `violations` holds the last sweep's broken invariants and those earlier parts found on working, waiting or asking items
  * this sweep did not reach, each kept until the part covering its item checks it again or the item leaves those states.
  * `resumeAfter` is the item after which the next sweep's re-runs start, when this one stopped at its time slice; null or absent
- * (a mark written before the slices) when they start at the first item.
+ * (a mark written before the slices) when they start at the first item. `full`: the last pass over every swept item that ended,
+ * from the sweep that began it at the first item (`since`) to the one that reached the last item (`at`); absent in marks of code
+ * before it, and until a pass ends. `passSince`: when the pass now under way began at the first item (absent: not known to have).
  */
 export type SweepMark = {
   at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[];
   resumeAfter?: { repo: string; number: number } | null;
+  full?: { since: string; at: string }; passSince?: string;
 };
 
-/** Parses the stored mark; an empty or unreadable one is none. */
+/** Parses the stored mark; an empty or unreadable one is none, and an unreadable optional field is absent. */
 export function sweepMarkOf(value: string | null | undefined): SweepMark | null {
   if (!value) return null;
   try {
@@ -144,7 +164,12 @@ export function sweepMarkOf(value: string | null | undefined): SweepMark | null 
     const r: unknown = v.resumeAfter;
     const resume = r && typeof r === "object" && typeof (r as { repo?: unknown }).repo === "string" && Number.isInteger((r as { number?: unknown }).number)
       ? { repo: (r as { repo: string }).repo, number: (r as { number: number }).number } : null;
-    return { ...v, resumeAfter: resume };
+    const { full, passSince, ...rest } = v;
+    return {
+      ...rest, resumeAfter: resume,
+      ...(full && typeof full.since === "string" && typeof full.at === "string" ? { full: { since: full.since, at: full.at } } : {}),
+      ...(typeof passSince === "string" ? { passSince } : {}),
+    };
   } catch { return null; }
 }
 

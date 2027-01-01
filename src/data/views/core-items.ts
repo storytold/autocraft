@@ -8,7 +8,7 @@ import { labelOf } from "../../item/view.ts";
 import type { ItemKey, ItemKind, ItemRow, ViewLabel } from "../../item/contract.ts";
 import type { Task, TaskRun } from "../../task/contract.ts";
 import { loadItems } from "../mirror/index.ts";
-import { loadRun, loadTask } from "../task/index.ts";
+import { loadRun, loadTask, tasksInStateQuery, tasksOfRows } from "../task/index.ts";
 import type { ItemQuery } from "../../core/item-query.ts";
 import { coreConds, coreFacts, coreOrder, type QueryReader } from "./core-query.ts";
 
@@ -211,12 +211,27 @@ export async function loadInboxItems(db: Db, repos: readonly string[], login: st
   return out;
 }
 
-/** Tasks in flight: queued and running, oldest first. */
+/**
+ * Tasks in flight: up to `limit` running and up to `limit` queued, each oldest first. The two are capped apart: one cap over both
+ * would fill with an older queued backlog and drop the running tasks, which the Running lists must show.
+ */
 export async function loadLiveTasks(db: Db, repos: readonly string[], limit: number): Promise<Task[]> {
   if (!repos.length) return [];
   const q = queryDb(db);
-  const ids = await q.all(q.k.selectFrom("tasks").select("id").where(kx.inList(db, "repo", [...repos])).where("state", "in", ["queued", "running"]).orderBy("created_at").orderBy("id").limit(limit));
-  return loadTasks(db, ids.map((r) => Number(r.id)));
+  // One wave: both states are read from one snapshot, so a task that moves from queued to running while the list loads is in
+  // one of the two reads, never in neither (two reads on their own could miss it). Full rows: no second read per task.
+  const [running, queued] = await db.together(() => Promise.all([
+    q.all(tasksInStateQuery(db, repos, "running", limit)),
+    q.all(tasksInStateQuery(db, repos, "queued", limit)),
+  ]));
+  const seen = new Set<number>();
+  const out: Task[] = [];
+  for (const t of tasksOfRows([...running, ...queued])) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push(t);
+  }
+  return out;
 }
 
 /** The newest ended tasks. */

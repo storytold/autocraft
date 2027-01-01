@@ -1,7 +1,6 @@
 // The round-trip budget of the item job's inbox drain (src/item/events.ts drainInbox): the events a commit stored and never
-// applied, claimed once their lease ran out and applied. The drain claims its rows in one statement and applies each event with a
-// reducer step of its own, so its cost grows by a fixed amount per event: the budget holds that amount, and a change that batches
-// the drain lowers it.
+// applied, claimed once their lease ran out and applied. The drain claims its rows in one statement, applies them in rounds and
+// deletes them together, so a further event adds nothing until it fills another round.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent } from "../../src/item/contract.ts";
@@ -13,18 +12,10 @@ import { asJob, expectBudget } from "./budget.ts";
 
 afterEach(() => installFactsDeps({}));
 
-/** Statements each further event adds on main today: its reducer step (its facts load, its applied events, the row's delete). */
-const PER_EVENT = 43;
-/**
- * Round trips each further event may add on Postgres: what it sends on SQLite, BEGIN and COMMIT of its read snapshots included.
- * Postgres fuses a wave's reads into one round trip, so it stays below; a Postgres run that measures it lowers this to its count.
- */
-const TRIPS_PER_EVENT = 49;
-
-test("the inbox drain costs a fixed amount per event it applies", async () => {
+test("the inbox drain costs the same for one event and for a round of them", async () => {
   await expectBudget("inbox drain", async (k) => {
     const w = await (await world()).repo();
-    installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+    installFactsDeps({ sensitive: async () => ({ reasons: [], mergeBase: "b".repeat(40) }), readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
     await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
     const events: ItemEvent[] = [];
     for (let i = 1; i <= k; i++) {
@@ -42,5 +33,5 @@ test("the inbox drain costs a fixed amount per event it applies", async () => {
         assert.deepEqual(await w.rows("SELECT id FROM item_event_inbox"), [], "and its row deleted");
       },
     };
-  }, { perUnit: PER_EVENT, tripsPerUnit: TRIPS_PER_EVENT });
+  }, { perUnit: 0 });
 });

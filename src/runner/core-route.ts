@@ -1,13 +1,14 @@
 // Task Runner routing for core tasks (design 3.1, "Where the model runs"), in one place: `runnerRoute` says what a queued
 // task of an item waits for (the facts), `routeTasks` binds queued tasks to logins in claim order (the claim), and
-// `giveBackCheck` says when a bound call's runner can no longer take it. Every task goes to a shared runner first. A person's
+// `giveBackCheck` says when a bound call's runner can no longer take it (or, for a run's first call, is full while another login
+// has room: `roomElsewhere`). Every task goes to a shared runner first. A person's
 // own `do`: a change to a runner whose user's settings take fix-up work unasked (not Manual only, repos and items fit), in one of
 // its slots, counting toward its Max calls at once; their question (a read-only `do`) to another user's free Interactive slot under
 // the same repo, item and Manual only rules (as the model reading and Discord calls), never for a quiet pull request; then to their
 // own runner, in its own lane. Any other
 // task goes first to a runner whose user opted in for the repo, the task kind and the item; a task a person asked for, started or
-// approved goes, when no such runner has room, to the runner of who asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
-// a recent empty claim), runs the claude harness (every turn is a workspace session) in a helper new enough for workspace sessions,
+// approved goes, when no such runner has room, to the runner of who asked for it, else the approver's or starter's; never to a runner that did not opt in. A task next() starts with a `routeAs` kind (the automatic autorepin, a `do`; a `do` AutoCraft's own answer under a merge approval starts) counts as that kind for the opt-in. A login takes a task only through a runner of a maintainer or operator that reports ready, is claiming (a live lease or
+// a recent empty claim), takes workspace calls (every turn is a workspace session: src/remote/view.ts workspaceGap),
 // offers the models the task needs and whose harness login is not about to refresh; and only while its free slots, less every
 // lease it holds and the runs bound to it that are about to make a call, leave room. `runnerReasons` says, from the same rules, why
 // each login does or does not take a queued task.
@@ -27,7 +28,7 @@ import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../da
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { canWriteOf, freeSlotsOf, freshReady, heldUntil, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, heldUntil, isActive, settingsOf, slotsLimitOf, takesCalls, takesWorkspaces, tiersOf, workspaceGap, type WorkspaceGap } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { restrictedCapOf, restrictedStarter } from "../remote/restricted.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
@@ -79,15 +80,15 @@ export async function loadRouteView(db: Db, nowMs: number, o: RouteViewOpts = {}
 export type RouteViewOpts = { placed?: { taskId: number; calls: ReadonlyMap<string, number> } };
 
 /** What a route view read at `nowMs` reads beside its fixed queries (RouteNeeds), with the settings a settings snapshot holds. */
-export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined; restricted?: Map<string, string | null> | undefined };
+export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined; runners?: Map<string, string | null> | undefined };
 
 /** The needs of a route view read at `nowMs`: what the settings snapshot and the caches of the prompts and the score do not hold. */
 export async function routeNeeds(db: Db, nowMs: number): Promise<RouteReadNeeds> {
-  const [models, sched, restricted] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS), heldSettings(db, ...RESTRICTED_KEYS)]);
+  const [models, sched, runners] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS), heldSettings(db, ...RUNNER_KEYS)]);
   const prompts = promptsRead(db);
   return {
-    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS), ...(restricted ? [] : RESTRICTED_KEYS)], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
-    models, sched, restricted,
+    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS), ...(runners ? [] : RUNNER_KEYS)], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
+    models, sched, runners,
   };
 }
 
@@ -107,10 +108,11 @@ export async function routeViewFrom(db: Db, nowMs: number, needs: RouteReadNeeds
       ...(rows.envs ? { envs: envsOf(rows.envs, all("envTasks"), all("envLogSteps"), nowMs) } : {}), cfg: configOf(needs.sched ?? stored),
     }),
   ]);
-  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases"), marks: all("marks") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")));
+  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases"), marks: all("marks") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")),
+    SETTINGS.codexWorkspaces.read((needs.runners ?? stored).get(CODEX_KEY) ?? undefined));
   const accepted = modelsOf((needs.models ?? stored).get(REMOTE_MODELS_KEY) ?? undefined).accepted;
-  const restrictedCap = SETTINGS.restrictedRunnerMaxCalls.read((needs.restricted ?? stored).get(RESTRICTED_CAP_KEY) ?? undefined);
-  const reviewLimit = SETTINGS.discordReviewsPerDay.read((needs.restricted ?? stored).get(REVIEW_LIMIT_KEY) ?? undefined);
+  const restrictedCap = SETTINGS.restrictedRunnerMaxCalls.read((needs.runners ?? stored).get(RESTRICTED_CAP_KEY) ?? undefined);
+  const reviewLimit = SETTINGS.discordReviewsPerDay.read((needs.runners ?? stored).get(REVIEW_LIMIT_KEY) ?? undefined);
   const runs = runLanesOf(all("lanes"), all("queued"), nowMs);
   const counted = pendingOf(runs);
   if (o.placed) addPlaced(counted.pending, runs.filter((r) => r.taskId === o.placed!.taskId), o.placed.calls);
@@ -188,11 +190,11 @@ export type LoginNumbers = { lane: Lane; slots: number; free: number; leased: nu
 /**
  * Why one runner of a login is no room for a task, the first in loginState's order: its status is stale (`offline`), it is not
  * ready (quota-held, its harness login refreshing, or another readiness, also while it cools off), it cools off while it reports
- * ready (`cooled-off`; the login's reason for it is not-ready), it is not claiming, it runs another harness
- * than claude, its helper is too old for workspace sessions (`version`), it offers no model of the task's turn tier, or (on the
+ * ready (`cooled-off`; the login's reason for it is not-ready), it is not claiming, it takes no
+ * workspace calls (`harness`, `codex-off`, `version`: src/remote/view.ts workspaceGap), it offers no model of the task's turn tier, or (on the
  * interactive lane) it runs no interactive lane. Null: it passes every check, and the login's room counts it.
  */
-export type RunnerSkip = "offline" | "cooled-off" | "quota-held" | "login-refresh" | "not-ready" | "not-claiming" | "harness" | "version" | "no-model" | "no-lane";
+export type RunnerSkip = "offline" | "cooled-off" | "quota-held" | "login-refresh" | "not-ready" | "not-claiming" | WorkspaceGap | "no-model" | "no-lane";
 
 /** One runner of a login as runnerReasons reports it: what it reported and why it is no room, if it is not. */
 export type RunnerCheck = { tokenId: number; label: string | null; helperVersion: string | null; slots: number | null; busy: number | null; skip: RunnerSkip | null };
@@ -200,9 +202,9 @@ export type RunnerCheck = { tokenId: number; label: string | null; helperVersion
 /**
  * Whether the login's runners can take a task needing `tiers` (the first is its turn's) on `repo` now, and the room they have
  * for it; else the first reason in the order a person fixes them: offline, not ready (quota-held, its harness login refreshing
- * or about to refresh, another readiness, or reporting but not claiming; a runner cooling off is named by the readiness it reports, and not-ready when it reports ready, but only when all of the login's fresh runners cool off; otherwise the runners not cooling off name the reason), no claude runner with a model of each needed tier (a turn is a
- * workspace session, which only the claude harness leases: src/remote/calls.ts leaseOne), its claude runners too old for
- * workspace sessions (`version`: calls.ts WORKSPACE_HELPER), or no room: no free slot (`busy`), free slots but their own Max calls
+ * or about to refresh, another readiness, or reporting but not claiming; a runner cooling off is named by the readiness it reports, and not-ready when it reports ready, but only when all of the login's fresh runners cool off; otherwise the runners not cooling off name the reason), none that takes workspace calls (a turn is a
+ * workspace session: src/remote/view.ts workspaceGap), as their helpers are too old (`version`) or they run Codex while the setting
+ * codex_workspaces is off (`codex-off`), no model of each needed tier on those that do, or no room: no free slot (`busy`), free slots but their own Max calls
  * at once used up (`at-limit`), or free slots that the runs bound to it without a call yet will take (`reserved`). On the
  * `interactive` lane only runners that run an interactive lane (HelperStatus.interactiveLane) count, and the room is the user's
  * Interactive slots for questions (questionSlotsOf: the number they set, else 1 on a shared runner), less their interactive leases
@@ -219,8 +221,8 @@ function loginRead(v: RouteView, login: string, repo: string, tiers: readonly Ti
   const no = (why: RunnerWhy, o: { offlineSince?: string; denied?: true; fault?: CoolRunner[] } = {}) => ({ state: { ok: false as const, why, ...o }, numbers: null });
   const mine = s.runners.filter((r) => lower(r.login) === key && takesCalls(r));
   const fresh = mine.filter((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS);
-  // Only the claude harness runs turns, the calls a give-back returns.
-  const fault = (rs: RunnerRow[]): CoolRunner[] => rs.filter((r) => r.harness === "claude" && !s.cooled.has(r.tokenId)).map((r) => ({ tokenId: r.tokenId, login: r.login }));
+  // Only runners that take workspace calls run turns, the calls a give-back returns.
+  const fault = (rs: RunnerRow[]): CoolRunner[] => rs.filter((r) => takesWorkspaces(s, r) && !s.cooled.has(r.tokenId)).map((r) => ({ tokenId: r.tokenId, login: r.login }));
   if (!fresh.length) {
     const seen = mine.flatMap((r) => (r.reportedAt ? [r.reportedAt] : []));
     return no("offline", { fault: fault(mine), ...(seen.length && { offlineSince: new Date(Math.max(...seen)).toISOString() }) });
@@ -240,10 +242,12 @@ function loginRead(v: RouteView, login: string, repo: string, tiers: readonly Ti
   const active = roomy.filter((r) => isActive(r, now));
   if (!active.length) return no("not-ready", { fault: fault(roomy) });
   const offers = (r: RunnerRow, t: Tier) => tiersOf(r.models, v.accepted).has(t);
-  const claude = active.filter((r) => r.harness === "claude");
-  // The claim leases no workspace session to a helper older than WORKSPACE_HELPER (src/remote/calls.ts), so it is no room.
-  const able = claude.filter((r) => !tooOldForWorkspaces(r));
-  if (claude.length && !able.length) return no("version");
+  // The claim leases a workspace session only to these (src/remote/calls.ts leaseOne), so the others are no room.
+  const able = active.filter((r) => takesWorkspaces(s, r));
+  if (!able.length) {
+    const gaps = active.map((r) => workspaceGap(r, s.codexWorkspaces));
+    return no(gaps.includes("version") ? "version" : gaps.includes("codex-off") ? "codex-off" : "no-model");
+  }
   const turn = tiers[0];
   const takers = turn ? able.filter((r) => offers(r, turn)) : able;
   if (!takers.length || tiers.some((t) => !able.some((r) => offers(r, t)))) return no("no-model");
@@ -291,8 +295,8 @@ function runnerChecks(v: RouteView, login: string, tiers: readonly Tier[], lane:
     if (s.cooled.has(r.tokenId)) return "cooled-off";
     if ((r.loginRenewsAt ?? 0) > now) return "login-refresh";
     if (!isActive(r, now)) return "not-claiming";
-    if (r.harness !== "claude") return "harness";
-    if (tooOldForWorkspaces(r)) return "version";
+    const gap = workspaceGap(r, s.codexWorkspaces);
+    if (gap) return gap;
     if (turn && !tiersOf(r.models, v.accepted).has(turn)) return "no-model";
     if (lane === "interactive" && r.interactiveLane !== true) return "no-lane";
     return null;
@@ -585,7 +589,9 @@ const takeInteractive = (v: RouteView, login: string): Route => {
 
 const RESTRICTED_CAP_KEY = SETTINGS.restrictedRunnerMaxCalls.name;
 const REVIEW_LIMIT_KEY = SETTINGS.discordReviewsPerDay.name;
-const RESTRICTED_KEYS = [RESTRICTED_CAP_KEY, REVIEW_LIMIT_KEY];
+const CODEX_KEY = SETTINGS.codexWorkspaces.name;
+/** The runner settings a route view reads: the restricted cap, the review limit and whether Codex takes workspace calls. */
+const RUNNER_KEYS = [RESTRICTED_CAP_KEY, REVIEW_LIMIT_KEY, CODEX_KEY];
 
 /**
  * The view of `login`'s restricted Task Runners as its only runners (src/remote/restricted.ts), so the room, readiness and give-back
@@ -676,7 +682,8 @@ const personsTask = (task: Task, row: RouteRow): boolean => person(task.requeste
  * has none and routes as a fix-up; drop that fallback after the next deploy after 2026-12-07.
  */
 function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
-  if (task.requestedBy !== null) return undefined;
+  // AutoCraft's own answer under a person's merge approval (src/item/standing.ts) asks as AUTO_RULE: its work is AutoCraft's, not that person's.
+  if (task.requestedBy !== null && !(task.requestedBy.login === AUTO_RULE && task.requestedBy.via === "auto")) return undefined;
   return task.trigger.routeAs ?? (task.kind === "do" && task.trigger.preset === "autorepin" ? "fix" : undefined);
 }
 
@@ -867,6 +874,7 @@ const WHY_TEXT: Record<RunnerReasonWhy, () => string> = {
   "not-ready": () => t("not ready to take work"),
   "no-model": () => t("it offers no model this task needs"),
   version: () => t("its Task Runner is too old for workspace sessions: update it"),
+  "codex-off": () => t("it runs Codex, which takes no pull request or issue work now"),
   "not-opted-in": () => t("no Interactive slots for questions"),
   "manual-only": () => t("set to Manual only"),
   repos: () => t("My repos leave this repo out"),
@@ -883,8 +891,9 @@ const SKIP_TEXT: Record<RunnerSkip, () => string> = {
   "login-refresh": () => t("its login refreshes soon"),
   "not-ready": () => t("not ready"),
   "not-claiming": () => t("not claiming"),
-  harness: () => t("not a claude harness"),
+  harness: () => t("its harness runs no workspace sessions"),
   version: () => t("helper too old for workspace sessions"),
+  "codex-off": () => t("Codex takes no workspace sessions now"),
   "no-model": () => t("no model of the task's tier"),
   "no-lane": () => t("no interactive lane"),
 };
@@ -928,10 +937,8 @@ export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's.
  * (asksElsewhere). `taskId`: only that task, when it is queued.
  */
 export async function queuedCands(db: Db, now: string, o: { taskId?: number } = {}): Promise<RouteCand[]> {
-  const queued = routable(await queuedRouteCands(db, o), now);
-  if (!queued.length) return [];
-  const [tracked, cfg] = await db.together(() => Promise.all([loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
-  const cands = switchedOn(queued, tracked, cfg.pipelineEnabled);
+  const [rows, tracked, cfg] = await db.together(() => Promise.all([queuedRouteCands(db, o), loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
+  const cands = switchedOn(routable(rows, now), tracked, cfg.pipelineEnabled);
   const asks = quietAsks(cands);
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
   return cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) }));
@@ -1046,7 +1053,7 @@ export async function aheadFor(db: Db, nowMs: number): Promise<AheadView> {
 /** Runs and keeps one pass over the queued tasks (aheadOf) unless one is kept; called outside any transaction. */
 export async function primeAhead(db: Db, nowMs: number): Promise<void> {
   if (cachedAhead(db, nowMs)) return;
-  const [v, cands] = await Promise.all([loadRouteView(db, nowMs), queuedCands(db, new Date(nowMs).toISOString())]);
+  const [v, cands] = await db.together(() => Promise.all([loadRouteView(db, nowMs), queuedCands(db, new Date(nowMs).toISOString())]));
   keepAhead(db, nowMs, aheadOf(v, cands));
 }
 
@@ -1198,7 +1205,7 @@ const TIERS_UP: readonly Tier[] = ["small", "mid", "top"];
 export function passRouter(v0: RouteView, task: Task, row: ItemRow | null, own: string | null): (tier: Tier) => PassPlace | null {
   // A restricted review's passes stay on its own restricted Task Runner: none goes to a shared runner, or any other.
   const v = task.restricted && own ? restrictedView(v0, own) : v0;
-  const ownTiers = new Set(own ? v.snapshot.runners.filter((r) => lower(r.login) === lower(own) && takesCalls(r) && r.harness === "claude").flatMap((r) => [...tiersOf(r.models, v.accepted)]) : []);
+  const ownTiers = new Set(own ? v.snapshot.runners.filter((r) => lower(r.login) === lower(own) && takesCalls(r) && takesWorkspaces(v.snapshot, r)).flatMap((r) => [...tiersOf(r.models, v.accepted)]) : []);
   return (tier) => {
     if (row && !task.restricted) {
       const r = optedInRoute(v, task, row, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, [tier]) : null);
@@ -1230,6 +1237,19 @@ export async function loadPassRouter(db: Db, task: Task, own: string | null, pla
 
 // ---- a bound call whose runner went away ---------------------------------------------------------------------------------------
 
+/**
+ * giveBackCheck's `elsewhere` for a turn of `task` bound to `bound`: whether, over a routing view read at each call, a login other
+ * than `bound` would take the task now by the task's own route (runnerReasons, which binds as routeTasks does: opted-in runners on
+ * the task's tiers, then who asked for it, the approver or the starter, or a person's `do` by doRoute). False with no item row.
+ */
+export function roomElsewhere(db: Db, task: Task, bound: string): (nowMs: number) => Promise<boolean> {
+  return async (nowMs) => {
+    const [v, row] = await db.together(() => Promise.all([loadRouteView(db, nowMs), loadItemRow(db, task.item)]));
+    if (!row) return false;
+    return runnerReasons(v, { task, row }).some((r) => r.takes && lower(r.login) !== lower(bound));
+  };
+}
+
 /** How long a bound runner must stay unable to take its queued call before the call is given back. */
 export const GIVE_BACK_AFTER_MS = 2 * 60_000;
 /** The turn queue limit: an item session turn's give-back check's `holdMs` and, except for a sibling pass, which sets none, its caller's queue limit. */
@@ -1240,10 +1260,16 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * For a turn queued for `login`'s runners: a check that returns why the call goes back (none of the login's runners can take
  * it: offline, not ready, quota-held, its harness login refreshing, not claiming, or without the turn's model; the readiness the
  * runner reports, also while it cools off, and not-ready for a cooled-off runner that reports ready) once that has
- * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). On
+ * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). With
+ * `elsewhere` (which finds room only for a run's first call, fresh and in a slot, whose harness session needs no runner of this
+ * login: src/task/session.ts rebindsWhenFull), a full runner (`busy` or `at-limit`) is a reason too while `elsewhere` finds another
+ * login that would take the task now (roomElsewhere; never with `restricted`, as only the starter's restricted Task Runner takes
+ * a restricted review's turn): that starts a GIVE_BACK_AFTER_MS wait, ended by a look that finds the
+ * runner with room or no other login with room, and the give-back counts toward no cool-off. That wait and the one for a runner
+ * unable to take calls are separate: time in one counts nothing toward the other. On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
- * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil, from the login's claude runners
- * recent enough for workspaces that offer the turn's tier and did not decline the call; another runner's end does not count) keeps
+ * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil, from the login's runners
+ * that take workspace calls, offer the turn's tier and did not decline the call; another runner's end does not count) keeps
  * the call instead, with
  * no give-back, while that end comes before the call's time in the queue (`queuedMs`, given to the check) reaches `holdMs`; at
  * that limit a call that was kept goes back at once, and an end that passes without the runner taking calls again starts the
@@ -1260,15 +1286,16 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * quota-held, not claiming; not a missing model or a login refresh) toward their cool-off (noteDrops), so a runner that keeps
  * giving calls back stops being bound new ones.
  */
-export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0, restricted = false): GiveBack {
+export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0, restricted = false, elsewhere?: (nowMs: number) => Promise<boolean>): GiveBack {
   // `since`: when the runner's inability began that the GIVE_BACK_AFTER_MS wait counts from; `ended`: the end of the last hold the
   // call was kept for, until the runner takes calls again; `kept`: that end while the last check kept the call.
   // `allFull` and `last`: whether every look found the login full (a slot lane's slots all in use or at its Max calls at once), and
   // the last look's state ("ok" or why not; null before any look). The own lane uses no slots: it is never full, and reads "ok".
+  // `moves`: the last look found the login full while `elsewhere` found another login with room, so full is the reason.
   // `callId` and `roomSeen`: the watched call, and whether a look of this check or of an earlier run on it (its `room_seen_at`)
   // found the login not full.
   let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null, fault: CoolRunner[] = [], until: number | null = null, ended: number | null = null, kept: number | null = null;
-  let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false, refusedToken: number | null = null;
+  let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false, refusedToken: number | null = null, moves = false;
   const look = async (nowMs: number) => {
     checked = nowMs;
     const [snapshot, accepted, cap] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db), restricted ? setting(db, RESTRICTED_CAP_KEY) : Promise.resolve(undefined)]));
@@ -1285,10 +1312,14 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
       await noteRoomSeen(db, callId, nowMs).then(() => { roomSeen = true; }, (e: Error) => console.error(`the room seen on remote call ${callId} is not stored: ${e.message}`));
     }
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
-    why = st.ok || full(st.why) ? null : st.why;
+    const moved = moves;
+    moves = !restricted && !st.ok && (st.why === "busy" || st.why === "at-limit") && lane === "slots" && elsewhere !== undefined && await elsewhere(nowMs);
+    why = st.ok || (full(st.why) && !moves) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
     until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true, refusedToken }) : null;
-    if (why === null) { since = null; ended = null; }
+    if (why === null || moves !== moved) since = null;
+    // A full runner takes calls again, so a hold before it is over.
+    if (why === null || moves) ended = null;
   };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
@@ -1304,7 +1335,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     if (why === null) return null;
     // A runner that stopped taking calls (paused, offline) during a hold is unable from now; one still in a hold whose end passed, from that end.
     since ??= holds && ended !== null && ended < nowMs ? ended : nowMs;
-    const reason = `${login}'s Task Runner can no longer take it (${why})`;
+    const reason = moves ? `${login}'s Task Runner is full (${why}) and another Task Runner has room` : `${login}'s Task Runner can no longer take it (${why})`;
     // A call kept for a hold goes back at the limit instead of ending as a wait limit.
     if (holds && ended !== null && holdMs > 0 && queuedMs >= holdMs) return reason;
     return nowMs - since >= GIVE_BACK_AFTER_MS ? reason : null;
@@ -1342,8 +1373,8 @@ const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not
 /**
  * giveBackCheck's check, given the time and the call's time in the queue so far; `unable`: the bound runner could not take the
  * call at the last look (or none was made yet), so the wait may end in a give-back; `holding`: the last check kept the call for
- * the known end of its runner's login refresh or usage hold (heldUntil: of the login's claude runners recent enough for workspaces
- * that offer the turn's tier and did not decline the call), so the wait ends in no give-back before that end; `holdEnd`:
+ * the known end of its runner's login refresh or usage hold (heldUntil: of the login's runners that take workspace calls,
+ * offer the turn's tier and did not decline the call), so the wait ends in no give-back before that end; `holdEnd`:
  * that end, else null; `look`: looks now, whatever the time since the last look; `watch`: names the call the check watches,
  * its stored `room_seen_at` (QueuedWait.roomSeenAt) and its `refused_token` (QueuedWait.refusedToken), before the poll's looks; `full`: every look of the call's whole wait found
  * the bound runner full (busy or at its Max calls at once; never for the own lane), those of runs that parked on the call

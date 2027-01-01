@@ -1,7 +1,7 @@
 // Which queued tasks an environment takes: the rules of the claim over what `loadClaimInputs` read. No statements run here.
 import type { Capabilities, Requires, TaskStep } from "../../web/src/api/types.ts";
 import type { ClaimInputs, ClaimPick, EnvRecord, TaskRecord } from "../data/build/index.ts";
-import { AUTOCRAFT_CI_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
+import { AUTOCRAFT_CI_STEP, CAR_STEPS, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
 import type { Config } from "../data/control/index.ts";
 import { envSettings } from "./envs.ts";
 import { taskInScope } from "../core/scope.ts";
@@ -76,8 +76,8 @@ const SWITCHED = [["pr-build", "pr-builds"], ["nightly", "nightly"]] as const;
 export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string[] =>
   inputs.candidates.flatMap((t) => SWITCHED.filter(([step]) => step === t.step).map(([, feature]) => `build_feature:${feature}:${t.repo}`));
 
-/** The task builds code from a PR: its head, or an integration branch of PRs (a car's tip build or its repin's lockfile rebuild). */
-const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || t.number !== null;
+/** The task builds code from a PR: its head, or an integration branch of PRs (a car's tip build or check, or its repin's lockfile rebuild). */
+const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || CAR_STEPS.includes(t.step) || t.number !== null;
 
 /** The refs of the items a task builds: its PR, the members of its batch, or the members that moved the pins of its car repin. */
 function refsOf(t: TaskRecord, inputs: Pick<ClaimInputs, "batches" | "repinMovers">): string[] {
@@ -100,9 +100,26 @@ export const kubeOf = (env: EnvRecord): KubeSettings | null => (env.kind === "ku
  */
 export type ClaimRefusal =
   | { code: "requirements"; missing: string }
-  | { code: "no-capabilities" | "warm-lane" | "warm-dirs" | "no-mirror" | "signer" | "confidential" | "private" | "no-base" | "untracked" }
+  | { code: "no-capabilities" | "warm-lane" | "warm-dirs" | "no-mirror" | "signer" | "confidential" | "private" | "no-base" }
+  | { code: "untracked" }
   | { code: "feature-off"; feature: string }
   | { code: "out-of-scope"; notStarted: string[] };
+
+/** What the scope rule reads of the claim's inputs (src/data/build/claim.ts loadScopeInputs reads them for tasks alone). */
+export type ScopeInputs = Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">;
+
+/**
+ * The part of claimRefusal no environment changes: whether the task's repo and items let it run at all. Operator smoke tests, the
+ * security fix's builds, a repo's CI (src/autoci), the check of a merge train's car (both on by the repo's own setting) and the lint of a commit that resolutions are made onto run anywhere, and a warm build in any tracked
+ * repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch. Pipeline builds run only where
+ * taskInScope says so. Pure.
+ */
+export function scopeRefusal(t: TaskRecord, inputs: ScopeInputs): Extract<ClaimRefusal, { code: "untracked" | "out-of-scope" }> | null {
+  if (t.step === WARM_STEP) return inputs.tracked.has(t.repo) ? null : { code: "untracked" };
+  if (t.step === "smoke-test" || t.step === "fix-check" || t.step === AUTOCRAFT_CI_STEP || CAR_STEPS.includes(t.step)) return null;
+  const refs = refsOf(t, inputs);
+  return taskInScope(inputs.tracked.get(t.repo), refs, inputs.startedRefs) ? null : { code: "out-of-scope", notStarted: refs.filter((r) => !inputs.startedRefs.has(r)) };
+}
 
 export function claimRefusal(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): ClaimRefusal | null {
   const caps = env.capabilities;
@@ -123,15 +140,7 @@ export function claimRefusal(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimIn
   // Untrusted-code builds run only while their feature's switch is on for the repo.
   const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
   if (feature && !config.repo(t.repo).buildFeature(feature)) return { code: "feature-off", feature };
-  // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere,
-  // and a warm build in any tracked repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch.
-  // Pipeline builds run only where taskInScope says so.
-  if (t.step === WARM_STEP) return inputs.tracked.has(t.repo) ? null : { code: "untracked" };
-  if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP) {
-    const refs = refsOf(t, inputs);
-    if (!taskInScope(inputs.tracked.get(t.repo), refs, inputs.startedRefs)) return { code: "out-of-scope", notStarted: refs.filter((r) => !inputs.startedRefs.has(r)) };
-  }
-  return null;
+  return scopeRefusal(t, inputs);
 }
 
 /** Whether the environment would take the task by the claim's own per-task rules: claimRefusal finds no refusal. False without reported capabilities. */

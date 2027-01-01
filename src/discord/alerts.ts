@@ -12,7 +12,7 @@ import { loadShown } from "../data/mirror/index.ts";
 import type { Role } from "../dash/types.ts";
 import { t } from "../i18n/index.ts";
 import type { Question } from "../item/contract.ts";
-import { commandsText } from "../item/line.ts";
+import { yesText } from "../item/line.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
@@ -99,7 +99,7 @@ export function buildQuestionMessage(q: Question, title: string, baseUrl: string
   const item = `${soft(q.item.repo, 60)}#${q.item.number}`;
   const lines = [`**${item}** ${soft(title, 120)}`, soft(q.text, 600)];
   if (q.recommendation.length || (q.cause.kind === "cannot" && q.cause.carry)) {
-    lines.push(soft(q.recommendation.length ? t("A yes runs: {commands}.", { commands: commandsText(q.recommendation) }) : t("A yes carries it to a pull request of AutoCraft's own."), 300));
+    lines.push(soft(q.recommendation.length ? t("A yes runs: {commands}.", { commands: yesText(q) }) : t("A yes carries it to a pull request of AutoCraft's own."), 300));
     lines.push(t("Answer with /autocraft do, for example: yes {ref}", { ref: item }));
   } else {
     lines.push(t("Answer with /autocraft do and what to do, for example: hold {ref}", { ref: item }));
@@ -280,7 +280,7 @@ export class Alerts {
         this.#permRead.set(k, now);
         if (p === null) { this.#kept.add(k); log(`discord: permission of ${login} on ${repo} could not be read`); continue; }
         this.#kept.delete(k);
-        const checkedAt = new Date(now).toISOString();
+        const checkedAt = new Date((this.#d.now ?? Date.now)()).toISOString();
         saved.push({ login, repo, permission: p, checkedAt });
         perms.set(k, { source: { level: levelOfGithub(p), checkedAt }, lowered: row.lowered });
       }
