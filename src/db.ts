@@ -731,6 +731,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_helpers", "max_calls", "INTEGER"],
   // The spend of a Task Runner's Claude API key against its limits, as its last status reports it (SpendReading, JSON); NULL: it uses a subscription login.
   ["remote_helpers", "spend", "TEXT"],
+  // How often a Task Runner with a Claude API key gave the call back at its spending cap per call (Release.cap): from the first, no runner
+  // whose last status reports an API key's spend takes it; at the second it fails (src/remote/calls.ts releaseCall).
+  ["remote_calls", "cap_ends", "INTEGER NOT NULL DEFAULT 0"],
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],

@@ -28,7 +28,7 @@ const interactiveCount = (db: Db, eb: any, login: string) => schemaEb(eb).select
 /**
  * Leases a call inside one transaction under the module lock `remote-lease:<login>`: opens the agent run, then one compare-and-set
  * `UPDATE remote_calls ... WHERE state = 'queued'` with every condition in the statement (pick, refused token, bound login, items not all merged or
- * closed, Manual only or the started-work check, the credential still valid, the caps), then clears the helper's idle mark. A miss runs one diagnostic read and rolls back.
+ * closed, Manual only or the started-work check, the credential still valid, the caps, for an API-key runner no end at the spending cap), then clears the helper's idle mark. A miss runs one diagnostic read and rolls back.
  * Two claims of one call: the update changes one row for exactly one of them. Must not be called inside an outer `db.write`.
  */
 export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "limit" | "gone" | null> {
@@ -68,6 +68,8 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))
         // A restricted Task Runner's lease: the call is a restricted review's, bound to the caller (src/remote/restricted.ts).
         .$if(req.restricted === true, (b) => b.where("restricted", "=", 1).where("for_login", "=", login))
+        // A call a Task Runner with an API key gave back at its spending cap would only reach that cap again on another such runner.
+        .$if(req.apiKey === true, (b) => b.where("cap_ends", "=", 0))
         .$if(caps.perRunner !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(caller.tokenId)), "<", caps.perRunner!)))
         .$if(caps.interactive !== null, (b) => b.where((eb) => eb(interactiveCount(db, eb, login), "<", caps.interactive!)))
         .returning("attempt"));

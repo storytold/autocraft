@@ -137,8 +137,16 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
 const machine = () => ({ hostname: hostname(), platform: process.platform, arch: process.arch });
 
-/** The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`). */
-const capacity = { slots: 1, busy: 0, interactive: false };
+/**
+ * The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`).
+ * `full`: the last readiness check found the runner ready but its API key's running calls leaving too little for another (Ready.full).
+ */
+const capacity = { slots: 1, busy: 0, interactive: false, full: false };
+/**
+ * The slots a status report names: while `full`, only those of the calls running now, so the server, which counts the free slots as
+ * the reported ones less the runner's leases, finds none free and treats the runner as full.
+ */
+const reportedSlots = () => (capacity.full ? capacity.busy : capacity.slots);
 /**
  * @typedef {{ kind: "git", path: string, owner: string, repo: string, sha: string, ref?: string }
  *   | { kind: "tarball", path: string, repo: string, sha: string }
@@ -197,7 +205,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then, or with any failure of a bundle with `idleSeconds`, the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
-/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
+/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean, cap?: boolean }} Release */
 
 // ---------------------------------------------------------------------------
 // Harness adapters: `claudeAdapter` and `codexAdapter`, listed in ADAPTERS.
@@ -3821,10 +3829,10 @@ export function sweepSpend(l, now, running) {
 
 /**
  * What the limits leave for calls of `tiers`. `offer`: the tiers a call may start for now; `tiers`: those it may once the running
- * calls are over. The verdict holds until the next UTC day or month when a limit leaves too little, and without an end while
- * only the caps of running calls do.
+ * calls are over. The verdict holds until the next UTC day or month when a limit itself leaves too little. While only the caps of
+ * running calls do, it passes and `full` says why no call may start: the runner is busy, not held, and takes calls again once one ends.
  * @param {SpendLedger} l @param {SpendLimits} limits @param {Tier[]} tiers @param {number} now
- * @returns {{ offer: Tier[], tiers: Tier[], left: number, verdict: QuotaVerdict, reading: SpendReading }}
+ * @returns {{ offer: Tier[], tiers: Tier[], left: number, verdict: QuotaVerdict, full: string | null, reading: SpendReading }}
  */
 export function spendState(l, limits, tiers, now) {
   const today = utcDay(now);
@@ -3841,13 +3849,15 @@ export function spendState(l, limits, tiers, now) {
   const reached = windows.filter((w) => room(w) < least);
   /** @type {QuotaVerdict} */
   let verdict = { ok: true };
+  /** @type {string | null} */
+  let full = null;
   if (reached.length) verdict = { ok: false, until: Math.max(...reached.map((w) => w.resetsAt)), reason: reached.map((w) => `the ${w.name} spending limit of ${usd(w.limit ?? 0)} leaves too little for a call (${usd(w.used)} spent ${w.span})`).join(", ") };
   else if (!fits(left).length) {
     const tight = windows.filter((w) => room(w) - caps < least);
-    verdict = { ok: false, until: null, reason: `the running calls may still spend what the ${tight.map((w) => `${w.name} spending limit of ${usd(w.limit ?? 0)}`).join(" and the ")} leaves` };
+    full = `the running calls may still spend what the ${tight.map((w) => `${w.name} spending limit of ${usd(w.limit ?? 0)}`).join(" and the ")} leaves`;
   }
   const [day, month] = windows.map((w) => ({ usedUsd: Math.round(w.used * 100) / 100, limitUsd: w.limit ?? null, resetsAt: new Date(w.resetsAt).toISOString() }));
-  return { offer: fits(left), tiers: fits(settled), left, verdict, reading: { day: /** @type {SpendWindow} */ (day), month: /** @type {SpendWindow} */ (month), at: new Date(now).toISOString() } };
+  return { offer: fits(left), tiers: fits(settled), left, verdict, full, reading: { day: /** @type {SpendWindow} */ (day), month: /** @type {SpendWindow} */ (month), at: new Date(now).toISOString() } };
 }
 
 const spendFile = () => join(configDir(), "spend.json");
@@ -3902,7 +3912,7 @@ export async function reserveSpend(tier) {
   try {
     cap = await changeSpend((l, now) => {
       const s = spendState(l, limits, [tier], now);
-      if (!s.verdict.ok) return null;
+      if (!s.verdict.ok || !s.offer.length) return null;
       // Whole cents, rounded down, as claude gets it.
       const most = Math.floor(Math.min(CALL_CAP_USD[tier], s.left) * 100 + 1e-6) / 100;
       ownSpend.add(id);
@@ -3977,10 +3987,10 @@ function keyProblem(cfg, version) {
 
 /**
  * The spending of the stored key: what it leaves for these tiers; for a record that cannot be read, a verdict that says so.
- * @param {Config} cfg @param {Tier[]} tiers @returns {{ offer: Tier[], tiers: Tier[], verdict: QuotaVerdict, reading?: SpendReading }}
+ * @param {Config} cfg @param {Tier[]} tiers @returns {{ offer: Tier[], tiers: Tier[], verdict: QuotaVerdict, full: string | null, reading?: SpendReading }}
  */
 function spendNow(cfg, tiers) {
-  try { return spendState(readSpend(), spendLimits(cfg), tiers, Date.now()); } catch (e) { return { offer: [], tiers: [], verdict: { ok: false, until: null, reason: msg(e) } }; }
+  try { return spendState(readSpend(), spendLimits(cfg), tiers, Date.now()); } catch (e) { return { offer: [], tiers: [], verdict: { ok: false, until: null, reason: msg(e) }, full: null }; }
 }
 
 /** The runner's login and spend in words, for `status` and `doctor`. @param {Config} cfg */
@@ -4025,18 +4035,22 @@ function parkUntil(until, reason, cap = false) {
 
 /**
  * Puts the runner into the state a KeyFailure of a run with `key` asks for, and gives the reason the call goes back with (no
- * amounts: others may read it on the call). Nothing is held for a key that was replaced meanwhile.
- * @param {KeyFailure} f @param {{ key: string, tier: Tier, model: string, capUsd: number }} run @returns {{ reason: string, hold?: RunHold }}
+ * amounts: others may read it on the call). Nothing is held for a key that was replaced meanwhile. `cap`: the run ended at its
+ * tier's whole cap, which the release tells the server (Release.cap).
+ * @param {KeyFailure} f @param {{ key: string, tier: Tier, model: string, capUsd: number }} run @returns {{ reason: string, hold?: RunHold, cap?: true }}
  */
-function noteKeyFailure(f, run) {
+export function noteKeyFailure(f, run) {
   const now = Date.now(), cfg = loadConfig(), current = usesApiKey(cfg) && cfg.claudeApiKey === run.key;
   /** @param {number} until @param {string} reason @param {boolean} [cap] */
   const park = (until, reason, cap) => { if (current) parkUntil(until, reason, cap); };
   if (f.kind === "cap") {
+    // A cap below its tier's was lowered to what the limits and the other running calls left: reaching it says nothing about the
+    // call, and the spend that is now recorded decides alone whether the runner takes another.
+    if (run.capUsd < CALL_CAP_USD[run.tier] - 0.005) return { reason: "the call reached the lower spending cap that the limits and other running calls left it on this Task Runner" };
     // At the limit the spend itself holds, until the limit's own end; with money left the runner waits for the next day.
     const limits = spendLimits(cfg), v = spendNow(cfg, ["top", "mid", "small"]).verdict;
     if (v.ok || v.until === null) park(nextUtcDay(now), `a ${run.tier} call reached its spending cap of ${usd(run.capUsd)} (${[limits.day !== undefined && `daily limit ${usd(limits.day)}`, limits.month !== undefined && `monthly limit ${usd(limits.month)}`].filter(Boolean).join(", ")})`, true);
-    return { reason: "the call reached its spending cap on this Task Runner" };
+    return { reason: "the call reached its spending cap on this Task Runner", cap: true };
   }
   if (f.kind === "credits") {
     park(now + CREDITS_RETRY_MS, "the account of the Claude API key has no credits left: add credits in the Claude Console, or wait; a call tries again every hour");
@@ -4118,6 +4132,7 @@ const holdNow = (s, now) => (s.hold && alive(s.hold.pid) && (s.hold.until === nu
  * @property {{ bin: string, version: string }} [detected]
  * @property {Partial<Record<Tier, string>>} models
  * @property {Partial<Record<Tier, string>>} [offer]  the models a claim offers now when that is fewer than `models`: with an API key, what the spending limits leave while calls run
+ * @property {string} [full]  ready, but with an API key whose running calls' caps leave too little for another call: why no claim is made until one ends. The status then reports no free slot (reportedSlots), so the server treats the runner as full
  * @property {boolean} [quotaReady]  cooled off, but the usage would let it claim: the claim asks the server whether the cool-off still holds (an operator may end it)
  * @property {number} [maxTimeoutSeconds]  claims take only calls of at most this timeout (Claim.maxTimeoutSeconds)
  */
@@ -4193,11 +4208,14 @@ async function checkReady(cfg, opt = {}) {
       // Read after a refresh above: the room of the login the claims will use.
       const room = adapter.loginRoom?.(cfg)?.room;
       const fit = room !== undefined && { maxTimeoutSeconds: Math.max(1, room) };
+      // Busy with its own calls only: ready, but with no free slot until one of them ends.
+      const full = q.readiness === "ready" && spend?.full ? { full: spend.full } : {};
       st = cooloff
-        ? { ...base, readiness: "cooled-off", until: cooloff.until, reason: cooloff.reason, reading, detected: { bin: d.bin, version: d.version }, quotaReady: q.readiness === "ready", ...fit, ...offer }
-        : { ...base, readiness: q.readiness, until: q.until, ...(q.reason && { reason: q.reason }), reading, detected: { bin: d.bin, version: d.version }, ...fit, ...offer };
+        ? { ...base, readiness: "cooled-off", until: cooloff.until, reason: cooloff.reason, reading, detected: { bin: d.bin, version: d.version }, quotaReady: q.readiness === "ready", ...fit, ...offer, ...full }
+        : { ...base, readiness: q.readiness, until: q.until, ...(q.reason && { reason: q.reason }), reading, detected: { bin: d.bin, version: d.version }, ...fit, ...offer, ...full };
     }
   }
+  capacity.full = st.full !== undefined;
   const usage = usesApiKey(cfg) ? undefined : usageOfReading(st.reading) ?? prev.usage;
   updateHelperStatus(({ usage: _u, ...s }) => ({ ...s, readiness: st.readiness, until: st.until, reason: st.reason, reserve, at: now, ...(usage ? { usage } : {}) }));
   if (opt.send !== false) await sendStatus(cfg, adapter?.id ?? "claude", st, usage);
@@ -4251,7 +4269,7 @@ async function sendStatus(cfg, harness, st, usage) {
   const token = credentialOf(cfg);
   if (!cfg.server || !token) return;
   /** @type {HelperStatus} */
-  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...usedField(cfg, usage), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) };
+  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...usedField(cfg, usage), slots: reportedSlots(), busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) };
   const key = JSON.stringify({ ...body, usage: undefined, spend: body.spend && { ...body.spend, at: undefined } });
   const prev = readHelperStatus();
   if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
@@ -4311,15 +4329,15 @@ async function keepStatusFresh() {
   try {
     const { lastError: _e, usage, spend: _s, ...sent } = s.sent;
     /** @type {StatusReply} */
-    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, ...usedField(cfg, usage), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
+    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, ...usedField(cfg, usage), slots: reportedSlots(), busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
     takeUpgrade(cfg.server, r, token);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
 }
 
-/** One line for a readiness that is not `ready`. @param {{ readiness: Readiness, until: number | null, reason?: string }} st */
-const heldLine = (st) => `${st.readiness}${st.reason ? `: ${st.reason}` : ""}${st.until !== null ? `; until ${clock(st.until)}` : ""}`;
+/** One line for a readiness that is not `ready`, or for a ready runner with no free slot (Ready.full). @param {{ readiness: Readiness, until: number | null, reason?: string }} st */
+const heldLine = (st) => `${st.readiness === "ready" ? "no free slot" : st.readiness}${st.reason ? `: ${st.reason}` : ""}${st.until !== null ? `; until ${clock(st.until)}` : ""}`;
 
 const LIMIT_RE = /you(?:'|’)ve hit your (?:[a-z0-9-]+ )?limit|usage limit reached/i;
 const UNIT_MS = /** @type {const} */ ({ d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 });
@@ -4633,7 +4651,8 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
 /**
  * Claims one call when the helper is ready (checkReady); otherwise claims nothing and says why (`held`). On macOS the claim
  * names the path root of slot `slot` (a free one when not given), which the lease keeps, and offers only that slot's sessions.
- * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released.
+ * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released (never with an
+ * API key, to which no reserve applies). A ready runner with no free slot (Ready.full) claims nothing.
  * `fastLane`: the claim comes from the fast-lane slot (Claim.fastLane); `ownLane`: from the own lane (Claim.ownLane). `requestId`:
  * a caller whose last claim failed in transit passes that claim's id again, so the server answers with the lease it may have taken.
  * `stageUpdate`: the work loop's way to stage a newer served runner; when it does, no claim is made and the result is a hold.
@@ -4644,6 +4663,8 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   const ready = await checkReady(cfg, { get: stageUpdate ? "start" : "wait" });
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
   if ((ready.readiness !== "ready" && !cooled) || !ready.adapter || !ready.detected) return { held: ready };
+  // Busy with its own calls: no claim until one of them ends, as with every slot in use.
+  if (ready.full) return { held: { ...ready, reason: ready.full } };
   // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
   const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
   if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
@@ -4664,7 +4685,9 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
     }
     throw e;
   }
-  const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
+  // The reserve keeps part of a plan window free; an API key has none, so a changed reserve changes nothing for its claims, and a
+  // give-back for it would put the key's spend and limits on the call.
+  const raised = !usesApiKey(cfg) && reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
   // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
   updateHelperStatus((s) => withCurrentHelper(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply.currentHelper));
   if (reply.lease) {
@@ -4749,10 +4772,11 @@ async function runLease(cfg, id, opt = {}) {
    * @param {string} reason @param {RunHold} [hold] the helper can take no call for a while @param {boolean} [noStrike] RunStatus.noStrike
    * @param {boolean} [setup] setting up the files or the slot failed here (Release.setup): this helper may take the call again soon
    * @param {boolean} [stopped] the helper is stopping (Release.stopped): any runner of this login may take the call again at once
+   * @param {boolean} [cap] the run ended at its tier's spending cap (Release.cap): the server keeps the call from runners with an API key
    */
-  const giveBack = async (reason, hold, noStrike, setup, stopped) => {
+  const giveBack = async (reason, hold, noStrike, setup, stopped, cap) => {
     /** @type {Release} */
-    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }) };
+    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }), ...(cap && { cap: true }) };
     try { await call(ROUTES.release, body); } catch (e) { return undelivered(`the release (${reason})`, e); }
     return end("released", `released: ${lease.title}: ${reason}`, hold, noStrike);
   };
@@ -4822,9 +4846,9 @@ async function runLease(cfg, id, opt = {}) {
     const said = apiKey ? keyFailure(reply, r.stderr) : null;
     if (said) {
       // The key, its account or the provider ended the run, not the call: it goes back without using an attempt or a strike.
-      const { reason, hold } = noteKeyFailure(said, { key: runToken, tier: b.tier, model, capUsd: out.capUsd ?? 0 });
+      const { reason, hold, cap } = noteKeyFailure(said, { key: runToken, tier: b.tier, model, capUsd: out.capUsd ?? 0 });
       try { await checkReady(cfg); } catch { /* reported with the next check */ }
-      return await giveBack(reason, hold, true);
+      return await giveBack(reason, hold, true, false, false, cap);
     }
     if (!reply.ok) {
       // The provider's usage limit: the call goes back without using an attempt, and the helper parks until the reset.
@@ -6361,7 +6385,7 @@ async function cmdStatus() {
   const cfg = loadConfig();
   const st = await checkReady(cfg);
   const s = readHelperStatus(), c = readControl();
-  console.log(st.readiness === "ready" ? "ready: claims calls" : heldLine(st));
+  console.log(st.readiness === "ready" ? (st.full ? `ready, no free slot until a running call ends: ${st.full}` : "ready: claims calls") : heldLine(st));
   for (const n of st.adapter?.modelNotes?.(cfg) ?? []) console.log(n);
   const key = usesApiKey(cfg);
   if (key) {

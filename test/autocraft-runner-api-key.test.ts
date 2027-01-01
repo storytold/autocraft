@@ -118,12 +118,13 @@ test("the limits hold until the next UTC day or month, also over a year's end, a
   assert.ok(!month.ok && month.until === Date.parse("2027-01-01T00:00:00Z") && /monthly/.test(month.reason) && !/daily/.test(month.reason));
   const june = helper.spendState(ledger({ "2026-06-03": 50, "2026-05-31": 900 }), { month: 50 }, TIERS, Date.parse("2026-06-10T12:00:00Z")).verdict;
   assert.ok(!june.ok && june.until === Date.parse("2026-07-01T00:00:00Z"));
-  // Running calls leave room for the small tier only, then for none: that hold has no end of its own.
+  // Running calls leave room for the small tier only, then for none: the runner is then busy with its own calls, not held.
   const entry = (cap: number) => ({ cap, pid: 1, at: now, ends: now + DAY, started: true });
   const busy = at(ledger({}, { a: entry(19.5) }), { day: 20 });
-  assert.deepEqual([busy.offer, busy.tiers, busy.verdict.ok], [["small"], TIERS, true]);
-  const full = at(ledger({}, { a: entry(10), b: entry(10) }), { day: 20 }).verdict;
-  assert.ok(!full.ok && full.until === null);
+  assert.deepEqual([busy.offer, busy.tiers, busy.verdict.ok, busy.full], [["small"], TIERS, true, null]);
+  const full = at(ledger({}, { a: entry(10), b: entry(10) }), { day: 20 });
+  assert.ok(full.verdict.ok && full.offer.length === 0 && full.full !== null);
+  assert.equal(at(ledger({ "2026-12-31": 20 }), { day: 20 }).full, null, "a used-up limit is a hold, not a full runner");
 });
 
 test("calls of several processes together never set aside more than the limit, and the count survives them", async (t) => {
@@ -238,6 +239,17 @@ test("a run sets its cap aside while it runs, counts its cost when it ends, and 
   assert.ok("giveBack" in broken && !broken.noStrike);
 });
 
+test("a call at its tier's whole cap holds the runner and tells the server so; one at a cap that other running calls lowered does neither", (t) => {
+  const d = runner(t, { claudeApiKey: KEY, claudeSpend: { day: 50 } });
+  const run = (capUsd: number) => ({ key: KEY, tier: "top" as const, model: "opus", capUsd });
+  const park = () => (existsSync(join(d.config, "control.json")) ? d.read("control.json").park : undefined);
+  const lowered = helper.noteKeyFailure({ kind: "cap" }, run(helper.CALL_CAP_USD.top / 2));
+  assert.deepEqual([lowered.cap, park()], [undefined, undefined]);
+  const whole = helper.noteKeyFailure({ kind: "cap" }, run(helper.CALL_CAP_USD.top));
+  assert.deepEqual([whole.cap, park()?.cap], [true, true]);
+  for (const r of [lowered, whole]) assert.ok(!/\$/.test(r.reason), "the reason on the call names no amount");
+});
+
 test("status and doctor say that the runner uses an API key, with its spend and without the key", (t) => {
   const d = runner(t, { claudeApiKey: KEY, claudeSpend: { day: 20 } });
   d.write("spend.json", ledger({ [utcDay(Date.now())]: 3.2 }));
@@ -298,8 +310,8 @@ async function world(t: TestContext, d: Dirs, events: object[]) {
   return { bodies, raw, run, of: (path: string) => bodies.filter((b) => b.path === path).map((b) => b.body) };
 }
 
-const states: { name: string; events: object[]; readiness: string; says: RegExp; until: (now: number, until: number) => boolean }[] = [
-  { name: "a call that ends at its cap", events: capped(10), readiness: "quota-held", says: /\$10\.00.*daily limit \$50\.00/, until: (now, u) => u === Date.parse(`${utcDay(now + DAY)}T00:00:00Z`) },
+const states: { name: string; events: object[]; readiness: string; says: RegExp; until: (now: number, until: number) => boolean; cap?: true }[] = [
+  { name: "a call that ends at its cap", events: capped(10), readiness: "quota-held", says: /\$10\.00.*daily limit \$50\.00/, until: (now, u) => u === Date.parse(`${utcDay(now + DAY)}T00:00:00Z`), cap: true },
   { name: "used-up credits", events: refusedRun("billing_error", "Credit balance is too low"), readiness: "quota-held", says: /no credits left/, until: (now, u) => u > now + 30 * 60_000 && u < now + DAY },
   { name: "a 429", events: refusedRun("rate_limit", "API Error: Request rejected (429)"), readiness: "quota-held", says: /request rate/, until: (now, u) => u > now && u < now + 10 * 60_000 },
   { name: "a refused key", events: refusedRun("authentication_failed", "Invalid API key"), readiness: "harness-missing", says: /autocraft harness claude --api-key/, until: () => false },
@@ -309,6 +321,7 @@ for (const s of states) test(`${s.name} gives the call back and holds the runner
   const w = await world(t, d, s.events);
   const now = Date.now(), log = await w.run();
   assert.deepEqual([w.of("release").length, w.of("submit").length], [1, 0], log);
+  assert.equal(w.of("release")[0].cap, s.cap, "only an end at the tier's whole cap tells the server so");
   const status = w.of("status").at(-1)!;
   assert.equal(status.readiness, s.readiness);
   assert.match(status.reason, s.says);
@@ -320,6 +333,21 @@ for (const s of states) test(`${s.name} gives the call back and holds the runner
   assert.match(again, /not claiming/);
   assert.equal(w.of("claim").length, 1);
   for (const text of [log, again, ...w.raw]) assert.ok(!text.includes(KEY));
+});
+
+test("a call whose cap other running calls lowered goes back without a hold, and the runner is then ready with no free slot until they end", { skip: !bwrapOk && "bwrap unavailable" }, async (t) => {
+  const d = runner(t, { claudeApiKey: KEY, claudeSpend: { day: 20 } });
+  // A call of another live process holds $12 of the day's $20: this one starts with a lower cap than its tier's.
+  d.write("spend.json", ledger({}, { other: { cap: 12, pid: process.pid, at: Date.now(), ends: Date.now() + DAY, started: true } }));
+  const w = await world(t, d, capped(8));
+  const log = await w.run();
+  assert.deepEqual([w.of("release").length, w.of("release")[0]?.cap], [1, undefined], log);
+  assert.ok(!existsSync(join(d.config, "control.json")) || !d.read("control.json").park, "nothing holds the runner");
+  const status = w.of("status").at(-1)!;
+  assert.equal(status.readiness, "ready", "busy with its own calls, not held");
+  assert.ok(status.slots <= status.busy, "and with no free slot, so the server finds it full");
+  assert.match(await w.run(), /no free slot/);
+  assert.equal(w.of("claim").length, 1);
 });
 
 test("an answered call reports its transcript without the key it ran with, and the user's own key never reaches it", { skip: !bwrapOk && "bwrap unavailable" }, async (t) => {

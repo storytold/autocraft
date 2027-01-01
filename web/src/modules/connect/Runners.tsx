@@ -53,8 +53,14 @@ const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
   return map[h.readiness];
 };
 
-/** What a Claude API key spent in a period, of its limit when it has one. */
-const spent = (w: SpendWindow) => (w.limitUsd === null ? money(w.usedUsd) : t("{used} of {limit}", { used: money(w.usedUsd), limit: money(w.limitUsd) }));
+/**
+ * What a Claude API key spent in the current period, of its limit when it has one. A reading whose period has ended (the runner last
+ * reported on an earlier UTC day or month) counts nothing for the current one: no spend since is known.
+ */
+const spent = (w: SpendWindow) => {
+  const now = Date.parse(w.resetsAt) > nowMs() ? w.usedUsd : 0;
+  return w.limitUsd === null ? money(now) : t("{used} of {limit}", { used: money(now), limit: money(w.limitUsd) });
+};
 
 const used = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.usedPercent)}%` : "–");
 

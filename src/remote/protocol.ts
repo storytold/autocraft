@@ -435,6 +435,12 @@ export type Release = {
   /** Why the helper gives the lease back, shown on the call. */ reason: string;
   /** Setting up the call's files or slot failed on the helper (a fetch, git, disk): the same login may take the call again after SETUP_RETRY_MS instead of RELEASE_SKIP_MS (src/remote/calls.ts). */ setup?: boolean;
   /** The helper process is stopping (a signal, a restart): the call goes back with no skip, so any of that login's runners, this one too, may take it again at once; helpers from 1.5.5. */ stopped?: boolean;
+  /**
+   * The run ended at the helper's spending cap per call for its tier (a Claude API key): from then on no helper whose status reports an
+   * API key's spend is offered the call, and a second such end fails it (src/remote/calls.ts releaseCall); helpers from 1.19.0. A run that
+   * ended at a cap the helper had lowered to what its limits left is given back without it.
+   */
+  cap?: boolean;
 };
 
 /** The machine a Task Runner runs on, as Node's `os.hostname()`, `process.platform` and `process.arch` give it. */

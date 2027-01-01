@@ -66,6 +66,8 @@ export type QueuedCall = {
   itemSession?: boolean;
   /** A call of a restricted review's run (`remote_calls.restricted`), the only kind a restricted Task Runner leases (src/remote/restricted.ts). */
   restricted?: true;
+  /** A Task Runner with a Claude API key gave it back at its spending cap per call (`remote_calls.cap_ends`): no such runner takes it now; absent where it was not read. */
+  capEnded?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -160,6 +162,8 @@ export type LiveLease = {
   repos: string[];
   secretHash: string; tokenId: number | null; tier: Tier; model: string | null; askedModel: string; step: string; attempt: number; maxAttempts: number;
   leasedAt: number | null; parentId: number | null; forLogin: string | null; refusals: number; setupRetries: number;
+  /** How often a Task Runner with a Claude API key gave the call back at its spending cap per call before (`remote_calls.cap_ends`). */
+  capEnds: number;
   /** The lease's own time limit when it was cut below the call's (LeaseRequest.timeoutMs), and when its run started. */
   leaseTimeoutMs: number | null; startedAt: number | null;
   /** The call's own time limit (`timeout_ms`, the bundle's cap). */
@@ -201,6 +205,8 @@ export type LeaseRequest = {
   started: boolean;
   /** A restricted Task Runner's lease (src/remote/restricted.ts): only a call marked restricted, and bound to the caller, is taken. */
   restricted?: boolean;
+  /** The calling runner's last status reports a Claude API key's spend: a call such a runner gave back at its spending cap is not taken (`cap_ends`). */
+  apiKey?: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */
   tierTokens?: readonly number[];
   clearIdle: boolean; source: LeaseSource;

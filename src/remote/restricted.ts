@@ -143,7 +143,9 @@ export async function claimRestricted(db: Db, caller: RestrictedCaller, claim: C
   const tiers = new Set((Object.keys(claim.tiers) as Tier[]).filter((t) => familyOf(claim.tiers[t]!, accepted[t]) !== null && meetsEffort(claim.efforts?.[t], floors[t], claim.harness)));
   const leased = row?.leased ?? 0;
   const q = orderedOf(queue, nowMs);
-  const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS && r.restricted === true && tiers.has(r.tier);
+  // A call a runner with an API key gave back at its spending cap per call goes to no such runner again (calls.ts releaseCall).
+  const onKey = !!row?.spend;
+  const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS && r.restricted === true && tiers.has(r.tier) && !(onKey && r.capEnded === true);
   const sessions = new Set(claim.sessions ?? []);
   const cands = [
     ...q.followUps.filter((r) => live(r) && sessions.has(r.parent_id!) && sameLogin(r.sticky_login, login) && sameLogin(r.forLogin, login)),
@@ -165,7 +167,7 @@ export async function claimRestricted(db: Db, caller: RestrictedCaller, claim: C
     const room = claim.maxTimeoutSeconds === undefined ? null : claim.maxTimeoutSeconds * 1000;
     const cut = room !== null && r.timeoutMs > room;
     if (cut && room < LOGIN_CUT_MIN_MS) { tooLong++; continue; }
-    const got = await leaseRestricted(db, caller, claim, r, r.parent_id !== null ? cap + 1 : cap, cut ? Math.floor(room / 1000) * 1000 : null);
+    const got = await leaseRestricted(db, caller, claim, r, r.parent_id !== null ? cap + 1 : cap, cut ? Math.floor(room / 1000) * 1000 : null, onKey);
     if (got === "limit") return none(reserve, cap, `this Task Runner runs ${cap} calls at once, the most a restricted Task Runner runs`);
     if (got === "gone" || !got) continue;
     if ("needs" in got) return none(reserve, cap, `a queued review was not taken: this Task Runner ${got.needs}`);

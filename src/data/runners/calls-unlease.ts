@@ -14,8 +14,11 @@ export async function bury(db: Db, rows: { id: number; hash: string | null }[], 
   await q.run(q.k.insertInto("main.remote_lease_tombstones").values(v).onConflict((oc) => oc.doNothing()));
 }
 
-/** Who gave a lease back: that runner (`tokenId`; null: every runner of `login`) skips the call for `waitMs` (null: RELEASE_SKIP_MS); `setupRetry` counts a setup failure's short wait. */
-export type ReleasedBy = { login: string; tokenId: number | null; waitMs: number | null; setupRetry?: boolean };
+/**
+ * Who gave a lease back: that runner (`tokenId`; null: every runner of `login`) skips the call for `waitMs` (null: RELEASE_SKIP_MS); `setupRetry` counts a setup failure's short wait;
+ * `capEnd` counts an end at a Task Runner's spending cap per call (`cap_ends`).
+ */
+export type ReleasedBy = { login: string; tokenId: number | null; waitMs: number | null; setupRetry?: boolean; capEnd?: boolean };
 
 /** Puts a leased call back in the queue without using an attempt; true when this call changed (the lease was still the one named). */
 export async function unlease(db: Db, r: { id: number; runId: number | null; hash: string | null }, why: string, now: number, releasedBy: ReleasedBy | null = null): Promise<boolean> {
@@ -23,7 +26,7 @@ export async function unlease(db: Db, r: { id: number; runId: number | null; has
     const q = queryDb(db);
     const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
       state: "queued", lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, seen_at: seenAfterRequeue(db, eb, now), room_seen_at: null, error: why, progress: null, picked_by: null, picked_at: null, pick_until: null,
-      ...(releasedBy !== null && { released_by: releasedBy.login, released_token: releasedBy.tokenId, released_at: now, release_wait_ms: releasedBy.waitMs, ...(releasedBy.setupRetry && { setup_retries: eb("setup_retries", "+", 1) }) }),
+      ...(releasedBy !== null && { released_by: releasedBy.login, released_token: releasedBy.tokenId, released_at: now, release_wait_ms: releasedBy.waitMs, ...(releasedBy.setupRetry && { setup_retries: eb("setup_retries", "+", 1) }), ...(releasedBy.capEnd && { cap_ends: eb("cap_ends", "+", 1) }) }),
     })).where("id", "=", r.id).where("state", "=", "leased").where((eb) => (r.hash === null ? eb("lease_secret_hash", "is", null) : eb("lease_secret_hash", "=", r.hash))));
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: r.id, hash: r.hash }], now);
