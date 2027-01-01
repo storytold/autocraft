@@ -361,6 +361,7 @@ export class Runner {
       if (!hosting) {
         // Nothing of its own to cancel or stop. Pool workers started under `runner` still run and host workspaces: they are checked.
         this.host.checkPool();
+        if (this.host.logs.hasPending) beside.push(this.host.logs.retryFinal(this.db, this.o.log));
       } else if (wave) {
         await section("running", async () => {
           await this.host.checkRunning(wave.jobs.running);
