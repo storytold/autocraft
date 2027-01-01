@@ -127,10 +127,15 @@ test("writes keep the file's mode and write through a link inside /work", async 
 });
 
 test("shell time is the job's: a command that writes its own end into the call files is charged until the job sees it end", async () => {
-  const fake = "n=$(ls ../.ws/calls | sed -n 's/[.]start$//p' | sort -n | tail -1); cp ../.ws/calls/$n.start ../.ws/calls/$n.end; echo 0 > ../.ws/calls/$n.exit; sleep 2";
+  // The command writes its end into the call files at once, then runs on for two seconds and leaves a marker when it really ends.
+  const marker = join(root, ".ws/shell-time-done");
+  const fake = `n=$(ls ../.ws/calls | sed -n 's/[.]start$//p' | sort -n | tail -1); cp ../.ws/calls/$n.start ../.ws/calls/$n.end; echo 0 > ../.ws/calls/$n.exit; sleep 2; touch ${marker}`;
   const started = Date.now();
   const { id } = JSON.parse((await call("shell", { command: fake, background: true })).text) as { id: number };
-  await new Promise((r) => setTimeout(r, 1200));
+  // Poll, bounded, for the marker the command leaves when it really ends, then read its status.
+  const deadline = Date.now() + 20_000;
+  while (!existsSync(marker) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(existsSync(marker), "the command ran to its end");
   const st = await call("shell_status", { id });
   assert.match(st.text, /^exited 0 after/);
   const row = await db.get(db.k.selectFrom("workspace_calls").select("result").where("tool", "=", "shell_status").orderBy("id", "desc").limit(1));
