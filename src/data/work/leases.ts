@@ -3,15 +3,22 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { loadLoweredOf } from "../access/limits.ts";
+import type { LoweredLevel } from "../../permissions/model.ts";
 
 export type LeaseRow = {
   id: number; repo: string; number: number; token_id: number; login: string; purpose: string; secret_hash: string; state: string;
   claimed_at: string; heartbeat_at: string; expires_at: string; ended_at: string | null; end_reason: string | null; progress: string | null;
+  kind: string | null; head_oid: string | null;
 };
-export type NewLease = Pick<LeaseRow, "repo" | "number" | "token_id" | "login" | "purpose" | "secret_hash" | "claimed_at" | "heartbeat_at" | "expires_at">;
+export type NewLease = Pick<LeaseRow, "repo" | "number" | "token_id" | "login" | "purpose" | "secret_hash" | "claimed_at" | "heartbeat_at" | "expires_at" | "kind" | "head_oid">;
+/** An item as admission reads it: its kind, state and, for a PR, its head commit. */
+export type ItemRowState = { kind: string; state: string; head_oid: string | null };
+/** A login's stored write permission on a repo, with when GitHub confirmed it, and the operator's lowering of it. */
+export type PermissionRow = { permission: string | null; checked_at: string | null; lowered: LoweredLevel | null };
 export type SubmissionRow = { id: number; lease_id: number; token_id: number; login: string; summary: string | null; patch_sha256: string | null; state: string; created_at: string };
 
-const LEASE_COLS = ["id", "repo", "number", "token_id", "login", "purpose", "secret_hash", "state", "claimed_at", "heartbeat_at", "expires_at", "ended_at", "end_reason", "progress"] as const;
+const LEASE_COLS = ["id", "repo", "number", "token_id", "login", "purpose", "secret_hash", "state", "claimed_at", "heartbeat_at", "expires_at", "ended_at", "end_reason", "progress", "kind", "head_oid"] as const;
 const SUBMISSION_COLS = ["id", "lease_id", "token_id", "login", "summary", "patch_sha256", "state", "created_at"] as const;
 const iso = (ms: number): string => new Date(ms).toISOString();
 
@@ -19,6 +26,21 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 export async function latestLease(db: Db, repo: string, number: number): Promise<LeaseRow | null> {
   const q = queryDb(db);
   return (await q.get(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("repo", "=", repo).where("number", "=", number).orderBy("id", "desc").limit(1))) ?? null;
+}
+
+/** The item of a unit as it is stored now (by its exact repo key and number), or null when AutoCraft has no such item. */
+export async function itemOf(db: Db, repo: string, number: number): Promise<ItemRowState | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("items").select(["kind", "state", "head_oid"]).where("repo", "=", repo).where("number", "=", number));
+  return r ? { kind: String(r.kind), state: String(r.state), head_oid: r.head_oid === null ? null : String(r.head_oid) } : null;
+}
+
+/** A login's stored permission on a repo (a GitHub level word, or null) and the operator's lowering of it, for the claim's version. */
+export async function permissionOf(db: Db, login: string, repo: string): Promise<PermissionRow> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("repo_permissions").select(["permission", "checked_at"]).where("repo", "=", repo).where((eb) => kx.ciEq(db, "login", eb.val(login))));
+  const lowered = (await loadLoweredOf(db, login)).get(repo) ?? null;
+  return { permission: r ? String(r.permission) : null, checked_at: r ? String(r.checked_at) : null, lowered };
 }
 
 /** A work credential that is still live (not deleted, not expired, with the work scope): its login's role, else null. Read inside the claim's write. */
@@ -97,10 +119,11 @@ export async function revokeLeasesOfLogin(db: Db, login: string, nowMs: number):
     .where("state", "=", "active").where((eb) => kx.ciEq(db, "login", eb.val(login))))).changes);
 }
 
-/** The leases of one credential, newest first. */
-export async function leasesOf(db: Db, tokenId: number, limit: number): Promise<LeaseRow[]> {
+/** The leases of one credential on the given repos, newest first. */
+export async function leasesOf(db: Db, tokenId: number, limit: number, repos: readonly string[]): Promise<LeaseRow[]> {
+  if (!repos.length) return [];
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("token_id", "=", tokenId).orderBy("id", "desc").limit(limit));
+  return await q.all(q.k.selectFrom("worker_leases").select(LEASE_COLS).where("token_id", "=", tokenId).where("repo", "in", [...repos]).orderBy("id", "desc").limit(limit));
 }
 
 /** Submissions of the given leases. */
@@ -110,10 +133,11 @@ export async function submissionsOf(db: Db, leaseIds: number[]): Promise<Submiss
   return await q.all(q.k.selectFrom("worker_submissions").select(SUBMISSION_COLS).where("lease_id", "in", leaseIds).orderBy("id", "desc"));
 }
 
-/** How many leases started since `sinceMs` ended in each state: the pilot's counts for worker_status (no ids, no secrets). */
-export async function countsSince(db: Db, sinceMs: number): Promise<{ state: string; n: number }[]> {
+/** How many leases of `repos` started since `sinceMs`, by state: the pilot's counts for worker_status (no ids, no secrets). */
+export async function countsSince(db: Db, sinceMs: number, repos: readonly string[]): Promise<{ state: string; n: number }[]> {
+  if (!repos.length) return [];
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("worker_leases").select(["state"]).select((eb) => eb.fn.countAll().as("n"))
-    .where("claimed_at", ">=", iso(sinceMs)).groupBy("state"));
+    .where("claimed_at", ">=", iso(sinceMs)).where("repo", "in", [...repos]).groupBy("state"));
   return rows.map((r) => ({ state: r.state, n: Number(r.n) }));
 }

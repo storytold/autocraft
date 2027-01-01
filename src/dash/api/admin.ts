@@ -305,7 +305,7 @@ async function repoRows(db: Db, req: Req, only?: string): Promise<TrackedRepo[]>
   const tracked = [...(await loadTrackedRepos(db, only === undefined ? undefined : [only])).keys()];
   const [rows, mainFix, plans, optional, seen, shown, switches, repoSw, lanes] = await db.together(() => Promise.all([
     listAll(db, only), loadMainFixApprovals(db, tracked), planLabelsOf(db, tracked), optionalChecksOf(db), seenChecksOf(db, tracked), shownFeatures(db), repoSwitches(db),
-    loadRepoSwitches(db, tracked), lanesOn(db),
+    loadRepoSwitches(db, tracked), lanesOn(db, tracked),
   ]));
   const optedIn = new Set(lanes);
   return await Promise.all(rows.map(async (r): Promise<TrackedRepo> => {

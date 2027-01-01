@@ -301,7 +301,9 @@ CREATE TABLE IF NOT EXISTS worker_leases (
   state TEXT NOT NULL,                -- active | submitted | released | expired | revoked
   claimed_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL,
   ended_at TEXT, end_reason TEXT,
-  progress TEXT                       -- the holder's last progress line: data, never run
+  progress TEXT,                      -- the holder's last progress line: data, never run
+  kind TEXT,                          -- the item's kind when claimed: pr | issue (NULL: claimed before the column)
+  head_oid TEXT                       -- a PR's head commit when claimed: the unit's identity for fencing (NULL for an issue)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS worker_leases_active ON worker_leases(repo, number) WHERE state = 'active';
 CREATE INDEX IF NOT EXISTS worker_leases_token ON worker_leases(token_id, state);

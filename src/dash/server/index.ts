@@ -88,8 +88,14 @@ export const SESSION_COOKIE = "__Host-craft_session";
 const AUTHORIZE_PREFIX = "authorize:";
 const STATE_COOKIE = "__Host-craft_oauth";
 const BODY_LIMIT = 64 * 1024;
-/** A work token's MCP message: a worker_submit carries a patch of up to PATCH_MAX_BYTES, which JSON escaping can grow to six times (a control character is \u00XX). */
-const WORK_BODY_LIMIT = 6 * PATCH_MAX_BYTES;
+/**
+ * A work token's MCP message. A worker_submit carries a patch of up to PATCH_MAX_BYTES, which JSON escaping can grow to six times (a
+ * control character is \u00XX). The rest of the message is budgeted at the same six times for each text it can hold: the secret (200
+ * characters), the summary (500) and the JSON-RPC id (256, a budget: a longer id than that is refused by size). Plus 512 bytes for
+ * the fixed JSON-RPC and argument names and the lease number.
+ */
+const WORK_TEXT_BUDGET = 6 * (200 + 500 + 256) + 512;
+export const WORK_BODY_LIMIT = 6 * PATCH_MAX_BYTES + WORK_TEXT_BUDGET;
 /** A helper's submit carries the whole reply (a patch can be large). */
 export const SUBMIT_BODY_LIMIT = 8 * 1024 * 1024;
 /** A transcript upload: src/remote/protocol.ts TRANSCRIPT_MAX characters of base64 (gzip barely shrinks them, so as an Envelope they arrive a little larger). */

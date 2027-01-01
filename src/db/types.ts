@@ -3755,6 +3755,8 @@ export interface WorkerLeases {
   ended_at: string | null;
   end_reason: string | null;
   progress: string | null;
+  kind: string | null;
+  head_oid: string | null;
 }
 
 export interface WorkerSubmissions {
@@ -4778,7 +4780,7 @@ export const COLUMNS = {
   webhook_redeliveries: ["guid", "asked", "asked_at", "updated_at"],
   whitelist_overrides: ["login", "status", "note", "by", "at", "github_id"],
   work_leases: ["key", "job_id", "step", "taken_at"],
-  worker_leases: ["id", "repo", "number", "token_id", "login", "purpose", "secret_hash", "state", "claimed_at", "heartbeat_at", "expires_at", "ended_at", "end_reason", "progress"],
+  worker_leases: ["id", "repo", "number", "token_id", "login", "purpose", "secret_hash", "state", "claimed_at", "heartbeat_at", "expires_at", "ended_at", "end_reason", "progress", "kind", "head_oid"],
   worker_submissions: ["id", "lease_id", "token_id", "login", "summary", "patch", "patch_sha256", "state", "created_at"],
   workflow_actions: ["id", "workflow_id", "repo", "number", "kind", "by", "head", "state", "reason", "comment_url", "attempts", "created_at", "updated_at", "done_at", "close_as"],
   workflow_events: ["id", "workflow_id", "repo", "number", "login", "via", "kind", "parsed", "line", "at", "seen_at"],
