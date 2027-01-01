@@ -66,10 +66,17 @@ test("a tier takes a listed model or a family's name, and any other name leaves 
   assert.ok(old.notes[0]!.includes('"terra"') && old.notes[0]!.includes("gpt-6.2-sol"));
   const ids = plan({ top: "gpt-6-astra", mid: "gpt-6.1-terra", small: "sol" });
   assert.deepEqual([ids.tiers, ids.notes], [{ top: "gpt-6-astra", mid: "gpt-6.1-terra", small: "gpt-6.2-sol" }, []]);
-  // An unlisted id never runs, also where the default has no model.
+  // An unlisted id never runs, and it is not replaced by its family's newest model or the default: the tier has none.
   const wrong = plan({ top: "gpt-9-astra", small: "gpt-9-luna" });
-  assert.deepEqual(wrong.tiers, { top: "gpt-6.3-astra", mid: "gpt-6.2-sol" });
+  assert.deepEqual(wrong.tiers, { mid: "gpt-6.2-sol" });
+  assert.match(wrong.missing.top ?? "", /gpt-9-astra/);
   assert.match(wrong.missing.small ?? "", /gpt-9-luna/);
+  // An explicit id must be exactly a listed model: an unlisted (hidden) one of a family that has a listed model is not an alias for it.
+  const hidden = plan({ mid: "gpt-6.9-sol" });
+  assert.deepEqual(hidden.tiers, { top: "gpt-6.3-astra" }, "the hidden id does not run, and the mid tier takes no other sol model");
+  assert.match(hidden.missing.mid ?? "", /gpt-6\.9-sol/);
+  // A listed explicit id runs on the tier that names it, whatever its family.
+  assert.deepEqual(plan({ top: "gpt-6.2-sol" }).tiers, { top: "gpt-6.2-sol", mid: "gpt-6.2-sol" });
 });
 
 test("the login is refreshed before it is shorter than the longest call, a refused one at once, and a short-lived one not at every claim", () => {

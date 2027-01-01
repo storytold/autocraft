@@ -2,6 +2,7 @@ import { CaretDownIcon, KeyIcon, PencilSimpleIcon, PlusIcon, TerminalWindowIcon 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
+import { MODEL_FAMILIES, TIER_NAMES, type Tier } from "../../../../src/remote/protocol.ts";
 import { useApi, useQuery } from "../../api/client";
 import { useUser } from "../../shell/UserContext";
 import type { HelperReadiness, LoginScopes, RunnerInfo, UsageWindow } from "../../api/types";
@@ -9,6 +10,7 @@ import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { Input } from "../../ui/atoms/Input";
+import { Select } from "../../ui/atoms/Select";
 import { Switch } from "../../ui/atoms/Switch";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block } from "../../ui/molecules/Block";
@@ -49,6 +51,7 @@ const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
     "harness-missing": { text: "Harness missing", tone: "bad" },
     failing: { text: until("Calls failing"), tone: "bad" },
     "login-refresh": { text: until("Waiting for login refresh"), tone: "warn" },
+    unavailable: { text: "No tier can take calls", tone: "bad" },
   };
   return map[h.readiness];
 };
@@ -271,6 +274,80 @@ function MaxCallsField({ r, name, onSaved }: { r: RunnerInfo; name: string; onSa
   );
 }
 
+const TIER_TITLE: Record<Tier, string> = { top: "Top tier", mid: "Mid tier", small: "Small tier" };
+/** The select values for a tier's own setting and for a tier that advertises no model. */
+const OWN_SETTING = "own";
+const NOT_ADVERTISED = "none";
+
+/** The record without one tier's entry. */
+const withoutTier = (m: Partial<Record<Tier, string>>, tier: Tier): Partial<Record<Tier, string>> => {
+  const rest = { ...m };
+  delete rest[tier];
+  return rest;
+};
+
+/**
+ * The model each tier of the runner runs, as its owner sets it (set_runner_tiers): one of the harness's families, not advertised,
+ * or the runner's own setting. Saved on each change; the server checks the family against what the tier accepts. A stored exact
+ * model id that is not one of the families is shown as itself. A failed save names its tier, so one tier's failure is not hidden
+ * by another tier's later save.
+ */
+function TiersField({ r }: { r: RunnerInfo }) {
+  const api = useApi();
+  const families = r.harness ? MODEL_FAMILIES[r.harness] : [];
+  const stored = (tier: Tier): string => {
+    const v = r.tiers[tier];
+    return v === undefined ? OWN_SETTING : v === null ? NOT_ADVERTISED : v;
+  };
+  // A selection shows as chosen until the runner's list shows the saved value; a failed save shows the stored one again.
+  const [chosen, setChosen] = useState<Partial<Record<Tier, string>>>({});
+  const [errors, setErrors] = useState<Partial<Record<Tier, string>>>({});
+  useEffect(() => setChosen({}), [r.tiers]);
+  const change = async (tier: Tier, next: string) => {
+    setChosen((c) => ({ ...c, [tier]: next }));
+    setErrors((e) => withoutTier(e, tier));
+    try {
+      await api.runners.setTiers(r.tokenId, { [tier]: next === OWN_SETTING ? "" : next === NOT_ADVERTISED ? null : next });
+    } catch (e) {
+      // Only the selection this save made is taken back: a newer selection of the same tier stays.
+      setChosen((c) => (c[tier] === next ? withoutTier(c, tier) : c));
+      setErrors((x) => ({ ...x, [tier]: (e as Error).message }));
+    }
+  };
+  return (
+    <fieldset className="flex flex-col gap-2 text-sm text-ink/80">
+      <legend className="mb-1">{t("Models per tier")}</legend>
+      {TIER_NAMES.map((tier) => {
+        const value = chosen[tier] ?? stored(tier);
+        // A saved exact id that is not a family is an option of its own, so the select shows what is saved.
+        const exact = value !== OWN_SETTING && value !== NOT_ADVERTISED && !families.includes(value) ? value : null;
+        return (
+          <div key={tier} className="flex flex-col gap-1">
+            <label className="flex items-center gap-3 max-sm:justify-between">
+              <span>{t(TIER_TITLE[tier])}</span>
+              <Select
+                size="sm"
+                value={value}
+                onChange={(e) => void change(tier, e.target.value)}
+                aria-label={t(TIER_TITLE[tier])}
+                className="w-40"
+              >
+                <option value={OWN_SETTING}>{t("The runner's own setting")}</option>
+                <option value={NOT_ADVERTISED}>{t("Not advertised")}</option>
+                {families.map((f) => (
+                  <option key={f} value={f}>{modelLabel(f)}</option>
+                ))}
+                {exact !== null && <option value={exact}>{`${modelLabel(exact)} (${exact})`}</option>}
+              </Select>
+            </label>
+            <ErrorLine error={errors[tier]} />
+          </div>
+        );
+      })}
+    </fieldset>
+  );
+}
+
 /** Inline rename: the name in an input with Save and Cancel; 1 to 64 characters. */
 function RenameForm({ r, name, onDone }: { r: RunnerInfo; name: string; onDone: (renamed?: string) => void }) {
   const api = useApi();
@@ -391,6 +468,7 @@ function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean
         <div className="space-y-3 border-t border-line px-3 py-3">
           {r.fresh && r.readiness !== "ready" && r.reason && <p className="text-xs text-ink/65">{r.reason}</p>}
           <MaxCallsField r={r} name={name} onSaved={setMaxSaved} />
+          <TiersField r={r} />
           <div className="text-xs text-ink/55">
             {dotted([
               r.harness && harnessText(r.harness, r.models.top),

@@ -201,6 +201,8 @@ export interface Api {
     rename(id: number, label: string): Promise<unknown>;
     /** Sets one of the user's runners' Max calls at once (1 to 64). */
     setMaxCalls(id: number, maxCalls: number): Promise<unknown>;
+    /** Sets the model one of the user's runners runs per tier: a model name, null (advertise no such tier) or "" (its own setting); a tier left out keeps its setting. */
+    setTiers(id: number, tiers: Partial<Record<"top" | "mid" | "small", string | null>>): Promise<unknown>;
   };
   /** Operator only. */
   access: {

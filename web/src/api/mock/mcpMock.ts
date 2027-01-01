@@ -1,5 +1,5 @@
 import type { Api } from "../client";
-import type { InferenceSettings, JevStatus, McpToken, MySettings, PendingRunnerLogin, RunnerInfo, User } from "../types";
+import type { InferenceSettings, JevStatus, McpToken, MySettings, PendingRunnerLogin, RunnerInfo, ServedTiers, User } from "../types";
 import { NOW } from "./fixtures";
 
 const DAY = 86_400_000;
@@ -29,28 +29,28 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
   let runners: RunnerInfo[] = [
     { tokenId: 2, label: "desk-1", slots: 5, busy: 2, lastError: null, readiness: "ready", until: null, reason: null, fresh: true, lastSeen: at(-40_000), harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 20, weekly: 10 },
       usage: { fiveHour: { usedPercent: 42, resetsAt: at(3 * 3600_000) }, weekly: { usedPercent: 18, resetsAt: at(4 * DAY) }, at: at(-40_000) },
-      machine: { hostname: "kestrel", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", createdAt: at(-30 * DAY), expiresAt: at(90 * DAY), maxCalls: 4, agent: true, answer: false, taskRunner: true },
+      machine: { hostname: "kestrel", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", createdAt: at(-30 * DAY), expiresAt: at(90 * DAY), maxCalls: 4, tiers: {}, agent: true, answer: false, taskRunner: true },
     { tokenId: 7, label: "studio", slots: 2, busy: 0, lastError: null, readiness: "login-refresh", until: at(3 * MIN), reason: "no call fits before the Claude login is refreshed: the Task Runner has claude refresh it 4 minutes before it ends", fresh: true, lastSeen: at(-25_000), harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 20, weekly: 10 },
       usage: { fiveHour: { usedPercent: 4, resetsAt: at(4.5 * 3600_000) }, weekly: { usedPercent: 9, resetsAt: at(5 * DAY) }, at: at(-25_000) },
-      machine: { hostname: "studio.local", platform: "darwin", arch: "arm64" }, helperVersion: "1.3.0", createdAt: at(-2 * 3600_000), expiresAt: at(90 * DAY), maxCalls: 1, agent: true, answer: true, taskRunner: true },
+      machine: { hostname: "studio.local", platform: "darwin", arch: "arm64" }, helperVersion: "1.3.0", createdAt: at(-2 * 3600_000), expiresAt: at(90 * DAY), maxCalls: 1, tiers: {}, agent: true, answer: true, taskRunner: true },
     { tokenId: 3, label: "workstation", slots: 2, busy: 0, lastError: { text: "/api/remote/heartbeat: HTTP 502 bad gateway", at: at(-9 * MIN) }, readiness: "quota-held", until: at(95 * MIN), reason: "5-hour window 83% used (reserve 20% free)", fresh: true, lastSeen: at(-4 * MIN), harness: "codex", models: { top: "gpt-6.3-astra", mid: "gpt-6.2-sol", small: "gpt-6-luna" }, reserve: { fiveHour: 20, weekly: 10 },
       usage: { fiveHour: { usedPercent: 83, resetsAt: at(95 * MIN) }, weekly: { usedPercent: 61, resetsAt: at(2 * DAY) }, at: at(-4 * MIN) },
-      machine: { hostname: "ws-0412", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", createdAt: at(-12 * DAY), expiresAt: at(89 * DAY), maxCalls: 1, agent: false, answer: false, taskRunner: true },
+      machine: { hostname: "ws-0412", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", createdAt: at(-12 * DAY), expiresAt: at(89 * DAY), maxCalls: 1, tiers: {}, agent: false, answer: false, taskRunner: true },
     { tokenId: 4, label: "mini", slots: 1, busy: 0, lastError: { text: "Review of designcraft#412: the harness exited with code 1", at: at(-26 * MIN) }, readiness: "cooled-off", until: at(5 * 3600_000), reason: "its leases were lost 3 times within 2 hours (no heartbeat, or past the call's time limit)", fresh: true, lastSeen: at(-90_000), harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 20, weekly: 10 },
       usage: { fiveHour: { usedPercent: 12, resetsAt: at(4 * 3600_000) }, weekly: { usedPercent: 30, resetsAt: at(4 * DAY) }, at: at(-90_000) },
-      machine: null, helperVersion: "1.2.0", createdAt: at(-60 * DAY), expiresAt: at(80 * DAY), maxCalls: 1, agent: false, answer: false, taskRunner: true },
+      machine: null, helperVersion: "1.2.0", createdAt: at(-60 * DAY), expiresAt: at(80 * DAY), maxCalls: 1, tiers: {}, agent: false, answer: false, taskRunner: true },
     // A CLI login (`autocraft login`): listed under Agent and CLI access, not as a Task Runner.
     { tokenId: 11, label: "laptop", slots: null, busy: null, lastError: null, readiness: null, until: null, reason: null, fresh: false, lastSeen: at(-2 * 3600_000), harness: null, models: {}, reserve: null, usage: null,
-      machine: { hostname: "laptop", platform: "darwin", arch: "arm64" }, helperVersion: "1.16.6", createdAt: at(-5 * DAY), expiresAt: at(88 * DAY), maxCalls: 4, agent: true, answer: false, taskRunner: false },
+      machine: { hostname: "laptop", platform: "darwin", arch: "arm64" }, helperVersion: "1.16.6", createdAt: at(-5 * DAY), expiresAt: at(88 * DAY), maxCalls: 4, tiers: {}, agent: true, answer: false, taskRunner: false },
   ];
   // `?states=1` adds a runner that never reported in and one that stopped; left out by default, so the five-runner limit leaves room to approve a login.
   if (new URLSearchParams(location.search).get("states") === "1") runners.push(
     // Logged in but never reported in: its row says to start it.
     { tokenId: 8, label: "wsl", slots: null, busy: null, lastError: null, readiness: null, until: null, reason: null, fresh: false, lastSeen: null, harness: null, models: {}, reserve: null, usage: null,
-      machine: { hostname: "desktop", platform: "linux", arch: "x64" }, helperVersion: "1.3.4", createdAt: at(-20 * MIN), expiresAt: at(90 * DAY), maxCalls: 4, agent: true, answer: false, taskRunner: true },
+      machine: { hostname: "desktop", platform: "linux", arch: "x64" }, helperVersion: "1.3.4", createdAt: at(-20 * MIN), expiresAt: at(90 * DAY), maxCalls: 4, tiers: {}, agent: true, answer: false, taskRunner: true },
     // Reported in once, then stopped.
     { tokenId: 9, label: "old-box", slots: 1, busy: 0, lastError: null, readiness: "ready", until: null, reason: null, fresh: false, lastSeen: at(-3 * DAY), harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 20, weekly: 10 }, usage: null,
-      machine: { hostname: "old-box", platform: "linux", arch: "x64" }, helperVersion: "1.3.3", createdAt: at(-40 * DAY), expiresAt: at(50 * DAY), maxCalls: 4, agent: true, answer: false, taskRunner: true }
+      machine: { hostname: "old-box", platform: "linux", arch: "x64" }, helperVersion: "1.3.3", createdAt: at(-40 * DAY), expiresAt: at(50 * DAY), maxCalls: 4, tiers: {}, agent: true, answer: false, taskRunner: true }
   );
   // `?runners=N` keeps the first N, for screenshots of a user with fewer Task Runners.
   const keep = new URLSearchParams(location.search).get("runners");
@@ -119,7 +119,7 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
         if (runners.length >= 10) throw new Error("you have 10 Task Runners; remove one first");
         const id = nextRunner++;
         runners = [{ tokenId: id, label: label.trim() || null, slots: null, busy: null, lastError: null, readiness: null, until: null, reason: null, fresh: false, lastSeen: null, harness: null, models: {}, reserve: null, usage: null,
-          machine: null, helperVersion: null, createdAt: at(0), expiresAt: at(90 * DAY), maxCalls: 4, taskRunner: true, ...scopes }, ...runners];
+          machine: null, helperVersion: null, createdAt: at(0), expiresAt: at(90 * DAY), maxCalls: 4, tiers: {}, taskRunner: true, ...scopes }, ...runners];
         changed();
         return wait({ runners: structuredClone(runners), answering: settles, id, ...service(id) });
       },
@@ -132,7 +132,7 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
         if (runners.length >= 10) throw new Error("you have 10 Task Runners; revoke one first");
         pending.delete(norm(code));
         runners = [{ tokenId: nextRunner++, label: label?.trim() || p.label, slots: null, busy: null, lastError: null, readiness: null, until: null, reason: null, fresh: false, lastSeen: null, harness: null, models: {}, reserve: null, usage: null,
-          machine: p.machine, helperVersion: p.helperVersion, createdAt: at(0), expiresAt: at(90 * DAY), maxCalls: 4, taskRunner: p.runner, ...scopes }, ...runners];
+          machine: p.machine, helperVersion: p.helperVersion, createdAt: at(0), expiresAt: at(90 * DAY), maxCalls: 4, tiers: {}, taskRunner: p.runner, ...scopes }, ...runners];
         changed();
         return wait({ ok: true });
       },
@@ -159,6 +159,20 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
         if (!Number.isInteger(maxCalls) || maxCalls < 1 || maxCalls > 64) throw new Error("maxCalls must be a whole number from 1 to 64");
         if (!runners.some((r) => r.tokenId === id)) throw new Error("you have no such Task Runner");
         runners = runners.map((r) => (r.tokenId === id ? { ...r, maxCalls, ...(r.slots !== null && r.slots >= 2 && { slots: maxCalls + 1 }) } : r));
+        changed();
+        return wait({ ok: true });
+      },
+      async setTiers(id, change) {
+        const cur = runners.find((r) => r.tokenId === id);
+        if (!cur) throw new Error("you have no such Task Runner");
+        const tiers: ServedTiers = { ...cur.tiers };
+        for (const t of ["top", "mid", "small"] as const) {
+          const v = change[t];
+          if (v === undefined) continue;
+          if (v === "") delete tiers[t];
+          else tiers[t] = v;
+        }
+        runners = runners.map((r) => (r.tokenId === id ? { ...r, tiers } : r));
         changed();
         return wait({ ok: true });
       },

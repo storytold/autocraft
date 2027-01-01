@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import { STATUS_EVERY_S } from "../../remote/protocol.ts";
+import { STATUS_EVERY_S, TIER_NAMES, type ServedTiers } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
 import { DEFAULT_MAX_CALLS, MAX_CALLS_MAX } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
@@ -27,7 +27,7 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
       "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
-      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "t.restricted", "t.task_runner"])
+      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "h.tiers", "h.tiers_rev", "t.restricted", "t.task_runner"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
 type Credential = Awaited<ReturnType<ReturnType<typeof runnerCredentials>["execute"]>>[number];
@@ -45,21 +45,47 @@ export const maxCallsOf = (v: number | string | null | undefined): number => {
   return v !== null && v !== undefined && Number.isInteger(n) && n >= 1 && n <= MAX_CALLS_MAX ? n : DEFAULT_MAX_CALLS;
 };
 
+/**
+ * A stored tier setting (remote_helpers.tiers) as ServedTiers: only the tiers that have a model or are off; anything else, and
+ * a row with none, reads as no setting.
+ */
+export function servedTiersOf(raw: string | null | undefined): ServedTiers {
+  const v = json<unknown>(raw ?? null, null);
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const out: ServedTiers = {};
+  for (const t of TIER_NAMES) {
+    const m = (v as Record<string, unknown>)[t];
+    if (m === null || (typeof m === "string" && m !== "")) out[t] = m;
+  }
+  return out;
+}
+
+/**
+ * The models a runner offers: the ones it reported, less the tiers the owner set to null. The owner's null is not advertised at once,
+ * though the runner keeps reporting its model until it applies the change on its next claim, so the reported model is not offered.
+ */
+export function offeredModels(reported: Partial<Record<Tier, string>>, tiers: ServedTiers): Partial<Record<Tier, string>> {
+  const out = { ...reported };
+  for (const t of TIER_NAMES) if (tiers[t] === null) delete out[t];
+  return out;
+}
+
 /** A credential row as a `RunnerRow`; the lease counts are filled by the caller. */
 export function runnerRowOf(r: Credential): RunnerRow {
   const reported = r.reported_at === null || Number(r.reported_at) === 0 ? null : Number(r.reported_at);
   const has = reported !== null;
   const restricted = Number(r.restricted) === 1;
+  const tiers = servedTiersOf(r.tiers);
   return {
     // A restricted Task Runner has no role: no rule that takes calls for a role counts it (src/remote/restricted.ts).
     tokenId: Number(r.id), login: r.login, role: restricted ? null : (r.role as Role | null) ?? null, ...(restricted && { restricted: true as const }), label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
     createdAt: r.created_at, expiresAt: r.expires_at, canAgent: Number(r.can_agent) === 1, canAnswer: Number(r.can_answer) === 1,
     readiness: has ? (r.readiness as Readiness) : null, until: has ? r.until : null, reason: has ? r.reason : null, harness: has ? r.harness : null,
-    models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
+    models: has ? offeredModels(json<Partial<Record<Tier, string>>>(r.models, {}), tiers) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
     reportedAt: reported, slots: r.slots === null ? null : Number(r.slots), busy: r.busy === null ? null : Number(r.busy), lastError: has ? r.last_error : null,
     idleClaimAt: r.idle_claim_at === null ? null : Number(r.idle_claim_at), idleTiers: json<Tier[] | null>(r.idle_tiers, null),
     loginRenewsAt: r.login_renews_at === null ? null : Number(r.login_renews_at), interactiveLane: has && r.interactive_lane !== null ? Number(r.interactive_lane) === 1 : null,
-    maxCalls: maxCallsOf(r.max_calls), leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
+    maxCalls: maxCallsOf(r.max_calls), tiers, leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
   };
 }
 
@@ -96,6 +122,31 @@ export async function addHelper(db: Db, a: { tokenId: number; login: string; mac
       machine: eb.fn.coalesce("excluded.machine", "main.remote_helpers.machine"), helper_version: eb.fn.coalesce("excluded.helper_version", "main.remote_helpers.helper_version"),
     }))));
   dropSnapshotCache(db);
+}
+
+/**
+ * A live Task Runner credential of `login` as its row reads for set_runner_tiers: its harness (null until it has reported a status),
+ * its helper version and the tiers the owner set. Null when `login` has no such credential.
+ */
+export async function loadRunnerTiers(db: Db, login: string, tokenId: number, now: number): Promise<{ harness: string | null; helperVersion: string | null; tiers: ServedTiers; tiersRev: number } | null> {
+  const q = queryDb(db);
+  const r = await q.get(runnerCredentials(db, now).where("t.id", "=", tokenId).where((eb) => kx.ciEq(db, "t.login", eb.val(login))));
+  if (!r) return null;
+  const row = runnerRowOf(r);
+  return { harness: row.harness, helperVersion: row.helperVersion, tiers: row.tiers ?? {}, tiersRev: tiersRevOf(r.tiers_rev) };
+}
+
+/** The revision of a stored tier setting (remote_helpers.tiers_rev): 0 while the owner never changed it. */
+export const tiersRevOf = (v: number | string | null | undefined): number => (v === null || v === undefined ? 0 : Number(v));
+
+/** Stores a runner's tier setting (remote_helpers.tiers; no entries: NULL, its own setting) and its revision (tiers_rev). The credential's status row exists (loadRunnerTiers saw its harness). */
+export async function saveRunnerTiers(db: Db, a: { tokenId: number; tiers: ServedTiers; rev: number }): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.updateTable("main.remote_helpers").set({ tiers: Object.keys(a.tiers).length ? JSON.stringify(a.tiers) : null, tiers_rev: a.rev }).where("token_id", "=", a.tokenId));
+    // After the commit, not here: inside an outer write (setRunnerTiers) a read before the commit would cache the old tiers.
+    db.afterCommit(() => dropSnapshotCache(db));
+  });
 }
 
 /**
@@ -146,7 +197,7 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
     const seen = Math.max(row.reportedAt ?? -Infinity, used ?? -Infinity);
     const info: HelperInfo = {
       tokenId: row.tokenId, label: row.label, readiness: row.readiness, until: row.until, reason: row.reason, fresh: row.reportedAt !== null && now - row.reportedAt <= STATUS_FRESH_MS,
-      lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, reserve: row.reserve, usage: row.usage, slots: row.slots,
+      lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, tiers: row.tiers ?? {}, reserve: row.reserve, usage: row.usage, slots: row.slots,
       machine: row.machine, helperVersion: row.helperVersion, createdAt: row.createdAt, expiresAt: row.expiresAt, canAgent: row.canAgent, canAnswer: row.canAnswer,
       cooledUntil: c && row.readiness !== "cooled-off" ? new Date(Number(c.until)).toISOString() : null, cooledReason: c && row.readiness !== "cooled-off" ? c.reason : null,
       busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls, taskRunner: taskRunnerOf(r),

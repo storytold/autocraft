@@ -729,6 +729,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_helpers", "interactive_lane", "INTEGER"],
   // The Task Runner's Max calls at once (1 to 64; NULL: DEFAULT_MAX_CALLS), set on the Connect page (src/remote/max-calls.ts).
   ["remote_helpers", "max_calls", "INTEGER"],
+  // The tiers the owner set for the Task Runner (JSON ServedTiers: a model per tier, null where it advertises none; NULL: its own setting), set_runner_tiers (src/remote/tiers.ts).
+  ["remote_helpers", "tiers", "TEXT"],
+  // The revision of the stored tiers: 0 (NULL) until the owner first changes them, then one more with each saved change. A runner keeps the
+  // newest revision it was sent and drops a reply that carries an older one (a delayed claim reply must not undo a newer status).
+  ["remote_helpers", "tiers_rev", "INTEGER"],
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],

@@ -339,13 +339,19 @@ describe("user-local remote calls", async () => {
   test("a claim whose declared effort is below a tier's minimum gets nothing, and the refusal names the families and the floor", async () => {
     await setAcceptedModels(db, undefined, "test", { top: "high" });
     const claimant = callers.bob!;
-    await assert.rejects(claimCall(db, claimant, claim(), canWrite), /opus\/astra at effort high or higher/);
-    await assert.rejects(claimCall(db, claimant, { ...claim(), efforts: { top: "medium" } }, canWrite), /at effort high or higher/);
+    // Below the floor the claim gets an empty reply that names the floor, not a refusal: the runner keeps its tiers and revision from it.
+    const below = async (c: Claim): Promise<string> => {
+      const r = await claimCall(db, claimant, c, canWrite);
+      assert.equal(r.lease, null);
+      return "reason" in r ? (r.reason ?? "") : "";
+    };
+    assert.match(await below(claim()), /opus\/astra at effort high or higher/);
+    assert.match(await below({ ...claim(), efforts: { top: "medium" } }), /at effort high or higher/);
     assert.equal((await claimCall(db, claimant, { ...claim(), efforts: { top: "xhigh" } }, canWrite)).lease, null, "meets the floor; nothing is queued");
     await setAcceptedModels(db, undefined, "test", { top: "max" });
     const codex: Claim = { ...claim(), harness: "codex", tiers: { top: "gpt-6-astra" }, efforts: { top: "xhigh" } };
     assert.equal((await claimCall(db, claimant, codex, canWrite)).lease, null, "Codex's top level, xhigh, meets a max floor");
-    await assert.rejects(claimCall(db, claimant, { ...claim(), efforts: { top: "xhigh" } }, canWrite), /effort max/);
+    assert.match(await below({ ...claim(), efforts: { top: "xhigh" } }), /effort max/);
     await setAcceptedModels(db, undefined, "test", { top: null });
     assert.equal((await claimCall(db, claimant, claim(), canWrite)).lease, null, "no floor: any helper");
   });
@@ -390,7 +396,7 @@ describe("user-local remote calls", async () => {
     await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { reserve: { fiveHour: 95, weekly: 10 } })), /0 to 90/);
     await assert.rejects(userSettings.setSettings(db, req("eve", "viewer", { reserve: { fiveHour: 30, weekly: 30 } })), /viewers/);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'usage-reserve' AND login = 'bob'").get());
-    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "and the runner's Max calls at once, 4 until set");
+    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4, tiers: {} }, "and the runner's Max calls at once, 4 until set");
     assert.equal(await remoteRoom(db, 0), 0, "an idle helper that never reported ready");
     const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 35, weekly: 10 }, usage: { fiveHour: { usedPercent: 70, resetsAt: null }, weekly: null, at: new Date().toISOString() } };
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "ready" }));
@@ -700,7 +706,7 @@ describe("user-local remote calls", async () => {
     const small = await q("classify.haiku", "small");
     assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, lint, "the lint check before the older Opus review");
     assert.equal((await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite)).lease?.id, small, "the fast lane takes the small call, not the review");
-    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "nothing else fits the fast lane");
+    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4, tiers: {} }, "nothing else fits the fast lane");
 
     const bobMax = (maxCalls: unknown) => runnersApi.settings(db, req("bob", "maintainer", { id: callers.bob!.tokenId, maxCalls }));
     await assert.rejects(bobMax(0), /1 to 64/);

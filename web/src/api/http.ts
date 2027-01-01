@@ -181,6 +181,7 @@ export function createHttpApi(): Api {
       setScopes: (id, scopes) => post("/api/runners/scopes", { id, ...scopes }),
       rename: (id, label) => post("/api/runners/rename", { id, label }),
       setMaxCalls: (id, maxCalls) => post("/api/runners/settings", { id, maxCalls }),
+      setTiers: (id, tiers) => post("/api/runners/tiers", { id, tiers }),
     },
     access: {
       overview: () => get("/api/access"),

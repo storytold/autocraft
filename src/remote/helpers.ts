@@ -106,7 +106,7 @@ export async function listHelpers(db: Db, login: string, nowMs: number = Date.no
     // The server's own cool-off of the login shows even before the helper has reported it.
     const cooled = h.cooledUntil !== null;
     return {
-      tokenId: h.tokenId, label: h.label, slots: h.slots, busy: h.busy, lastError: h.lastError,
+      tokenId: h.tokenId, label: h.label, slots: h.slots, busy: h.busy, lastError: h.lastError, tiers: h.tiers,
       ...(cooled ? { readiness: "cooled-off" as const, until: h.cooledUntil, reason: h.cooledReason } : { readiness: h.readiness, until: h.until, reason: h.reason }),
       fresh: h.fresh, lastSeen: h.lastSeen, harness: h.harness as HarnessId | null, models: h.models, reserve: h.reserve, usage: h.usage as UsageReading | null,
     };

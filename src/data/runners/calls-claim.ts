@@ -45,7 +45,7 @@ export async function loadClaimFacts(db: Db, caller: ClaimCaller, opts: { reques
   ]));
   const c = cooled.get(caller.tokenId);
   return {
-    role: (role?.role as ClaimFacts["role"]) ?? null, idle: role?.idleClaimAt != null, maxCalls: role?.maxCalls ?? maxCallsOf(null), cooled: c ? { until: Date.parse(c.until), reason: c.reason } : null, settings: settings.get(login) ?? NO_SETTINGS,
+    role: (role?.role as ClaimFacts["role"]) ?? null, idle: role?.idleClaimAt != null, maxCalls: role?.maxCalls ?? maxCallsOf(null), tiers: role?.tiers ?? {}, tiersRev: role?.tiersRev ?? 0, cooled: c ? { until: Date.parse(c.until), reason: c.reason } : null, settings: settings.get(login) ?? NO_SETTINGS,
     leased: Number(counts?.leased ?? 0), interactive: Number(counts?.interactive ?? 0), signature,
     orphan: orphan ? { id: Number(orphan.id), runId: orphan.run_id, leaseSecretHash: orphan.lease_secret_hash } : null, liveness,
     lost: lost.map((r) => Number(r.id)), gone: gone.map((r) => Number(r.id)),
