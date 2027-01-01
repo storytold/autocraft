@@ -81,6 +81,7 @@ import * as runnersApi from "../api/runners.ts";
 import { semanticSearch, SEMANTIC_QUERY_MAX } from "../api/similar.ts";
 import type { VectorIndex } from "../../embed/vectors.ts";
 import { BUILD_FEATURES } from "../../build/features.ts";
+import { availableToolchains, repoToolchains } from "../../build/toolchain-choice.ts";
 import type { PromptDiffLine, PromptRevisionInfo, PromptSaveReply } from "../../../web/src/api/types.ts";
 
 export const MCP_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -281,7 +282,7 @@ const FORMAT = { type: "string", enum: ["text", "json"], description: "text (def
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked repositories you can see, each with its six switches (enabled: off, AutoCraft starts and writes nothing there; train: the merge train, off, nothing lands there and merge commands are refused; review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, who switched the merge train off and why, and whether your user may change them.",
+    description: "The tracked repositories you can see, each with its six switches (enabled: off, AutoCraft starts and writes nothing there; train: the merge train, off, nothing lands there and merge commands are refused; review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, and for the repositories your user may change, the toolchain each builds in and the toolchains set_repo_toolchain accepts, who switched the merge train off and why, and whether your user may change them.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -570,6 +571,18 @@ export const REPO_CONTROL_TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "set_repo_toolchain",
+    description: "Sets a repository's toolchain override, the image its builds run in: a toolchain some enabled build environment has an image for that fits the default branch's files (a rust-* name for a Rust repo, a node-* name for a Node repo with pnpm-lock.yaml; a refusal says why), or auto to use the detected one again. list_repos shows the toolchains for repos you may change; a refusal lists them too. Audited as repo-toolchain. Operators, and maintainers with write access to the repository.",
+    inputSchema: { type: "object", additionalProperties: false, required: ["repo", "toolchain"], properties: { repo: { type: "string", description: REPO_HELP }, toolchain: { type: "string", description: "A registered toolchain name, e.g. node-24 or rust-stable, or auto." } } },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "rerun_ci",
+    description: "Runs AutoCraft CI again at a pull request's head (repo#n) or the default branch's head (repo@default), as the CI rerun does. Audited as ci-rerun. Operators, and maintainers with write access to the repository.",
+    inputSchema: { type: "object", additionalProperties: false, required: ["target"], properties: { target: { type: "string", description: "repo#n for a pull request, or repo@default." } } },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
     name: "resume_breaker",
     description: `Switches a repository's merge train back on (merge:<repo>), as set_repo_switch with train on does: operators, and maintainers with write access to the repository. list_repos shows who switched it off and why.`,
     inputSchema: { type: "object", additionalProperties: false, required: ["breaker"], properties: { breaker: { type: "string", description: "merge:<repo>, e.g. merge:photocraft." } } },
@@ -778,6 +791,19 @@ export const DISCORD_TOOLS = [
       properties: {
         guild_id: { type: "string", description: "The Discord server id." },
         role_ids: { type: "array", items: { type: "string" }, maxItems: 50, description: "The role ids that allow it (`autocraft-server discord roles` lists them by name)." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "set_discord_spend_caps",
+    description: "Operators only. Sets the Discord spend caps, as the operators' Discord settings do: issue_daily_usd (dollars a day that new-issue drafts from Discord may spend; default 2), signal_daily_usd (dollars a day of attention-signal checks; default 1) and reviews_per_day (reviews one person may start from a review channel in 24 hours, 0 to 1000; default 20). Give any of them; each dollar amount must be from 0 to 1000. Returns the caps now. Audited as discord-spend-caps, with via mcp.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      properties: {
+        issue_daily_usd: { type: "number", minimum: 0, description: "Dollars a day for new-issue drafts from Discord." },
+        signal_daily_usd: { type: "number", minimum: 0, description: "Dollars a day for attention-signal checks." },
+        reviews_per_day: { type: "integer", minimum: 0, maximum: 1000, description: "Reviews one person may start from a review channel in 24 hours." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1045,11 +1071,15 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const on = (repo: string): boolean => sw.get(repo)?.on ?? false;
   const req = reqOf(user);
   if (!await isWriter(env.db, req)) return show(`${repos.length} repositories. Use list_merge_queue with a repo to see its merge order, or my_items for your own.`, "repositories", repos.map((repo) => ({ repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) })));
-  // A writer reads the Repositories page's settings of the repos it holds them on, with who switched each one's merge train off.
-  const [settings, trips, merge] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos)]);
+  // A writer reads the Repositories page's settings of the repos it holds them on, with who switched each one's merge train off, and the toolchains set_repo_toolchain takes.
+  const [settings, trips, merge, have] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos), availableToolchains(env.db)]);
+  const chosen = await repoToolchains(env.db, repos, have);
   const byName = new Map(settings.map((r) => [r.name, r]));
+  const manageable = repos.some((repo) => byName.get(repo)?.canManage);
   const rows = repos.map((repo) => {
     const r = byName.get(repo);
+    // The toolchain a repo builds in, and the toolchains set_repo_toolchain takes, are shown for the repos the user may change.
+    const tc = r?.canManage ? { toolchain: chosen.get(repo)?.toolchain ?? null, toolchainSource: chosen.get(repo)?.source ?? null } : {};
     if (!r) return { repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) };
     const trip = trips.get(`merge:${repo}`);
     return {
@@ -1057,11 +1087,13 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
       fixRedMain: r.mainFixing?.approved ? { by: r.mainFixing.approvedBy, at: r.mainFixing.approvedAt } : null,
       optionalChecks: r.optionalChecks ?? [], seenChecks: r.seenChecks ?? [],
       buildFeatures: (r.buildFeatures ?? []).filter((f) => f.on).map((f) => f.feature),
+      ...tc,
       merge: merge.get(repo) ?? null,
       ...(trip && { mergeTrainOff: { by: pulledBy(trip) ?? "AutoCraft", reason: trip.reason, since: trip.trippedAt, until: trip.expiresAt } }),
     };
   });
-  return show(`${rows.length} repositories with their settings (merge: the merge train's settings, dry run and merge check). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker).`, "repositories", rows);
+  const toolchains = manageable ? ` Toolchains set_repo_toolchain accepts: ${[...have].sort().join(", ") || "none"}.` : "";
+  return show(`${rows.length} repositories with their settings (merge: the merge train's settings, dry run and merge check; toolchain: the image its builds run in, toolchainSource: setting, detected or default, for the repositories with mayManage). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker, set_repo_toolchain).${toolchains}`, "repositories", rows);
 }
 
 /** The refusal of the command tool, naming where the calling credential's switch is on the Connect page. */
@@ -2117,6 +2149,23 @@ async function setMergeDryRunTool(env: McpEnv, raw: unknown): Promise<ToolResult
   return { text: r.dryRun ? `The merge queue of ${shownRepo(repo)} runs dry: nothing is pushed, opened or merged.` : `The merge queue of ${shownRepo(repo)} is live.` };
 }
 
+/** set_repo_toolchain: POST /api/repos/toolchain. */
+async function setRepoToolchainTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", toolchain: "text" }, ["repo", "toolchain"]);
+  const r = await adm.setToolchainRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, toolchain: a.toolchain } }));
+  const how = r.source === "setting" ? `the override ${r.override}` : r.source === "detected" ? "the detected toolchain" : `the default, because ${r.why}`;
+  return { text: `${shownRepo(repo)} builds in ${r.toolchain} (${how}).` };
+}
+
+/** rerun_ci: POST /api/repos/ci-rerun. */
+async function rerunCiTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const a = args(raw, { target: "text" }, ["target"]);
+  const user = await env.user(true);
+  const r = await adm.ciRerunRoute(env.db, reqOf(user, { method: "POST", json: { target: a.target } }));
+  return { text: `${r.target}: AutoCraft CI run ${r.run} runs again.` };
+}
+
 /** set_merge_check: POST /api/repos/merge-check. */
 async function setMergeCheckTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
@@ -2423,6 +2472,21 @@ async function setDiscordRunnerRoles(env: McpEnv, raw: unknown): Promise<ToolRes
   return { text: names.length ? `Roles that allow connecting a Task Runner in ${guildId}: ${names.join(", ")}.` : `No role allows connecting a Task Runner in ${guildId}: nobody there can connect one.` };
 }
 
+/** set_discord_spend_caps: PUT /api/admin/discord/spend-caps, audited with via mcp; the caps now are the reply. */
+async function setDiscordSpendCaps(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, ["issue_daily_usd", "signal_daily_usd", "reviews_per_day"]);
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
+  const json = {
+    ...(o.issue_daily_usd !== undefined && { issueDailyUsd: o.issue_daily_usd }),
+    ...(o.signal_daily_usd !== undefined && { signalDailyUsd: o.signal_daily_usd }),
+    ...(o.reviews_per_day !== undefined && { reviewsPerDay: o.reviews_per_day }),
+  };
+  const c = await discordApi.putSpendCaps(env.db, reqOf(user, { method: "PUT", json }), { via: "mcp" });
+  return { text: `Discord spend caps: new-issue drafts ${c.issueDailyUsd} USD a day, attention signals ${c.signalDailyUsd} USD a day, ${c.reviewsPerDay} reviews a person a day.` };
+}
+
 /** check_prompt: POST /api/prompts/:id/check, or POST /api/repos/:repo/guidance/check with repo. */
 async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body"]);
@@ -2494,6 +2558,8 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "set_merge_settings": return await setMergeSettingsTool(env, raw);
       case "set_merge_dry_run": return await setMergeDryRunTool(env, raw);
       case "set_merge_check": return await setMergeCheckTool(env, raw);
+      case "set_repo_toolchain": return await setRepoToolchainTool(env, raw);
+      case "rerun_ci": return await rerunCiTool(env, raw);
       case "get_merge_report": return await getMergeReport(env, raw);
       case "resume_breaker": return await resumeBreaker(env, raw);
       case "list_tokens": return await listTokensTool(env, raw);
@@ -2516,6 +2582,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "restore_access": return await changeAccess(env, raw, false);
       case "set_discord_channel": return await setDiscordChannel(env, raw);
       case "set_discord_runner_roles": return await setDiscordRunnerRoles(env, raw);
+      case "set_discord_spend_caps": return await setDiscordSpendCaps(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
         if (tool) return await workspaceToolCall(env, tool, raw);
@@ -2583,7 +2650,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles", "set_discord_spend_caps", "set_repo_toolchain", "rerun_ci"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2636,6 +2703,8 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_merge_settings: ["POST /api/repos/merge-settings"],
   set_merge_dry_run: ["POST /api/repos/merge-dry-run"],
   set_merge_check: ["POST /api/repos/merge-check"],
+  set_repo_toolchain: ["POST /api/repos/toolchain"],
+  rerun_ci: ["POST /api/repos/ci-rerun"],
   resume_breaker: ["POST /api/pipeline/trips/:stage/resume"],
   create_token: ["POST /api/mcp/tokens"],
   revoke_token: ["POST /api/mcp/tokens/revoke"],
@@ -2649,6 +2718,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   restore_access: ["POST /api/access/restore"],
   set_discord_channel: ["PUT /api/admin/discord/channel"],
   set_discord_runner_roles: ["PUT /api/admin/discord/runner-roles"],
+  set_discord_spend_caps: ["PUT /api/admin/discord/spend-caps"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
   unpick_model_call: ["POST /api/model-queue/:id/unpick"],

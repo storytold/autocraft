@@ -13,7 +13,7 @@
 import type { Db } from "../db/index.ts";
 import { readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepoToolchains, type StoredToolchain } from "../data/build/index.ts";
-import { listEnvs } from "./envs.ts";
+import { BuildError, listEnvs } from "./envs.ts";
 import type { BuildEnv } from "../../web/src/api/types.ts";
 import { isNodeToolchain, NODE_GATE_SCRIPTS, nodePlan } from "../worker/node.ts";
 import { rustPlan } from "../worker/rust.ts";
@@ -220,14 +220,26 @@ export async function repoToolchain(db: Db, repo: string, available?: ReadonlySe
 
 const TOOLCHAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/;
 
+/**
+ * Why a toolchain does not fit the default branch's root files (their stored read, null: not read yet), or null when it fits.
+ * A rust-* toolchain needs the Rust read and a node-* one the Node read; another name is not checked. `auto` is never checked.
+ */
+export function toolchainMisfit(toolchain: string, read: Pick<StoredToolchain, "toolchain" | "why"> | null): string | null {
+  if (!read) return `${toolchain} cannot be checked yet: the default branch's files are not read yet, so try again after the next sync`;
+  const fits = isNodeToolchain(toolchain) ? isNodeToolchain(read.toolchain ?? "") : isRustToolchain(toolchain) ? read.toolchain === DEFAULT_TOOLCHAIN : true;
+  return fits ? null : `${toolchain} does not fit the default branch's files (${read.why}); set auto, or a toolchain those files build in`;
+}
+
 /** Sets the repo's toolchain override, or clears it with "auto" (the detected one applies again). Returns the stored value. */
 export async function setRepoToolchain(db: Db, repo: string, input: string, by: string): Promise<string | null> {
   const v = input.trim();
   const value = v === "auto" ? null : v;
-  if (value !== null && !TOOLCHAIN_NAME.test(value)) throw new Error("a toolchain is a short name such as rust-stable or node-24, or auto");
+  if (value !== null && !TOOLCHAIN_NAME.test(value)) throw new BuildError(400, "a toolchain is a short name such as rust-stable or node-24, or auto");
   if (value !== null) {
     const have = await availableToolchains(db);
-    if (!have.has(value)) throw new Error(`no build environment has a ${value} image; available: ${[...have].sort().join(", ") || "none"}`);
+    if (!have.has(value)) throw new BuildError(400, `no build environment has a ${value} image; available: ${[...have].sort().join(", ") || "none"}`);
+    const misfit = toolchainMisfit(value, (await loadRepoToolchains(db, [repo])).get(repo) ?? null);
+    if (misfit) throw new BuildError(400, misfit);
   }
   const was = (await readConfig(db, [`toolchain:${repo}`])).repo(repo).toolchain;
   if (value !== was) await saveSettings(db, [{ key: `toolchain:${repo}`, value }], by, { action: "repo-toolchain", target: repo, details: { toolchain: value, was } });

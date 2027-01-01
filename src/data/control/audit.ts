@@ -644,11 +644,13 @@ export async function listAuditPage(db: Db, f: AuditPageFilter): Promise<{ total
       c.push(eb.or([kx.like(db, "login", pat, "\\"), kx.like(db, "action", pat, "\\"), kx.like(db, "target", pat, "\\")]));
     }
     if (f.before !== undefined) c.push(eb(kx.rowid(AUDIT), "<", f.before));
+    // The repo scope: the rows a reader sees by their repo, before the own-credential exception below.
+    const scope: Expression<SqlBool>[] = [];
     if (f.visible !== undefined || f.actions !== undefined) {
       c.push(kx.inList(db, "action", f.actions ?? []));
       const colon = eb.fn<number>("instr", ["target", eb.val(":")]);
       const repoOf = eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", ["target", eb.lit(1), eb(colon, "-", eb.lit(1))])).else(eb.ref("target")).end();
-      c.push(eb.or([eb.not(kx.like(db, "action", eb.val("security-%"))), kx.inList(db, repoOf, ["", ...(f.visible ?? [])])]));
+      scope.push(eb.or([eb.not(kx.like(db, "action", eb.val("security-%"))), kx.inList(db, repoOf, ["", ...(f.visible ?? [])])]));
     }
     // Only rows whose target names one of these repos: its head or, for a `stage:repo` key, its tail.
     if (f.repos !== undefined) {
@@ -660,7 +662,7 @@ export async function listAuditPage(db: Db, f: AuditPageFilter): Promise<{ total
       const colon = eb.fn<number>("instr", [target, eb.val(":")]);
       const head = before(before(before(target, ":"), "#"), "@");
       const tail = before(eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", [target, eb(colon, "+", eb.lit(1))])).else(eb.val("")).end(), "#");
-      c.push(eb.or([kx.inList(db, head, f.repos), kx.inList(db, tail, f.repos)]));
+      scope.push(eb.or([kx.inList(db, head, f.repos), kx.inList(db, tail, f.repos)]));
     }
     if (f.hidden?.length) {
       // A target that names a repo: the repo itself, `repo#n`, `repo@sha`, `repo:...` (security rows) or `stage:repo` (breaker keys).
@@ -672,7 +674,15 @@ export async function listAuditPage(db: Db, f: AuditPageFilter): Promise<{ total
       const head = before(before(before(target, ":"), "#"), "@");
       const colon = eb.fn<number>("instr", [target, eb.val(":")]);
       const tail = before(eb.case().when(colon, ">", 0).then(eb.fn<string>("substr", [target, eb(colon, "+", eb.lit(1))])).else(eb.val("")).end(), "#");
-      c.push(eb.or([eb("target", "is", null), eb.and([eb.not(kx.inList(db, head, f.hidden)), eb.not(kx.inList(db, tail, f.hidden))])]));
+      scope.push(eb.or([eb("target", "is", null), eb.and([eb.not(kx.inList(db, head, f.hidden)), eb.not(kx.inList(db, tail, f.hidden))])]));
+    }
+    if (f.own === undefined) c.push(...scope);
+    else {
+      // A reader below operator: a maintainer credential row (`mcp-token-*`, `runner-*`) is theirs only when both its actor (`login`)
+      // and the credential's owner (`target`) are the reader, so a row they wrote about someone else's credential stays hidden, as does
+      // an operator-era row on their own login. Every other row keeps the repo scope. Credential rows name no repo, so the scope would hide them.
+      const credential = eb.or([kx.like(db, "action", eb.val("mcp-token-%")), kx.like(db, "action", eb.val("runner-%"))]);
+      c.push(eb.or([eb.and([credential, kx.ciEq(db, "login", eb.val(f.own)), kx.ciEq(db, "target", eb.val(f.own))]), eb.and([eb.not(credential), ...scope])]));
     }
     return eb.and(c);
   };

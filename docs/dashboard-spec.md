@@ -202,7 +202,7 @@ Release downloads, issues, merged pull requests and stars across the tracked app
 
 ### Audit log (`/audit`, operators and writers)
 
-The audit log, newest first, filtered by login and action (`GET /api/audit`). Anyone below operator reads only rows whose target names a repo whose internals they see (`repo`, `repo#n`, `repo@sha`, `repo:…`, `stage:repo`), so none that name no repo. They get only listed actions, and none for accounts or access (access changes, session revokes, sign-ins, account changes and logins); an action nobody listed stays hidden from them.
+The audit log, newest first, filtered by login and action (`GET /api/audit`). Anyone below operator reads only rows whose target names a repo whose internals they see (`repo`, `repo#n`, `repo@sha`, `repo:…`, `stage:repo`), so none that name no repo. They get only listed actions, and none for accounts or access (access changes, session revokes, sign-ins, account changes and logins); an action nobody listed stays hidden from them. The one exception is a reader's own credentials: `mcp-token-*` and `runner-*` rows whose login and target (the token's or runner's owner) are both the reader's own are shown to a maintainer, whatever repo they name; a row the reader wrote about another person's token or runner, and an operator's row on the reader's, stay hidden.
 
 ### Admin (operators)
 

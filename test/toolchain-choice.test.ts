@@ -7,13 +7,13 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCK_SOURCE_EXIT, NODE_FETCH_SCRIPT, SOURCE_CHECK_JS } from "../src/worker/node.ts";
 import { test } from "node:test";
-import { chooseToolchain, detectToolchain, nodeMajor, repoToolchain, setRepoToolchain } from "../src/build/toolchain-choice.ts";
+import { chooseToolchain, detectToolchain, nodeMajor, repoToolchain, setRepoToolchain, toolchainMisfit } from "../src/build/toolchain-choice.ts";
 import { refreshMirrorSources } from "../src/build/mirror-sources.ts";
 import { createEnv } from "../src/build/envs.ts";
 import { envSettings } from "../src/build/envs.ts";
 import { workspaceImages } from "../src/build/workspace-launch.ts";
 import { queueBuildCheck } from "../src/task/build-check.ts";
-import { loadTasks } from "../src/data/build/index.ts";
+import { loadTasks, saveRepoToolchains } from "../src/data/build/index.ts";
 import { saveMainHeads } from "../src/data/mirror/mainci.ts";
 import type { Querier } from "../src/mirror.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -151,8 +151,33 @@ test("a Node repo read at its default branch builds and works in node-24; a Rust
   assert.equal(typeof images === "string" ? images : images.toolchainImage, "node:test");
 
   await assert.rejects(() => setRepoToolchain(db, "web", "rust-nightly", "op"), /no build environment has a rust-nightly image; available: node-24, rust-stable/);
-  await setRepoToolchain(db, "web", "rust-stable", "op");
+  await assert.rejects(() => setRepoToolchain(db, "web", "rust-stable", "op"), /does not fit the default branch's files/, "a Rust override is refused for a Node repo");
+  await setRepoToolchain(db, "web", "node-24", "op");
   assert.equal((await repoToolchain(db, "web")).source, "setting");
   await setRepoToolchain(db, "web", "auto", "op");
   assert.equal((await repoToolchain(db, "web")).toolchain, "node-24");
+});
+
+test("a toolchain override must fit the default branch's root files, and waits for their read; auto always works", async () => {
+  const rust = { toolchain: "rust-stable", why: "Cargo.toml at the root" };
+  const node = { toolchain: "node-24", why: "package.json at the root, no Node version named" };
+  const none = { toolchain: null, why: "no Cargo.toml, package.json or rust-toolchain file at the root" };
+  const table: [string, { toolchain: string | null; why: string } | null, RegExp | null][] = [
+    ["rust-stable", rust, null], ["rust-nightly", rust, null], ["node-24", node, null],
+    ["node-24", rust, /does not fit the default branch's files \(Cargo\.toml/], ["rust-stable", node, /does not fit/],
+    ["node-24", none, /does not fit/], ["rust-stable", none, /does not fit/],
+    ["rust-stable", null, /not read yet/],
+  ];
+  for (const [toolchain, read, want] of table) {
+    const got = toolchainMisfit(toolchain, read);
+    if (want) assert.match(got ?? "", want, `${toolchain} against ${read?.why ?? "no read"}`);
+    else assert.equal(got, null, `${toolchain} fits ${read?.why ?? "no read"}`);
+  }
+  const db = await connectDb(":memory:");
+  await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust:test", "node-24": "node:test" } } }, "op");
+  await assert.rejects(() => setRepoToolchain(db, "ghost", "node-24", "op"), /not read yet/);
+  await saveRepoToolchains(db, [{ repo: "ghost", read: { sha: "a".repeat(40), toolchain: "rust-stable", why: rust.why } }]);
+  await assert.rejects(() => setRepoToolchain(db, "ghost", "node-24", "op"), /does not fit/);
+  assert.equal(await setRepoToolchain(db, "ghost", "rust-stable", "op"), "rust-stable");
+  assert.equal(await setRepoToolchain(db, "ghost", "auto", "op"), null);
 });

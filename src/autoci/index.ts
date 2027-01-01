@@ -32,6 +32,7 @@ import { itemPath } from "../../web/src/lib/links.ts";
 import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, failedSteps, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
 import { ciPlanWith, ciScriptsOf, setCiScripts } from "./scripts.ts";
+import { CiError } from "./errors.ts";
 import { extraScriptsText } from "../worker/node.ts";
 
 export { CI_CHECK_NAME, CI_RERUN_ID };
@@ -69,6 +70,15 @@ const STEP_LOG_BYTES = 60_000;
 const ACTOR = "autocraft-ci";
 
 const short = (sha: string): string => sha.slice(0, 7);
+
+/** How long a running run's task must have been started before a rerun cancels it: a rerun inside this window is refused. */
+export const RERUN_COOLDOWN_MS = 60_000;
+
+/** writtenRepoOf, but an unknown repo is a CiError (a 400), not a plain Error. */
+const writtenRepoOrCi = (written: string): string => {
+  try { return writtenRepoOf(written); } catch (e) { throw new CiError((e as Error).message); }
+};
+
 const clip = (s: string, n = 300): string => { const one = s.replace(/\s+/g, " ").trim(); return one.length > n ? `${one.slice(0, n - 1)}…` : one; };
 
 // ---- the setting -----------------------------------------------------------------------------------------------------------
@@ -562,37 +572,55 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
  * Runs AutoCraft CI again at a head: an ended run starts afresh and gets a new check run; a running one gets a new build task
  * (its old task is cancelled) and keeps its check run. Audited as `ci-rerun`. Refused when no run is at that head.
  */
-export async function rerunCi(db: Db, t: Target, by: string, now = new Date().toISOString()): Promise<{ id: number } | { refused: string }> {
+export async function rerunCi(db: Db, t: Target, by: string, now = new Date().toISOString(), opts: { acceptRecent?: boolean } = {}): Promise<{ id: number } | { refused: string }> {
   const run = (await loadCiRunsAt(db, [t])).get(ciRunKey(t));
   const where = t.number > 0 ? `${t.repo}#${t.number}` : `${t.repo}'s default branch`;
   if (!run) return { refused: `${where} has no ${CI_CHECK_NAME} run at ${short(t.head)}` };
   if (run.state === "active" && run.taskId === null) return { id: run.id };
   if (run.state === "active") {
-    // Only while the run is as read: the pass may have ended it with that task meanwhile, and then the restart below applies next time.
+    const task = (await loadTasks(db, [run.taskId!])).get(run.taskId!);
+    const since = Date.parse(task?.startedAt ?? task?.queuedAt ?? now);
+    if (task && Date.parse(now) - since < RERUN_COOLDOWN_MS) {
+      // Retried pipeline effects may already have restarted this run before a later GitHub write failed.
+      // They must continue with that write, not cancel the fresh task or consume another retry.
+      if (opts.acceptRecent) return { id: run.id };
+      return { refused: `${where}'s ${CI_CHECK_NAME} run was just started; try again in a minute` };
+    }
+    // Only while the run is as read (state, task and start): a pass that ended it, or another rerun, meanwhile makes this one stale.
     if (!(await updateCiRun(db, run.id, { taskId: null, attempts: 0 }, run))) return { refused: `the ${CI_CHECK_NAME} run at ${short(t.head)} changed meanwhile; try again` };
     await cancelTasks(db, { ids: [run.taskId!] }, by, () => `Rerun: ${CI_CHECK_NAME} runs this head again.`);
-  } else await restartCiRun(db, run.id, now);
+  } else if (!(await restartCiRun(db, run.id, now, run))) return { refused: `the ${CI_CHECK_NAME} run at ${short(t.head)} changed meanwhile; try again` };
   await addAudit(db, [{ login: by, action: "ci-rerun", target: t.number > 0 ? `${t.repo}#${t.number}` : t.repo, details: { run: run.id, head: t.head, was: run.state === "active" ? "running" : run.conclusion }, at: now }]);
   return { id: run.id };
 }
 
+/** A manual rerun must target a repo that the CI pass will actually run. */
+async function requireRerunnableRepo(db: Db, repo: string): Promise<void> {
+  const [on, off] = await db.together(() => Promise.all([ciRepos(db), disabledRepos(db, [repo])]));
+  if (!on.has(repo)) throw new CiError(`${shownRepo(repo)}'s ${CI_CHECK_NAME} is turned off`);
+  if (off.has(repo)) throw new CiError(`${shownRepo(repo)} is disabled in AutoCraft`);
+}
+
 /**
- * The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head), the
- * repo written as `owner/name` or as a bare name of the home owner's.
+ * The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head),
+ * in an enabled repo whose CI AutoCraft runs. Throws CiError when the target is unknown or cannot run.
  */
-async function headOf(db: Db, spec: string): Promise<Target> {
+export async function rerunTargetOf(db: Db, spec: string): Promise<Target> {
   const pr = /^([^#@\s]+)#(\d+)$/.exec(spec);
   if (pr) {
-    const key = { repo: writtenRepoOf(pr[1]!), number: Number(pr[2]) };
+    const key = { repo: writtenRepoOrCi(pr[1]!), number: Number(pr[2]) };
     const item = (await loadItems(db, [key], "pr")).get(`${key.repo}#${key.number}`);
-    if (!item?.head_oid) throw new Error(`${spec} is not a pull request AutoCraft knows`);
+    if (!item?.head_oid) throw new CiError(`${spec} is not a pull request AutoCraft knows`);
+    if (item.state !== "OPEN") throw new CiError(`${spec} is not an open pull request`);
+    await requireRerunnableRepo(db, key.repo);
     return { ...key, head: item.head_oid };
   }
   const main = /^([^#@\s]+)@default$/.exec(spec);
-  if (!main) throw new Error(`a rerun target is repo#number or repo@default, not ${spec}`);
-  const repo = writtenRepoOf(main[1]!);
+  if (!main) throw new CiError(`a rerun target is repo#number or repo@default, not ${spec}`);
+  const repo = writtenRepoOrCi(main[1]!);
   const head = (await loadLatestMainHeads(db, [repo])).get(repo)?.head_sha;
-  if (!head) throw new Error(`${main[1]}'s default-branch head is not read yet`);
+  if (!head) throw new CiError(`${main[1]}'s default-branch head is not read yet`);
+  await requireRerunnableRepo(db, repo);
   return { repo, number: 0, head };
 }
 
@@ -610,7 +638,7 @@ export const commands = {
       const [a, b] = args;
       if (a === "rerun") {
         if (!b || args.length !== 2) throw new Error(USAGE);
-        const t = await headOf(db, b);
+        const t = await rerunTargetOf(db, b);
         const r = await rerunCi(db, t, "cli");
         if ("refused" in r) throw new Error(r.refused);
         console.log(`${b} at ${short(t.head)}: ${CI_CHECK_NAME} run ${r.id} runs again`);

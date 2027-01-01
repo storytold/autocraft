@@ -37,6 +37,10 @@ import { EngineRefused, mergeEngineOf, setMergeEngine } from "../../train/engine
 import { setMergeCheck } from "../../merge/check.ts";
 import { loadMergeReport, type MergeReport } from "../../merge/report.ts";
 import { repoKeyOf } from "./item-ref.ts";
+import { repoToolchain, setRepoToolchain } from "../../build/toolchain-choice.ts";
+import { BuildError } from "../../build/envs.ts";
+import { CiError } from "../../autoci/errors.ts";
+import { rerunCi, rerunTargetOf } from "../../autoci/index.ts";
 import { hiddenInternals, internalRepos, isWriter, seesInternals } from "./visible.ts";
 
 const NOTE_MAX = 300;
@@ -44,7 +48,9 @@ const ACCESS_NOTE_MAX = 500;
 const AUDIT_PAGE = 50;
 // Accounts and access (who can sign in, sessions), the abuse protections and the instance identity are audited for operators only.
 export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store",
-    "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
+    "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key", "discord-spend-caps"].includes(a);
+/** A maintainer's own agent-token and Task Runner rows: the credentials a writer may create and revoke. Others' rows stay operator-only. */
+export const ownCredentialAction = (a: string) => a.startsWith("mcp-token-") || a.startsWith("runner-");
 export const AUDIT_ACTIONS = [
   "answer", "decision-reassign", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits", "access-lower", "access-restore",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "mcp-token-replace", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "call-steer", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "repo-renamed", "repo-duplicate", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
@@ -53,6 +59,7 @@ export const AUDIT_ACTIONS = [
   "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-force-cancel", "ci-restart", "train-run", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-edit", "groom-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
   "act-group-applied", "answer-used", "base-changed", "batch-end-too-late", "batch-hold", "batch-blame", "batch-rerun", "batch-merged-after-end", "batch-start", "carry-queued", "classify-run", "compare-again", "conflict-comment", "conflict-comment-edit", "conflict-push", "resolution-push", "conversation-card", "conversation-card-dismiss", "conversation-card-edit", "decision-withdrawn", "duplicate-answer", "duplicate-group-ended", "duplicate-member-released", "duplicate-superseded", "env-change", "env-create", "env-rotate-key", "fix-again", "fixissue-check", "fixissue-claim", "fixissue-unclaim", "fixup-check", "item-gone", "merge-answer-superseded", "merge-freshness", "merge-held-for-discussion", "merge-question-withdrawn", "merge-refused", "preapproval", "github-app-register", "github-app-register-failed", "github-app-remove", "github-app-login-mode", "github-mention-set", "github-mention-clear", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "operator-fixup", "review-again", "scope-answer-lapsed", "task-cancel", "verify-again", "workspace-exclude", "transcript-store",
   "trusted-add", "trusted-remove", "trusted-command",
+  "discord-spend-caps", "repo-toolchain", "ci-scripts-setting",
 ];
 
 const isOperator = (req: Req): boolean => req.user.role === "operator";
@@ -561,15 +568,16 @@ export async function auditLog(db: Db, req: Req): Promise<AuditPage> {
   const login = (q.get("login") ?? "").trim().slice(0, 100);
   const action = q.get("action") ?? "";
   const operator = isOperator(req);
-  // Anyone below operator sees only listed actions that are not operator-only; an action nobody listed stays hidden.
-  const actions = operator ? AUDIT_ACTIONS : AUDIT_ACTIONS.filter((a) => !operatorOnly(a));
+  // Anyone below operator sees only listed actions that are not operator-only, plus their own credential rows (listAuditPage keeps those to their login);
+  // an action nobody listed stays hidden.
+  const actions = operator ? AUDIT_ACTIONS : AUDIT_ACTIONS.filter((a) => !operatorOnly(a) || ownCredentialAction(a));
   if (action && !actions.includes(action)) throw new HttpError(400, "unknown action");
   const limit = int(q.get("limit"), AUDIT_PAGE, 1, 500, "limit");
   const offset = int(q.get("offset"), 0, 0, 1e9, "offset");
   // Below operator, a row is read only when its target names a repo whose internals the reader sees; security rows name it first
   // (`<repo>:scan:<id>`, `<repo>:finding:<n>`). Rows that name no repo are the instance's, for operators.
   const [inside, hidden] = operator ? [new Set<string>(), []] : await Promise.all([internalRepos(db, req), hiddenInternals(db, req)]);
-  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible: [...inside], repos: [...inside], hidden: [...hidden], actions }) });
+  const { total, rows } = await listAuditPage(db, { login: login || undefined, action: action || undefined, limit, offset, ...(operator ? {} : { visible: [...inside], repos: [...inside], hidden: [...hidden], actions, own: req.user.login }) });
   const entries: AuditEntry[] = rows.map((r) => ({ at: r.at, login: r.login, action: r.action, target: r.target, details: r.details }));
   return { entries, total, actions };
 }
@@ -645,6 +653,40 @@ export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: stri
   if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
   const changed = await setMergeCheck(db, req.user.login, name, on);
   return { repo: name, on, changed };
+}
+
+// ---- the repo's toolchain and CI rerun, for a maintainer with write access (an operator always) ----------------------------------------
+
+/** Runs a setter whose refusals are CiError or BuildError messages the person can act on: a 400 with the message. */
+async function settingRefused<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    if (e instanceof CiError || e instanceof BuildError) throw new HttpError(400, e.message);
+    throw e;
+  }
+}
+
+/** POST /api/repos/toolchain `{ name, toolchain }`: the repo's toolchain override, which must be one a build environment has an image for and fit the default branch's files; "auto" uses the detected one again. Audited as repo-toolchain. */
+export async function setToolchainRoute(db: Db, req: Req): Promise<{ repo: string; override: string | null; toolchain: string; source: string; why: string }> {
+  const name = await mergeRepo(db, req);
+  const toolchain = body(req).toolchain;
+  if (typeof toolchain !== "string") throw new HttpError(400, "toolchain is a registered toolchain name, or auto");
+  const override = await settingRefused(() => setRepoToolchain(db, name, toolchain, req.user.login));
+  const c = await repoToolchain(db, name);
+  return { repo: name, override, toolchain: c.toolchain, source: c.source, why: c.why };
+}
+
+/** POST /api/repos/ci-rerun `{ target }` (`repo#n` for a pull request, `repo@default` for the default branch): runs AutoCraft CI at that head again. Audited as ci-rerun. */
+export async function ciRerunRoute(db: Db, req: Req): Promise<{ target: string; run: number }> {
+  const target = typeof body(req).target === "string" ? (body(req).target as string).trim() : "";
+  const m = /^([^#@\s]+)(?:#\d+|@default)$/.exec(target);
+  if (!m) throw new HttpError(400, "target is repo#number for a pull request, or repo@default");
+  await requireRunRepo(req, await repoKeyOf(m[1]!));
+  const t = await settingRefused(() => rerunTargetOf(db, target));
+  const r = await rerunCi(db, t, req.user.login);
+  if ("refused" in r) throw new HttpError(409, r.refused);
+  return { target, run: r.id };
 }
 
 /** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report, for those who see its internals. */

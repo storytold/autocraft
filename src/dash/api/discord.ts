@@ -16,6 +16,7 @@ import { readKeyFile, type DiscordKeys } from "../../discord/keys.ts";
 import { mentionLinks, messageUrl, trackedRepos } from "../../discord/store.ts";
 import { addFilingRepo, FilingRepoError, modesOf, offerOf, removeFilingRepo, setOffered } from "../../discord/filing-repos.ts";
 import { DEFAULT_REACT_EMOJI, setReactEmoji, validReactEmoji } from "../../discord/react.ts";
+import { setSpendCaps, SpendCapError, spendCaps, spendCapsPatch, type SpendCaps } from "../../discord/spend-caps.ts";
 import { createLinkCode, linkedSince, unlinkLogin, unlinkRow } from "../../discord/links.ts";
 import { ROLE_CHANNEL_KEY, ROLE_ID_KEY, RoleConfigError, rolePanelState, setRoleConfig } from "../../discord/role-panel.ts";
 import type { Req } from "../types.ts";
@@ -218,6 +219,27 @@ export async function putChannelRepo(db: Db, req: Req): Promise<DiscordSetup> {
     await audit(db, req.user.login, "discord-default-repo", id, { repo });
   });
   return await setupOf(db);
+}
+
+/**
+ * Sets the Discord spend caps (body `{issueDailyUsd?, signalDailyUsd?, reviewsPerDay?}`; src/discord/spend-caps.ts): the daily dollars
+ * of new-issue drafts and of attention signals, and the reviews one person starts a day. Operators only; audited. `via` as putChannel's.
+ */
+export async function putSpendCaps(db: Db, req: Req, o: { via?: string } = {}): Promise<SpendCaps> {
+  operator(req);
+  const b = body(req);
+  try {
+    return await setSpendCaps(db, spendCapsPatch(b as { issueDailyUsd?: unknown; signalDailyUsd?: unknown; reviewsPerDay?: unknown }), req.user.login, o.via);
+  } catch (e) {
+    if (e instanceof SpendCapError) throw new HttpError(400, e.message);
+    throw e;
+  }
+}
+
+/** The spend caps now (operators only). */
+export async function getSpendCaps(db: Db, req: Req): Promise<SpendCaps> {
+  operator(req);
+  return await spendCaps(db);
 }
 
 export async function putContact(db: Db, req: Req): Promise<DiscordSetup> {
