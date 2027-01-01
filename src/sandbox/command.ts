@@ -72,7 +72,9 @@ export function sandboxCommand(s: SandboxSpec): { cmd: string; args: string[]; e
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
     "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-    "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+    // On Arch derivatives, /etc/ssl/certs/ca-certificates.crt links into /etc/ca-certificates/extracted.
+    "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+    "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--tmpfs", HOME, "--tmpfs", CONFIG,
     // Read-only: the sandbox never refreshes the token. A long-lived token needs no refresh.
