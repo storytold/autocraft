@@ -153,6 +153,22 @@ test("all tiers null or unusable: no tier runs a model and each says why; a usab
   assert.deepEqual(helper.tierPlan(helper.claudeAdapter, {}, {}).unavailable, {});
 });
 
+test("a tier's saved name of another harness is no model of this one: the tier takes none, with no fallback to the config's model", () => {
+  // The runner changed harness: the owner's names from the other harness stay in the status. Each such tier says why, and the
+  // config's own claude model for it (sonnet) is not run instead.
+  const plan = helper.tierPlan(helper.claudeAdapter, { tiers: { top: "sonnet", mid: "haiku" } }, { top: "gpt-6.3-astra", mid: "luna", small: "claude-haiku-5-5" });
+  assert.equal(plan.models.top, undefined);
+  assert.match(String(plan.unavailable.top), /the owner's top setting "gpt-6.3-astra" is no claude model/);
+  assert.equal(plan.models.mid, undefined);
+  assert.match(String(plan.unavailable.mid), /the owner's mid setting "luna" is no claude model/);
+  // A full id of this harness is its model, whatever the config says.
+  assert.equal(plan.models.small, "claude-haiku-5-5");
+  // The codex side: a claude name is no codex model, and the codex tier takes none of it.
+  const codex = helper.tierPlan(helper.codexAdapter, {}, { top: "opus" });
+  assert.equal(codex.models.top, undefined);
+  assert.match(String(codex.unavailable.top), /the owner's top setting "opus" is no codex model/);
+});
+
 test("a lease keeps the pins the server leased it with, whatever models a repeated claim sent", () => {
   // The repeat sent the owner's moved model; the reply's pins are what the server leased, and they are what the lease checks.
   const sentAfterMove = { top: "claude-sonnet-5-5" } as const;
@@ -230,6 +246,13 @@ test("the runner list shows the tiers the owner set, beside the models the runne
   await call(env("hana", "maintainer"), "set_runner_tiers", { runner: String(id), small: null });
   const list = await call(env("hana", "maintainer"), "list_runners", {});
   assert.match(list.result.content[0]!.text, /small[^\n]*not advertised|not advertised/);
+});
+
+test("the runner list shows the models each tier runs, as the runner reported them", async () => {
+  // reportingTaskRunner reports top opus, mid sonnet and small haiku: the list carries them beside the owner's tiers.
+  await reportingTaskRunner(db, "nia", 4, "maintainer");
+  const list = await call(env("nia", "maintainer"), "list_runners", {});
+  assert.match(list.result.content[0]!.text, /"models": "[^"]*top opus[^"]*small haiku[^"]*"/);
 });
 
 test("a tier the owner took away is not eligible, even on a claim that still names its model", () => {
@@ -651,6 +674,101 @@ test("a claim sent with the bearer credential and answered after the upgrade to 
     await pending;
     assert.deepEqual(readStatus().serverTiers, { top: null, mid: null, small: null }, "the delayed claim reply does not undo the newer tiers");
     assert.equal(readStatus().serverTiersRev, 2);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("a reply sent for a runner approved again since is superseded: it keeps no tiers, and a reply of the same runner is still kept", async () => {
+  // The identity is taken when the request goes out (runnerIdentity), so a reply that comes back after a new approval is checked
+  // against the old one and changes nothing; the previous runner's tiers are reset by the approval. A same-runner upgrade (a bearer
+  // credential moved to a service token) keeps the identity, so its replies are kept as before.
+  const dir = mkdtempSync(join(SCRATCH, "tier-supersede-"));
+  const saved = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const server = "https://autocraft.example";
+  const statusFile = join(dir, "cache", "autocraft-runner", "status.json");
+  const readStatus = () => JSON.parse(readFileSync(statusFile, "utf8")) as { serverTiers?: unknown; serverTiersRev?: number };
+  try {
+    helper.approve({ server, credential: "acrun_first", label: "first", runner: true });
+    // The first runner's reply is kept.
+    const first = helper.runnerIdentity();
+    assert.equal(helper.takeServedTiers({ tiers: { top: null }, tiersRev: 1 } as never, first), true);
+    assert.deepEqual(readStatus().serverTiers, { top: null });
+
+    // A status goes out for the first runner; a new approval comes before its reply.
+    const sentFor = helper.runnerIdentity();
+    helper.approve({ server, credential: "acrun_second", label: "second", runner: true });
+    assert.equal(readStatus().serverTiers, undefined, "the approval resets the previous runner's tiers");
+    assert.notEqual(helper.runnerIdentity(), sentFor, "the approval starts a new runner");
+    // The delayed reply for the first runner, with a newer revision than anything kept, is rejected.
+    assert.equal(helper.takeServedTiers({ tiers: { mid: null }, tiersRev: 9 } as never, sentFor), false);
+    assert.equal(readStatus().serverTiers, undefined, "the superseded reply keeps no tiers for the new runner");
+
+    // Control: the same runner, upgraded from a bearer credential to a service token, keeps its identity, so its replies still count.
+    writeFileSync(join(dir, "config", "autocraft-runner", "credentials.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(dir, "config", "autocraft-runner", "credentials.json"), "utf8")), credential: "acrun_upgrading" }));
+    const upgrading = helper.runnerIdentity();
+    helper.takeUpgrade(server, { ok: true, reserve: { fiveHour: 0, weekly: 0 }, credential: { clientId: "0123abcd.access", clientSecret: "cfsecret-0123456789abcdef" } } as never, "acrun_upgrading");
+    assert.equal(helper.runnerIdentity(), upgrading, "the upgrade keeps the runner");
+    assert.equal(helper.takeServedTiers({ tiers: { top: null }, tiersRev: 2 } as never, upgrading), true, "a reply of the same runner after the upgrade is kept");
+    assert.deepEqual([readStatus().serverTiers, readStatus().serverTiersRev], [{ top: null }, 2]);
+    assert.equal(helper.takeServedTiers({ tiers: { top: "opus" }, tiersRev: 1 } as never, upgrading), true);
+    assert.deepEqual(readStatus().serverTiers, { top: null }, "an older reply of the same runner is still dropped");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("a claim reply that comes back after a new approval keeps no tiers and takes no lease for the runner it was not sent to", async () => {
+  // A claim goes out with the first runner's credential and is held. The runner is approved again, then the held reply arrives with
+  // the owner's tiers and a lease. Neither is kept: the claim returns as held, and the status file holds no tiers of the old owner.
+  const dir = mkdtempSync(join(SCRATCH, "claim-supersede-"));
+  const claims: string[] = [];
+  const held: { send?: () => void } = {};
+  const reserve = { fiveHour: 20, weekly: 20 };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/remote/status") res.end(JSON.stringify({ ok: true, reserve }));
+      else if (req.url === "/api/remote/claim") {
+        claims.push(body);
+        held.send = () => res.end(JSON.stringify({ lease: null, retryAfter: 15, reserve, tiers: { top: null }, tiersRev: 5 }));
+      } else if (req.url === "/api/remote/release") res.end("{}");
+      else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const statusFile = join(dir, "cache", "autocraft-runner", "status.json");
+  const readStatus = () => JSON.parse(readFileSync(statusFile, "utf8")) as { serverTiers?: unknown; serverTiersRev?: number };
+  const until = async (ok: () => boolean) => { for (let i = 0; i < 500 && !ok(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(ok(), "the condition came true"); };
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_first" } as never;
+  try {
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    helper.approve({ server: base, credential: "acrun_first", label: "first", runner: true });
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    const own = [...new Set(Object.values(helper.tierPlan(helper.claudeAdapter, {}, {}).models))];
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: own, reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    const pending = helper.claimOnce(cfg, undefined, false, "claim-supersede-0001");
+    await until(() => claims.length === 1 && held.send !== undefined);
+    helper.approve({ server: base, credential: "acrun_second", label: "second", runner: true });
+    held.send!();
+    const out = await pending;
+    assert.ok("held" in out, "the superseded claim returns as held, not as a lease");
+    assert.equal(readStatus().serverTiers, undefined, "the old owner's tiers are not kept for the new runner");
+    assert.equal(existsSync(join(dir, "config", "autocraft-runner", "leases")), false, "no lease file is kept for the superseded reply");
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     await new Promise<void>((r) => server.close(() => r()));

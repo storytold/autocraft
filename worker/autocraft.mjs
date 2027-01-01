@@ -250,6 +250,7 @@ export const CLAIM_ID_TTL_MS = scaled(CLAIM_ID_TTL_S * 1000);
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
  * @property {(cfg: Config) => Partial<Record<Tier, string>>} models  the model of each tier: the config's, else the harness's default
  * @property {(cfg: Config) => Partial<Record<Tier, string>>} [missingModels]  why a tier has no model
+ * @property {(model: string) => boolean} [ownsModel]  whether a model name the owner set is a model of this harness (tierPlan): another harness's name is no model here
  * @property {(cfg: Config) => string[]} [modelNotes]  a sentence for each model name of the config that is ignored
  * @property {(model: string) => "low" | "medium" | "high" | "xhigh" | "max"} maxEffort  the highest level of the effort ladder the model is given; a bundle's higher effort is passed as this
  * @property {(cfg: Config, bin: string, version: string) => Promise<string | null>} [prepare]  before a claim: reads the harness's model list and refreshes its login when they are due; why no call can run, or null
@@ -1008,6 +1009,7 @@ export const claudeAdapter = {
   },
   loginRoom: (cfg) => claudeLoginRoom(claudeCredential(cfg)),
   models: (cfg) => ({ top: "opus", mid: "sonnet", small: "haiku", ...cfg.tiers }),
+  ownsModel: (m) => /^(opus|sonnet|haiku)$/.test(m) || /^claude-(opus|sonnet|haiku)-\d[a-z0-9.-]*$/.test(m),
   maxEffort: () => "max",
   detect(cfg) {
     const bin = resolveClaudeBin(cfg);
@@ -2180,6 +2182,7 @@ export const codexAdapter = {
   loginRoom: () => codexRoomNow(codexAuth()),
   models: (cfg) => codexModelPlan(cfg).tiers,
   missingModels: (cfg) => codexModelPlan(cfg).missing,
+  ownsModel: (m) => Object.values(CODEX_FAMILIES).includes(m) || /^gpt-\d+(\.\d+)*-(astra|sol|luna)$/.test(m),
   modelNotes: (cfg) => codexModelPlan(cfg).notes,
   maxEffort: (model) => codexMaxEffort(codexModels()?.models.find((m) => m.slug === model)),
   fileTools: true,
@@ -3844,8 +3847,11 @@ export function tierPlan(adapter, cfg, served) {
   const invalid = {};
   for (const [t, m] of Object.entries(served ?? {})) {
     if (m === null) continue;
-    if (typeof m === "string" && SAFE_MODEL.test(m)) want[t] = m;
-    else invalid[/** @type {Tier} */ (t)] = `the owner's ${t} setting ${JSON.stringify(m)} is no model name`;
+    // A name of another harness (kept from before the runner changed harness) is no model of this one: the tier takes none.
+    if (typeof m === "string" && SAFE_MODEL.test(m) && (!adapter.ownsModel || adapter.ownsModel(m))) want[t] = m;
+    else invalid[/** @type {Tier} */ (t)] = typeof m === "string" && SAFE_MODEL.test(m)
+      ? `the owner's ${t} setting ${JSON.stringify(m)} is no ${adapter.id} model`
+      : `the owner's ${t} setting ${JSON.stringify(m)} is no model name`;
   }
   /** @type {Record<string, string>} */
   const models = { ...adapter.models({ ...cfg, tiers: want }) };
@@ -3877,7 +3883,7 @@ function noteUnavailableTiers(unavailable) {
  * the move is still compared. A new approval (approve) starts a new id; a login from before this id has one from its first use.
  * @returns {string}
  */
-function runnerIdentity() {
+export function runnerIdentity() {
   const c = loadCredentials();
   if (typeof c.runnerId === "string" && c.runnerId) return c.runnerId;
   const runnerId = randomBytes(12).toString("hex");
@@ -3901,9 +3907,26 @@ export function keepServedTiers(s, r, runner) {
   return { ...s, serverTiers: r.tiers, serverTiersRev: rev, serverTiersKey: runner };
 }
 
-/** Keeps a status or claim reply's tiers (keepServedTiers) in the status file. @param {{ tiers?: Partial<Record<Tier, string | null>>, tiersRev?: number } | undefined} r */
-export function takeServedTiers(r) {
-  if (r?.tiers !== undefined) { const runner = runnerIdentity(); updateHelperStatus((s) => keepServedTiers(s, r, runner)); }
+/**
+ * Keeps a status or claim reply's tiers (keepServedTiers) in the status file, for the runner the request was sent for: `runner`
+ * is its runnerIdentity taken when the request went out, not when the reply comes back. A reply that comes back after the runner
+ * was approved again (a new identity, approve) is a superseded one and changes nothing. Returns whether the reply was kept.
+ * @param {{ tiers?: Partial<Record<Tier, string | null>>, tiersRev?: number } | undefined} r @param {string} runner
+ */
+export function takeServedTiers(r, runner) {
+  if (r?.tiers === undefined || runnerIdentity() !== runner) return false;
+  updateHelperStatus((s) => keepServedTiers(s, r, runner));
+  return true;
+}
+
+/**
+ * The status file without what the owner's tiers were kept for: a new approval starts a new runner, so the tiers of the last one
+ * (and the report they were sent with) must not apply to it or stop its first status from going out.
+ * @param {StatusFile} s @returns {StatusFile}
+ */
+export function withoutServedTiers(s) {
+  const { serverTiers: _t, serverTiersRev: _r, serverTiersKey: _k, sent: _s, sentAt: _a, sentKey: _y, ...rest } = s;
+  return rest;
 }
 
 /**
@@ -4062,14 +4085,18 @@ async function sendStatus(cfg, harness, st, usage) {
     /** @type {StatusReply} */
     let r;
     let sent = body;
+    // The runner this report is for, taken now: its reply is checked against this identity, not the one it finds on return.
+    const runner = runnerIdentity();
     try { r = await apiRetrying(cfg.server, ROUTES.status, token, body); } catch (e) {
       // A server older than `login-refresh` or `unavailable` refuses it: the closest readiness it knows, with the same reason.
       if (!(e instanceof HttpError && e.status === 400 && (body.readiness === "login-refresh" || body.readiness === "unavailable"))) throw e;
       sent = { ...body, readiness: "harness-missing" };
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
+    // A reply to a runner approved again meanwhile is superseded: it changes nothing, and the next check reports to the new one.
+    if (runnerIdentity() !== runner) return;
     takeUpgrade(cfg.server, r, token);
-    takeServedTiers(r);
+    takeServedTiers(r, runner);
     updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
@@ -4114,10 +4141,12 @@ async function keepStatusFresh() {
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
     const { lastError: _e, ...sent } = s.sent;
+    const runner = runnerIdentity();
     /** @type {StatusReply} */
     const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
+    if (runnerIdentity() !== runner) return;
     takeUpgrade(cfg.server, r, token);
-    takeServedTiers(r);
+    takeServedTiers(r, runner);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
@@ -4486,6 +4515,8 @@ export async function claimOnce(cfg, slot, fastLane = false, requestId = newClai
   const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.entries(tiers).map(([t, m]) => [t, adapter.maxEffort(m)])), sessions: heldSessions(adapter.id, n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }), ...claimSteer(adapter) };
   /** @type {ClaimReply} */
   let reply;
+  // The runner this claim is for, taken before it goes out: the reply is kept for this identity, whatever it is on return.
+  const runner = runnerIdentity();
   try {
     reply = await claimRequest(server, agentToken, claim, signal);
     claimModelsSent.delete(requestId);
@@ -4497,10 +4528,12 @@ export async function claimOnce(cfg, slot, fastLane = false, requestId = newClai
     }
     throw e;
   }
+  // A reply to a claim sent before a new approval belongs to the runner it was sent for: nothing is kept from it, and the lease it
+  // names is not taken here (the server ends it at its expiry, as for any lease nobody runs).
+  if (runnerIdentity() !== runner) return { held: await checkReady(cfg) };
   const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
   // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
   // The owner's tiers (set_runner_tiers) take effect from the next check of readiness, so the next claim runs them.
-  const runner = runnerIdentity();
   updateHelperStatus((s) => withCurrentHelper(keepServedTiers(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply, runner), reply.currentHelper));
   if (reply.lease) {
     /** @type {Partial<Record<Tier, string>>} */
@@ -5347,10 +5380,13 @@ export function parseCredential(text) {
  * Stores `p` as the approved credential, and its server as the config's.
  * @param {{ server: string, label: string, runner?: boolean } & ({ credential: string } | { clientId: string, clientSecret: string })} p
  */
-function approve(p) {
+export function approve(p) {
   const { pending: _p, ...rest } = loadCredentials();
   const secret = "credential" in p ? { credential: p.credential } : { clientId: p.clientId, clientSecret: p.clientSecret };
+  // Saved without the runnerId: the approved runner is a new one (runnerIdentity makes a new id), so replies to the old one are superseded.
   saveCredentials({ ...(rest.server === p.server && { id: rest.id, login: rest.login }), server: p.server, ...secret, label: p.label, ...(p.runner && { runner: true }), state: "approved" });
+  // The owner's tiers kept for the previous runner do not apply to this one: they come back with its first status or claim reply.
+  updateHelperStatus(withoutServedTiers);
   const { agentToken: _a, ...cfg } = loadConfig();
   saveConfig({ ...cfg, server: p.server });
 }

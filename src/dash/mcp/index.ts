@@ -2290,14 +2290,20 @@ const tiersText = (t: ServedTiers): string | null => {
   return parts.length ? parts.join(", ") : null;
 };
 
+/** The models a Task Runner runs per tier, as it reports them (list_runners): null when it reports none. */
+const modelsText = (m: Partial<Record<Tier, string>>): string | null => {
+  const parts = TIER_NAMES.filter((k) => m[k]).map((k) => `${k} ${m[k]}`);
+  return parts.length ? parts.join(", ") : null;
+};
+
 const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult => {
   const n = r.runners.filter((h) => h.taskRunner).length;
   const cli = r.runners.length - n;
   return show(`${n} Task Runner${n === 1 ? "" : "s"}, ${cli} CLI login${cli === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => {
-    const tiers = tiersText(h.tiers);
+    const tiers = tiersText(h.tiers), models = modelsText(h.models);
     return {
       id: h.tokenId, kind: h.taskRunner ? "task runner" : "cli login", label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
-      harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, ...(tiers !== null && { tiers }), agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
+      harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, ...(tiers !== null && { tiers }), ...(models !== null && { models }), agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
     };
   }));
 };

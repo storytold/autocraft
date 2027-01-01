@@ -279,13 +279,21 @@ const TIER_TITLE: Record<Tier, string> = { top: "Top tier", mid: "Mid tier", sma
 const OWN_SETTING = "own";
 const NOT_ADVERTISED = "none";
 
+/** The record without one tier's entry. */
+const withoutTier = (m: Partial<Record<Tier, string>>, tier: Tier): Partial<Record<Tier, string>> => {
+  const rest = { ...m };
+  delete rest[tier];
+  return rest;
+};
+
 /**
  * The model each tier of the runner runs, as its owner sets it (set_runner_tiers): one of the harness's families, not advertised,
- * or the runner's own setting. Saved on each change; the server checks the family against what the tier accepts.
+ * or the runner's own setting. Saved on each change; the server checks the family against what the tier accepts. A stored exact
+ * model id that is not one of the families is shown as itself. A failed save names its tier, so one tier's failure is not hidden
+ * by another tier's later save.
  */
 function TiersField({ r }: { r: RunnerInfo }) {
   const api = useApi();
-  const write = useWrite({ latestOnly: true });
   const families = r.harness ? MODEL_FAMILIES[r.harness] : [];
   const stored = (tier: Tier): string => {
     const v = r.tiers[tier];
@@ -293,44 +301,49 @@ function TiersField({ r }: { r: RunnerInfo }) {
   };
   // A selection shows as chosen until the runner's list shows the saved value; a failed save shows the stored one again.
   const [chosen, setChosen] = useState<Partial<Record<Tier, string>>>({});
+  const [errors, setErrors] = useState<Partial<Record<Tier, string>>>({});
   useEffect(() => setChosen({}), [r.tiers]);
-  const change = (tier: Tier, next: string) => {
+  const change = async (tier: Tier, next: string) => {
     setChosen((c) => ({ ...c, [tier]: next }));
-    void write.run("tiers", async () => {
-      try {
-        await api.runners.setTiers(r.tokenId, { [tier]: next === OWN_SETTING ? "" : next === NOT_ADVERTISED ? null : next });
-      } catch (e) {
-        setChosen((c) => {
-          const rest = { ...c };
-          delete rest[tier];
-          return rest;
-        });
-        throw e;
-      }
-    });
+    setErrors((e) => withoutTier(e, tier));
+    try {
+      await api.runners.setTiers(r.tokenId, { [tier]: next === OWN_SETTING ? "" : next === NOT_ADVERTISED ? null : next });
+    } catch (e) {
+      // Only the selection this save made is taken back: a newer selection of the same tier stays.
+      setChosen((c) => (c[tier] === next ? withoutTier(c, tier) : c));
+      setErrors((x) => ({ ...x, [tier]: (e as Error).message }));
+    }
   };
   return (
     <fieldset className="flex flex-col gap-2 text-sm text-ink/80">
       <legend className="mb-1">{t("Models per tier")}</legend>
-      {TIER_NAMES.map((tier) => (
-        <label key={tier} className="flex items-center gap-3 max-sm:justify-between">
-          <span>{t(TIER_TITLE[tier])}</span>
-          <Select
-            size="sm"
-            value={chosen[tier] ?? stored(tier)}
-            onChange={(e) => change(tier, e.target.value)}
-            aria-label={t(TIER_TITLE[tier])}
-            className="w-40"
-          >
-            <option value={OWN_SETTING}>{t("The runner's own setting")}</option>
-            <option value={NOT_ADVERTISED}>{t("Not advertised")}</option>
-            {families.map((f) => (
-              <option key={f} value={f}>{modelLabel(f)}</option>
-            ))}
-          </Select>
-        </label>
-      ))}
-      <ErrorLine error={write.error} />
+      {TIER_NAMES.map((tier) => {
+        const value = chosen[tier] ?? stored(tier);
+        // A saved exact id that is not a family is an option of its own, so the select shows what is saved.
+        const exact = value !== OWN_SETTING && value !== NOT_ADVERTISED && !families.includes(value) ? value : null;
+        return (
+          <div key={tier} className="flex flex-col gap-1">
+            <label className="flex items-center gap-3 max-sm:justify-between">
+              <span>{t(TIER_TITLE[tier])}</span>
+              <Select
+                size="sm"
+                value={value}
+                onChange={(e) => void change(tier, e.target.value)}
+                aria-label={t(TIER_TITLE[tier])}
+                className="w-40"
+              >
+                <option value={OWN_SETTING}>{t("The runner's own setting")}</option>
+                <option value={NOT_ADVERTISED}>{t("Not advertised")}</option>
+                {families.map((f) => (
+                  <option key={f} value={f}>{modelLabel(f)}</option>
+                ))}
+                {exact !== null && <option value={exact}>{`${modelLabel(exact)} (${exact})`}</option>}
+              </Select>
+            </label>
+            <ErrorLine error={errors[tier]} />
+          </div>
+        );
+      })}
     </fieldset>
   );
 }
