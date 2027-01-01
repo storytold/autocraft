@@ -251,7 +251,16 @@ function list(s: string, opts: ParseOptions): Parsed {
 }
 
 /** Whether a line sent as a whole message reads as a command, a yes or a weight, politeness around it included. */
-const readsAlone = (line: string, repo: string | undefined): boolean => list(line, repo === undefined ? {} : { repo }).kind !== "ambiguous";
+function readsAlone(line: string, repo: string | undefined): boolean {
+  const o = repo === undefined ? {} : { repo };
+  const matches = (s: string): boolean => {
+    const p = parse(s, o);
+    return p.kind !== "ambiguous" || p.understood === "ask-author";
+  };
+  if (matches(line)) return true;
+  const polite = withoutPoliteness(line);
+  return !!polite && !polite.holdOnly && matches(polite.core);
+}
 
 const withWeight = (parts: CommandPart[], weight: number | null): CommandPart[] => (weight === null ? parts : [...parts, { word: "weight", weight }]);
 
