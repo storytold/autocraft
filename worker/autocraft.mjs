@@ -2788,6 +2788,7 @@ const saveConfig = (c) => writePrivate(join(configDir(), "config.json"), c);
  * @property {string} [credential]  an older bearer token (acrun_/acmcp_)
  * @property {string} [clientId]  a Cloudflare Access service token, sent as CF-Access-Client-Id and CF-Access-Client-Secret
  * @property {string} [clientSecret]
+ * @property {string} [runnerId]  the runner's own random id (runnerIdentity), kept across a credential upgrade; not a credential
  * @property {"approved"} [state]
  * @property {number} [id]
  * @property {string} [login]
@@ -3771,7 +3772,7 @@ const helperStatusFile = () => join(cacheDir(), "status.json");
  * @property {Reserve} [serverReserve]
  * @property {Partial<Record<Tier, string | null>>} [serverTiers]  the tiers the owner set (ClaimReply.tiers, as of the last claim reply): see modelsOf
  * @property {number} [serverTiersRev]  the revision of serverTiers (ClaimReply.tiersRev): a reply with an older one is dropped (keepServedTiers)
- * @property {string} [serverTiersKey]  the credential serverTiersRev counts for (a hash, so a new credential starts again)
+ * @property {string} [serverTiersKey]  the runner serverTiersRev counts for (runnerIdentity, so another runner starts again)
  * @property {string} [currentHelper]  the runner version the server serves, from its last status or claim reply; absent from an older server
  * @property {{ version: string, at: number, reason: string }} [refused]  the server refused this helper version
  * @property {{ at: number, from: string, to: string }} [update]  the last update `work` or `update` made
@@ -3870,28 +3871,39 @@ function noteUnavailableTiers(unavailable) {
   if (line) console.log(`not taking calls on ${line}`);
 }
 
-/** The hash of a credential that keeps serverTiersRev apart per credential (the credential itself is not stored). @param {string} token */
-const tokenKey = (token) => createHash("sha256").update(token).digest("hex").slice(0, 16);
+/**
+ * The runner's identity for keepServedTiers: a random id in credentials.json, not derived from the credential, so a move from a
+ * bearer credential to a service token (takeUpgrade keeps the rest of the login) leaves it as it was, and a reply delayed across
+ * the move is still compared. A new approval (approve) starts a new id; a login from before this id has one from its first use.
+ * @returns {string}
+ */
+function runnerIdentity() {
+  const c = loadCredentials();
+  if (typeof c.runnerId === "string" && c.runnerId) return c.runnerId;
+  const runnerId = randomBytes(12).toString("hex");
+  saveCredentials({ ...c, runnerId });
+  return runnerId;
+}
 
 /**
  * The status file `s` with the owner's tiers a status or claim reply carries (ClaimReply.tiers, tiersRev). Replies arrive out of
  * order (a claim reply delayed past a newer status, or the reverse), so a reply whose revision is older than the one kept changes
- * nothing. The revision counts per credential: a credential other than the one kept starts again. A reply without `tiers` (an
+ * nothing. The revision counts per runner (`runner`, runnerIdentity): another runner starts again. A reply without `tiers` (an
  * older server) changes nothing; one without `tiersRev` is revision 0, the owner never having changed the tiers.
- * @param {StatusFile} s @param {{ tiers?: Partial<Record<Tier, string | null>>, tiersRev?: number } | undefined} r @param {string} token the credential the reply answered
+ * @param {StatusFile} s @param {{ tiers?: Partial<Record<Tier, string | null>>, tiersRev?: number } | undefined} r @param {string} runner the runner the reply is for
  * @returns {StatusFile}
  */
-export function keepServedTiers(s, r, token) {
+export function keepServedTiers(s, r, runner) {
   if (r?.tiers === undefined) return s;
-  const key = tokenKey(token), rev = r.tiersRev ?? 0;
-  const kept = s.serverTiersKey === key ? s.serverTiersRev ?? 0 : -1;
+  const rev = r.tiersRev ?? 0;
+  const kept = s.serverTiersKey === runner ? s.serverTiersRev ?? 0 : -1;
   if (rev < kept) return s;
-  return { ...s, serverTiers: r.tiers, serverTiersRev: rev, serverTiersKey: key };
+  return { ...s, serverTiers: r.tiers, serverTiersRev: rev, serverTiersKey: runner };
 }
 
-/** Keeps a status or claim reply's tiers (keepServedTiers) in the status file. @param {{ tiers?: Partial<Record<Tier, string | null>>, tiersRev?: number } | undefined} r @param {string} token */
-export function takeServedTiers(r, token) {
-  if (r?.tiers !== undefined) updateHelperStatus((s) => keepServedTiers(s, r, token));
+/** Keeps a status or claim reply's tiers (keepServedTiers) in the status file. @param {{ tiers?: Partial<Record<Tier, string | null>>, tiersRev?: number } | undefined} r */
+export function takeServedTiers(r) {
+  if (r?.tiers !== undefined) { const runner = runnerIdentity(); updateHelperStatus((s) => keepServedTiers(s, r, runner)); }
 }
 
 /**
@@ -4057,7 +4069,7 @@ async function sendStatus(cfg, harness, st, usage) {
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
     takeUpgrade(cfg.server, r, token);
-    takeServedTiers(r, token);
+    takeServedTiers(r);
     updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
@@ -4105,7 +4117,7 @@ async function keepStatusFresh() {
     /** @type {StatusReply} */
     const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
     takeUpgrade(cfg.server, r, token);
-    takeServedTiers(r, token);
+    takeServedTiers(r);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
@@ -4488,7 +4500,8 @@ export async function claimOnce(cfg, slot, fastLane = false, requestId = newClai
   const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
   // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
   // The owner's tiers (set_runner_tiers) take effect from the next check of readiness, so the next claim runs them.
-  updateHelperStatus((s) => withCurrentHelper(keepServedTiers(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply, agentToken), reply.currentHelper));
+  const runner = runnerIdentity();
+  updateHelperStatus((s) => withCurrentHelper(keepServedTiers(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply, runner), reply.currentHelper));
   if (reply.lease) {
     /** @type {Partial<Record<Tier, string>>} */
     let pins;

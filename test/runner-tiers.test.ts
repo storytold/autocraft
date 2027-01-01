@@ -169,13 +169,13 @@ test("a lease keeps the pins in the grammar the server takes in a claim, and ref
     assert.throws(() => helper.leasePins(bad, { top: "opus" }), /pin|pins/, JSON.stringify(bad));
 });
 
-test("a reply older than the tiers kept changes nothing; another credential's revisions do not compare with these", () => {
-  const kept = helper.keepServedTiers({}, { tiers: { top: null }, tiersRev: 2 } as never, "acrun_a");
+test("a reply older than the tiers kept changes nothing; another runner's revisions do not compare with these", () => {
+  const kept = helper.keepServedTiers({}, { tiers: { top: null }, tiersRev: 2 } as never, "runner-a");
   assert.deepEqual([kept.serverTiers, kept.serverTiersRev], [{ top: null }, 2]);
-  assert.equal(helper.keepServedTiers(kept, { tiers: { top: "claude-opus-5-5" }, tiersRev: 1 } as never, "acrun_a"), kept, "an older reply is dropped");
-  assert.deepEqual(helper.keepServedTiers(kept, { tiers: { mid: "claude-sonnet-5-5" }, tiersRev: 1 } as never, "acrun_b").serverTiers, { mid: "claude-sonnet-5-5" }, "another credential starts again");
-  assert.equal(helper.keepServedTiers(kept, {} as never, "acrun_a"), kept, "a reply without tiers (an older server) changes nothing");
-  assert.equal(helper.keepServedTiers({}, { tiers: {} } as never, "acrun_a").serverTiersRev, 0, "a reply without a revision is revision 0");
+  assert.equal(helper.keepServedTiers(kept, { tiers: { top: "claude-opus-5-5" }, tiersRev: 1 } as never, "runner-a"), kept, "an older reply is dropped");
+  assert.deepEqual(helper.keepServedTiers(kept, { tiers: { mid: "claude-sonnet-5-5" }, tiersRev: 1 } as never, "runner-b").serverTiers, { mid: "claude-sonnet-5-5" }, "another runner starts again");
+  assert.equal(helper.keepServedTiers(kept, {} as never, "runner-a"), kept, "a reply without tiers (an older server) changes nothing");
+  assert.equal(helper.keepServedTiers({}, { tiers: {} } as never, "runner-a").serverTiersRev, 0, "a reply without a revision is revision 0");
 });
 
 test("each change of the owner's tiers counts their revision up, and a change that changes nothing does not", async () => {
@@ -569,6 +569,88 @@ test("a claim reply delayed past a newer status does not undo the owner's newer 
     assert.equal(readStatus().serverTiersRev, 2);
     writeFileSync(control, "{}");
     assert.equal((await helper.checkReady(cfg)).readiness, "unavailable", "the runner still takes the owner's newer nulls");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("a claim sent with the bearer credential and answered after the upgrade to a service token does not undo newer tiers", async () => {
+  // A claim goes out with the bearer credential and is held. A status then upgrades the runner to a service token (the reply carries
+  // it) and brings revision 2. A status sent with the service token follows, and only after it does the claim's reply (revision 1) arrive.
+  const dir = mkdtempSync(join(SCRATCH, "tier-upgrade-"));
+  const claims: string[] = [];
+  const claimAuth: string[] = [];
+  const statusAuth: string[] = [];
+  let upgraded = false;
+  let served: Record<string, unknown> = { top: "claude-opus-5-5" };
+  let rev = 1;
+  const held: { send?: () => void } = {};
+  const reserve = { fiveHour: 20, weekly: 20 };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      const bearer = String(req.headers.authorization ?? "").startsWith("Bearer ");
+      if (req.url === "/api/remote/status") {
+        statusAuth.push(bearer ? "bearer" : "service");
+        // Only the revision-2 status upgrades, so the claim the runner sends first still goes with the bearer credential.
+        const credential = bearer && !upgraded && rev === 2 ? { clientId: "0123abcd.access", clientSecret: "cfsecret-0123456789abcdef" } : undefined;
+        if (credential) upgraded = true;
+        res.end(JSON.stringify({ ok: true, reserve, tiers: served, tiersRev: rev, ...(credential && { credential }) }));
+      } else if (req.url === "/api/remote/claim") {
+        claims.push(body);
+        claimAuth.push(bearer ? "bearer" : "service");
+        const reply = JSON.stringify({ lease: null, retryAfter: 15, reserve, tiers: served, tiersRev: rev });
+        held.send = () => res.end(reply);
+      } else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const runnerConfig = join(dir, "config", "autocraft-runner");
+  const control = join(runnerConfig, "control.json");
+  const credentials = join(runnerConfig, "credentials.json");
+  const statusFile = join(dir, "cache", "autocraft-runner", "status.json");
+  const readStatus = () => JSON.parse(readFileSync(statusFile, "utf8")) as { serverTiers?: unknown; serverTiersRev?: number };
+  const until = async (ok: () => boolean) => { for (let i = 0; i < 500 && !ok(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(ok(), "the condition came true"); };
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base } as never;
+  try {
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    mkdirSync(runnerConfig, { recursive: true });
+    writeFileSync(credentials, JSON.stringify({ server: base, state: "approved", label: "t", credential: "acrun_test" }));
+    writeFileSync(join(runnerConfig, "config.json"), JSON.stringify({ server: base }));
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    const own = [...new Set(Object.values(helper.tierPlan(helper.claudeAdapter, {}, {}).models))];
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: own, reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    const pending = helper.claimOnce(cfg, undefined, false, "tier-upgrade-0001");
+    await until(() => claims.length === 1 && held.send !== undefined);
+    assert.deepEqual(claimAuth, ["bearer"], "the claim went out with the bearer credential");
+    // The owner takes every tier away; a status sent with the bearer credential upgrades the runner to a service token.
+    served = { top: null, mid: null, small: null };
+    rev = 2;
+    writeFileSync(control, JSON.stringify({ pause: { until: null, at: Date.now() } }));
+    await helper.checkReady(cfg);
+    assert.equal(JSON.parse(readFileSync(credentials, "utf8")).clientId, "0123abcd.access", "the runner moved to the service token");
+    // The next status goes out with the service token, and the claim's reply is still in flight.
+    writeFileSync(control, "{}");
+    await helper.checkReady(cfg);
+    assert.deepEqual(statusAuth.slice(-2), ["bearer", "service"], "a status went out with each credential");
+    assert.deepEqual(readStatus().serverTiers, { top: null, mid: null, small: null });
+    // The claim (sent with the bearer credential) is answered with revision 1 only now.
+    held.send!();
+    await pending;
+    assert.deepEqual(readStatus().serverTiers, { top: null, mid: null, small: null }, "the delayed claim reply does not undo the newer tiers");
+    assert.equal(readStatus().serverTiersRev, 2);
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     await new Promise<void>((r) => server.close(() => r()));
