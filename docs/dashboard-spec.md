@@ -251,7 +251,7 @@ The whole dashboard sits behind GitHub sign-in: every page, asset and endpoint e
 
 ### Trust boundary
 
-Model work runs on the Task Runners of maintainers and operators, on their own subscriptions, and each is responsible for what runs on theirs. So nothing a dashboard user enters may steer a model unless it is that person's own request, and a compromised dashboard account must not be able to cause harm.
+Model work runs on the Task Runners of maintainers and operators, on their own subscriptions or API keys, and each is responsible for what runs on theirs. So nothing a dashboard user enters may steer a model unless it is that person's own request, and a compromised dashboard account must not be able to cause harm.
 
 - **Operator**: one or more logins with role `operator`. Operators manage the instance (access, settings, limits, base prompts, environments, the GitHub identity) and have `write` on every repo.
 - **Who may act on a repo.** A login may send any command (start, answer, approve a merge, weight, backlog, close, hold, resume, `do`, `ask`) when all of these hold: its role is `operator` or `maintainer`; its level on the repo is `write`, with GitHub read live on the request and no operator lowering it; the GitHub identity is `app`, so merges and closes run as the person. Anyone who may act on a repo may answer for any of its items and stop AutoCraft there. What a person approved or started stands until they lose the role, GitHub answers that they have no write access or an operator lowers them on the repo; while GitHub cannot be asked it waits.

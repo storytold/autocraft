@@ -1,7 +1,7 @@
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier } from "../../remote/protocol.ts";
+import type { HelperStatus, Machine, Readiness, Reserve, SpendReading, TaskBundle, Tier } from "../../remote/protocol.ts";
 
-export type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier };
+export type { HelperStatus, Machine, Readiness, Reserve, SpendReading, TaskBundle, Tier };
 import type { RefKey } from "../mirror/types.ts";
 import type { ToolRow } from "../inference/types.ts";
 import type { CallLane } from "./calls-shared.ts";
@@ -101,7 +101,7 @@ export type UserSettings = {
 export type RunnerRow = {
   tokenId: number; login: string; role: Role | null; label: string | null; machine: Machine | null; helperVersion: string | null; createdAt: string; expiresAt: string;
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
-  models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
+  models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; spend?: SpendReading | null; reportedAt: number | null; slots: number | null; busy: number | null;
   lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null;
   /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (src/remote/view.ts; remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
@@ -169,7 +169,7 @@ export type LiveLease = {
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;
-  harness: string | null; models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; slots: number | null; machine: Machine | null;
+  harness: string | null; models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; spend: SpendReading | null; slots: number | null; machine: Machine | null;
   helperVersion: string | null; createdAt: string; expiresAt: string; canAgent: boolean; canAnswer: boolean; cooledUntil: string | null; cooledReason: string | null;
   /** Calls running now and the last error, as the helper last reported them. */
   busy: number | null; lastError: { text: string; at: string } | null;

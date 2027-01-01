@@ -34,3 +34,18 @@ test("a helper's last error and busy count are listed, and a starved tier warns"
   assert.equal(warn?.state, "warn");
   assert.match(warn!.text, /small-tier.*6 min/);
 });
+
+test("the spend of a runner with an API key is listed until a report comes without it; a malformed one is refused", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "helper-vis-")), "t.db"));
+  await db.prepare("INSERT INTO access (login, role) VALUES ('alice', 'maintainer')").run();
+  const tokenId = (await createToken(db, "alice", "laptop", { kind: "runner" })).row.id;
+  const now = Date.now(), at = new Date(now).toISOString();
+  const report = { readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 20, weekly: 20 }, slots: 1, busy: 0 };
+  const spend = { day: { usedUsd: 3.2, limitUsd: 20, resetsAt: at }, month: { usedUsd: 41, limitUsd: null, resetsAt: at }, at };
+  const listed = async (body: object) => { await storeStatus(db, tokenId, "alice", parseStatus(body), now); return (await listHelpers(db, "alice", now))[0]!; };
+  assert.deepEqual((await listed({ ...report, spend })).spend, spend);
+  // The runner went back to a subscription login, or is older than the field.
+  const sub = await listed({ ...report, usage: { fiveHour: null, weekly: { usedPercent: 5, resetsAt: at }, at } });
+  assert.deepEqual([sub.spend, sub.usage?.weekly?.usedPercent], [null, 5]);
+  for (const bad of [{ ...spend, day: { ...spend.day, usedUsd: "3" } }, { ...spend, month: null }, { ...spend, at: "soon" }, 3]) assert.throws(() => parseStatus({ ...report, spend: bad }), /spend/);
+});

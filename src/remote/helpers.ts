@@ -5,7 +5,7 @@
 import { runnerChanged } from "./core-events.ts";
 import { HttpError } from "../dash/server/util.ts";
 import { isTier } from "./mode.ts";
-import { READINESS, type HarnessId, type HelperInfo, type HelperStatus, type Machine, type Readiness, type Tier, type UsageReading, type UsageWindow } from "./protocol.ts";
+import { READINESS, type HarnessId, type HelperInfo, type HelperStatus, type Machine, type Readiness, type SpendReading, type SpendWindow, type Tier, type UsageReading, type UsageWindow } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
 import * as runners from "../data/runners/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
@@ -26,6 +26,14 @@ function parseWindow(v: unknown, name: string): UsageWindow | null {
   const w = v as Record<string, unknown>;
   if (typeof v !== "object" || !percent(w.usedPercent) || !(w.resetsAt === null || isoTime(w.resetsAt))) throw new HttpError(400, `usage.${name} must be { usedPercent: 0-100, resetsAt: ISO time or null }`);
   return { usedPercent: w.usedPercent, resetsAt: w.resetsAt as string | null };
+}
+
+const dollars = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9;
+
+function parseSpendWindow(v: unknown, name: string): SpendWindow {
+  const w = (v ?? {}) as Record<string, unknown>;
+  if (!dollars(w.usedUsd) || !(w.limitUsd === null || dollars(w.limitUsd)) || !isoTime(w.resetsAt)) throw new HttpError(400, `spend.${name} must be { usedUsd, limitUsd: dollars or null, resetsAt: ISO time }`);
+  return { usedUsd: w.usedUsd, limitUsd: w.limitUsd, resetsAt: w.resetsAt };
 }
 
 /** The status body, checked; throws HttpError 400 for a malformed one. */
@@ -49,6 +57,12 @@ export function parseStatus(raw: unknown): HelperStatus {
     const u = s.usage as Record<string, unknown>;
     if (typeof u !== "object" || !isoTime(u.at)) throw new HttpError(400, "usage must be { fiveHour, weekly, at }");
     usage = { fiveHour: parseWindow(u.fiveHour, "fiveHour"), weekly: parseWindow(u.weekly, "weekly"), at: u.at };
+  }
+  let spend: SpendReading | undefined;
+  if (s.spend !== undefined && s.spend !== null) {
+    const p = s.spend as Record<string, unknown>;
+    if (typeof p !== "object" || !isoTime(p.at)) throw new HttpError(400, "spend must be { day, month, at }");
+    spend = { day: parseSpendWindow(p.day, "day"), month: parseSpendWindow(p.month, "month"), at: p.at };
   }
   const reason = typeof s.reason === "string" ? s.reason.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, REASON_MAX) : "";
   const count = (v: unknown, name: string): number => {
@@ -74,7 +88,7 @@ export function parseStatus(raw: unknown): HelperStatus {
   return {
     slots, busy: Math.min(busy, slots), ...(lastError && { lastError }), ...(typeof s.interactiveLane === "boolean" && { interactiveLane: s.interactiveLane }), ...(typeof s.helperVersion === "string" && { helperVersion: s.helperVersion }), ...(machine && { machine }),
     readiness: s.readiness as Readiness, ...(isoTime(s.until) && { until: s.until }), ...(reason && { reason }),
-    harness: s.harness as HarnessId, models, reserve: { fiveHour: r.fiveHour as number, weekly: r.weekly as number }, ...(usage && { usage }),
+    harness: s.harness as HarnessId, models, reserve: { fiveHour: r.fiveHour as number, weekly: r.weekly as number }, ...(usage && { usage }), ...(spend && { spend }),
   };
 }
 
@@ -108,7 +122,7 @@ export async function listHelpers(db: Db, login: string, nowMs: number = Date.no
     return {
       tokenId: h.tokenId, label: h.label, slots: h.slots, busy: h.busy, lastError: h.lastError,
       ...(cooled ? { readiness: "cooled-off" as const, until: h.cooledUntil, reason: h.cooledReason } : { readiness: h.readiness, until: h.until, reason: h.reason }),
-      fresh: h.fresh, lastSeen: h.lastSeen, harness: h.harness as HarnessId | null, models: h.models, reserve: h.reserve, usage: h.usage as UsageReading | null,
+      fresh: h.fresh, lastSeen: h.lastSeen, harness: h.harness as HarnessId | null, models: h.models, reserve: h.reserve, usage: h.usage as UsageReading | null, spend: h.spend,
     };
   });
 }
