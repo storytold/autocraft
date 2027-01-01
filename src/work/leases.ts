@@ -5,10 +5,10 @@
 //
 // Each lease has an opaque secret, shown once and kept as a hash, and a fencing token: the lease's id, which only grows. A
 // holder's calls must give the lease id and its secret, and the credential that claimed it. A lease ends only by its holder's
-// release or submission, by the revocation of its credential, by its holder losing the operator or maintainer role (a demotion
-// or removal, ended at the holder's next call or by the next claim), or by expiry: an expired lease writes nothing when its holder
-// calls, and the next claim of the unit ends it and takes the unit (a requeue), under a larger fencing token. So the old holder's
-// later calls are refused.
+// release or submission, by the revocation of its credential or its login's removal (both in the same write), by its holder
+// losing the operator or maintainer role (a demotion, ended at the holder's next call or by the next claim), or by expiry: an
+// expired lease writes nothing when its holder calls, and the next claim of the unit ends it and takes the unit (a requeue),
+// under a larger fencing token. So the old holder's later calls are refused.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { sha256hex } from "../dash/server/crypto.ts";
@@ -136,6 +136,10 @@ export async function release(db: Db, who: Holder, lease: number, secret: string
   const found = await holderOf(db, who, lease, secret, nowMs);
   if (!found.ok) return found;
   const done = await db.write(async () => {
+    if (!(await takesWork(db, who.tokenId, nowMs))) {
+      await revokeOfNoWork(db, who, found.row, nowMs);
+      return false;
+    }
     const ended = await data.endLease(db, lease, "released", reason, nowMs);
     if (ended) await audit(db, who.login, "worker-release", unitName(found.row), { lease, tokenId: who.tokenId, via: "mcp-worker", shadow: true });
     return ended;

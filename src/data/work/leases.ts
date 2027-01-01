@@ -2,6 +2,7 @@
 // Queries only: the lifecycle and its checks are in src/work/leases.ts, and every write runs inside the caller's db.write.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import * as kx from "../../db/kx.ts";
 
 export type LeaseRow = {
   id: number; repo: string; number: number; token_id: number; login: string; purpose: string; secret_hash: string; state: string;
@@ -87,6 +88,13 @@ export async function endLeasesOfGoneTokens(db: Db, nowMs: number): Promise<Leas
     .where("state", "=", "active")
     .where("token_id", "not in", q.k.selectFrom("mcp_tokens").select("id").where("expires_at", ">", at))
     .returning(LEASE_COLS));
+}
+
+/** Ends the active leases of a login (its tokens were just deleted by its removal): they end `revoked`. Returns how many. */
+export async function revokeLeasesOfLogin(db: Db, login: string, nowMs: number): Promise<number> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("worker_leases").set({ state: "revoked", ended_at: iso(nowMs), end_reason: "credential ended" })
+    .where("state", "=", "active").where((eb) => kx.ciEq(db, "login", eb.val(login))))).changes);
 }
 
 /** The leases of one credential, newest first. */

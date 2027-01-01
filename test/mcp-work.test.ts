@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { addLogin, setRole } from "../src/access.ts";
+import { addLogin, removeLogin, setRole } from "../src/access.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { createToken, endTokens, pruneTokens, revokeToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
@@ -564,3 +564,27 @@ test("two opt-ins of one repo at once: one changes it, the other sees it already
   assert.deepEqual([...results].sort(), [false, true]);
 });
 
+
+test("removing a login ends its live leases in the same write, so the unit is free at once", async () => {
+  const t = await tokenOf();
+  const unit = unitOf("sweep", 10);
+  const claim = await claimUnit(db, who(t), unit, "explore");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  await removeLogin(db, "cli", t.login);
+  assert.equal((await leaseRow(claim.lease))!.state, "revoked", "the removed login's lease is revoked, not left active");
+  assert.deepEqual(await heartbeat(db, who(t), claim.lease, claim.secret, null), { ok: false, reason: "ended" }, "the removed holder is refused");
+  assert.equal((await claimUnit(db, who(await tokenOf()), unit, "explore")).ok, true, "the unit is free after the removal");
+});
+
+test("a demoted holder's release is refused as ended, and its lease is revoked, as its other calls are", async () => {
+  const t = await tokenOf();
+  await setWorkerLane(db, "op", "elsewhere", true);
+  const unit = unitOf("elsewhere", 53);
+  const claim = await claimUnit(db, who(t), unit, "explore");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  await setRole(db, "cli", t.login, "viewer");
+  assert.deepEqual(await release(db, who(t), claim.lease, claim.secret, "done"), { ok: false, reason: "ended" }, "a demoted holder's release is refused");
+  assert.equal((await leaseRow(claim.lease))!.state, "revoked", "its lease is revoked at the call, not released");
+});
