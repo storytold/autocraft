@@ -35,6 +35,13 @@ export async function itemOf(db: Db, repo: string, number: number): Promise<Item
   return r ? { kind: String(r.kind), state: String(r.state), head_oid: r.head_oid === null ? null : String(r.head_oid) } : null;
 }
 
+/** A login's role as the access list holds it now (null: not on the list). Read with the admission snapshot, so a change of role is seen. */
+export async function roleOf(db: Db, login: string): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("access").select("role").where((eb) => kx.ciEq(db, "login", eb.val(login))));
+  return r ? String(r.role) : null;
+}
+
 /** A login's stored permission on a repo (a GitHub level word, or null) and the operator's lowering of it, for the claim's version. */
 export async function permissionOf(db: Db, login: string, repo: string): Promise<PermissionRow> {
   const q = queryDb(db);
@@ -95,10 +102,10 @@ export async function expireLease(db: Db, id: number, nowMs: number): Promise<bo
     .where("id", "=", id).where("state", "=", "active").where("expires_at", "<=", iso(nowMs)))).changes) === 1;
 }
 
-/** Stores a submission for a lease; nothing reads it but people. */
-export async function insertSubmission(db: Db, row: { lease_id: number; token_id: number; login: string; summary: string | null; patch: string | null; patch_sha256: string | null; created_at: string }): Promise<number> {
+/** Stores a submission for a lease; nothing reads it but people. `stale-head`: the item's head moved after the lease's claim, so the result is for an old head. */
+export async function insertSubmission(db: Db, row: { lease_id: number; token_id: number; login: string; summary: string | null; patch: string | null; patch_sha256: string | null; created_at: string; state: "stored" | "stale-head" }): Promise<number> {
   const q = queryDb(db);
-  const r = await q.get(q.k.insertInto("worker_submissions").values({ ...row, state: "stored" }).returning("id"));
+  const r = await q.get(q.k.insertInto("worker_submissions").values(row).returning("id"));
   return Number(r!.id);
 }
 

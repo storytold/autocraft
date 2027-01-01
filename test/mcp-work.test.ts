@@ -13,6 +13,7 @@ import { apiRoutes } from "../src/dash/api/index.ts";
 import { createToken, endTokens, pruneTokens, revokeToken } from "../src/dash/mcp/tokens.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { savePermissions } from "../src/data/access/index.ts";
+import { clearRepoLimit, setRepoLimit } from "../src/data/access/limits.ts";
 import { removeTrackedRepo } from "../src/data/control/repos.ts";
 import { startServer, WORK_BODY_LIMIT } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
@@ -59,7 +60,7 @@ const REPO = `${TEST_OWNER}/app`; // the home owner's tracked repo
 type Tok = { id: number; login: string; token: string; expiresAt: string };
 let seq = 0;
 /** A work token and the login it acts as. Each token gets its own login. */
-async function tokenOf(o: { role?: "maintainer" | "viewer"; write?: boolean } = {}): Promise<Tok> {
+async function tokenOf(o: { role?: "operator" | "maintainer" | "viewer"; write?: boolean } = {}): Promise<Tok> {
   const login = `worker${++seq}`;
   await addLogin(db, "cli", login, o.role ?? "maintainer", null);
   // A login writes every repo the claims take (so a claim's write check passes), or `elsewhere` only when `write` is false: it
@@ -70,6 +71,15 @@ async function tokenOf(o: { role?: "maintainer" | "viewer"; write?: boolean } = 
 }
 const who = (t: Tok): Holder => ({ tokenId: t.id, login: t.login });
 const unitOf = (repo: string, number: number): Unit => ({ repo, number });
+/** A PR head: a git object id of 40 hex digits, from a short tag (a PR's head must be one, or its claim is refused). */
+const oid = (tag: string): string => tag.padStart(40, "0");
+const setHead = async (number: number, head: string): Promise<void> => {
+  await db.run(db.k.updateTable("items").set({ head_oid: head }).where("repo", "=", "app").where("number", "=", number));
+};
+/** Sets when GitHub last confirmed a login's permission on a repo. savePermissions never moves it back, so an old one is set here. */
+const setChecked = async (login: string, repo: string, at: string): Promise<void> => {
+  await db.run(db.k.updateTable("repo_permissions").set({ checked_at: at }).where("login", "=", login).where("repo", "=", repo));
+};
 
 type Json = any; // a JSON-RPC reply, read by the assertions below
 /** One JSON-RPC message over HTTP, as a connector sends it. */
@@ -639,9 +649,9 @@ test("admission: a closed item, a moved head and a missing item each take nothin
   assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 421), "explore", Date.now(), { writable: true, snap: closedSnap }), { ok: false, reason: "closed" });
 
   await db.run(db.k.updateTable("items").set({ state: "OPEN" }).where("repo", "=", "app").where("number", "=", 421));
-  await seedItem("app", 422, { kind: "pr", head: "aaa111" });
+  await seedItem("app", 422, { kind: "pr", head: oid("aaa111") });
   const movedSnap = await snapshotUnit(db, t.login, unitOf("app", 422));
-  await db.run(db.k.updateTable("items").set({ head_oid: "bbb222" }).where("repo", "=", "app").where("number", "=", 422));
+  await setHead(422, oid("bbb222"));
   assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 422), "fix-draft", Date.now(), { writable: true, snap: movedSnap }), { ok: false, reason: "head-moved" });
 
   assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 423), "explore"), { ok: false, reason: "no-item" }, "no item with that number");
@@ -652,14 +662,14 @@ test("admission: a closed item, a moved head and a missing item each take nothin
 
 test("admission: a claim of an open PR stores the item's kind and head as the lease's identity; an issue stores no head", async () => {
   const t = await tokenOf();
-  await seedItem("app", 430, { kind: "pr", head: "c0ffee" });
+  await seedItem("app", 430, { kind: "pr", head: oid("c0ffee") });
   const pr = await claimUnit(db, who(t), unitOf("app", 430), "fix-draft");
   assert.ok(pr.ok);
   if (!pr.ok) return;
-  assert.equal(pr.head, "c0ffee");
+  assert.equal(pr.head, oid("c0ffee"));
   const row = (await leaseRowsOf("app", 430))[0]!;
   assert.equal(row.kind, "pr");
-  assert.equal(row.head_oid, "c0ffee");
+  assert.equal(row.head_oid, oid("c0ffee"));
 
   await seedItem("app", 431);
   const issue = await claimUnit(db, who(await tokenOf()), unitOf("app", 431), "explore");
@@ -671,16 +681,16 @@ test("admission: a claim of an open PR stores the item's kind and head as the le
 
 test("admission: two valid claims of different units at once both take, each with its own lease", async () => {
   const [a, b] = [await tokenOf(), await tokenOf()];
-  await seedItem("app", 440, { kind: "pr", head: "h440" });
-  await seedItem("app", 441, { kind: "pr", head: "h441" });
+  await seedItem("app", 440, { kind: "pr", head: oid("440") });
+  await seedItem("app", 441, { kind: "pr", head: oid("441") });
   const [x, y] = await Promise.all([
     claimUnit(db, who(a), unitOf("app", 440), "explore", Date.now(), { writable: true, snap: await snapshotUnit(db, a.login, unitOf("app", 440)) }),
     claimUnit(db, who(b), unitOf("app", 441), "explore", Date.now(), { writable: true, snap: await snapshotUnit(db, b.login, unitOf("app", 441)) }),
   ]);
   assert.equal(x.ok, true);
   assert.equal(y.ok, true);
-  assert.equal((await leaseRowsOf("app", 440))[0]!.head_oid, "h440");
-  assert.equal((await leaseRowsOf("app", 441))[0]!.head_oid, "h441");
+  assert.equal((await leaseRowsOf("app", 440))[0]!.head_oid, oid("440"));
+  assert.equal((await leaseRowsOf("app", 441))[0]!.head_oid, oid("441"));
 });
 
 test("status: a holder sees only the repos it may see; a lease or a lane on another repo is left out", async () => {
@@ -719,7 +729,7 @@ test("a demoted holder's submit, sent without a heartbeat first, is refused as e
 
 test("the worker message limit: the largest valid worker_submit is accepted at the exact limit, and one byte more is refused with nothing written", async () => {
   const t = await tokenOf();
-  await seedItem("app", 470, { kind: "pr", head: "d470" });
+  await seedItem("app", 470, { kind: "pr", head: oid("d470") });
   const claim = await claimUnit(db, who(t), unitOf("app", 470), "fix-draft");
   assert.ok(claim.ok);
   if (!claim.ok) return;
@@ -745,4 +755,152 @@ test("the worker message limit: the largest valid worker_submit is accepted at t
   assert.equal(exact.status, 200, "the body at the limit is read");
   assert.equal(exact.body.result?.isError, undefined, JSON.stringify(exact.body));
   assert.equal(await countOf("worker_submissions"), before + 1, "the submission is stored");
+});
+
+test("a lowering an operator made before the claim refuses it over HTTP, though the stored grant still says write; clearing it lets the claim through", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 480);
+  await setRepoLimit(db, "op", { login: t.login, repo: "app", level: "read" });
+  const refused = await call(t.token, "worker_claim", { repo: REPO, number: 480, purpose: "explore" });
+  assert.equal(refused.isError, true, "a lowered login takes no claim");
+  assert.match(textOf(refused), /no write access/);
+  assert.deepEqual(await leaseRowsOf("app", 480), [], "nothing was written");
+
+  await clearRepoLimit(db, "op", t.login, "app");
+  assert.equal((await call(t.token, "worker_claim", { repo: REPO, number: 480, purpose: "explore" })).isError, undefined, "the claim is taken once the lowering is cleared");
+});
+
+test("the current role decides: an operator demoted to maintainer takes work once GitHub confirms its write again; a claim admitted as operator is refused once only the role changed; a viewer is refused", async () => {
+  const op = await tokenOf({ role: "operator" });
+  await seedItem("app", 481);
+  await seedItem("app", 482);
+  await seedItem("app", 483);
+  assert.equal((await call(op.token, "worker_claim", { repo: REPO, number: 481, purpose: "explore" })).isError, undefined, "an operator takes work");
+  // A role change deletes the login's cached permissions (setRole), so the demoted credential holds again only once GitHub confirms
+  // its write: grantWrite stands for that confirmation here.
+  await setRole(db, "cli", op.login, "maintainer");
+  await grantWrite(db, op.login, CLAIMED_REPOS);
+  const maintained = await call(op.token, "worker_claim", { repo: REPO, number: 482, purpose: "explore" });
+  assert.equal(maintained.isError, undefined, `a maintainer takes work: ${textOf(maintained)}`);
+
+  // Only the role changes between the snapshot and the write (set directly, so the grant is the same): admission is refused.
+  await db.run(db.k.updateTable("access").set({ role: "operator" }).where("login", "=", op.login));
+  const snap = await snapshotUnit(db, op.login, unitOf("app", 483));
+  await db.run(db.k.updateTable("access").set({ role: "maintainer" }).where("login", "=", op.login));
+  assert.deepEqual(await claimUnit(db, who(op), unitOf("app", 483), "explore", Date.now(), { writable: true, snap }), { ok: false, reason: "permission-changed" }, "admission bound to the operator role is not the maintainer's");
+  assert.deepEqual(await leaseRowsOf("app", 483), [], "nothing was written");
+
+  await setRole(db, "cli", op.login, "viewer");
+  const viewer = await post(op.token, "tools/call", { name: "worker_claim", arguments: { repo: REPO, number: 484, purpose: "explore" } });
+  assert.ok(viewer.status === 401 || viewer.body.result?.isError === true, "a viewer takes no unit");
+});
+
+test("an expired permission is refused over HTTP: a write GitHub confirmed long ago takes no claim, and nothing is written", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 485);
+  await setChecked(t.login, "app", "2000-01-01T00:00:00.000Z");
+  const r = await call(t.token, "worker_claim", { repo: REPO, number: 485, purpose: "explore" });
+  assert.equal(r.isError, true, "the expired grant takes no claim");
+  assert.match(textOf(r), /no write access/);
+  assert.deepEqual(await leaseRowsOf("app", 485), [], "nothing was written");
+});
+
+test("without a live check, a stored write counts only while GitHub confirmed it within the read window", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 486);
+  await setChecked(t.login, "app", "2000-01-01T00:00:00.000Z");
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 486), "explore"), { ok: false, reason: "no-write" }, "an old confirmation is not taken");
+  await savePermissions(db, [{ login: t.login, repo: "app", permission: "write", checkedAt: new Date().toISOString() }]);
+  assert.equal((await claimUnit(db, who(t), unitOf("app", 486), "explore")).ok, true, "a fresh confirmation is taken");
+});
+
+test("a PR with no valid head commit is not claimed: nothing is written, and no lease ever holds a null or malformed head", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 490, { kind: "pr", head: null });
+  await seedItem("app", 491, { kind: "pr", head: "not-a-commit" });
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 490), "fix-draft"), { ok: false, reason: "no-head" });
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 491), "fix-draft"), { ok: false, reason: "no-head" });
+  assert.deepEqual([...(await leaseRowsOf("app", 490)), ...(await leaseRowsOf("app", 491))], [], "no lease was written");
+  const r = await call(t.token, "worker_claim", { repo: REPO, number: 490, purpose: "fix-draft" });
+  assert.equal(r.isError, true);
+  assert.match(textOf(r), /no valid head commit/);
+});
+
+test("a PR whose head moved: the holder's heartbeat is refused and ends the lease, the status shows the bound head, and the unit is claimed again at the new head", async () => {
+  const t = await tokenOf();
+  const next = await tokenOf();
+  await seedItem("app", 492, { kind: "pr", head: oid("a1") });
+  const claim = await call(t.token, "worker_claim", { repo: REPO, number: 492, purpose: "fix-draft" });
+  const lease = leaseId(textOf(claim));
+  const secret = field(textOf(claim), "secret");
+  const status = JSON.parse(/\{[\s\S]*\}/.exec(textOf(await call(t.token, "worker_status", {})))![0]!);
+  assert.equal(status.mine[0].head, oid("a1"), "status shows the head the lease is bound to");
+  await setHead(492, oid("a2"));
+
+  const late = await call(t.token, "worker_heartbeat", { lease, secret, progress: "still on a1" });
+  assert.equal(late.isError, true, "the old head's holder is refused");
+  assert.match(textOf(late), /head \(or kind\) moved/);
+  assert.equal((await leaseRow(lease))!.state, "revoked", "the lease ends at the holder's call");
+  assert.equal((await leaseRow(lease))!.progress, null, "the old head's progress line is not written");
+
+  const taken = await call(next.token, "worker_claim", { repo: REPO, number: 492, purpose: "fix-draft" });
+  assert.equal(taken.isError, undefined, textOf(taken));
+  assert.match(textOf(taken), new RegExp(`head ${oid("a2")}`), "the new claim binds the new head");
+  assert.ok(leaseId(textOf(taken)) > lease, "under a larger fencing token");
+});
+
+test("an old-head result is stored apart as stale-head and ends the lease; the unit is then claimed at the new head", async () => {
+  const old = await tokenOf();
+  const next = await tokenOf();
+  await seedItem("app", 493, { kind: "pr", head: oid("b1") });
+  const first = await call(old.token, "worker_claim", { repo: REPO, number: 493, purpose: "fix-draft" });
+  const lease = leaseId(textOf(first));
+  const secret = field(textOf(first), "secret");
+  await setHead(493, oid("b2"));
+
+  const sub = await call(old.token, "worker_submit", { lease, secret, summary: "fixed it on the old head", patch: "" });
+  assert.equal(sub.isError, undefined, textOf(sub));
+  assert.match(textOf(sub), /old head/, "the reply says the result is for an old head");
+  assert.match(textOf(sub), /kept apart/);
+  const rows = await db.all(db.k.selectFrom("worker_submissions").select(["lease_id", "state"]).where("lease_id", "=", lease));
+  assert.deepEqual(rows.map((r) => r.state), ["stale-head"], "the old-head result is stored apart from current ones");
+  assert.equal((await leaseRow(lease))!.state, "submitted");
+
+  const fresh = await call(next.token, "worker_claim", { repo: REPO, number: 493, purpose: "fix-draft" });
+  assert.equal(fresh.isError, undefined, textOf(fresh));
+  assert.match(textOf(fresh), new RegExp(`head ${oid("b2")}`), "the new claim binds the new head");
+  assert.ok(leaseId(textOf(fresh)) > lease, "under a larger fencing token");
+});
+
+test("a result for the head the PR still has is stored as current, not stale", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 494, { kind: "pr", head: oid("c1") });
+  const claim = await claimUnit(db, who(t), unitOf("app", 494), "fix-draft");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  const sub = await submit(db, who(t), claim.lease, claim.secret, { summary: "on c1", patch: null });
+  assert.ok(sub.ok);
+  if (!sub.ok) return;
+  assert.equal(sub.stale, false);
+  assert.equal((await db.get(db.k.selectFrom("worker_submissions").select("state").where("id", "=", sub.submission)))?.state, "stored");
+});
+
+test("a claim takes over a PR lease whose head moved, without waiting for its expiry; the old holder is refused and nothing is stored for it", async () => {
+  const old = await tokenOf();
+  const next = await tokenOf();
+  await seedItem("app", 495, { kind: "pr", head: oid("d1") });
+  const first = await claimUnit(db, who(old), unitOf("app", 495), "fix-draft");
+  assert.ok(first.ok);
+  if (!first.ok) return;
+  await setHead(495, oid("d2"));
+
+  const taken = await claimUnit(db, who(next), unitOf("app", 495), "fix-draft");
+  assert.equal(taken.ok, true, "the unit is taken at the new head while the old lease is within its expiry");
+  if (!taken.ok) return;
+  assert.equal(taken.requeued, true, "the old lease is taken over");
+  assert.equal(taken.head, oid("d2"));
+  assert.ok(taken.lease > first.lease, "under a larger fencing token");
+  assert.equal((await leaseRow(first.lease))!.state, "revoked");
+  assert.deepEqual(await heartbeat(db, who(old), first.lease, first.secret, null), { ok: false, reason: "ended" }, "the old holder is refused");
+  assert.deepEqual(await submit(db, who(old), first.lease, first.secret, { summary: "old head", patch: null }), { ok: false, reason: "ended" }, "its old-head result is not stored");
 });

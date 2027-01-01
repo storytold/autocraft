@@ -16,7 +16,7 @@ const SHADOW = "Shadow pilot: nothing is published. A submission is stored as da
 export const WORKER_TOOLS = [
   {
     name: "worker_status",
-    description: "Your work leases: each one's id, unit (repo#number), purpose, state (active, expired, submitted, released or revoked), expiry, last progress line and submissions. Also whether new claims are switched on, the repositories opted in to claims (lanes), and the counts of the last day. Read-only.",
+    description: "Your work leases: each one's id, unit (repo#number), purpose, state (active, expired, submitted, released or revoked), the head it is bound to (a PR's commit; null for an issue), expiry, last progress line and submissions. Also whether new claims are switched on, the repositories opted in to claims (lanes), and the counts of the last day. Read-only.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -117,6 +117,7 @@ const REFUSAL: Record<work.Refusal, string> = {
   unknown: "no live lease matches this lease id, secret and token",
   ended: "the lease has ended (released, submitted or revoked, or taken over after its expiry); nothing was written",
   expired: "the lease expired and nothing was written; its unit is free for a new claim",
+  "head-moved": "the item's head (or kind) moved since this lease was claimed: the lease is ended (revoked), and its unit is free for a claim at the new head",
 };
 
 /** A worker_* tool's reply. A refusal is an error result, never a success text. Only the work scope reaches here (callTool). */
@@ -143,9 +144,9 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
       // The repo's key, as permissions and the tracked repos are keyed; a repo AutoCraft does not track is refused by name.
       const key = keyOfWritten(repo);
       if (!(await loadTrackedRepos(env.db)).has(key)) throw bad(`"${repo}" is not a repository AutoCraft tracks`);
-      if (!(await user.canWrite(key))) throw new HttpError(403, `no write access to ${repo}`);
       const unit = { repo: key, number: n as number };
-      // The snapshot is taken before the live write check, so a change made during that check is seen inside the claim's write.
+      // The snapshot is taken before the one live write check, so a change made during that check is seen inside the claim's write.
+      // The check is read once: a user's canWrite answers the same again, so a second read would repeat this answer, not a new one.
       const snap = await work.snapshotUnit(env.db, who.login, unit);
       if (!(await user.canWrite(key))) throw new HttpError(403, `no write access to ${repo}`);
       const out = await work.claimUnit(env.db, who, unit, o.purpose as work.Purpose, Date.now(), { writable: true, snap });
@@ -154,9 +155,11 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
         if (out.reason === "ineligible") throw new HttpError(403, "this credential no longer takes work: it was revoked, expired, or its login is no longer an operator or maintainer");
         if (out.reason === "lane-off") return { text: `${work.unitName(unit)}: its repository is not opted in to worker claims (the worker_lane setting, off by default). An operator turns it on.`, isError: true };
         if (out.reason === "no-write" || out.reason === "permission-changed") throw new HttpError(403, `write access to ${repo} changed during the claim; nothing was taken`);
+        if (out.reason === "permission-expired") throw new HttpError(403, `GitHub confirmed write access to ${repo} too long ago to take a claim on it; nothing was taken`);
         if (out.reason === "untracked") return { text: `${work.unitName(unit)}: its repository stopped being tracked during the claim; nothing was taken.`, isError: true };
         if (out.reason === "no-item") return { text: `${work.unitName(unit)} is not an item AutoCraft has; nothing was taken.`, isError: true };
         if (out.reason === "closed") return { text: `${work.unitName(unit)} is not open; nothing was taken.`, isError: true };
+        if (out.reason === "no-head") return { text: `${work.unitName(unit)} is a pull request with no valid head commit recorded; nothing was taken.`, isError: true };
         if (out.reason === "head-moved" || out.reason === "item-changed") return { text: `${work.unitName(unit)} changed while it was being claimed (its head or kind moved); claim it again.`, isError: true };
         return { text: `${work.unitName(unit)} is held by a live lease; try again after its expiry.`, isError: true };
       }
@@ -181,9 +184,10 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
     case "worker_submit": {
       const o = fields(raw, ["lease", "secret", "summary", "patch"]);
       const out = await work.submit(env.db, who, leaseOf(o), secretOf(o), { summary: textOf(o, "summary", 500, true)!, patch: textOf(o, "patch", 1048576) || null });
-      return out.ok
-        ? { text: `Submission ${out.submission} is stored for a person to read; lease ${leaseOf(o)} has ended. ${SHADOW}` }
-        : { text: REFUSAL[out.reason], isError: true };
+      if (!out.ok) return { text: REFUSAL[out.reason], isError: true };
+      return out.stale
+        ? { text: `Submission ${out.submission} is stored as a result for an old head: the item moved after lease ${leaseOf(o)} was claimed, so the result is kept apart from current ones for a person to read; lease ${leaseOf(o)} has ended. ${SHADOW}` }
+        : { text: `Submission ${out.submission} is stored for a person to read; lease ${leaseOf(o)} has ended. ${SHADOW}` };
     }
     default:
       return { text: `unknown tool ${JSON.stringify(name)}`, isError: true };
