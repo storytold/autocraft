@@ -5,3 +5,5 @@ export/
 
 **/real-data.json
 .test-cache/
+/status/
+/plan/
