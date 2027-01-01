@@ -26,6 +26,7 @@ const steps = (origin: string): Step[] => [
       { key: "linux", label: "Claude on Linux", text: "autocraft harness claude --config-dir" },
       { key: "mac", label: "Claude on macOS", text: "autocraft harness claude --keychain" },
       { key: "token", label: "Claude token", text: "claude setup-token\nautocraft harness claude" },
+      { key: "api-key", label: "Claude API key", text: "# paste the key when it asks, then set a limit per day, month or both\nautocraft harness claude --api-key\n\n# calls are billed to the key's account at API prices\n# set a spend limit in the Claude Console too\n# only free credits? keep automatic reload off there\n# only your own repos? pick them under My repos in My settings" },
       { key: "codex", label: "Codex", text: "# downloads its own Codex (160 MB); yours stays as it is\nautocraft harness codex\n\n# on a machine without a browser\nautocraft harness codex --device-auth" },
     ],
   },

@@ -1,6 +1,6 @@
 // The wire format between the server and the Task Runner `autocraft` (`worker/autocraft.mjs`) in the
 // `user-local` inference mode: model calls run in a harness on a maintainer's own machine, under their
-// own subscription; everything else (planner, gates, GitHub writes, builds) stays on the server.
+// own subscription or API key; everything else (planner, gates, GitHub writes, builds) stays on the server.
 // No Node imports: the helper keeps its own copy of these shapes and the dashboard build may import this file.
 
 /** Bumped on any change to these shapes; the server refuses a claim from a helper of a version outside ACCEPTED_PROTOCOLS. */
@@ -150,13 +150,15 @@ export type ClaimReply = ({ lease: null; /** Seconds to wait before the next cla
 
 /**
  * Whether a helper takes calls now. `ready`: it claims. `quota-held`: a plan window is at or below the reserve, its usage
- * could not be read, or the provider refused a run for its limit. `paused`: its user paused it until a reset. `cooled-off`: the
+ * could not be read, or the provider refused a run for its limit; with a Claude API key, a spending limit leaves too little for a
+ * call, the account has no credits left, or the provider limits the request rate. `paused`: its user paused it until a reset. `cooled-off`: the
  * server gives the helper's credential no calls for a while after its repeated lost leases or failed
  * replies (ClaimReply `reason`, `until`; src/remote/cooloff.ts). `failing`: the helper's last 5 calls failed or were given
  * back in a row; it claims again at `until` if its checks pass (`reason` names the last error). `login-refresh`: no call fits
  * before the helper has its harness refresh the login, at `until`; it claims again once the login is refreshed. A server
  * without it answers 400, and the helper reports `harness-missing` with the same reason instead. The rest need the user:
- * the sandbox check failed, the server refused the helper's version, or the harness or its login is missing.
+ * the sandbox check failed, the server refused the helper's version, or the harness or its login is missing (a refused API key, or
+ * one without a spending limit, too).
  */
 export type Readiness = "ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh";
 export const READINESS: readonly Readiness[] = ["ready", "quota-held", "paused", "cooled-off", "sandbox-failed", "version-refused", "harness-missing", "failing", "login-refresh"];
@@ -167,6 +169,11 @@ export const STATUS_EVERY_S = 300;
 export type UsageWindow = { usedPercent: number; resetsAt: string | null };
 /** The plan usage behind a status; `at` is when it was read. A window is null when the provider reported none. */
 export type UsageReading = { fiveHour: UsageWindow | null; weekly: UsageWindow | null; at: string };
+
+/** What a helper with a Claude API key spent in one period, in US dollars, its own limit for it (null: none) and when the period ends (ISO time). */
+export type SpendWindow = { usedUsd: number; limitUsd: number | null; resetsAt: string };
+/** The spend of a helper's Claude API key in this UTC day and calendar month, as Claude Code estimates it: the provider's bill can differ. */
+export type SpendReading = { day: SpendWindow; month: SpendWindow; at: string };
 
 export type HelperStatus = {
   readiness: Readiness;
@@ -180,6 +187,8 @@ export type HelperStatus = {
   /** The reserve the helper enforces: the user's, raised by its local setting. */
   reserve: Reserve;
   usage?: UsageReading;
+  /** Only from a helper that uses a Claude API key, in place of `usage`; absent from helpers before 1.19.0. */
+  spend?: SpendReading;
   /** Calls the helper runs at once: its Max calls at once as its last claim reply gave it, plus the fast lane. */
   slots: number;
   /** Slots running a call now. */
@@ -214,6 +223,8 @@ export type HelperInfo = {
   models: Partial<Record<Tier, string>>;
   reserve: Reserve | null;
   usage: UsageReading | null;
+  /** Set when the helper uses a Claude API key. */
+  spend: SpendReading | null;
   slots: number | null;
   busy: number | null;
   lastError: { text: string; at: string } | null;
@@ -424,6 +435,12 @@ export type Release = {
   /** Why the helper gives the lease back, shown on the call. */ reason: string;
   /** Setting up the call's files or slot failed on the helper (a fetch, git, disk): the same login may take the call again after SETUP_RETRY_MS instead of RELEASE_SKIP_MS (src/remote/calls.ts). */ setup?: boolean;
   /** The helper process is stopping (a signal, a restart): the call goes back with no skip, so any of that login's runners, this one too, may take it again at once; helpers from 1.5.5. */ stopped?: boolean;
+  /**
+   * The run ended at the helper's spending cap per call for its tier (a Claude API key): from then on no helper whose status reports an
+   * API key's spend is offered the call, and a second such end fails it (src/remote/calls.ts releaseCall); helpers from 1.19.0. A run that
+   * ended at a cap the helper had lowered to what its limits left is given back without it.
+   */
+  cap?: boolean;
 };
 
 /** The machine a Task Runner runs on, as Node's `os.hostname()`, `process.platform` and `process.arch` give it. */

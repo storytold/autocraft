@@ -1743,6 +1743,7 @@ async function myWork(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const runners = (await listHelpers(env.db, login)).map((h) => ({
     label: h.label, readiness: h.readiness, fresh: h.fresh, ...(h.until && { until: h.until }), ...(h.reason && { reason: h.reason }), lastSeen: h.lastSeen, harness: h.harness, models: h.models, reserve: h.reserve,
     usedPercent: h.usage ? { fiveHour: h.usage.fiveHour?.usedPercent ?? null, weekly: h.usage.weekly?.usedPercent ?? null, at: h.usage.at } : null,
+    ...(h.spend && { spend: { ...h.spend, note: "Claude Code's estimate; the bill can differ" } }),
   }));
   return show(`${rows.length} call${rows.length === 1 ? "" : "s"} run for your user today (UTC); ${runners.length} Task Runner${runners.length === 1 ? "" : "s"}.`, "my work", { calls: rows, runners });
 }
@@ -2555,7 +2556,7 @@ export const RUN_TOOLS = [
   },
   {
     name: "my_work",
-    description: "Today's model calls that ran on your user's machine (prompt, items, state, tokens and cost), and your user's Task Runners: readiness, last seen, harness, models, reserve and plan usage.",
+    description: "Today's model calls that ran on your user's machine (prompt, items, state, tokens and cost), and your user's Task Runners: readiness, last seen, harness, models, reserve and plan usage, or for one with a Claude API key its spend in US dollars by UTC day and month against its limits (an estimate).",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },

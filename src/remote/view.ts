@@ -125,6 +125,12 @@ export function workspaceGap(r: Pick<RunnerRow, "harness" | "helperVersion">, co
 /** Whether a runner of the snapshot takes workspace calls (workspaceGap). */
 export const takesWorkspaces = (s: RunnerSnapshot, r: Pick<RunnerRow, "harness" | "helperVersion">): boolean => workspaceGap(r, s.codexWorkspaces) === null;
 
+/**
+ * Whether runner credential `tokenId` runs its calls on a Claude API key, as its last status says (HelperStatus.spend): such a runner
+ * is not offered a call that one of them gave back at its spending cap per call (QueuedCall.capEnded). Pure.
+ */
+export const runsOnApiKey = (s: Pick<RunnerSnapshot, "runners">, tokenId: number): boolean => !!s.runners.find((r) => r.tokenId === tokenId)?.spend;
+
 /** Whether a runner's harness and helper run the call: any runner for one without a workspace, else takesWorkspaces. */
 export const runsCall = (s: RunnerSnapshot, r: Pick<RunnerRow, "harness" | "helperVersion">, c: { workspace?: boolean }): boolean => !c.workspace || takesWorkspaces(s, r);
 

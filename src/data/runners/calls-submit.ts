@@ -165,9 +165,33 @@ export async function discardGoneLease(db: Db, lease: LiveLease, a: { usage: Tok
   });
 }
 
-/** Unleases with `released_by` and the skip `wait` (src/remote/calls.ts releaseWait), tombstone and run finish. False when the lease was not the one named. */
-export async function releaseLease(db: Db, lease: LiveLease, reason: string, now: number, wait: { ms: number | null; setupRetry: boolean } = { ms: null, setupRetry: false }): Promise<boolean> {
-  return await unlease(db, { id: lease.id, runId: lease.runId, hash: lease.secretHash }, reason, now, { login: lease.login, tokenId: lease.tokenId, waitMs: wait.ms, setupRetry: wait.setupRetry });
+/**
+ * Unleases with `released_by` and the skip `wait` (src/remote/calls.ts releaseWait), tombstone and run finish; `capEnd` counts an end at the
+ * Task Runner's spending cap per call (`cap_ends`). False when the lease was not the one named.
+ */
+export async function releaseLease(db: Db, lease: LiveLease, reason: string, now: number, wait: { ms: number | null; setupRetry: boolean; capEnd?: boolean } = { ms: null, setupRetry: false }): Promise<boolean> {
+  return await unlease(db, { id: lease.id, runId: lease.runId, hash: lease.secretHash }, reason, now, { login: lease.login, tokenId: lease.tokenId, waitMs: wait.ms, setupRetry: wait.setupRetry, ...(wait.capEnd && { capEnd: true }) });
+}
+
+/**
+ * A call given back at a Task Runner's spending cap per call once more (Release.cap, `cap_ends` already 1 or more): it fails at once with
+ * `error`, with no retry and no cool-off strike, since the runner kept its limits and the call costs more than they let one call cost. One
+ * compare-and-set, tombstone and run finish in one transaction; false when the lease was not the one named.
+ */
+export async function failCapLease(db: Db, lease: LiveLease, error: string, now: number): Promise<boolean> {
+  const q = queryDb(db);
+  const ok = await callsWrite(db, leaseEnd(lease), async () => {
+    const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
+      state: "failed", error, ended_at: now, lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, progress: null, cap_ends: eb("cap_ends", "+", 1),
+    })).where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
+    if (Number(up.changes) !== 1) return false;
+    await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
+    if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", error, summary: "ended at its Task Runner's spending cap again" }]);
+    return true;
+  });
+  if (ok) dropQueueCache(db);
+  return ok;
 }
 
 /** Whether call `id` is a turn of an item session (its stored bundle's `itemSession`). Reads the bundle, so only the rare submit paths that need it ask. 1 statement. */

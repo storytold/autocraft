@@ -1,7 +1,7 @@
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier } from "../../remote/protocol.ts";
+import type { HelperStatus, Machine, Readiness, Reserve, SpendReading, TaskBundle, Tier } from "../../remote/protocol.ts";
 
-export type { HelperStatus, Machine, Readiness, Reserve, TaskBundle, Tier };
+export type { HelperStatus, Machine, Readiness, Reserve, SpendReading, TaskBundle, Tier };
 import type { RefKey } from "../mirror/types.ts";
 import type { ToolRow } from "../inference/types.ts";
 import type { CallLane } from "./calls-shared.ts";
@@ -66,6 +66,8 @@ export type QueuedCall = {
   itemSession?: boolean;
   /** A call of a restricted review's run (`remote_calls.restricted`), the only kind a restricted Task Runner leases (src/remote/restricted.ts). */
   restricted?: true;
+  /** A Task Runner with a Claude API key gave it back at its spending cap per call (`remote_calls.cap_ends`): no such runner takes it now; absent where it was not read. */
+  capEnded?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -101,7 +103,7 @@ export type UserSettings = {
 export type RunnerRow = {
   tokenId: number; login: string; role: Role | null; label: string | null; machine: Machine | null; helperVersion: string | null; createdAt: string; expiresAt: string;
   canAgent: boolean; canAnswer: boolean; readiness: Readiness | null; until: string | null; reason: string | null; harness: string | null;
-  models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; reportedAt: number | null; slots: number | null; busy: number | null;
+  models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; spend?: SpendReading | null; reportedAt: number | null; slots: number | null; busy: number | null;
   lastError: string | null; idleClaimAt: number | null; idleTiers: Tier[] | null;
   /** When the runner's harness login renews, while its claims name less login room than LOGIN_CUT_MIN_MS (src/remote/view.ts; remote_helpers.login_renews_at, src/remote/calls.ts noteLoginRoom). */
   loginRenewsAt?: number | null;
@@ -160,6 +162,8 @@ export type LiveLease = {
   repos: string[];
   secretHash: string; tokenId: number | null; tier: Tier; model: string | null; askedModel: string; step: string; attempt: number; maxAttempts: number;
   leasedAt: number | null; parentId: number | null; forLogin: string | null; refusals: number; setupRetries: number;
+  /** How often a Task Runner with a Claude API key gave the call back at its spending cap per call before (`remote_calls.cap_ends`). */
+  capEnds: number;
   /** The lease's own time limit when it was cut below the call's (LeaseRequest.timeoutMs), and when its run started. */
   leaseTimeoutMs: number | null; startedAt: number | null;
   /** The call's own time limit (`timeout_ms`, the bundle's cap). */
@@ -169,7 +173,7 @@ export type LiveLease = {
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;
-  harness: string | null; models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; slots: number | null; machine: Machine | null;
+  harness: string | null; models: Partial<Record<Tier, string>>; reserve: Reserve | null; usage: unknown; spend: SpendReading | null; slots: number | null; machine: Machine | null;
   helperVersion: string | null; createdAt: string; expiresAt: string; canAgent: boolean; canAnswer: boolean; cooledUntil: string | null; cooledReason: string | null;
   /** Calls running now and the last error, as the helper last reported them. */
   busy: number | null; lastError: { text: string; at: string } | null;
@@ -201,6 +205,8 @@ export type LeaseRequest = {
   started: boolean;
   /** A restricted Task Runner's lease (src/remote/restricted.ts): only a call marked restricted, and bound to the caller, is taken. */
   restricted?: boolean;
+  /** The calling runner's last status reports a Claude API key's spend: a call such a runner gave back at its spending cap is not taken (`cap_ends`). */
+  apiKey?: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */
   tierTokens?: readonly number[];
   clearIdle: boolean; source: LeaseSource;

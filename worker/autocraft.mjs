@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
 // autocraft: the AutoCraft Task Runner. It runs AutoCraft model calls on a maintainer's own machine, under their own harness
-// subscription. It claims a call, fetches its bundle (prompt, checkouts, MCP servers), runs the harness in a read-only
+// subscription or Claude API key. It claims a call, fetches its bundle (prompt, checkouts, MCP servers), runs the harness in a read-only
 // sandbox confined to the task directory, sends heartbeats and submits the reply. Planner, gates, GitHub writes and builds
 // stay on the server.
 //
@@ -15,12 +15,14 @@
 //                                          the Connect page shows (a Cloudflare Access service token), or an older acrun_/acmcp_ token
 //   autocraft harness claude [--keychain]  a `claude setup-token` token on stdin, or (macOS) Claude Code's own login from the Keychain
 //   autocraft harness claude --config-dir [<dir>]  the login of a Claude config directory, read at each call (Linux)
+//   autocraft harness claude --api-key [--day-limit <usd>] [--month-limit <usd>]  a Claude API key on stdin, billed at API prices, with its spending limits
 //   autocraft harness codex [--device-auth]  downloads the runner's own copy of Codex and logs it in to the runner's own CODEX_HOME
 //   autocraft setup [<url>] [--yes]   installs what is missing (bubblewrap, git, tar, AppArmor rule, Claude Code, logins), asking first
 //   autocraft doctor                  checks platform, sandbox, harness, login and server
 //   autocraft update                  replaces this file with the server's current runner
 //   autocraft service install | uninstall | status  runs `work` as a systemd user unit or launchd agent
 //   autocraft runner status | logs | pause | resume | reserve  readiness and plan usage, the service log, pausing, the usage reserve
+//   autocraft runner spend-limit [--day <usd>|none] [--month <usd>|none]  the spending limits of a Claude API key
 //   autocraft queue | calls | settings | repos ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
 //   autocraft work [--no-auto-update]  claims, runs and submits in a loop, up to its Max calls at once; updates itself when the server has a newer runner
 //   autocraft claim                   claims one call; prints its lease id
@@ -44,7 +46,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createGunzip, gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.18.0";
+export const HELPER_VERSION = "1.19.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -107,6 +109,8 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** @typedef {"ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh"} Readiness */
 /** @typedef {{ usedPercent: number, resetsAt: string | null }} UsageWindow */
 /** @typedef {{ fiveHour: UsageWindow | null, weekly: UsageWindow | null, at: string }} UsageReading */
+/** @typedef {{ usedUsd: number, limitUsd: number | null, resetsAt: string }} SpendWindow */
+/** @typedef {{ day: SpendWindow, month: SpendWindow, at: string }} SpendReading  a runner with a Claude API key: its spend by UTC day and month as Claude Code estimates it */
 /**
  * @typedef {object} HelperStatus
  * @property {Readiness} readiness
@@ -116,6 +120,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {Partial<Record<Tier, string>>} models
  * @property {Reserve} reserve
  * @property {UsageReading} [usage]
+ * @property {SpendReading} [spend]  only from a runner that uses a Claude API key, in place of `usage`
  * @property {number} slots
  * @property {number} busy
  * @property {{ text: string, at: string }} [lastError]
@@ -132,8 +137,16 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
 const machine = () => ({ hostname: hostname(), platform: process.platform, arch: process.arch });
 
-/** The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`). */
-const capacity = { slots: 1, busy: 0, interactive: false };
+/**
+ * The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`).
+ * `full`: the last readiness check found the runner ready but its API key's running calls leaving too little for another (Ready.full).
+ */
+const capacity = { slots: 1, busy: 0, interactive: false, full: false };
+/**
+ * The slots a status report names: while `full`, only those of the calls running now, so the server, which counts the free slots as
+ * the reported ones less the runner's leases, finds none free and treats the runner as full.
+ */
+const reportedSlots = () => (capacity.full ? capacity.busy : capacity.slots);
 /**
  * @typedef {{ kind: "git", path: string, owner: string, repo: string, sha: string, ref?: string }
  *   | { kind: "tarball", path: string, repo: string, sha: string }
@@ -192,7 +205,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then, or with any failure of a bundle with `idleSeconds`, the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
-/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
+/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean, cap?: boolean }} Release */
 
 // ---------------------------------------------------------------------------
 // Harness adapters: `claudeAdapter` and `codexAdapter`, listed in ADAPTERS.
@@ -204,6 +217,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {string} model      the model this helper runs for the bundle's tier
  * @property {string} bin        resolved harness binary on the host
  * @property {string} token      the harness credential (environment or a file of the call's home only, never argv)
+ * @property {boolean} [apiKey]  Claude: `token` is an API key, not a login's token
+ * @property {number} [budgetUsd]  the most this start of the harness may spend, in US dollars (a run with an API key)
  * @property {{ host: string, path: string }[]} mounts   prepared read-only mounts, `path` inside the sandbox
  * @property {string} taskDir    host directory for generated files (MCP config, agents file)
  * @property {string} mcpFile    host file with the MCP config, or "" when the call has no MCP servers
@@ -230,6 +245,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {string} [giveBack]  the harness stopped before a model ran for a reason outside the call: it goes back to the queue with this reason
  * @property {string} [stopReason]  a failed run: the harness's last stop reason (Claude: the result's `stop_reason`, such as refusal or max_tokens)
  * @property {string} [subtype]  a failed run: the harness's kind of result (Claude: the result's `subtype`, such as error_max_turns)
+ * @property {string} [apiError]  Claude: the provider error its last message names, such as billing_error or rate_limit
+ * @property {number} [apiStatus]  Claude: the HTTP status of the provider error that ended the run
  */
 /**
  * @typedef {object} Adapter
@@ -242,7 +259,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(line: string) => string | null} progress  a progress line from one output line, or null
  * @property {(line: string) => Activity | null} [activity]  the tool calls one output line opens and closes and the model text it holds; without it the run has no progress limit
  * @property {(cfg: Config) => string | undefined} token  the stored harness credential
- * @property {(cfg: Config, timeoutSeconds: number) => { token: string } | { problem: string }} [tokenFor]  the credential for a call of this timeout, or why the call can't run now (released, not failed)
+ * @property {(cfg: Config, timeoutSeconds: number) => { token: string, apiKey?: true } | { problem: string }} [tokenFor]  the credential for a call of this timeout, or why the call can't run now (released, not failed)
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
  * @property {(cfg: Config) => Partial<Record<Tier, string>>} models  the model of each tier: the config's, else the harness's default
  * @property {(cfg: Config) => Partial<Record<Tier, string>>} [missingModels]  why a tier has no model
@@ -354,10 +371,11 @@ const CLAUDE_CONFIG_DIR_MACOS = "on macOS Claude Code keeps its login in the Key
 
 /**
  * The Claude login the config names, in the `.credentials.json` shape: the Keychain item on macOS with `claudeAuth`
- * "keychain", the config directory's file elsewhere; null for a setup-token or no login.
+ * "keychain", the config directory's file elsewhere; null for an API key, a setup-token or no login.
  * @param {Config} cfg @returns {any}
  */
 function claudeCredential(cfg) {
+  if (usesApiKey(cfg)) return null;
   if (cfg.claudeAuth === "keychain") {
     const k = keychainCredential(keychainItemOf(cfg));
     return k ? { claudeAiOauth: { accessToken: k.token, expiresAt: k.expiresAt ?? Number.MAX_SAFE_INTEGER } } : null;
@@ -435,6 +453,14 @@ export function withModel(/** @type {string[]} */ args, /** @type {string} */ mo
   return out;
 }
 
+/** The arguments with `--max-budget-usd` (any earlier one replaced): claude ends the run once it has cost that much. @param {string[]} args @param {number} usd */
+export function withBudget(args, usd) {
+  const out = args.filter((a, i) => a !== "--max-budget-usd" && args[i - 1] !== "--max-budget-usd" && !a.startsWith("--max-budget-usd="));
+  const p = out.indexOf("-p");
+  out.splice(p < 0 ? out.length : p + 1, 0, "--max-budget-usd", usd.toFixed(2));
+  return out;
+}
+
 /** The arguments without any `--resume <id>`. */
 export function withoutResume(/** @type {string[]} */ args) {
   /** @type {string[]} */
@@ -509,10 +535,13 @@ export function parseClaudeOutput(stdout, model) {
   }
   /** @type {Record<string, Usage>} */
   const modelUsage = Object.fromEntries(per.map(([m, x]) => [m, { inputTokens: x.inputTokens ?? 0, outputTokens: x.outputTokens ?? 0, cacheReadTokens: x.cacheReadInputTokens ?? 0, cacheWriteTokens: x.cacheCreationInputTokens ?? 0 }]));
+  // A provider error is the run's last message, which Claude Code writes itself.
+  const last = evs.findLast((e) => e && e.type === "assistant");
+  const api = { ...(stopWord(last?.error) && { apiError: last.error }), ...(Number.isInteger(result?.api_error_status) && { apiStatus: result.api_error_status }) };
   const base = { model: reported, usage, ...(per.length > 0 && { modelUsage }), ...(typeof result?.total_cost_usd === "number" && { costUsd: result.total_cost_usd }),
     ...(typeof result?.num_turns === "number" && { turns: result.num_turns }), ...(sessionId && { sessionId }) };
-  if (!result) return { ok: false, text: "", ...base, error: evs.length ? "no result" : "unreadable output" };
-  const stop = { ...(stopWord(result.stop_reason) && { stopReason: result.stop_reason }), ...(stopWord(result.subtype) && { subtype: result.subtype }) };
+  if (!result) return { ok: false, text: "", ...base, ...api, error: evs.length ? "no result" : "unreadable output" };
+  const stop = { ...api, ...(stopWord(result.stop_reason) && { stopReason: result.stop_reason }), ...(stopWord(result.subtype) && { subtype: result.subtype }) };
   if (result.subtype === "error_max_turns") return { ok: false, text: "", ...base, ...stop, error: "turn limit: the model used every turn the prompt allows without an answer" };
   if (result.is_error || typeof result.result !== "string") {
     const said = typeof result.result === "string" ? result.result : "";
@@ -564,8 +593,8 @@ export function claudeTools(stdout, stamps = []) {
 
 /**
  * The part of one `claude -p` output line that parseClaudeOutput and claudeTools read, or null: the init's model and
- * session, the result whole, an assistant message's id, usage and tool uses (their stored arguments, not the input), and a
- * tool result's size. A `--output-format json` event list is kept whole.
+ * session, the result whole, an assistant message's id, usage, provider error and tool uses (their stored arguments, not the
+ * input), and a tool result's size. A `--output-format json` event list is kept whole.
  * @param {string} line @returns {string | null}
  */
 export function claudeCompact(line) {
@@ -580,8 +609,9 @@ export function claudeCompact(line) {
   const content = Array.isArray(e?.message?.content) ? e.message.content : [];
   if (e?.type === "assistant") {
     const uses = content.filter((b) => b?.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string").map((b) => ({ type: "tool_use", id: b.id, name: b.name, args: toolArgs(b.input) }));
-    if (!uses.length && !e.message?.usage) return null;
-    return JSON.stringify({ type: "assistant", ...sid, message: { ...(e.message.id !== undefined && { id: e.message.id }), ...(e.message.usage && { usage: e.message.usage }), content: uses } });
+    const error = typeof e.parent_tool_use_id !== "string" && stopWord(e.error) ? { error: e.error } : {};
+    if (!uses.length && !e.message?.usage && !error.error) return null;
+    return JSON.stringify({ type: "assistant", ...sid, ...error, message: { ...(e.message?.id !== undefined && { id: e.message.id }), ...(e.message?.usage && { usage: e.message.usage }), content: uses } });
   }
   if (e?.type === "user") {
     const results = content.filter((b) => b?.type === "tool_result" && typeof b.tool_use_id === "string").map((b) => ({ type: "tool_result", tool_use_id: b.tool_use_id, is_error: b.is_error === true, bytes: resultSize(b.content) }));
@@ -727,10 +757,10 @@ export const BWRAP = "/usr/bin/bwrap";
 /**
  * The bwrap command for `claude`, the same sandbox as src/sandbox/command.ts `sandboxCommand`: fixed
  * paths, empty home, the binary read-only, every mount read-only, network shared, everything else a new
- * namespace. `env` is the process's whole environment; the token is only there, never in `args`.
+ * namespace. `env` is the process's whole environment; the token or API key is only there, never in `args`.
  * Every `--add-dir` the arguments name exists, empty when nothing is mounted there.
  * `mcpToolTimeoutMs` sets MCP_TOOL_TIMEOUT, which bounds a tool call for a client that sends no progress token.
- * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string, mcpToolTimeoutMs?: number }} s
+ * @param {{ claudeBin: string, oauthToken?: string, apiKey?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string, mcpToolTimeoutMs?: number }} s
  */
 export function claudeSandbox(s) {
   const mounts = s.mounts.map((m) => ({ host: m.host, path: checkMountPath(m.path) }));
@@ -757,7 +787,7 @@ export function claudeSandbox(s) {
     "--chdir", WORK_PATH,
     SANDBOX_CLAUDE, ...s.claudeArgs,
   ];
-  return { cmd: BWRAP, args, env: { ...env, ...(s.oauthToken ? { CLAUDE_CODE_OAUTH_TOKEN: s.oauthToken } : {}) } };
+  return { cmd: BWRAP, args, env: { ...env, ...(s.apiKey ? { ANTHROPIC_API_KEY: s.apiKey } : {}), ...(s.oauthToken && !s.apiKey ? { CLAUDE_CODE_OAUTH_TOKEN: s.oauthToken } : {}) } };
 }
 
 /** The MCP config for the lease's servers: each a streamable HTTP server on our dashboard, authorized by the lease secret. */
@@ -849,7 +879,7 @@ const MCP_RESTART_MIN_MS = 60_000;
  * @template {{ unexpected?: string, mcpDown?: string[], stderr: string, gone: boolean, stopped: boolean }} R
  * @template H
  * @param {() => Promise<R>} run @param {(name: string) => Promise<McpCheck>} probe
- * @param {{ again: boolean, before?: (check: string) => H | null, wait?: (ms: number) => Promise<unknown> }} o
+ * @param {{ again: boolean, before?: (check: string) => H | null | Promise<H | null>, wait?: (ms: number) => Promise<unknown> }} o
  * @returns {Promise<{ r: R } | { gone: true } | { fail: string } | { held: H }>}
  */
 export async function runWithMcpRetry(run, probe, o) {
@@ -874,7 +904,7 @@ export async function runWithMcpRetry(run, probe, o) {
   if (!o.again || one.checks.some((c) => c.final)) return { fail: `${problemOf(first)}; ${one.text}${stderrOf(first)}` };
   const asked = Math.max(0, ...one.checks.map((c) => c.waitMs ?? 0));
   await (o.wait ?? sleep)(Math.min(MCP_RESTART_WAIT_MAX_MS, Math.max(MCP_RESTART_WAIT_MS, asked)));
-  const held = o.before?.(one.text) ?? null;
+  const held = await o.before?.(one.text) ?? null;
   if (held !== null) return { held };
   const second = await run();
   if (!startFailed(second)) return { r: second };
@@ -989,11 +1019,15 @@ export const claudeSteer = {
   },
 };
 
+/** The model of each tier: the config's, else Claude's family for it. @param {Config} cfg @returns {Partial<Record<Tier, string>>} */
+const claudeTiers = (cfg) => ({ top: "opus", mid: "sonnet", small: "haiku", ...cfg.tiers });
+
 /** @type {Adapter} */
 export const claudeAdapter = {
   id: "claude",
-  token: (cfg) => claudeCredential(cfg)?.claudeAiOauth?.accessToken ?? (cfg.claudeConfigDir || cfg.claudeAuth === "keychain" ? undefined : cfg.claudeToken),
+  token: (cfg) => (usesApiKey(cfg) ? cfg.claudeApiKey : undefined) ?? claudeCredential(cfg)?.claudeAiOauth?.accessToken ?? (cfg.claudeConfigDir || cfg.claudeAuth === "keychain" ? undefined : cfg.claudeToken),
   tokenFor(cfg, timeoutSeconds) {
+    if (usesApiKey(cfg) && cfg.claudeApiKey) return { token: cfg.claudeApiKey, apiKey: true };
     if (process.platform === "darwin" && cfg.claudeConfigDir) return { problem: CLAUDE_CONFIG_DIR_MACOS };
     if (cfg.claudeAuth === "keychain") {
       const creds = claudeCredential(cfg);
@@ -1003,7 +1037,8 @@ export const claudeAdapter = {
     return claudeLoginToken(readClaudeCredentials(cfg.claudeConfigDir), timeoutSeconds);
   },
   loginRoom: (cfg) => claudeLoginRoom(claudeCredential(cfg)),
-  models: (cfg) => ({ top: "opus", mid: "sonnet", small: "haiku", ...cfg.tiers }),
+  models: (cfg) => { const refused = refusedModels(cfg); return Object.fromEntries(Object.entries(claudeTiers(cfg)).filter(([, m]) => refused[m] === undefined)); },
+  missingModels: (cfg) => { const refused = refusedModels(cfg); return Object.fromEntries(Object.entries(claudeTiers(cfg)).flatMap(([t, m]) => (refused[m] === undefined ? [] : [[t, `the account of the API key may not use the model ${m}; asked again after ${clock(refused[m] + MODEL_REFUSED_MS)}, or after \`autocraft runner resume\``]]))); },
   maxEffort: () => "max",
   detect(cfg) {
     const bin = resolveClaudeBin(cfg);
@@ -1020,13 +1055,14 @@ export const claudeAdapter = {
     let args = withoutResume(withModel(hint.args, t.model));
     if (t.resumeId) args = claudeResume(args, t.resumeId);
     if (t.bundle.steer) args = withStreamInput(args);
+    if (t.budgetUsd !== undefined) args = withBudget(args, t.budgetUsd);
     // A tool call may run as long as the run: the workspace tools send progress, and this bounds them for a client that does not ask for it.
     const mcpToolTimeoutMs = t.bundle.mcpServers.length ? capOf(t.bundle) * 1000 : undefined;
     // macOS: the session store is the whole config directory (a resume finds its session there); otherwise one under tmp/.
-    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token, ...(mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(mcpToolTimeoutMs) }) } });
+    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", [t.apiKey ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN"]: t.token, ...(mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(mcpToolTimeoutMs) }) } });
     const agentsFile = hint.agents !== undefined ? join(t.taskDir, "agents.json") : undefined;
     if (agentsFile) writeFileSync(agentsFile, hint.agents ?? "", { mode: 0o600 });
-    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir, mcpToolTimeoutMs });
+    return claudeSandbox({ claudeBin: t.bin, ...(t.apiKey ? { apiKey: t.token } : { oauthToken: t.token }), claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir, mcpToolTimeoutMs });
   },
   parse: parseClaudeOutput,
   mcpStart: claudeMcpProblem,
@@ -2699,6 +2735,8 @@ const ADAPTERS = { claude: claudeAdapter, codex: codexAdapter };
  * @property {string} [agentToken]  the agent token of autocraft-task 1.2.0, read until the migration moves it into credentials.json
  * @property {HarnessId} [harness]
  * @property {string} [claudeToken]  a `claude setup-token` token
+ * @property {string} [claudeApiKey]  a Claude API key, used instead of any login (usesApiKey)
+ * @property {SpendLimits} [claudeSpend]  the spending limits of the API key
  * @property {string} [claudeConfigDir]  a Claude config directory whose login the helper uses instead (read only, never mounted; Linux: on macOS Claude Code keeps its login in the Keychain)
  * @property {"keychain"} [claudeAuth]  macOS: the helper uses the access token of the user's own Claude Code login in the Keychain instead
  * @property {{ service: string, account: string }} [claudeKeychain]  the Keychain item chosen at `harness claude --keychain` time
@@ -2845,7 +2883,7 @@ function codexKeys() {
 function secretKeys() {
   const cfg = loadConfig();
   const creds = loadCredentials();
-  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.clientSecret, creds.pending?.credential, cfg.claudeToken, ...codexKeys(), ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
+  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.clientSecret, creds.pending?.credential, cfg.claudeToken, cfg.claudeApiKey, ...codexKeys(), ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
 }
 /** `s` with every key replaced. @param {string} s @param {string[]} keys */
 const redactWith = (s, keys) => keys.reduce((out, k) => (out.includes(k) ? out.split(k).join("[redacted]") : out), s);
@@ -3369,7 +3407,7 @@ const RESERVE_OF = /** @type {const} */ ({ five_hour: "fiveHour", weekly: "weekl
 /** `lastGood`: the reading is an earlier good one standing in for a read that failed (the failure's text); it keeps its own `at`. @typedef {{ at: number, windows: QuotaWindow[], blocked?: string, lastGood?: string } | { at: number, error: string }} QuotaReading */
 /** @typedef {{ ok: true } | { ok: false, until: number | null, reason: string }} QuotaVerdict */
 /** @typedef {{ until: number | null, at: number }} Pause  until: the reset it was taken at; null: until `resume` */
-/** @typedef {{ until: number | null, at: number, reason: string }} Park  until null: the provider named no trusted time; a passing reading taken after `at` ends it */
+/** @typedef {{ until: number | null, at: number, reason: string, cap?: true }} Park  until null: the provider named no trusted time; a passing reading taken after `at` ends it. `cap`: a call with an API key reached its spending cap; a change of the spending limits ends it */
 
 /** The reserve the helper enforces: the server's, or the default before it has sent one. @param {Reserve | undefined} server @returns {Reserve} */
 export function effectiveReserve(server) {
@@ -3725,6 +3763,317 @@ export function usageOfReading(r) {
   return { fiveHour: top("five_hour"), weekly: top("weekly"), at: new Date(r.at).toISOString() };
 }
 
+// ---------------------------------------------------------------------------
+// A Claude API key and its spending. Calls with a key are billed at API prices and have no plan window, so the runner counts
+// what they cost against limits of its own, by UTC day and month. spend.json (config directory, 0600) holds the dollars of each
+// day and one entry per running call with its cap, which claude gets as `--max-budget-usd`: a call starts only when the limits
+// leave enough after every running call's cap. Each change of the file is made under a lock, so the slots of a process and
+// other processes share the count. A run whose cost is not known counts at its cap, as does one whose process died.
+
+/** @typedef {{ day?: number, month?: number }} SpendLimits  US dollars per UTC day and per UTC calendar month; absent: no such limit */
+/** `started`: the harness may have run. `at`: when the entry was made or the run started; `ends`: when the run is over at the latest. @typedef {{ cap: number, pid: number, at: number, ends: number, started?: boolean }} SpendEntry */
+/** @typedef {{ days: Record<string, number>, running: Record<string, SpendEntry> }} SpendLedger  `days`: dollars by UTC day (YYYY-MM-DD) */
+
+/** The least a spending limit may be, in US dollars. */
+export const SPEND_LIMIT_MIN = 1;
+/** The most one call of each tier may cost, in US dollars; less when the limits leave less. @type {Record<Tier, number>} */
+export const CALL_CAP_USD = { top: 10, mid: 5, small: 1 };
+/** A call starts only while the limits leave this share of its tier's cap: with less it would likely end at its cap for nothing. */
+const CALL_CAP_SHARE = 0.25;
+/** Days older than this leave spend.json. */
+const SPEND_KEEP_MS = 62 * 24 * 3600_000;
+/** How long past its time limit a run's entry counts as running while its process id is in use (it may be another process by then). */
+const SPEND_ENTRY_SLACK_MS = 10 * 60_000;
+/** The first Claude Code version with `--max-budget-usd`. */
+export const CLAUDE_BUDGET_VERSION = "2.0.28";
+/** A hold for used-up credits or the provider's own spend limit ends after this long and a call tries again. */
+const CREDITS_RETRY_MS = 3600_000;
+/** The same when the provider names the day its limit ends: asked again at least this often, as the limit may be raised before. */
+const PROVIDER_LIMIT_RETRY_MS = 24 * 3600_000;
+/** The pause after a rate limit or an overload of the provider. */
+const RATE_PAUSE_MS = 2 * 60_000;
+/** How long a model that the key's account may not use is left out. */
+const MODEL_REFUSED_MS = 24 * 3600_000;
+const API_KEY_COMMAND = "`autocraft harness claude --api-key`";
+
+/** Whether the runner's calls use a Claude API key. @param {Config} cfg */
+const usesApiKey = (cfg) => (cfg.harness ?? "claude") === "claude" && !!cfg.claudeApiKey;
+/** @param {number} n */
+const usd = (n) => `$${n.toFixed(2)}`;
+/** @param {number} t */
+const utcDay = (t) => new Date(t).toISOString().slice(0, 10);
+/** @param {number} t */
+const nextUtcDay = (t) => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1); };
+/** @param {number} t */
+const nextUtcMonth = (t) => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1); };
+
+/** The config's spending limits: only amounts that can be one. @param {Config} cfg @returns {SpendLimits} */
+const spendLimits = (cfg) => Object.fromEntries(Object.entries(cfg.claudeSpend ?? {}).filter(([k, v]) => (k === "day" || k === "month") && typeof v === "number" && Number.isFinite(v) && v > 0));
+
+/**
+ * The ledger with the entries of runs that are over settled: one that had started counts at its cap on the day it started, one
+ * that had not counts nothing. Old days go.
+ * @param {SpendLedger} l @param {number} now @param {(id: string, e: SpendEntry) => boolean} running @returns {SpendLedger}
+ */
+export function sweepSpend(l, now, running) {
+  const days = { ...l.days };
+  /** @type {SpendLedger["running"]} */
+  const left = {};
+  for (const [id, e] of Object.entries(l.running)) {
+    if (running(id, e)) left[id] = e;
+    else if (e.started) days[utcDay(e.at)] = (days[utcDay(e.at)] ?? 0) + e.cap;
+  }
+  const oldest = utcDay(now - SPEND_KEEP_MS);
+  return { days: Object.fromEntries(Object.entries(days).filter(([d]) => d >= oldest)), running: left };
+}
+
+/**
+ * What the limits leave for calls of `tiers`. `offer`: the tiers a call may start for now; `tiers`: those it may once the running
+ * calls are over. The verdict holds until the next UTC day or month when a limit itself leaves too little. While only the caps of
+ * running calls do, it passes and `full` says why no call may start: the runner is busy, not held, and takes calls again once one ends.
+ * @param {SpendLedger} l @param {SpendLimits} limits @param {Tier[]} tiers @param {number} now
+ * @returns {{ offer: Tier[], tiers: Tier[], left: number, verdict: QuotaVerdict, full: string | null, reading: SpendReading }}
+ */
+export function spendState(l, limits, tiers, now) {
+  const today = utcDay(now);
+  const windows = [
+    { name: "daily", span: "today", used: l.days[today] ?? 0, limit: limits.day, resetsAt: nextUtcDay(now) },
+    { name: "monthly", span: "this month", used: Object.entries(l.days).reduce((n, [d, v]) => (d.slice(0, 7) === today.slice(0, 7) ? n + v : n), 0), limit: limits.month, resetsAt: nextUtcMonth(now) },
+  ];
+  const room = (/** @type {(typeof windows)[number]} */ w) => (w.limit === undefined ? Infinity : w.limit - w.used);
+  const settled = Math.min(...windows.map(room));
+  const caps = Object.values(l.running).reduce((n, e) => n + e.cap, 0), left = settled - caps;
+  const need = (/** @type {Tier} */ t) => CALL_CAP_USD[t] * CALL_CAP_SHARE;
+  const fits = (/** @type {number} */ money) => tiers.filter((t) => money >= need(t));
+  const least = Math.min(...tiers.map(need));
+  const reached = windows.filter((w) => room(w) < least);
+  /** @type {QuotaVerdict} */
+  let verdict = { ok: true };
+  /** @type {string | null} */
+  let full = null;
+  if (reached.length) verdict = { ok: false, until: Math.max(...reached.map((w) => w.resetsAt)), reason: reached.map((w) => `the ${w.name} spending limit of ${usd(w.limit ?? 0)} leaves too little for a call (${usd(w.used)} spent ${w.span})`).join(", ") };
+  else if (!fits(left).length) {
+    const tight = windows.filter((w) => room(w) - caps < least);
+    full = `the running calls may still spend what the ${tight.map((w) => `${w.name} spending limit of ${usd(w.limit ?? 0)}`).join(" and the ")} leaves`;
+  }
+  const [day, month] = windows.map((w) => ({ usedUsd: Math.round(w.used * 100) / 100, limitUsd: w.limit ?? null, resetsAt: new Date(w.resetsAt).toISOString() }));
+  return { offer: fits(left), tiers: fits(settled), left, verdict, full, reading: { day: /** @type {SpendWindow} */ (day), month: /** @type {SpendWindow} */ (month), at: new Date(now).toISOString() } };
+}
+
+const spendFile = () => join(configDir(), "spend.json");
+/** The entries of this process's own runs. @type {Set<string>} */
+const ownSpend = new Set();
+/** @param {string} id @param {SpendEntry} e */
+const spendRunning = (id, e) => ownSpend.has(id) || (e.pid !== process.pid && alive(e.pid) && Date.now() < e.ends);
+
+/** spend.json as it is now, runs that are over settled. Throws when the file is there and cannot be read: its count is not known. @returns {SpendLedger} */
+function readSpend() {
+  let text;
+  try { text = readFileSync(spendFile(), "utf8"); } catch (e) {
+    if (/** @type {any} */ (e).code === "ENOENT") return { days: {}, running: {} };
+    throw new Error(`the spending record ${spendFile()} cannot be read (${/** @type {any} */ (e).code ?? msg(e)})`);
+  }
+  const amount = (/** @type {unknown} */ v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  const entries = (/** @type {unknown} */ v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.entries(v) : null);
+  let l;
+  try { l = JSON.parse(text); } catch { /* reported below */ }
+  const days = entries(l?.days), running = entries(l?.running);
+  if (!days?.every(([d, v]) => /^\d{4}-\d{2}-\d{2}$/.test(d) && amount(v)) || !running?.every(([, e]) => e && amount(e.cap) && amount(e.pid) && amount(e.at) && amount(e.ends))) {
+    throw new Error(`the spending record ${spendFile()} is damaged: repair it, or delete it and the count starts at zero`);
+  }
+  return sweepSpend(l, Date.now(), spendRunning);
+}
+
+/** Changes spend.json under its lock. @template T @param {(l: SpendLedger, now: number) => T} fn @returns {Promise<T>} */
+const changeSpend = (fn) => serial("spend", () => {
+  privateDir(configDir());
+  return withLockFile(`${spendFile()}.lock`, async () => {
+    const l = readSpend(), out = fn(l, Date.now());
+    writePrivate(spendFile(), l);
+    return out;
+  });
+});
+
+/**
+ * The money set aside for one start of the harness. `start` before it spawns (from then on a crash counts the cap), `spawned`
+ * once it does, `settle` with its cost, or null when that is not known: then the cap counts. `drop` ends it on every other way out.
+ * @typedef {{ cap: number, start: (runMs: number) => Promise<void>, spawned: () => void, settle: (cost: number | null) => Promise<void>, drop: () => Promise<void> }} Budget
+ */
+
+/**
+ * Sets aside the cap of a call of `tier`, or says in words without amounts (others may read them on the call) why none can start.
+ * `fault`: the record could not be read or written, which the runner's other calls would meet too, so it counts as a strike.
+ * @param {Tier} tier @returns {Promise<Budget | { held: string, fault?: true }>}
+ */
+export async function reserveSpend(tier) {
+  const limits = spendLimits(loadConfig()), id = randomBytes(8).toString("hex");
+  if (limits.day === undefined && limits.month === undefined) return { held: "the Task Runner's API key has no spending limit" };
+  let cap;
+  try {
+    cap = await changeSpend((l, now) => {
+      const s = spendState(l, limits, [tier], now);
+      if (!s.verdict.ok || !s.offer.length) return null;
+      // Whole cents, rounded down, as claude gets it.
+      const most = Math.floor(Math.min(CALL_CAP_USD[tier], s.left) * 100 + 1e-6) / 100;
+      ownSpend.add(id);
+      l.running[id] = { cap: most, pid: process.pid, at: now, ends: now + PREPARE_MAX_S * 1000 + SPEND_ENTRY_SLACK_MS };
+      return most;
+    });
+  } catch (e) {
+    ownSpend.delete(id);
+    console.log(msg(e));
+    return { held: "the Task Runner's spending record cannot be used", fault: true };
+  }
+  if (cap === null) return { held: "the Task Runner's spending limit leaves too little for this call" };
+  const most = cap;
+  let state = /** @type {"held" | "spawned" | "over"} */ ("held");
+  /** @param {number} cost */
+  const over = async (cost) => {
+    state = "over";
+    try {
+      await changeSpend((l, now) => { delete l.running[id]; if (cost > 0) l.days[utcDay(now)] = (l.days[utcDay(now)] ?? 0) + cost; });
+    } catch (e) { console.log(`the cost of a call could not be recorded: ${msg(e)}; it counts at its cap of ${usd(most)}`); } finally { ownSpend.delete(id); }
+  };
+  return {
+    cap: most,
+    start: (runMs) => changeSpend((l, now) => { l.running[id] = { cap: most, pid: process.pid, at: now, ends: now + runMs + SPEND_ENTRY_SLACK_MS, started: true }; }),
+    spawned: () => { state = "spawned"; },
+    settle: (cost) => over(cost ?? most),
+    drop: async () => { if (state !== "over") await over(state === "spawned" ? most : 0); },
+  };
+}
+
+/** A price above any Claude model's for a million input tokens, cache writes included, and the tokens of Claude Code's own instructions and tools. */
+const PROMPT_USD_PER_MTOK = 30, HARNESS_PROMPT_TOKENS = 20_000;
+
+/**
+ * What one start of the harness cost in US dollars as Claude Code reports it; 0 for one that never spawned; null when it is not
+ * known: no result, a turn begun after the last one, or tokens without a cost. A start that ended before its first model
+ * message, stopped at its init line for a missing MCP server or with no event at all, sent its prompt once at most and is
+ * estimated from that.
+ * @param {{ spawned: boolean, laterTurn: boolean, mcpDown?: string[], stdout: string }} r @param {Pick<Reply, "costUsd" | "usage">} reply
+ * @param {{ chars: number, streams: boolean }} prompt  the prompt's characters; whether the harness prints events as they come
+ * @returns {number | null}
+ */
+export function runCost(r, reply, prompt) {
+  if (!r.spawned) return 0;
+  const cost = reply.costUsd;
+  if (cost !== undefined) return Number.isFinite(cost) && cost >= 0 && !r.laterTurn && (cost > 0 || tokensOf(reply.usage) === 0) ? cost : null;
+  if (!reply.usage && (r.mcpDown?.length || (prompt.streams && !r.stdout))) return (prompt.chars / 3 + HARNESS_PROMPT_TOKENS) * PROMPT_USD_PER_MTOK / 1e6;
+  return null;
+}
+
+// What the provider said about the key: config directory files beside it, each naming the key by its hash.
+const keyRefusedFile = () => join(configDir(), "claude-key-refused.json");
+const modelsRefusedFile = () => join(configDir(), "claude-models-refused.json");
+/** Whether the provider refused the stored key. @param {Config} cfg */
+const keyRefused = (cfg) => !!cfg.claudeApiKey && readJson(keyRefusedFile())?.credential === credentialHash(cfg.claudeApiKey);
+/** The models the key's account may not use, with the time each was refused. @param {Config} cfg @returns {Record<string, number>} */
+function refusedModels(cfg) {
+  if (!usesApiKey(cfg) || !cfg.claudeApiKey) return {};
+  const r = readJson(modelsRefusedFile());
+  if (r?.credential !== credentialHash(cfg.claudeApiKey) || !r.models || typeof r.models !== "object") return {};
+  return Object.fromEntries(Object.entries(r.models).filter(([, at]) => typeof at === "number" && Date.now() < at + MODEL_REFUSED_MS));
+}
+
+/** Why no call can run with the stored API key until the user does something, with the command for it; null when nothing is in the way. @param {Config} cfg @param {string | null} version Claude Code's */
+function keyProblem(cfg, version) {
+  const limits = spendLimits(cfg);
+  if (keyRefused(cfg)) return `the provider refused the Claude API key: store a working one with ${API_KEY_COMMAND}`;
+  if (limits.day === undefined && limits.month === undefined) return "the Claude API key has no spending limit: set one with `autocraft runner spend-limit --day <usd>` or `--month <usd>`";
+  if (version && compareVersions(version, CLAUDE_BUDGET_VERSION) < 0) return `Claude Code ${version} cannot cap what a call costs (${CLAUDE_BUDGET_VERSION} or later can): update it with \`claude update\``;
+  return null;
+}
+
+/**
+ * The spending of the stored key: what it leaves for these tiers; for a record that cannot be read, a verdict that says so.
+ * @param {Config} cfg @param {Tier[]} tiers @returns {{ offer: Tier[], tiers: Tier[], verdict: QuotaVerdict, full: string | null, reading?: SpendReading }}
+ */
+function spendNow(cfg, tiers) {
+  try { return spendState(readSpend(), spendLimits(cfg), tiers, Date.now()); } catch (e) { return { offer: [], tiers: [], verdict: { ok: false, until: null, reason: msg(e) }, full: null }; }
+}
+
+/** The runner's login and spend in words, for `status` and `doctor`. @param {Config} cfg */
+function spendLine(cfg) {
+  const r = spendNow(cfg, []).reading;
+  /** @param {string} span @param {SpendWindow} w @param {string} name */
+  const part = (span, w, name) => `${usd(w.usedUsd)} ${span}${w.limitUsd === null ? ` (no ${name} limit)` : ` of ${usd(w.limitUsd)}`}`;
+  return r ? `spend: ${part("today", r.day, "daily")}, ${part("this month", r.month, "monthly")} (UTC; Claude Code's estimate, the bill can differ)` : "spend: not known";
+}
+
+/**
+ * What a failed run with an API key says about the key, its account or the provider; null for a failure of the call itself. The
+ * error Claude Code names (`apiError`, `apiStatus`) counts as well as its text.
+ * @typedef {{ kind: "cap" | "credits" | "refused-key" | "model" | "rate-limit" | "overload" | "old-harness" } | { kind: "provider-limit", until: number | null }} KeyFailure
+ * @param {Pick<Reply, "ok" | "error" | "subtype" | "apiError" | "apiStatus">} reply @param {string} stderr @param {number} [now] @returns {KeyFailure | null}
+ */
+export function keyFailure(reply, stderr, now = Date.now()) {
+  if (reply.ok) return null;
+  if (reply.subtype === "error_max_budget_usd") return { kind: "cap" };
+  const text = `${reply.error ?? ""}\n${stderr}`, error = reply.apiError;
+  if (/unknown option '?--max-budget-usd/i.test(text)) return { kind: "old-harness" };
+  const status = reply.apiStatus ?? Number(/API Error: (?:Request rejected \()?(\d{3})\b/i.exec(text)?.[1]);
+  if (/reached (?:your|its|the) (?:[\w-]+ ){0,4}(?:usage|spend|spending) limits?/i.test(text)) {
+    const m = /regain access on (\d{4}-\d{2}-\d{2})(?: at (\d{2}:\d{2}) UTC)?/i.exec(text), t = m ? Date.parse(`${m[1]}T${m[2] ?? "00:00"}:00Z`) : NaN;
+    return { kind: "provider-limit", until: t > now ? t : null };
+  }
+  if (error === "billing_error" || status === 402 || /credit balance is too low/i.test(text)) return { kind: "credits" };
+  if (error === "model_not_found" || /issue with the selected model|not_found_error[^\n]*model/i.test(text)) return { kind: "model" };
+  if (error === "authentication_failed" || status === 401 || status === 403 || /invalid (?:x-)?api[- ]key|authentication_error/i.test(text)) return { kind: "refused-key" };
+  if (error === "overloaded" || status === 529 || /overloaded/i.test(text)) return { kind: "overload" };
+  if (error === "rate_limit" || status === 429 || /rate_limit_error/i.test(text)) return { kind: "rate-limit" };
+  const refusal = parseRefusal(text, now);
+  return refusal ? { kind: "provider-limit", until: refusal.until } : null;
+}
+
+/** Holds the claims of every process until `until`; a hold that lasts longer stays. @param {number} until @param {string} reason @param {boolean} [cap] */
+function parkUntil(until, reason, cap = false) {
+  const c = readControl(), now = Date.now();
+  if (c.park && c.park.until !== null && c.park.until > now && c.park.until >= until) return;
+  writeControl({ ...c, park: { until, at: now, reason, ...(cap && { cap: true }) } });
+}
+
+/**
+ * Puts the runner into the state a KeyFailure of a run with `key` asks for, and gives the reason the call goes back with (no
+ * amounts: others may read it on the call). Nothing is held for a key that was replaced meanwhile. `cap`: the run ended at its
+ * tier's whole cap, which the release tells the server (Release.cap).
+ * @param {KeyFailure} f @param {{ key: string, tier: Tier, model: string, capUsd: number }} run @returns {{ reason: string, hold?: RunHold, cap?: true }}
+ */
+export function noteKeyFailure(f, run) {
+  const now = Date.now(), cfg = loadConfig(), current = usesApiKey(cfg) && cfg.claudeApiKey === run.key;
+  /** @param {number} until @param {string} reason @param {boolean} [cap] */
+  const park = (until, reason, cap) => { if (current) parkUntil(until, reason, cap); };
+  if (f.kind === "cap") {
+    // A cap below its tier's was lowered to what the limits and the other running calls left: reaching it says nothing about the
+    // call, and the spend that is now recorded decides alone whether the runner takes another.
+    if (run.capUsd < CALL_CAP_USD[run.tier] - 0.005) return { reason: "the call reached the lower spending cap that the limits and other running calls left it on this Task Runner" };
+    // At the limit the spend itself holds, until the limit's own end; with money left the runner waits for the next day.
+    const limits = spendLimits(cfg), v = spendNow(cfg, ["top", "mid", "small"]).verdict;
+    if (v.ok || v.until === null) park(nextUtcDay(now), `a ${run.tier} call reached its spending cap of ${usd(run.capUsd)} (${[limits.day !== undefined && `daily limit ${usd(limits.day)}`, limits.month !== undefined && `monthly limit ${usd(limits.month)}`].filter(Boolean).join(", ")})`, true);
+    return { reason: "the call reached its spending cap on this Task Runner", cap: true };
+  }
+  if (f.kind === "credits") {
+    park(now + CREDITS_RETRY_MS, "the account of the Claude API key has no credits left: add credits in the Claude Console, or wait; a call tries again every hour");
+    return { reason: "the account of the Task Runner's API key has no credits left" };
+  }
+  if (f.kind === "provider-limit") {
+    park(Math.min(f.until === null ? now + CREDITS_RETRY_MS : f.until + PARK_GRACE_MS, now + PROVIDER_LIMIT_RETRY_MS), `the account of the Claude API key reached the spend limit set at the provider${f.until === null ? "" : `, which ends ${clock(f.until)}`}`);
+    return { reason: "the account of the Task Runner's API key reached its spend limit at the provider" };
+  }
+  if (f.kind === "refused-key") {
+    if (current) writePrivate(keyRefusedFile(), { credential: credentialHash(run.key), at: now });
+    return { reason: "the provider refused the Task Runner's API key" };
+  }
+  if (f.kind === "model") {
+    if (current) writePrivate(modelsRefusedFile(), { credential: credentialHash(run.key), models: { ...refusedModels(cfg), [run.model]: now } });
+    return { reason: `the account of the Task Runner's API key may not use the model ${run.model}` };
+  }
+  if (f.kind === "old-harness") return { reason: `this Claude Code cannot cap what a call costs: update it with \`claude update\` (${CLAUDE_BUDGET_VERSION} or later)`, hold: { readiness: "harness-missing", ms: STOP_HOLD_MS } };
+  const why = f.kind === "overload" ? "the provider is overloaded" : "the provider limits the request rate of the Claude API key";
+  park(now + RATE_PAUSE_MS, why);
+  return { reason: f.kind === "overload" ? why : "the provider limits the request rate of the Task Runner's API key" };
+}
+
 // Control (config dir, the user's): the pause and the park. Status (cache): the last readiness, what the server last said.
 const controlFile = () => join(configDir(), "control.json");
 /** @returns {{ pause?: Pause, park?: Park }} */
@@ -3782,6 +4131,8 @@ const holdNow = (s, now) => (s.hold && alive(s.hold.pid) && (s.hold.until === nu
  * @property {Adapter} [adapter]
  * @property {{ bin: string, version: string }} [detected]
  * @property {Partial<Record<Tier, string>>} models
+ * @property {Partial<Record<Tier, string>>} [offer]  the models a claim offers now when that is fewer than `models`: with an API key, what the spending limits leave while calls run
+ * @property {string} [full]  ready, but with an API key whose running calls' caps leave too little for another call: why no claim is made until one ends. The status then reports no free slot (reportedSlots), so the server treats the runner as full
  * @property {boolean} [quotaReady]  cooled off, but the usage would let it claim: the claim asks the server whether the cool-off still holds (an operator may end it)
  * @property {number} [maxTimeoutSeconds]  claims take only calls of at most this timeout (Claim.maxTimeoutSeconds)
  */
@@ -3827,6 +4178,7 @@ async function checkReady(cfg, opt = {}) {
     else if (unprepared) st = { ...base, readiness: "harness-missing", until: null, reason: unprepared };
     else if (!Object.keys(models).length) st = { ...base, readiness: "harness-missing", until: null, reason: `no tier has a model: ${Object.values(adapter.missingModels?.(cfg) ?? {}).join("; ") || `set "tiers" in ${join(configDir(), "config.json")}`}` };
     else if (canary) st = { ...base, readiness: "sandbox-failed", until: null, reason: canary.split("\n")[0] ?? canary };
+    else if (usesApiKey(cfg) && keyProblem(cfg, d.version)) st = { ...base, readiness: "harness-missing", until: null, reason: keyProblem(cfg, d.version) ?? "" };
     else if (!loginTakesCalls(adapter.loginRoom?.(cfg) ?? null) && !(adapter.id === "claude" && await refreshClaudeLogin(cfg, d.bin))) {
       // No call fits before the refresh point. The Task Runner refreshes the login itself when it can; otherwise the user must.
       const refreshAt = adapter.loginRoom?.(cfg)?.refreshAt ?? 0;
@@ -3839,9 +4191,14 @@ async function checkReady(cfg, opt = {}) {
     else {
       const control = readControl();
       const cooloff = prev.cooloff && now < prev.cooloff.until && !(control.pause && (control.pause.until === null || now < control.pause.until)) ? prev.cooloff : null;
+      // An API key has no plan window: its spending limits decide. The tiers they leave nothing for are not offered.
+      const spend = usesApiKey(cfg) ? spendNow(cfg, /** @type {Tier[]} */ (Object.keys(models))) : null;
+      const only = (/** @type {Tier[]} */ tiers) => Object.fromEntries(Object.entries(models).filter(([t]) => tiers.includes(/** @type {Tier} */ (t))));
+      const offer = spend ? { offer: only(spend.offer) } : {};
+      if (spend?.verdict.ok) base = { ...base, models: only(spend.tiers) };
       // A pause needs no reading; without one the provider is asked only when the answer matters.
-      const reading = control.pause && (control.pause.until === null || now < control.pause.until) ? null : await readQuota(cfg, adapter, d.bin, [...new Set(Object.values(models))]);
-      const q = quotaReadiness({ pause: control.pause, park: control.park, verdict: quotaVerdict(reading, reserve, Date.now()), readingAt: reading && !("error" in reading) && reading.lastGood === undefined ? reading.at : null });
+      const reading = spend || (control.pause && (control.pause.until === null || now < control.pause.until)) ? null : await readQuota(cfg, adapter, d.bin, [...new Set(Object.values(models))]);
+      const q = quotaReadiness({ pause: control.pause, park: control.park, verdict: spend?.verdict ?? quotaVerdict(reading, reserve, Date.now()), readingAt: spend ? Date.now() : reading && !("error" in reading) && reading.lastGood === undefined ? reading.at : null });
       if (q.dropPause || q.dropPark) {
         const c = readControl();
         if (q.dropPause) delete c.pause;
@@ -3851,13 +4208,16 @@ async function checkReady(cfg, opt = {}) {
       // Read after a refresh above: the room of the login the claims will use.
       const room = adapter.loginRoom?.(cfg)?.room;
       const fit = room !== undefined && { maxTimeoutSeconds: Math.max(1, room) };
+      // Busy with its own calls only: ready, but with no free slot until one of them ends.
+      const full = q.readiness === "ready" && spend?.full ? { full: spend.full } : {};
       st = cooloff
-        ? { ...base, readiness: "cooled-off", until: cooloff.until, reason: cooloff.reason, reading, detected: { bin: d.bin, version: d.version }, quotaReady: q.readiness === "ready", ...fit }
-        : { ...base, readiness: q.readiness, until: q.until, ...(q.reason && { reason: q.reason }), reading, detected: { bin: d.bin, version: d.version }, ...fit };
+        ? { ...base, readiness: "cooled-off", until: cooloff.until, reason: cooloff.reason, reading, detected: { bin: d.bin, version: d.version }, quotaReady: q.readiness === "ready", ...fit, ...offer, ...full }
+        : { ...base, readiness: q.readiness, until: q.until, ...(q.reason && { reason: q.reason }), reading, detected: { bin: d.bin, version: d.version }, ...fit, ...offer, ...full };
     }
   }
-  const usage = usageOfReading(st.reading) ?? prev.usage;
-  updateHelperStatus((s) => ({ ...s, readiness: st.readiness, until: st.until, reason: st.reason, reserve, at: now, ...(usage ? { usage } : {}) }));
+  capacity.full = st.full !== undefined;
+  const usage = usesApiKey(cfg) ? undefined : usageOfReading(st.reading) ?? prev.usage;
+  updateHelperStatus(({ usage: _u, ...s }) => ({ ...s, readiness: st.readiness, until: st.until, reason: st.reason, reserve, at: now, ...(usage ? { usage } : {}) }));
   if (opt.send !== false) await sendStatus(cfg, adapter?.id ?? "claude", st, usage);
   return st;
 }
@@ -3883,6 +4243,13 @@ function clearError(source) {
   if (source === "server") console.error("autocraft: the server answers again");
 }
 
+/** What a runner has used, as the status body carries it: an API key's spend, else the plan usage. @param {Config} cfg @param {UsageReading | undefined} usage @returns {{ spend?: SpendReading, usage?: UsageReading }} */
+function usedField(cfg, usage) {
+  if (!usesApiKey(cfg)) return usage ? { usage } : {};
+  const spend = spendNow(cfg, []).reading;
+  return spend ? { spend } : {};
+}
+
 /** The error as the status body carries it. */
 const errorField = () => (lastError ? { lastError: { text: lastError.text, at: lastError.at } } : {});
 
@@ -3902,8 +4269,8 @@ async function sendStatus(cfg, harness, st, usage) {
   const token = credentialOf(cfg);
   if (!cfg.server || !token) return;
   /** @type {HelperStatus} */
-  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) };
-  const key = JSON.stringify({ ...body, usage: undefined });
+  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...usedField(cfg, usage), slots: reportedSlots(), busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) };
+  const key = JSON.stringify({ ...body, usage: undefined, spend: body.spend && { ...body.spend, at: undefined } });
   const prev = readHelperStatus();
   if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
   try {
@@ -3960,17 +4327,17 @@ async function keepStatusFresh() {
   const cfg = loadConfig(), s = readHelperStatus(), token = credentialOf(cfg);
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
-    const { lastError: _e, ...sent } = s.sent;
+    const { lastError: _e, usage, spend: _s, ...sent } = s.sent;
     /** @type {StatusReply} */
-    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
+    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, ...usedField(cfg, usage), slots: reportedSlots(), busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
     takeUpgrade(cfg.server, r, token);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
 }
 
-/** One line for a readiness that is not `ready`. @param {{ readiness: Readiness, until: number | null, reason?: string }} st */
-const heldLine = (st) => `${st.readiness}${st.reason ? `: ${st.reason}` : ""}${st.until !== null ? `; until ${clock(st.until)}` : ""}`;
+/** One line for a readiness that is not `ready`, or for a ready runner with no free slot (Ready.full). @param {{ readiness: Readiness, until: number | null, reason?: string }} st */
+const heldLine = (st) => `${st.readiness === "ready" ? "no free slot" : st.readiness}${st.reason ? `: ${st.reason}` : ""}${st.until !== null ? `; until ${clock(st.until)}` : ""}`;
 
 const LIMIT_RE = /you(?:'|’)ve hit your (?:[a-z0-9-]+ )?limit|usage limit reached/i;
 const UNIT_MS = /** @type {const} */ ({ d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 });
@@ -4284,7 +4651,8 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
 /**
  * Claims one call when the helper is ready (checkReady); otherwise claims nothing and says why (`held`). On macOS the claim
  * names the path root of slot `slot` (a free one when not given), which the lease keeps, and offers only that slot's sessions.
- * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released.
+ * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released (never with an
+ * API key, to which no reserve applies). A ready runner with no free slot (Ready.full) claims nothing.
  * `fastLane`: the claim comes from the fast-lane slot (Claim.fastLane); `ownLane`: from the own lane (Claim.ownLane). `requestId`:
  * a caller whose last claim failed in transit passes that claim's id again, so the server answers with the lease it may have taken.
  * `stageUpdate`: the work loop's way to stage a newer served runner; when it does, no claim is made and the result is a hold.
@@ -4295,10 +4663,12 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   const ready = await checkReady(cfg, { get: stageUpdate ? "start" : "wait" });
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
   if ((ready.readiness !== "ready" && !cooled) || !ready.adapter || !ready.detected) return { held: ready };
+  // Busy with its own calls: no claim until one of them ends, as with every slot in use.
+  if (ready.full) return { held: { ...ready, reason: ready.full } };
   // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
   const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
   if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
-  const adapter = ready.adapter, d = ready.detected, tiers = ready.models;
+  const adapter = ready.adapter, d = ready.detected, tiers = ready.offer ?? ready.models;
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
   const root = n === undefined ? undefined : slotRoot(slotBase(), n);
@@ -4315,7 +4685,9 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
     }
     throw e;
   }
-  const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
+  // The reserve keeps part of a plan window free; an API key has none, so a changed reserve changes nothing for its claims, and a
+  // give-back for it would put the key's spend and limits on the call.
+  const raised = !usesApiKey(cfg) && reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
   // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
   updateHelperStatus((s) => withCurrentHelper(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply.currentHelper));
   if (reply.lease) {
@@ -4400,10 +4772,11 @@ async function runLease(cfg, id, opt = {}) {
    * @param {string} reason @param {RunHold} [hold] the helper can take no call for a while @param {boolean} [noStrike] RunStatus.noStrike
    * @param {boolean} [setup] setting up the files or the slot failed here (Release.setup): this helper may take the call again soon
    * @param {boolean} [stopped] the helper is stopping (Release.stopped): any runner of this login may take the call again at once
+   * @param {boolean} [cap] the run ended at its tier's spending cap (Release.cap): the server keeps the call from runners with an API key
    */
-  const giveBack = async (reason, hold, noStrike, setup, stopped) => {
+  const giveBack = async (reason, hold, noStrike, setup, stopped, cap) => {
     /** @type {Release} */
-    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }) };
+    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }), ...(cap && { cap: true }) };
     try { await call(ROUTES.release, body); } catch (e) { return undelivered(`the release (${reason})`, e); }
     return end("released", `released: ${lease.title}: ${reason}`, hold, noStrike);
   };
@@ -4444,19 +4817,21 @@ async function runLease(cfg, id, opt = {}) {
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
     timeoutSeconds = capOf(b);
     const model = adapter.models(cfg)[b.tier];
-    if (!model) return await giveBack(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`);
-    let runToken = token;
+    // With an API key the tier may have lost its model since the claim: the account may not use it, which is no fault of this helper.
+    if (!model) return await giveBack(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`, undefined, usesApiKey(cfg));
+    let runToken = token, apiKey = false;
     if (adapter.tokenFor) {
       let t = adapter.tokenFor(cfg, capOf(b));
       if ("problem" in t && !loginExpires(t.problem)) { await sleep(2000); t = adapter.tokenFor(cfg, capOf(b)); }
       // A call too long for the login goes back without a hold: shorter calls still fit, and readiness says when none does.
       if ("problem" in t) return loginExpires(t.problem) ? await giveBack(t.problem, undefined, true) : await giveBack(t.problem, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
       runToken = t.token;
+      apiKey = t.apiKey === true;
     }
     tokens.push(runToken); secretsInUse.add(runToken);
     taskDir = newTaskDir(b.callId);
     const late = adapter.tokenFor && ((seconds = capOf(b)) => { const t = adapter.tokenFor?.(cfg, seconds); return t && "problem" in t && loginExpires(t.problem) ? t.problem : null; });
-    const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
+    const out = await execute(b, { adapter, bin: d.bin, token: runToken, ...(apiKey && { apiKey }), model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
     // Once the harness has started, the preparation cap no longer applies: the give-back keeps its own reason.
     if ("giveBack" in out) { const stopped = beat.runStart === null || opt.signal?.aborted ? prepStopped() : null; return await giveBack(stopped ?? out.giveBack, stopped ? undefined : out.hold, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
@@ -4468,6 +4843,13 @@ async function runLease(cfg, id, opt = {}) {
       return await fail(why, reply.usage, false, reply, transcript, b.idleSeconds ? { limit: r.limit ?? "cap", ...(r.lastText && { lastText: redact(r.lastText) }) } : undefined);
     }
     if (r.stopped) return await giveBack(STOPPING, undefined, undefined, undefined, true);
+    const said = apiKey ? keyFailure(reply, r.stderr) : null;
+    if (said) {
+      // The key, its account or the provider ended the run, not the call: it goes back without using an attempt or a strike.
+      const { reason, hold, cap } = noteKeyFailure(said, { key: runToken, tier: b.tier, model, capUsd: out.capUsd ?? 0 });
+      try { await checkReady(cfg); } catch { /* reported with the next check */ }
+      return await giveBack(reason, hold, true, false, false, cap);
+    }
     if (!reply.ok) {
       // The provider's usage limit: the call goes back without using an attempt, and the helper parks until the reset.
       const refusal = parseRefusal(`${reply.error ?? ""}\n${r.stderr}`);
@@ -4518,12 +4900,19 @@ async function runLease(cfg, id, opt = {}) {
  * and `beat` carries its heartbeats; nothing spawns once either ended or `signal` aborted.
  * @param {TaskBundle} b
  * `late`: why the call may no longer start once its files are ready (its login no longer outlasts it), or null.
- * @param {{ adapter: Adapter, bin: string, token: string, model: string, taskDir: string, lease: LeaseRecord | null, root: string, slot?: number, signal?: AbortSignal, prep?: AbortSignal, beat?: ReturnType<typeof heartbeats>, late?: (seconds?: number) => string | null }} x
- * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean, hold?: RunHold } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
+ * `apiKey`: `token` is a Claude API key. Each start of the harness then needs money set aside for its cap (reserveSpend), which its cost
+ * replaces as soon as it ends, and the call goes back when the limits leave too little; `capUsd` is the last start's cap.
+ * @param {{ adapter: Adapter, bin: string, token: string, apiKey?: boolean, model: string, taskDir: string, lease: LeaseRecord | null, root: string, slot?: number, signal?: AbortSignal, prep?: AbortSignal, beat?: ReturnType<typeof heartbeats>, late?: (seconds?: number) => string | null }} x
+ * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean, hold?: RunHold } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[], capUsd?: number }>}
  */
-async function execute(b, x) {
-  const mcp = await runMcp(x.lease?.server ?? "", x.lease?.secret ?? "", x.lease ? b.mcpServers : []);
-  try { return await executeIn(b, x, mcp.base); } finally { mcp.close(); }
+export async function execute(b, x) {
+  const budget = x.apiKey ? await reserveSpend(b.tier) : null;
+  if (budget && "held" in budget) return { giveBack: budget.held, noStrike: !budget.fault };
+  const spend = budget && { now: budget };
+  try {
+    const mcp = await runMcp(x.lease?.server ?? "", x.lease?.secret ?? "", x.lease ? b.mcpServers : []);
+    try { return await executeIn(b, x, mcp.base, spend); } finally { mcp.close(); }
+  } finally { await spend?.now.drop(); }
 }
 
 /**
@@ -4536,8 +4925,8 @@ export async function runMcp(server, secret, names) {
   return Object.keys(access).length ? await serveMcpProxy(server, secret, names, access) : { base: server, close: () => {} };
 }
 
-/** execute, with the sandbox's MCP servers at `mcpBase` (runMcp). @param {TaskBundle} b @param {Parameters<typeof execute>[1]} x @param {string} mcpBase */
-async function executeIn(b, x, mcpBase) {
+/** execute, with the sandbox's MCP servers at `mcpBase` (runMcp) and the money set aside for the harness's next start in `spend`. @param {TaskBundle} b @param {Parameters<typeof execute>[1]} x @param {string} mcpBase @param {{ now: Budget } | null} spend @returns {ReturnType<typeof execute>} */
+async function executeIn(b, x, mcpBase, spend) {
   const { adapter } = x;
   const server = x.lease?.server ?? "", secret = x.lease?.secret ?? "";
   let mounts;
@@ -4595,6 +4984,9 @@ async function executeIn(b, x, mcpBase) {
     }
     secretsInUse.add(used);
     if (adapter.fileTools && mounts.length) files = await serveFileTools(mounts);
+    const capMs = capOf(b) * 1000;
+    // Before the check below: nothing may wait between it and the spawn, or a stop meanwhile would be missed.
+    await spend?.now.start(capMs);
     if (x.beat?.gone.aborted || x.prep?.aborted || x.signal?.aborted) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       throw x.beat?.gone.aborted ? new Gone("the lease is gone") : new Error("stopped before the run");
@@ -4604,8 +4996,10 @@ async function executeIn(b, x, mcpBase) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
       return { giveBack: late, noStrike: true };
     }
-    const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, ...(home && { home }), sessionDir, resumeId, lease: { server: mcpBase, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
-    const capMs = capOf(b) * 1000;
+    const command = () => adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, ...(x.apiKey && { apiKey: true }), ...(spend && { budgetUsd: spend.now.cap }), mounts, taskDir: x.taskDir, mcpFile, ...(home && { home }), sessionDir, resumeId, lease: { server: mcpBase, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
+    let c = command();
+    const hintArgs = b.hints.claude?.args ?? [];
+    const prompt = { chars: b.stdin.length + (b.system?.length ?? 0), streams: hintArgs.includes("stream-json") || hintArgs.includes("--output-format=stream-json") };
     // The cap counts from the first start (the first `running` heartbeat, here and on the server); a second start gets what is left.
     let firstStart = 0;
     const capLeft = () => capMs - (Date.now() - (x.beat?.runStart ?? firstStart));
@@ -4620,13 +5014,17 @@ async function executeIn(b, x, mcpBase) {
     /** @type {Awaited<ReturnType<typeof harness>> | undefined} */
     let firstRun;
     const run = async () => {
+      const money = spend?.now;
+      money?.spawned();
       const r = await start();
       if (!firstRun) firstRun = r;
+      // At once, on every way the run may have ended: the next claim and the report read it.
+      await money?.settle(runCost(r, adapter.parse(r.stdout, x.model, r.stderr), prompt));
       return r;
     };
     const dropNewSession = () => { if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true }); };
     // Before a second start: the same conditions as before the first, and an empty session store when the call made it new.
-    /** @param {string} check @returns {{ giveBack: string, noStrike?: boolean } | { fail: string } | { stopped: true } | { gone: true } | null} */
+    /** @param {string} check @returns {{ giveBack: string, noStrike?: boolean } | { fail: string } | { stopped: true } | { gone: true } | null | Promise<{ giveBack: string, noStrike?: boolean } | { stopped: true } | { gone: true } | null>} */
     const before = (check) => {
       if (x.beat?.gone.aborted) return { gone: true };
       if (x.signal?.aborted) return { stopped: true };
@@ -4636,7 +5034,18 @@ async function executeIn(b, x, mcpBase) {
       const late = x.late?.(Math.ceil(left / 1000));
       if (late) return { giveBack: late, noStrike: true };
       if (sessionDir && !resumeId) { rmSync(sessionDir, { recursive: true, force: true }); mkdirSync(sessionDir, { mode: 0o700 }); }
-      return null;
+      if (!spend) return null;
+      // The first start's money is settled: the second needs its own, and its cap in the arguments.
+      return (async () => {
+        const next = await reserveSpend(b.tier);
+        if ("held" in next) return { giveBack: next.held, noStrike: !next.fault };
+        spend.now = next;
+        try { await next.start(left); } catch (e) { return { giveBack: `the spending record could not be written: ${msg(e)}` }; }
+        if (x.beat?.gone.aborted) return { gone: true };
+        if (x.signal?.aborted) return { stopped: true };
+        c = command();
+        return null;
+      })();
     };
     const tried = (adapter.mcpStart || adapter.mcpStderr) && x.lease
       ? await runWithMcpRetry(run, (n) => probeMcp(server, n, secret, undefined, stops.length ? AbortSignal.any(stops) : undefined), { again: !resumeId, before, wait })
@@ -4676,7 +5085,7 @@ async function executeIn(b, x, mcpBase) {
     const kept = !!sessionDir && !!reply.sessionId && (!home || adapter.keepSession?.({ home, sessionDir, sessionId: reply.sessionId }) === true);
     if (sessionDir && kept) writePrivate(join(sessionsDir(), `${b.callId}.json`), { sessionId: reply.sessionId, dir: sessionDir, harness: adapter.id, at: Date.now(), ...(x.slot !== undefined && { slot: x.slot }) });
     else if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
-    return { r, reply, tools };
+    return { r, reply, tools, ...(spend && { capUsd: spend.now.cap }) };
   } finally {
     files?.close();
     if (home) rmSync(home, { recursive: true, force: true });
@@ -5022,7 +5431,7 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       if (down) { unexpected = down.problem; mcpDown = down.servers; }
       live?.end();
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
-      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, mcpDown, limit, lastText });
+      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, mcpDown, limit, lastText, spawned: p.pid !== undefined, laterTurn });
     };
     p.on("error", (e) => { stderr += String(e); done(-1); });
     p.on("close", done);
@@ -5198,19 +5607,136 @@ function loginEnded(p, state) {
   return 1;
 }
 
+/**
+ * Drops what the runner learned with its last harness login, once another is stored: the hold after a provider's refusal, the
+ * refused key and models, a `work` process's hold, the plan usage and the last report. The user's pause and the money spent stay.
+ */
+function forgetLogin() {
+  const { park, ...control } = readControl();
+  if (park) writeControl(control);
+  for (const f of [usageFile(), keyRefusedFile(), modelsRefusedFile()]) rmSync(f, { force: true });
+  updateHelperStatus(({ hold: _h, usage: _u, sent: _s, sentAt: _a, sentKey: _k, ...s }) => s);
+}
+
+/** Asks for one line on the terminal (input typed before is dropped). @param {string} q @returns {Promise<string>} */
+async function askLine(q) {
+  const stdin = process.stdin;
+  const drop = () => {};
+  stdin.setRawMode(true);
+  stdin.on("data", drop);
+  stdin.resume();
+  await sleep(50);
+  stdin.off("data", drop);
+  stdin.pause();
+  stdin.setRawMode(false);
+  const rl = createInterface({ input: stdin, output: process.stdout });
+  try { return (await new Promise((/** @type {(a: string) => void} */ r) => rl.question(q, r))).trim(); } finally { rl.close(); }
+}
+
+/** An amount in US dollars a spending limit may have, null for `none`; throws for anything else. @param {string | undefined} v @returns {number | null} */
+export function parseLimit(v) {
+  if (/^none$/i.test(v ?? "")) return null;
+  const n = /^\$?(\d{1,7}(?:\.\d{1,2})?)$/.exec(v ?? "")?.[1];
+  if (n === undefined || Number(n) < SPEND_LIMIT_MIN) throw new UsageError(`a spending limit is an amount in US dollars from ${SPEND_LIMIT_MIN}, such as 20 or 12.50, or none`);
+  return Number(n);
+}
+
+/** The limits with the changes made: null removes one. @param {SpendLimits} limits @param {{ day?: number | null, month?: number | null }} change @returns {SpendLimits} */
+const changedLimits = (limits, change) => Object.fromEntries(Object.entries({ ...limits, ...change }).filter(([, v]) => typeof v === "number"));
+
+/** Asks for both limits on the terminal, until at least one is set; an empty answer keeps the one there is. @param {SpendLimits} limits @returns {Promise<SpendLimits>} */
+async function askLimits(limits) {
+  for (;;) {
+    for (const [key, name] of /** @type {const} */ ([["day", "day"], ["month", "calendar month"]])) {
+      for (;;) {
+        const a = await askLine(`Spending limit per ${name} (UTC) in US dollars, or none [${limits[key] ?? "none"}]: `);
+        try { if (a) limits = changedLimits(limits, { [key]: parseLimit(a) }); break; } catch (e) { console.log(msg(e)); }
+      }
+    }
+    if (limits.day !== undefined || limits.month !== undefined) return limits;
+    console.log("At least one of the two is needed: without a limit the Task Runner takes no work with an API key.");
+  }
+}
+
+/** The limits in words, with the tiers that even an unused limit leaves too little for. @param {SpendLimits} limits */
+function limitsText(limits) {
+  const least = Math.min(limits.day ?? Infinity, limits.month ?? Infinity);
+  const never = /** @type {[Tier, number][]} */ (Object.entries(CALL_CAP_USD)).filter(([, cap]) => least < cap * CALL_CAP_SHARE);
+  return `spending limits (UTC): ${limits.day === undefined ? "no daily limit" : `${usd(limits.day)} a day`}, ${limits.month === undefined ? "no monthly limit" : `${usd(limits.month)} a month`}${never.length ? `; too low for calls of the ${never.map(([t, cap]) => `${t} tier, which need ${usd(cap * CALL_CAP_SHARE)}`).join(" and the ")}` : ""}`;
+}
+
+/** The value of option `name` in `argv`, undefined when it is not there. @param {string[]} argv @param {string} name */
+const optionOf = (argv, name) => { const i = argv.indexOf(name); return i < 0 ? undefined : argv[i + 1] ?? ""; };
+
+const API_KEY_USAGE = "usage: autocraft harness claude --api-key [--day-limit <usd>] [--month-limit <usd>]  (a Claude API key on stdin)";
+
+/** `harness claude --api-key`: stores a Claude API key from stdin with its spending limits, in place of any other Claude login. @param {string[]} argv */
+async function claudeApiKey(argv) {
+  if (argv.includes("--keychain") || argv.includes("--config-dir")) throw new UsageError("--api-key, --keychain and --config-dir are different logins: give one of them");
+  const known = new Set(["--api-key", "--day-limit", "--month-limit"]);
+  for (const [i, a] of argv.entries()) if (!known.has(a) && !["--day-limit", "--month-limit"].includes(argv[i - 1] ?? "")) throw new UsageError(API_KEY_USAGE);
+  const day = optionOf(argv, "--day-limit"), month = optionOf(argv, "--month-limit");
+  const given = { ...(day !== undefined && { day: parseLimit(day) }), ...(month !== undefined && { month: parseLimit(month) }) };
+  const key = await readSecret("Claude API key (from the Claude Console): ");
+  if (!key || /\s/.test(key)) throw new Error("no API key on stdin");
+  if (/^sk-ant-admin/.test(key)) throw new Error(`that is an Admin API key, which cannot run model calls: create an API key in the Claude Console and store it with ${API_KEY_COMMAND}`);
+  if (/^sk-ant-o[ar]t/.test(key)) throw new Error("that is a Claude login's token, not an API key: store a `claude setup-token` token with `autocraft harness claude`");
+  if (!key.startsWith("sk-ant-")) throw new Error(`that is not a Claude API key (they start with sk-ant-): copy one from the Claude Console and store it with ${API_KEY_COMMAND}`);
+  const cfg = loadConfig();
+  let limits = changedLimits(usesApiKey(cfg) ? spendLimits(cfg) : {}, given);
+  if (process.stdin.isTTY && process.stdout.isTTY && !Object.keys(given).length) limits = await askLimits(limits);
+  storeClaudeLogin({ claudeApiKey: key, ...(Object.keys(limits).length && { claudeSpend: limits }) });
+  const d = claudeAdapter.detect(loadConfig());
+  console.log(`stored the Claude API key; ${d.bin ? `claude ${d.version ?? "(version unknown)"} at ${d.bin}` : "claude was not found on PATH"}`);
+  console.log(Object.keys(limits).length ? limitsText(limits) : "no spending limit is set: the Task Runner takes no work before `autocraft runner spend-limit --day <usd>` or `--month <usd>`");
+  console.log("Its calls are billed to that account at API prices. Set a spend limit in the Claude Console too, and keep automatic reload off there when only free credits should be used.");
+  console.log("To run calls only for your own repositories, pick them under My repos in My settings on the Connect page.");
+}
+
+/** Stores a Claude login in place of any other, and forgets what the runner learned with the old one. @param {Partial<Config>} login */
+function storeClaudeLogin(login) {
+  const { claudeToken: _t, claudeConfigDir: _d, claudeAuth: _a, claudeKeychain: _k, claudeApiKey: _p, claudeSpend: _s, ...rest } = loadConfig();
+  saveConfig({ ...rest, harness: "claude", ...login });
+  forgetLogin();
+}
+
+/** `runner spend-limit [--day <usd>|none] [--month <usd>|none]`: sets the spending limits of the API key; without options asks for them on a terminal, else prints them. @param {string[]} argv */
+async function cmdSpendLimit(argv) {
+  const usage = "usage: autocraft runner spend-limit [--day <usd>|none] [--month <usd>|none]";
+  if (argv.length % 2 || argv.some((a, i) => i % 2 === 0 && a !== "--day" && a !== "--month")) throw new UsageError(usage);
+  const cfg = loadConfig();
+  if (!usesApiKey(cfg)) throw new Error(`spending limits apply to a Claude API key, and this Task Runner uses none: store one with ${API_KEY_COMMAND}`);
+  const day = optionOf(argv, "--day"), month = optionOf(argv, "--month");
+  const ask = !argv.length && !!process.stdin.isTTY && !!process.stdout.isTTY;
+  if (argv.length || ask) {
+    const limits = ask ? await askLimits(spendLimits(cfg)) : changedLimits(spendLimits(cfg), { ...(day !== undefined && { day: parseLimit(day) }), ...(month !== undefined && { month: parseLimit(month) }) });
+    if (!Object.keys(limits).length) throw new Error("at least one spending limit is needed: the Task Runner takes no work with an API key without one");
+    // Read again: the answers may have taken a while.
+    saveConfig({ ...loadConfig(), claudeSpend: limits });
+    const { park, ...control } = readControl();
+    if (park?.cap) writeControl(control);
+  }
+  const now = loadConfig();
+  console.log(Object.keys(spendLimits(now)).length ? limitsText(spendLimits(now)) : "no spending limit is set");
+  console.log(spendLine(now));
+  if (argv.length || ask) await checkReady(now);
+}
+
 /** @param {string[]} argv */
 async function cmdHarness(argv) {
   const id = argv[0];
   if (id === "codex") return codexLogin(argv.slice(1));
-  if (id !== "claude") throw new Error("usage: autocraft harness claude [--keychain]  (a `claude setup-token` token on stdin)\n       autocraft harness claude --config-dir [<dir>]\n       autocraft harness codex [--device-auth]");
-  const { claudeToken: _t, claudeConfigDir: _d, claudeAuth: _a, claudeKeychain: _k, ...rest } = loadConfig();
+  if (id !== "claude") throw new Error("usage: autocraft harness claude [--keychain]  (a `claude setup-token` token on stdin)\n       autocraft harness claude --config-dir [<dir>]\n       autocraft harness claude --api-key [--day-limit <usd>] [--month-limit <usd>]  (a Claude API key on stdin)\n       autocraft harness codex [--device-auth]");
+  // Never repeated in the message: the shell's history and the process list have it already.
+  if (argv.some((a) => a.includes("sk-ant-"))) throw new UsageError("a key or token is never given as an argument, where the shell's history and the process list keep it: revoke that one, and give the new one on stdin to `autocraft harness claude --api-key` (an API key) or `autocraft harness claude` (a setup-token)");
+  if (argv.some((a) => a === "--api-key" || a.startsWith("--api-key="))) return claudeApiKey(argv.slice(1));
   if (argv.includes("--keychain")) {
     // macOS: the access token of the user's own Claude Code login, read from the Keychain before each call.
     if (process.platform !== "darwin") throw new Error("--keychain reads Claude Code's login from the macOS Keychain; elsewhere use --config-dir or a setup-token");
     const item = claudeKeychainItem();
     if (!keychainCredential()) throw new Error(`no Claude Code login in the Keychain item "${item.service}" (account ${item.account}): sign in to Claude Code first`);
     // The item is recorded now: a later shell with another CLAUDE_CONFIG_DIR must not switch to a different login.
-    saveConfig({ ...rest, harness: "claude", claudeAuth: "keychain", claudeKeychain: item });
+    storeClaudeLogin({ claudeAuth: "keychain", claudeKeychain: item });
     console.log(`the helper reads the Claude login from the Keychain item "${item.service}" before each call; it never refreshes it, so use Claude Code now and then, or store a setup-token instead`);
     return;
   }
@@ -5221,14 +5747,16 @@ async function cmdHarness(argv) {
     const dir = resolve(given && !given.startsWith("-") ? given : process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"));
     const o = readClaudeCredentials(dir)?.claudeAiOauth;
     if (typeof o?.accessToken !== "string" || typeof o.expiresAt !== "number") throw new Error(`no Claude login in ${dir}/.credentials.json: run claude with CLAUDE_CONFIG_DIR=${dir} and log in`);
-    saveConfig({ ...rest, harness: "claude", claudeConfigDir: dir });
+    storeClaudeLogin({ claudeConfigDir: dir });
     const d = claudeAdapter.detect(loadConfig());
     console.log(`using the Claude login in ${dir} (its access token is valid for ${Math.max(0, Math.round((o.expiresAt - Date.now()) / 60_000))} more minutes; claude refreshes it whenever it runs)${d.bin ? `; claude ${d.version ?? "(version unknown)"} at ${d.bin}` : "; claude was not found on PATH"}`);
     return;
   }
   const token = await readSecret("Claude token (from `claude setup-token`): ");
   if (!token || /\s/.test(token)) throw new Error("no token on stdin");
-  saveConfig({ ...rest, harness: "claude", claudeToken: token });
+  if (/^sk-ant-admin/.test(token)) throw new Error(`that is an Admin API key, which cannot run model calls: store a \`claude setup-token\` token with \`autocraft harness claude\`, or an API key with ${API_KEY_COMMAND}`);
+  if (/^sk-ant-api/.test(token)) throw new Error(`that is a Claude API key, not a setup-token: store it with ${API_KEY_COMMAND}, which bills its calls at API prices`);
+  storeClaudeLogin({ claudeToken: token });
   const d = claudeAdapter.detect(loadConfig());
   console.log(d.bin ? `stored the Claude token; claude ${d.version ?? "(version unknown)"} at ${d.bin}` : "stored the Claude token; claude was not found on PATH");
 }
@@ -5259,7 +5787,10 @@ async function codexLogin(argv) {
   });
   if (!codexCallAuth(codexAuth())) throw new Error("this kind of Codex login cannot run calls: log in with a ChatGPT account");
   rmSync(codexRefusedFile(), { force: true });
-  saveConfig({ ...loadConfig(), harness: "codex" });
+  // A Claude API key is not kept for later: it costs money, and every form of `harness claude` stores a login anew.
+  const { claudeApiKey: _p, claudeSpend: _s, ...cfg } = loadConfig();
+  saveConfig({ ...cfg, harness: "codex" });
+  forgetLogin();
   console.log(`logged Codex in for the helper (its own login in ${codexHome()}); harness set to codex ${version}`);
   // Another account may have other models.
   const why = await refreshCodexModels(bin, version, true);
@@ -5854,40 +6385,48 @@ async function cmdStatus() {
   const cfg = loadConfig();
   const st = await checkReady(cfg);
   const s = readHelperStatus(), c = readControl();
-  console.log(st.readiness === "ready" ? "ready: claims calls" : heldLine(st));
+  console.log(st.readiness === "ready" ? (st.full ? `ready, no free slot until a running call ends: ${st.full}` : "ready: claims calls") : heldLine(st));
   for (const n of st.adapter?.modelNotes?.(cfg) ?? []) console.log(n);
+  const key = usesApiKey(cfg);
+  if (key) {
+    for (const [t, why] of Object.entries(st.adapter?.missingModels?.(cfg) ?? {})) console.log(`no calls of the ${t} tier: ${why}`);
+    console.log("login: API key, billed at API prices");
+    console.log(Object.keys(spendLimits(cfg)).length ? limitsText(spendLimits(cfg)) : "no spending limit is set");
+    console.log(spendLine(cfg));
+  }
   const u = s.usage;
   /** @param {string} name @param {UsageWindow | null | undefined} w */
   const win = (name, w) => (w ? `${name} ${Math.round(w.usedPercent)}% used${w.resetsAt ? `, resets ${clock(Date.parse(w.resetsAt))}` : ""}` : `${name} not reported`);
-  if (u) console.log(`usage: ${win("5-hour", u.fiveHour)}; ${win("weekly", u.weekly)} (read ${clock(Date.parse(u.at))})`);
+  if (u && !key) console.log(`usage: ${win("5-hour", u.fiveHour)}; ${win("weekly", u.weekly)} (read ${clock(Date.parse(u.at))})`);
   const server = s.serverReserve;
-  console.log(`reserve kept free: 5-hour ${st.reserve.fiveHour}%, weekly ${st.reserve.weekly}%${server ? "" : " (not heard from the server yet: the default)"}`);
+  if (!key) console.log(`reserve kept free: 5-hour ${st.reserve.fiveHour}%, weekly ${st.reserve.weekly}%${server ? "" : " (not heard from the server yet: the default)"}`);
   if (s.update) console.log(`updated from ${s.update.from} to ${s.update.to} at ${clock(s.update.at)}`);
   if (s.updateAvailable) console.log(`update to ${s.updateAvailable.version} pending: ${s.updateAvailable.reason}`);
   console.log(s.updateSource ? `${updateSourceLine(s.updateSource.path)} (checked ${clock(s.updateSource.at)})` : "update source: not checked yet (`autocraft doctor` checks it)");
   if (c.pause) console.log(`paused ${c.pause.until === null ? "until `autocraft runner resume`" : `until ${clock(c.pause.until)}`}`);
-  if (c.park) console.log(`held after a refusal ${c.park.until === null ? "until a usage reading shows headroom" : `until ${clock(c.park.until)}`}: ${c.park.reason}`);
+  if (c.park) console.log(`held after a ${c.park.cap ? "call at its spending cap" : "refusal"} ${c.park.until === null ? "until a usage reading shows headroom" : `until ${clock(c.park.until)}`}: ${c.park.reason}`);
   if (s.awake && alive(s.awake.pid) && alive(s.awake.runner)) console.log(`keeping the Mac awake (idle and system sleep) since ${clock(s.awake.since)} while calls run; the display may sleep`);
   console.log(`status file: ${helperStatusFile()}`);
   return st.readiness === "ready" ? 0 : 3;
 }
 
-/** Pauses the helper until the reset of the window that holds it (the 5-hour window when none does), or until `resume` when no reset is known. */
+/** Pauses the helper until the reset of the window that holds it (the 5-hour window when none does), or until `resume` when no reset is known or the login is an API key, which has no window. */
 async function cmdPause() {
   const cfg = loadConfig();
   const st = await checkReady(cfg, { send: false });
   const r = st.reading;
   const fiveHour = r && !("error" in r) ? r.windows.filter((w) => w.kind === "five_hour" && w.resetsAt !== null).map((w) => /** @type {number} */ (w.resetsAt)).sort((a, b) => b - a)[0] : undefined;
-  const until = st.readiness === "quota-held" && st.until !== null ? st.until : st.readiness === "paused" ? (readControl().pause?.until ?? null) : fiveHour ?? null;
+  const until = usesApiKey(cfg) ? null : st.readiness === "quota-held" && st.until !== null ? st.until : st.readiness === "paused" ? (readControl().pause?.until ?? null) : fiveHour ?? null;
   writeControl({ ...readControl(), pause: { until, at: Date.now() } });
   await checkReady(cfg);
   console.log(until === null ? "paused until `autocraft runner resume` (no reset time is known)" : `paused until ${clock(until)}, or \`autocraft runner resume\``);
 }
 
-/** Ends a pause, a hold after a provider's refusal, and a `work` process's hold; the usage still decides. */
+/** Ends a pause, a hold after a provider's refusal (of an API key or one of its models too), and a `work` process's hold; the usage or the spending limits still decide. */
 async function cmdResume() {
   const { pause: _p, park: _k, ...rest } = readControl();
   writeControl(rest);
+  for (const f of [keyRefusedFile(), modelsRefusedFile()]) rmSync(f, { force: true });
   clearHold();
   const st = await checkReady(loadConfig());
   console.log(st.readiness === "ready" ? "resumed: ready" : `resumed; ${heldLine(st)}`);
@@ -5927,10 +6466,12 @@ async function cmdTry(argv) {
   if (adapter.prepare && d.bin && d.version && d.loggedIn) { const why = await adapter.prepare(cfg, d.bin, d.version); if (why) throw new Error(why); }
   const t = adapter.tokenFor ? adapter.tokenFor(cfg, capOf(b)) : { token: adapter.token(cfg) ?? "" };
   if ("problem" in t) throw new Error(t.problem);
-  const token = t.token;
+  const token = t.token, apiKey = "apiKey" in t && t.apiKey === true;
+  const unready = apiKey ? keyProblem(cfg, d.version) : null;
+  if (unready) throw new Error(unready);
   if (!d.bin || !token) throw new Error(`${adapter.id} binary or login missing`);
   const model = adapter.models(cfg)[b.tier];
-  if (!model) throw new Error(`no ${adapter.id} model for the ${b.tier} tier${adapter.missingModels ? `: ${adapter.missingModels(cfg)[b.tier]}` : ""}`);
+  if (!model) throw new Error(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`);
   const mac = process.platform === "darwin";
   const held = mac ? (() => { const n = i >= 0 ? Number(argv[i + 1]) : 0; const r = Number.isInteger(n) ? takeSlot(slotBase(), n) : null; if (!r) throw new Error(`slot ${argv[i + 1] ?? 0} is busy or not a slot number`); return { n, release: r }; })() : null;
   const root = held ? slotRoot(slotBase(), held.n) : "";
@@ -5938,7 +6479,7 @@ async function cmdTry(argv) {
   const taskDir = newTaskDir("try");
   secretsInUse.add(token);
   try {
-    const out = await execute({ ...b, callId: 0, resume: undefined }, { adapter, bin: d.bin, token, model, taskDir, lease: null, root, ...(held && { slot: held.n }) });
+    const out = await execute({ ...b, callId: 0, resume: undefined }, { adapter, bin: d.bin, token, ...(apiKey && { apiKey }), model, taskDir, lease: null, root, ...(held && { slot: held.n }) });
     if ("giveBack" in out || "fail" in out) { console.log(JSON.stringify(out)); return 1; }
     console.log(redact(JSON.stringify({ exit: out.r.code, timedOut: out.r.timedOut, ...out.reply, tools: out.tools.length, stderr: out.r.stderr.trim().slice(-2000) }, null, 2)));
     return out.reply.ok ? 0 : 1;
@@ -5980,10 +6521,16 @@ async function cmdDoctor() {
     const r = spawnSync(c.cmd, c.args, { env: c.env, encoding: "utf8", timeout: 30_000, ...("cwd" in c && { cwd: c.cwd }) });
     check(r.status === 0, r.status === 0 ? `${adapter.id} runs inside the sandbox` : `${adapter.id} does not run inside the sandbox: ${redact((r.stderr || "").trim()).slice(0, 200)}`);
   }
-  if (adapter.id === "claude" && cfg.claudeAuth === "keychain") {
+  if (adapter.id === "claude" && cfg.claudeAuth === "keychain" && !usesApiKey(cfg)) {
     const item = keychainItemOf(cfg), k = keychainCredential(item);
     const left = k?.expiresAt ? Math.round((k.expiresAt - Date.now()) / 60_000) : null;
     check(!!k && (left === null || left > 0), k ? `claude login from the Keychain (${item.service}), access token ${left === null ? "without an expiry" : left > 0 ? `valid for ${left} min` : "expired: use Claude Code once to refresh it"}` : `no Claude login in the Keychain item "${item.service}" (account ${item.account}): sign in to Claude Code, or store a setup-token`);
+  } else if (usesApiKey(cfg)) {
+    const why = keyProblem(cfg, d.version);
+    check(!why, why ?? `claude login: API key, billed at API prices; ${limitsText(spendLimits(cfg))}`);
+    if (why) console.log("       claude login: API key");
+    const spend = spendNow(cfg, []);
+    if (spend.reading) console.log(`       ${spendLine(cfg)}`); else check(false, spend.verdict.ok ? "" : spend.verdict.reason);
   } else if (adapter.id === "claude" && cfg.claudeConfigDir && mac) check(false, CLAUDE_CONFIG_DIR_MACOS);
   else {
     check(d.loggedIn, d.loggedIn ? `${adapter.id} login stored` : `no ${adapter.id} login: run \`autocraft harness ${adapter.id}\``);
@@ -6062,7 +6609,8 @@ function sandboxProbe() {
  * @property {string | null} claudeDir  the Claude config directory the runner is set to read, when it is not the default one
  * @property {string | null} otherClaude  a Claude Code binary that is not on PATH and not usable as it is (snap, VS Code's own copy)
  * @property {"set" | "available" | "none"} harnessLogin  the runner has a harness login / one can be taken over (~/.claude, the Keychain) / none
- * @property {"token" | "config-dir" | "keychain" | null} claudeLogin  the kind of Claude login the runner is set to (a stored setup-token counts as "token" whatever else is set)
+ * @property {"api-key" | "token" | "config-dir" | "keychain" | null} claudeLogin  the kind of Claude login the runner is set to (a stored API key counts first, then a setup-token, whatever else is set)
+ * @property {boolean} [spendLimit]  the stored API key has a spending limit
  * @property {boolean} loggedIn  the runner has an approved server credential (for `server`, when that is given)
  * @property {string | null} loggedInTo  the dashboard the runner's credential belongs to
  * @property {string | null} server  the dashboard URL given to setup
@@ -6071,8 +6619,9 @@ function sandboxProbe() {
 
 /**
  * One step of `setup`: a problem and how to fix it; `cmd` is a shell command, absent when only the user can fix it.
- * `defaultNo`: the command runs sudo or downloads and runs an installer, so only a typed yes runs it.
- * @typedef {{ id: string, problem: string, fix: string, cmd?: string, defaultNo?: boolean }} SetupStep
+ * `defaultNo`: the command runs sudo, downloads and runs an installer or costs money, so only a typed yes runs it. `byHand`: the
+ * command asks for something only the user has (an API key, an amount), so `--yes` never runs it.
+ * @typedef {{ id: string, problem: string, fix: string, cmd?: string, defaultNo?: boolean, byHand?: boolean }} SetupStep
  */
 
 /** The install command of each package manager, for the packages given. */
@@ -6146,6 +6695,10 @@ export function setupSteps(f) {
     const why = f.otherClaude ? ` (${f.otherClaude} cannot be used: it is not a standalone binary at a fixed path)` : "";
     out.push({ id: "harness-bin", problem: `claude not found on PATH${why}`, fix: "Download Claude Code's native installer from claude.ai and run it; it installs into ~/.local/bin (no sudo).", cmd: CLAUDE_INSTALL, defaultNo: true });
   }
+  else if (f.claudeLogin === "api-key" && f.harness === "claude") {
+    if (f.harnessLogin === "none") out.push({ id: "harness-key", problem: "the provider refused the stored Claude API key", fix: "Paste a working one from the Claude Console.", cmd: `${f.me} harness claude --api-key`, byHand: true });
+    else if (!f.spendLimit) out.push({ id: "spend-limit", problem: "the Claude API key has no spending limit, so the runner takes no work", fix: "Set a limit per day, per calendar month or both, in US dollars.", cmd: `${f.me} runner spend-limit`, byHand: true });
+  }
   else if (f.harnessLogin === "available") {
     out.push(mac
       ? { id: "harness-login", problem: "no harness login chosen", fix: "Use Claude Code's own login from the Keychain.", cmd: `${f.me} harness claude --keychain` }
@@ -6160,6 +6713,12 @@ export function setupSteps(f) {
     });
     else out.push({ id: "claude-signin", problem: "Claude Code is not signed in", fix: "Start Claude Code, sign in, then type /exit; setup goes on.", cmd: `${f.claudeDir ? `CLAUDE_CONFIG_DIR=${shq(f.claudeDir)} ` : ""}${shq(f.claudeBin ?? "claude")}` });
   }
+  // After the step for a subscription login: offered when that one was declined or did not lead to a login.
+  if (f.harness === "claude" && f.harnessBin && !f.codexProblem && f.harnessLogin !== "set" && f.claudeLogin !== "api-key") out.push({
+    id: "harness-api-key", problem: "still no Claude login: a Claude API key is another way to sign in",
+    fix: "Paste an API key from the Claude Console and set a spending limit. Its calls are billed to that account at API prices. Set a spend limit in the Console too, and keep automatic reload off there when only free credits should be used.",
+    cmd: `${f.me} harness claude --api-key`, defaultNo: true, byHand: true,
+  });
   if (!f.loggedIn) {
     const other = f.server && f.loggedInTo && f.loggedInTo !== f.server;
     if (f.server) out.push({ id: "login", problem: other ? `logged in to ${f.loggedInTo}, not to ${f.server}` : "not logged in to a dashboard", fix: `Log in to ${f.server}${other ? ` (this replaces the login to ${f.loggedInTo})` : ""}, then approve the code on its Connect page. With a credential from Add Task Runner there (or \`/autocraft runner connect\` in Discord), run \`autocraft login ${f.server} --stdin --runner\` and paste it instead.`, cmd: `${f.me} login ${shq(f.server)} --runner` });
@@ -6222,6 +6781,7 @@ function setupFacts(server, without) {
   let harnessLogin = "none";
   // A login chosen before counts only while it still gives a token (its credentials file or Keychain item may be gone).
   if (adapter.id === "codex") harnessLogin = d.loggedIn ? "set" : "none";
+  else if (usesApiKey(cfg)) harnessLogin = keyRefused(cfg) ? "none" : "set";
   else if (cfg.claudeConfigDir || cfg.claudeAuth === "keychain" || cfg.claudeToken) harnessLogin = d.loggedIn ? "set" : "none";
   else if (process.platform === "darwin" ? keychainItemExists() : typeof readClaudeCredentials(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"))?.claudeAiOauth?.accessToken === "string") harnessLogin = "available";
   return {
@@ -6229,7 +6789,8 @@ function setupFacts(server, without) {
     sandbox: probe ? (probe.ok ? "ok" : "failed") : null, sandboxError: probe?.error ?? "",
     userns: read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") === "1", bwrapProfile: existsSync(BWRAP_PROFILE),
     harness: adapter.id === "codex" ? "codex" : "claude", harnessBin: !!d.bin, codexProblem: without ?? ((d.version && adapter.unaudited?.(d.version)) || null), otherClaude, harnessLogin,
-    claudeLogin: cfg.claudeToken ? "token" : cfg.claudeConfigDir ? "config-dir" : cfg.claudeAuth === "keychain" ? "keychain" : null,
+    claudeLogin: usesApiKey(cfg) ? "api-key" : cfg.claudeToken ? "token" : cfg.claudeConfigDir ? "config-dir" : cfg.claudeAuth === "keychain" ? "keychain" : null,
+    spendLimit: Object.keys(spendLimits(cfg)).length > 0,
     claudeBin: adapter.id === "claude" ? d.bin : null,
     claudeDir: cfg.claudeConfigDir && resolve(cfg.claudeConfigDir) !== resolve(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude")) ? cfg.claudeConfigDir : null,
     loggedIn: !!cfg.server && !!credentialOf(cfg) && (!server || cfg.server === server), loggedInTo: cfg.server && credentialOf(cfg) ? cfg.server : null, server,
@@ -6243,26 +6804,14 @@ function setupFacts(server, without) {
  * @param {string} q @param {boolean} dflt
  */
 async function confirm(q, dflt) {
-  const stdin = process.stdin;
-  const drop = () => {};
-  stdin.setRawMode(true);
-  stdin.on("data", drop);
-  stdin.resume();
-  await sleep(50);
-  stdin.off("data", drop);
-  stdin.pause();
-  stdin.setRawMode(false);
-  const rl = createInterface({ input: stdin, output: process.stdout });
-  try {
-    const a = (await new Promise((r) => rl.question(q, r))).trim();
-    return a ? /^(y|yes)$/i.test(a) : dflt;
-  } finally { rl.close(); }
+  const a = await askLine(q);
+  return a ? /^(y|yes)$/i.test(a) : dflt;
 }
 
 /**
  * `setup [<dashboard URL>] [--yes]`: finds what this machine lacks (bubblewrap, git, tar, the AppArmor rule bubblewrap needs on
  * Ubuntu, Claude Code, its login, the dashboard login), shows the command that adds each and runs it when the user agrees
- * (`--yes`: without asking), then runs doctor. Without a terminal and without --yes it only lists the commands.
+ * (`--yes`: without asking, except a step only the user can answer), then runs doctor. Without a terminal and without --yes it only lists the commands.
  * @param {string[]} argv
  */
 async function cmdSetup(argv) {
@@ -6289,7 +6838,7 @@ async function cmdSetup(argv) {
     console.log(`\nmissing: ${step.problem}\n  ${step.fix}`);
     if (!step.cmd) continue;
     console.log(`  $ ${step.cmd}`);
-    if (!yes && !(ask && await confirm(`  Run it now? ${step.defaultNo ? "[y/N]" : "[Y/n]"} `, !step.defaultNo))) continue;
+    if (yes ? step.byHand : !(ask && await confirm(`  Run it now? ${step.defaultNo ? "[y/N]" : "[Y/n]"} `, !step.defaultNo))) continue;
     const r = spawnSync("sh", ["-c", step.cmd], { stdio: "inherit" });
     if (r.status !== 0) console.log(`  that ended with exit code ${r.status ?? r.signal}`);
   }
@@ -7369,7 +7918,7 @@ async function cmdCall(argv) {
   return printResult(await client.call(tool.name, args), json);
 }
 
-/** `runner status | logs | pause | resume | reserve`. @param {string[]} argv */
+/** `runner status | logs | pause | resume | reserve | spend-limit`. @param {string[]} argv */
 async function cmdRunner(argv) {
   const [action, ...rest] = argv;
   switch (action) {
@@ -7378,6 +7927,7 @@ async function cmdRunner(argv) {
     case "pause": await cmdPause(); return 0;
     case "resume": await cmdResume(); return 0;
     case "reserve": return await cmdConfig(["reserve", ...rest]);
+    case "spend-limit": await cmdSpendLimit(rest); return 0;
     case undefined: console.log(commandHelp(["runner"])); return 0;
     default: throw new UsageError(usageHint(`no command runner ${action}`, ["runner"]));
   }
@@ -7418,15 +7968,17 @@ const LOCAL_SETUP = [
   { topic: "runner", path: ["login"], line: "login <url> --stdin", summary: "store a credential read from stdin: the client id and secret a Task Runner on the Connect page shows, or an older single token" },
   { topic: "runner", path: ["harness"], line: "harness claude [--keychain]", summary: "store a `claude setup-token` token from stdin; --keychain: Claude Code's login (macOS)" },
   { topic: "runner", path: ["harness"], line: "harness claude --config-dir [<dir>]", summary: "use a Claude config directory's login (default ~/.claude; Linux)" },
+  { topic: "runner", path: ["harness"], line: "harness claude --api-key [--day-limit <usd>] [--month-limit <usd>]", summary: "store a Claude API key from stdin with its spending limits: calls are billed to its account at API prices" },
   { topic: "runner", path: ["harness"], line: "harness codex [--device-auth]", summary: "log Codex in for the runner: its own copy of Codex, its own CODEX_HOME (not your ~/.codex)" },
   { topic: "runner", path: ["setup"], line: "setup [<url>] [--yes]", summary: "find what this machine lacks and install it, asking first; then doctor" },
   { topic: "runner", path: ["doctor"], line: "doctor", summary: "check platform, sandbox, harness, login and server" },
   { topic: "runner", path: ["update"], line: "update", summary: "replace this file with the server's current runner" },
   { topic: "runner", path: ["service"], line: "service install | uninstall | status", summary: "run `work` as a systemd user unit (Linux) or launchd agent (macOS)" },
-  { topic: "runner", path: ["runner"], line: "runner status", summary: "whether the runner claims now, with plan usage, reserve and pause" },
+  { topic: "runner", path: ["runner"], line: "runner status", summary: "whether the runner claims now, with plan usage and reserve (an API key: spend and limits) and pause" },
   { topic: "runner", path: ["runner"], line: "runner logs [-n N] [-f]", summary: "the service's log (journalctl on Linux, service.log on macOS)" },
-  { topic: "runner", path: ["runner"], line: "runner pause | resume", summary: "claim nothing until the plan window resets; resume ends a pause or a hold" },
+  { topic: "runner", path: ["runner"], line: "runner pause | resume", summary: "claim nothing until the plan window resets (an API key: until resume); resume ends a pause or a hold" },
   { topic: "runner", path: ["runner"], line: "runner reserve <5h> <weekly>", summary: "set how much of each plan window is kept free (percent); the same as `settings set --reserve`", example: "autocraft runner reserve 20 10" },
+  { topic: "runner", path: ["runner"], line: "runner spend-limit [--day <usd>|none] [--month <usd>|none]", summary: "set what a Claude API key may spend per day and calendar month (UTC, US dollars); alone it asks on a terminal, else prints the limits and the spend", example: "autocraft runner spend-limit --day 20 --month 200" },
 ];
 /** @type {readonly LocalCommand[]} */
 const LOCAL_TAIL = [
@@ -7637,7 +8189,8 @@ function helpAllText() {
   const notes = `login --answer also asks to send commands; --no-agent asks for no Agent access; --runner logs in a Task Runner.
 
 The runner claims only while every plan window keeps more than the reserve free (set per user on the
-dashboard, default 20%), and holds whenever it cannot read the usage.
+dashboard, default 20%), and holds whenever it cannot read the usage. With a Claude API key it
+claims only while its spending limits leave enough for a call.
 
 Config: ${"$XDG_CONFIG_HOME"}/autocraft-runner/config.json, the credential in credentials.json beside it
 (mode 0600); "tiers" maps top/mid/small to models (Claude defaults to opus, sonnet and haiku;

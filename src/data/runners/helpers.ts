@@ -8,7 +8,7 @@ import { scaled } from "../../remote/time-scale.ts";
 import { DEFAULT_MAX_CALLS, MAX_CALLS_MAX } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
 import { holdsCredentialsExpr } from "../access/fragments.ts";
-import type { HelperInfo, HelperStatus, LowerLogin, Machine, Readiness, Reserve, RunnerRow, Role, Tier } from "./types.ts";
+import type { HelperInfo, HelperStatus, LowerLogin, Machine, Readiness, Reserve, RunnerRow, Role, SpendReading, Tier } from "./types.ts";
 
 /** A status this old no longer counts: one report interval and a minute of slack. */
 export const STATUS_FRESH_MS = scaled((STATUS_EVERY_S + 60) * 1000);
@@ -26,7 +26,7 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   const q = queryDb(db);
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
-      "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
+      "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.spend", "h.reported_at", "h.slots", "h.busy",
       "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "t.restricted", "t.task_runner"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
@@ -55,7 +55,7 @@ export function runnerRowOf(r: Credential): RunnerRow {
     tokenId: Number(r.id), login: r.login, role: restricted ? null : (r.role as Role | null) ?? null, ...(restricted && { restricted: true as const }), label: r.label, machine: json<Machine | null>(r.machine ?? r.token_machine, null), helperVersion: r.helper_version ?? null,
     createdAt: r.created_at, expiresAt: r.expires_at, canAgent: Number(r.can_agent) === 1, canAnswer: Number(r.can_answer) === 1,
     readiness: has ? (r.readiness as Readiness) : null, until: has ? r.until : null, reason: has ? r.reason : null, harness: has ? r.harness : null,
-    models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null,
+    models: has ? json<Partial<Record<Tier, string>>>(r.models, {}) : {}, reserve: has ? json<Reserve | null>(r.reserve, null) : null, usage: has ? json<unknown>(r.usage, null) : null, spend: has ? json<SpendReading | null>(r.spend, null) : null,
     reportedAt: reported, slots: r.slots === null ? null : Number(r.slots), busy: r.busy === null ? null : Number(r.busy), lastError: has ? r.last_error : null,
     idleClaimAt: r.idle_claim_at === null ? null : Number(r.idle_claim_at), idleTiers: json<Tier[] | null>(r.idle_tiers, null),
     loginRenewsAt: r.login_renews_at === null ? null : Number(r.login_renews_at), interactiveLane: has && r.interactive_lane !== null ? Number(r.interactive_lane) === 1 : null,
@@ -69,12 +69,12 @@ export async function saveHelperStatus(db: Db, tokenId: number, login: string, s
   await q.run(q.k.insertInto("main.remote_helpers")
     .values({
       token_id: tokenId, login, readiness: s.readiness, until: s.until ?? null, reason: s.reason ?? null, harness: s.harness, models: JSON.stringify(s.models),
-      reserve: JSON.stringify(s.reserve), usage: s.usage ? JSON.stringify(s.usage) : null, reported_at: now, slots: s.slots, busy: s.busy,
+      reserve: JSON.stringify(s.reserve), usage: s.usage ? JSON.stringify(s.usage) : null, spend: s.spend ? JSON.stringify(s.spend) : null, reported_at: now, slots: s.slots, busy: s.busy,
       last_error: s.lastError ? JSON.stringify(s.lastError) : null, helper_version: s.helperVersion ?? null, machine: s.machine ? JSON.stringify(s.machine) : null,
       interactive_lane: s.interactiveLane === undefined ? null : s.interactiveLane ? 1 : 0,
     })
     .onConflict((oc) => oc.column("token_id").doUpdateSet((eb) => ({
-      ...kx.excluded(["login", "readiness", "until", "reason", "harness", "models", "reserve", "usage", "reported_at", "slots", "busy", "last_error", "interactive_lane"])(eb),
+      ...kx.excluded(["login", "readiness", "until", "reason", "harness", "models", "reserve", "usage", "spend", "reported_at", "slots", "busy", "last_error", "interactive_lane"])(eb),
       helper_version: eb.fn.coalesce("excluded.helper_version", "main.remote_helpers.helper_version"),
       machine: eb.fn.coalesce("excluded.machine", "main.remote_helpers.machine"),
     }))));
@@ -146,7 +146,7 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
     const seen = Math.max(row.reportedAt ?? -Infinity, used ?? -Infinity);
     const info: HelperInfo = {
       tokenId: row.tokenId, label: row.label, readiness: row.readiness, until: row.until, reason: row.reason, fresh: row.reportedAt !== null && now - row.reportedAt <= STATUS_FRESH_MS,
-      lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, reserve: row.reserve, usage: row.usage, slots: row.slots,
+      lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, reserve: row.reserve, usage: row.usage, spend: row.spend ?? null, slots: row.slots,
       machine: row.machine, helperVersion: row.helperVersion, createdAt: row.createdAt, expiresAt: row.expiresAt, canAgent: row.canAgent, canAnswer: row.canAnswer,
       cooledUntil: c && row.readiness !== "cooled-off" ? new Date(Number(c.until)).toISOString() : null, cooledReason: c && row.readiness !== "cooled-off" ? c.reason : null,
       busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls, taskRunner: taskRunnerOf(r),

@@ -4,7 +4,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
 import { useApi, useQuery } from "../../api/client";
 import { useUser } from "../../shell/UserContext";
-import type { HelperReadiness, LoginScopes, RunnerInfo, UsageWindow } from "../../api/types";
+import type { HelperReadiness, LoginScopes, RunnerInfo, SpendWindow, UsageWindow } from "../../api/types";
 import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
@@ -15,7 +15,7 @@ import { Block } from "../../ui/molecules/Block";
 import { CheckRow } from "../../ui/molecules/CheckRow";
 import { CodeBlock } from "../../ui/molecules/CodeBlock";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
-import { clock, day, nowMs } from "../../lib/format";
+import { clock, day, money, nowMs } from "../../lib/format";
 import { useWrite } from "../../lib/hooks";
 import { harnessLabel, modelLabel } from "../../lib/modelLabel";
 import { cn } from "../../ui/cn";
@@ -51,6 +51,15 @@ const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
     "login-refresh": { text: until("Waiting for login refresh"), tone: "warn" },
   };
   return map[h.readiness];
+};
+
+/**
+ * What a Claude API key spent in the current period, of its limit when it has one. A reading whose period has ended (the runner last
+ * reported on an earlier UTC day or month) counts nothing for the current one: no spend since is known.
+ */
+const spent = (w: SpendWindow) => {
+  const now = Date.parse(w.resetsAt) > nowMs() ? w.usedUsd : 0;
+  return w.limitUsd === null ? money(now) : t("{used} of {limit}", { used: money(now), limit: money(w.limitUsd) });
 };
 
 const used = (w: UsageWindow | null | undefined) => (w ? `${Math.round(w.usedPercent)}%` : "–");
@@ -340,7 +349,11 @@ function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean
               r.machine?.hostname,
               r.machine && platform(r.machine.platform),
               r.helperVersion && <span className="num">{r.helperVersion}</span>,
-              r.usage && (
+              r.spend && t("API key"),
+              r.spend && <span className="num">{t("today {spent}", { spent: spent(r.spend.day) })}</span>,
+              r.spend && <span className="num">{t("this month {spent}", { spent: spent(r.spend.month) })}</span>,
+              r.spend && t("estimate"),
+              !r.spend && r.usage && (
                 <span className="num" title="Plan used: 5-hour window, weekly">
                   5h {used(r.usage.fiveHour)} · week {used(r.usage.weekly)}
                 </span>
@@ -390,6 +403,7 @@ function RunnerRow({ r, answering, canAdd }: { r: RunnerInfo; answering: boolean
       {open && (
         <div className="space-y-3 border-t border-line px-3 py-3">
           {r.fresh && r.readiness !== "ready" && r.reason && <p className="text-xs text-ink/65">{r.reason}</p>}
+          {r.spend && <p className="text-xs text-ink/65">{t("Calls are billed to the API key's account. The spend is Claude Code's estimate by UTC day and month; the bill can differ. Change the limits on the machine with")} <span className="code">autocraft runner spend-limit</span></p>}
           <MaxCallsField r={r} name={name} onSaved={setMaxSaved} />
           <div className="text-xs text-ink/55">
             {dotted([

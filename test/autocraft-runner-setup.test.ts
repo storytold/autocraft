@@ -50,10 +50,10 @@ test("a sandbox blocked by AppArmor gets Ubuntu's bwrap-userns-restrict profile;
   assert.deepEqual(steps({ sandbox: "failed", userns: false }).map((x) => [x.id, x.cmd]), [["sandbox", undefined]]);
 });
 
-test("only steps that run sudo or an installer default to no", () => {
+test("only steps that run sudo, an installer or cost money default to no", () => {
   const no = (f: Partial<H.SetupFacts>) => steps(f).map((x) => [x.id, !!x.defaultNo]);
   assert.deepEqual(no({ missing: ["git"], sandbox: "failed", userns: true, harnessBin: false }), [["packages", true], ["apparmor", true], ["harness-bin", true]]);
-  assert.deepEqual(no({ platform: "darwin", missing: ["git"], pkg: null, harnessLogin: "available", loggedIn: false, server: "https://a.example" }), [["packages", true], ["harness-login", false], ["login", false]]);
+  assert.deepEqual(no({ platform: "darwin", missing: ["git"], pkg: null, harnessLogin: "available", loggedIn: false, server: "https://a.example" }), [["packages", true], ["harness-login", false], ["harness-api-key", true], ["login", false]]);
 });
 
 test("a missing claude is installed with the native installer; a snap or VS Code copy is named but not used", () => {
@@ -66,17 +66,30 @@ test("a missing claude is installed with the native installer; a snap or VS Code
 });
 
 test("the harness login: sign in first, then take over the login of the platform", () => {
-  assert.deepEqual(steps({ harnessLogin: "none" }).map((s) => [s.id, s.cmd]), [["claude-signin", "/home/u/.local/bin/claude"]]);
+  const key = ["harness-api-key", "autocraft harness claude --api-key"];
+  assert.deepEqual(steps({ harnessLogin: "none" }).map((s) => [s.id, s.cmd]), [["claude-signin", "/home/u/.local/bin/claude"], key]);
   // A claude outside PATH and a config directory that is not the default one are both used for the sign-in.
   assert.equal(steps({ harnessLogin: "none", claudeBin: "/opt/my claude/claude", claudeDir: "/data/claude" })[0]!.cmd, "CLAUDE_CONFIG_DIR=/data/claude '/opt/my claude/claude'");
   assert.equal(steps({ harnessLogin: "available" })[0]!.cmd, "autocraft harness claude --config-dir");
   assert.equal(steps({ harnessLogin: "available", platform: "darwin" })[0]!.cmd, "autocraft harness claude --keychain");
   assert.equal(steps({ harness: "codex", harnessLogin: "none" })[0]!.cmd, "autocraft harness codex");
   // A stored setup-token, or a config directory on macOS, is replaced by pasting a new token, not by signing in to Claude Code.
-  assert.deepEqual(steps({ harnessLogin: "none", claudeLogin: "token" }).map((s) => [s.id, s.cmd]), [["harness-token", "autocraft harness claude"]]);
-  assert.deepEqual(steps({ harnessLogin: "none", platform: "darwin", pkg: null }).map((s) => [s.id, s.cmd]), [["harness-token", "autocraft harness claude"]]);
+  assert.deepEqual(steps({ harnessLogin: "none", claudeLogin: "token" }).map((s) => [s.id, s.cmd]), [["harness-token", "autocraft harness claude"], key]);
+  assert.deepEqual(steps({ harnessLogin: "none", platform: "darwin", pkg: null }).map((s) => [s.id, s.cmd]), [["harness-token", "autocraft harness claude"], key]);
   // No harness binary: no login step yet.
   assert.deepEqual(ids({ harnessBin: false, harnessLogin: "none" }), ["harness-bin"]);
+});
+
+test("an API key is offered after the subscription login, asks for its limit, and is never stored by --yes", () => {
+  const offered = steps({ harnessLogin: "available" });
+  assert.deepEqual(offered.map((s) => [s.id, !!s.byHand]), [["harness-login", false], ["harness-api-key", true]]);
+  assert.match(offered[1]!.fix, /API prices[\s\S]*spend limit[\s\S]*automatic reload/);
+  assert.deepEqual(ids({ harness: "codex", harnessLogin: "none" }), ["harness-login"]);
+  // With a key stored: its missing limit, or a key the provider refused; else nothing.
+  const key = { claudeLogin: "api-key" as const };
+  assert.deepEqual(ids({ ...key, spendLimit: true }), []);
+  assert.deepEqual(steps({ ...key, spendLimit: false }).map((s) => [s.id, s.cmd, s.byHand]), [["spend-limit", "autocraft runner spend-limit", true]]);
+  assert.deepEqual(steps({ ...key, spendLimit: true, harnessLogin: "none" }).map((s) => [s.cmd, s.byHand]), [["autocraft harness claude --api-key", true]]);
 });
 
 test("the dashboard login runs only with a URL given to setup, quoted for the shell", () => {

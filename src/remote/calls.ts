@@ -48,7 +48,7 @@ import { DISCORD_SHARED_FIRST_MS, POOL_ROOM_WAIT_MS } from "../stages/registry.t
 import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
-import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, settingsOf, WORKSPACE_HELPER, workspaceGap, workspaceNeeds, type RemoteView } from "./view.ts";
+import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, olderVersion, runsOnApiKey, settingsOf, WORKSPACE_HELPER, workspaceGap, workspaceNeeds, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
 import { currentScope, outsideJob } from "../runner/job-scope.ts";
@@ -417,7 +417,9 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const { manual, skip, items, started, pickers, view } = reads;
   const login = caller.login.toLowerCase();
   const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS;
-  const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || skipsRunner(releaseSkip(r, nowMs), caller);
+  // A call a runner with an API key gave back at its spending cap per call goes to no such runner again (releaseCall).
+  const onKey = runsOnApiKey(view.snapshot, caller.tokenId);
+  const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || skipsRunner(releaseSkip(r, nowMs), caller) || (onKey && r.capEnded === true);
   // A pick ends when the caller's runner may not take the call and no other runner of the caller's may: a login-wide skip (rows of
   // before the runner token), or this runner's skip or refusal while it is the login's only runner the pick counts for.
   const otherRunner = [...reads.pickRunners].some((t) => t !== caller.tokenId);
@@ -698,7 +700,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
         if (gap) { unable++; needs = workspaceNeeds(gap, claim); continue; }
         const got = await leaseOne(db, caller, claim, r, cut ? Math.floor(room / 1000) * 1000 : null, {
           perRunner: lane || own ? null : r.parent_id !== null ? max + 1 : max, interactive: lane ? slots : null,
-        }, started, started || took ? tierTokens(w.view, r.tier) : null, !fast && !own && !lane && f.idle, live);
+        }, started, started || took ? tierTokens(w.view, r.tier) : null, !fast && !own && !lane && f.idle, live, false, runsOnApiKey(w.view.snapshot, caller.tokenId));
         // The client left, or shutdown answered the claim: nothing is leased to nobody.
         if (got === "gone") return null;
         if (typeof got === "object" && got && "needs" in got) { unable++; needs = got.needs; continue; }
@@ -786,9 +788,10 @@ const RENEWAL_SAME_MS = 60_000;
  * setting as it is now), with the resume note of its workspace; another gets what it `needs` to take one. A follow-up goes only to the
  * harness that holds its session: one this runner cannot go on with is withdrawn for a fresh session. `started`: work
  * the caller started, approved or took (started.ts); `tiered`: for that work or a call bound to another person, the credentials that
- * serve its tier (started.ts tierTokens); null for other work.
+ * serve its tier (started.ts tierTokens); null for other work. `apiKey`: the caller runs on a Claude API key (view.ts runsOnApiKey), so a
+ * call such a runner gave back at its spending cap is not leased.
  */
-async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean, restricted = false): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | { needs: string } | null> {
+async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean, restricted = false, apiKey = false): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | { needs: string } | null> {
   const source = await runners.loadLeaseSource(db, r.id);
   if (!source) return null;
   const bundle = JSON.parse(source.bundle) as Omit<TaskBundle, "callId">;
@@ -813,7 +816,7 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
     id: r.id, caller: { tokenId: caller.tokenId, login: caller.login, role: caller.role, claimId: claim.requestId },
     claim: { harness: claim.harness, harnessVersion: claim.harnessVersion, root: claim.root ?? null, requestId: claim.requestId, ownLane: claim.ownLane === true, steer: steerable(claim, bundle) && cfg.callSteering },
     model: claim.tiers[r.tier]!, now: Date.now(), caps, started, ...(tiered && { tierTokens: tiered }), clearIdle, timeoutMs, source, prompt, rewrite: rewritten ? { bundle: JSON.stringify(bundle), baseStdin: base } : null, live,
-    ...(restricted && { restricted: true }),
+    ...(restricted && { restricted: true }), ...(apiKey && { apiKey: true }),
   });
   if (l === null || l === "limit" || l === "gone") return l;
   return { id: l.id, secret: l.secret, title: titleOf(source.promptId, source.items), requiredHelper: REQUIRED_HELPER };
@@ -822,11 +825,11 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
 /**
  * Leases call `r` to a restricted Task Runner (src/remote/restricted.ts claimRestricted, which checked the call): only while the call
  * is a restricted review's and bound to the caller (the lease statement checks both), within `perRunner` leases, never steered.
- * `timeoutMs`: the time limit the lease is cut to (the room the runner's harness login has, as leaseOne), null for the call's own.
+ * `timeoutMs`: the time limit the lease is cut to (the room the runner's harness login has, as leaseOne), null for the call's own. `apiKey`: as leaseOne's.
  */
-export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number, timeoutMs: number | null = null): ReturnType<typeof leaseOne> {
+export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number, timeoutMs: number | null = null, apiKey = false): ReturnType<typeof leaseOne> {
   const { steer: _steer, ...unsteered } = claim;
-  return await leaseOne(db, { tokenId: caller.tokenId, login: caller.login, role: "viewer" }, unsteered, r, timeoutMs, { perRunner, interactive: null }, false, null, false, () => true, true);
+  return await leaseOne(db, { tokenId: caller.tokenId, login: caller.login, role: "viewer" }, unsteered, r, timeoutMs, { perRunner, interactive: null }, false, null, false, () => true, true, apiKey);
 }
 
 /**
@@ -1165,10 +1168,15 @@ function refusalRetry(v: RemoteView, l: LiveLease): RefusalRetry {
   return { tier: lower, model: v.accepted[lower][0] ?? lower };
 }
 
+/** Why a call fails that Task Runners with a Claude API key gave back at their spending cap per call twice (Release.cap); it names no amount. */
+export const CAP_FAILED = "the call costs more than a Task Runner's spending cap per call with a Claude API key: it reached that cap twice";
+
 /**
  * The helper gives the lease back (it could not prepare or start the run, or it is stopping): the call returns to the queue without using an
  * attempt and is not offered to that Task Runner for RELEASE_SKIP_MS, or for SETUP_RETRY_MS after a setup failure while the call has had fewer such
- * short waits than attempts. A give-back because the helper is stopping (Release.stopped) skips nobody. False when the lease is gone.
+ * short waits than attempts. A give-back because the helper is stopping (Release.stopped) skips nobody. A give-back at a Task Runner's spending
+ * cap per call (Release.cap) also keeps the call from every runner whose status reports an API key's spend (claimOrder, runners.leaseCall);
+ * the second one fails the call with CAP_FAILED. False when the lease is gone.
  */
 export async function releaseCall(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {
   const l = await liveLease(db, secret, nowMs);
@@ -1176,6 +1184,10 @@ export async function releaseCall(db: Db, secret: string | undefined, raw: unkno
   const body = raw as Release | undefined;
   const reason = progressLine(body?.reason) ?? "released by the helper";
   if (body?.stopped === true) return await runners.returnLease(db, l, `released by the helper: ${reason}`, { usage: null }, nowMs);
+  if (body?.cap === true) {
+    if (l.capEnds > 0) return await runners.failCapLease(db, l, CAP_FAILED, nowMs);
+    return await runners.releaseLease(db, l, `released by the helper: ${reason}`, nowMs, { ms: null, setupRetry: false, capEnd: true });
+  }
   const setupRetry = body?.setup === true && l.setupRetries < l.maxAttempts;
   return await runners.releaseLease(db, l, `released by the helper: ${reason}`, nowMs, { ms: setupRetry ? SETUP_RETRY_MS : null, setupRetry });
 }

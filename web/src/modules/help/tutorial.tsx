@@ -72,7 +72,7 @@ function RunnerStep({ done }: { done?: boolean }) {
   return (
     <TutorialStep id="runner" n={1} title={t("Connect a Task Runner")} done={done} refs={[{ to: "/connect/setup", label: t("Setup guide") }, { to: "/help/start", label: t("Overview") }]}>
       <Bullets>
-        <li>{t("Model work runs on your own machine, with your Claude or Codex subscription.")}</li>
+        <li>{t("Model work runs on your own machine, with your Claude or Codex subscription, or a Claude API key.")}</li>
       </Bullets>
       <Steps>
         <li>

@@ -669,6 +669,42 @@ describe("user-local remote calls", async () => {
     await db.run(db.k.deleteFrom("mcp_tokens").where("id", "=", second.tokenId));
   });
 
+  test("a call given back at a Task Runner's spending cap per call goes to no runner with an API key again, and a second end at that cap fails it", async () => {
+    const other: Caller = { ...callers.bob!, tokenId: (await createToken(db, "bob", "other", { kind: "runner" })).row.id };
+    const kept = await db.get(db.k.selectFrom("remote_helpers").selectAll().where("token_id", "=", callers.bob!.tokenId));
+    const later = (ms: number) => new Date(Date.now() + ms).toISOString();
+    const onKey = { spend: { day: { usedUsd: 3, limitUsd: 50, resetsAt: later(3600_000) }, month: { usedUsd: 3, limitUsd: null, resetsAt: later(86_400_000) }, at: later(0) } };
+    const onPlan = { usage: { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: null, at: later(0) } };
+    const status = (used: object) => parseStatus({ slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, readiness: "ready", ...used });
+    for (const c of [callers.bob!, other]) await storeStatus(db, c.tokenId, "bob", status(onKey));
+    const id = await enqueueCall(db, {
+      promptId: "dupes.compare-prs.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1288 }], level: 0, maxAttempts: 2,
+      forLogin: "bob", boundSlot: true, bundle: { stdin: "x", timeoutSeconds: 600, mcpServers: [], hints: {}, mounts: [], keepSession: false, system: null } as never,
+    });
+    const first = (await leaseFor("bob"))!;
+    assert.equal(first.id, id);
+    const capped = { reason: "the call reached its spending cap on this Task Runner", cap: true };
+    assert.equal(await releaseCall(db, first.secret, capped), true);
+    const row = () => db.get(db.k.selectFrom("remote_calls").select(["state", "error", "attempt"]).where("id", "=", id));
+    const given = (await row())!;
+    assert.equal(given.state, "queued", "the first end at the cap gives the call back");
+    assert.equal((await claimCall(db, other, claim(), canWrite)).lease, null, "another runner with an API key would only pay that cap again");
+    // The same runner on a subscription takes it; one that reports its key only after the claim and ends at the cap again fails it.
+    await storeStatus(db, other.tokenId, "bob", status(onPlan));
+    const second = (await claimCall(db, other, claim(), canWrite)).lease;
+    assert.equal(second?.id, id);
+    assert.equal(await releaseCall(db, second!.secret, capped), true);
+    const failed = (await row())!;
+    assert.equal(failed.state, "failed");
+    assert.match(failed.error ?? "", /costs more than .*spending cap per call/);
+    assert.ok(!/\$/.test(failed.error ?? ""), "the reason names no amount");
+    assert.equal(failed.attempt, given.attempt, "neither end uses an attempt");
+    if (kept) await db.run(db.k.updateTable("remote_helpers").set(kept).where("token_id", "=", callers.bob!.tokenId));
+    else await db.run(db.k.deleteFrom("remote_helpers").where("token_id", "=", callers.bob!.tokenId));
+    await db.run(db.k.deleteFrom("remote_helpers").where("token_id", "=", other.tokenId));
+    await db.run(db.k.deleteFrom("mcp_tokens").where("id", "=", other.tokenId));
+  });
+
   test("an Opus call gets its task budget when a Task Runner whose Claude Code takes the flag leases it, and not from the queued call or for an older one", async () => {
     const REVIEW = JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: [] } });
     for (const [version, budget] of [["2.1.323", true], ["2.1", false]] as const) {
