@@ -9,6 +9,7 @@ import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
 import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
 import { BatchReader, buildCheckout, holdCheckouts, pruneCheckouts, safePath } from "../src/sandbox/checkout.ts";
 import { REPO_PATH, sandboxCommand } from "../src/sandbox/command.ts";
+import { sandboxProbe } from "../worker/autocraft.mjs";
 import { fakeTaskRunner } from "./fake-runner.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -173,6 +174,17 @@ describe("bubblewrap (no model)", { skip: !bwrapOk && "bwrap unavailable" }, () 
     assert.equal(sh("ls /home").stdout.trim(), "sandbox");
     assert.equal(sh("ls -A /home/sandbox/.claude").stdout.trim(), ".credentials.json");
     assert.equal(sh("env | grep -c HOME").stdout.trim(), "1");
+  });
+
+  test("the probe checks readability inside the sandbox when given a path", () => {
+    const startup = sandboxProbe();
+    assert.ok(startup.ok, startup.error);
+    const visible = sandboxProbe("/etc/ssl");
+    assert.ok(visible.ok, visible.error);
+    const hidden = sandboxProbe(secret);
+    assert.equal(hidden.ok, false);
+    assert.match(hidden.error, /CA bundle/);
+    assert.ok(hidden.error.includes(secret), hidden.error);
   });
 });
 
