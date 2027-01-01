@@ -10,9 +10,14 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin, removeLogin, setRole } from "../src/access.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
+import type { McpEnv } from "../src/dash/mcp/index.ts";
+import { workerTool } from "../src/dash/mcp/work.ts";
 import { createToken, endTokens, pruneTokens, revokeToken } from "../src/dash/mcp/tokens.ts";
+import { sha256hex } from "../src/dash/server/crypto.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
-import { savePermissions } from "../src/data/access/index.ts";
+import { HttpError } from "../src/dash/server/util.ts";
+import type { User } from "../src/dash/types.ts";
+import { PERM_READ_TTL, savePermissions } from "../src/data/access/index.ts";
 import { clearRepoLimit, setRepoLimit } from "../src/data/access/limits.ts";
 import { removeTrackedRepo } from "../src/data/control/repos.ts";
 import { startServer, WORK_BODY_LIMIT } from "../src/dash/server/index.ts";
@@ -903,4 +908,143 @@ test("a claim takes over a PR lease whose head moved, without waiting for its ex
   assert.equal((await leaseRow(first.lease))!.state, "revoked");
   assert.deepEqual(await heartbeat(db, who(old), first.lease, first.secret, null), { ok: false, reason: "ended" }, "the old holder is refused");
   assert.deepEqual(await submit(db, who(old), first.lease, first.secret, { summary: "old head", patch: null }), { ok: false, reason: "ended" }, "its old-head result is not stored");
+});
+
+test("the gate reads the role from the claim's snapshot: a login demoted after its caller's role was read is refused before anything is written", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 510);
+  // The user as the request read it before the demotion (a maintainer with write); the demotion lands before the claim's snapshot.
+  const stale = { login: t.login, role: "maintainer", canWrite: async () => true, canRead: async () => true, permissionError: async () => null } as unknown as User;
+  await setRole(db, "cli", t.login, "viewer");
+  const env = { db, work: true, token: { id: t.id, expiresAt: t.expiresAt }, user: async () => stale } as unknown as McpEnv;
+  await assert.rejects(workerTool(env, "worker_claim", { repo: REPO, number: 510, purpose: "explore" }),
+    (e: unknown) => e instanceof HttpError && e.status === 403 && /only operators and maintainers take work/.test(e.message), "the snapshot's role refuses the claim");
+  assert.deepEqual(await leaseRowsOf("app", 510), [], "nothing was written");
+});
+
+test("an operator takes work by its role alone, with no stored write grant; a maintainer without one is refused over HTTP", async () => {
+  const op = await tokenOf({ role: "operator", write: false });
+  const mt = await tokenOf({ role: "maintainer", write: false });
+  await seedItem("app", 511);
+  await seedItem("app", 512);
+  assert.equal((await call(op.token, "worker_claim", { repo: REPO, number: 511, purpose: "explore" })).isError, undefined, "the operator takes the claim");
+  const refused = await call(mt.token, "worker_claim", { repo: REPO, number: 512, purpose: "explore" });
+  assert.equal(refused.isError, true, "the maintainer without a grant takes nothing");
+  assert.match(textOf(refused), /no write access/);
+  assert.deepEqual(await leaseRowsOf("app", 512), [], "nothing was written");
+});
+
+test("the commit reads a maintainer's confirmation at the write's own clock: a live admission whose grant went stale before the write takes nothing", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 513);
+  const unit = unitOf("app", 513);
+  const snap = await snapshotUnit(db, t.login, unit);
+  await setChecked(t.login, "app", "2000-01-01T00:00:00.000Z");
+  assert.deepEqual(await claimUnit(db, who(t), unit, "explore", Date.now(), { writable: true, snap }), { ok: false, reason: "permission-expired" });
+  assert.deepEqual(await leaseRowsOf("app", 513), [], "nothing was written");
+});
+
+test("a grant's freshness is read at the write's own clock, not when the claim began: a claim begun while the grant was fresh takes nothing once it has gone stale", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 514);
+  const confirmed = Date.now() - PERM_READ_TTL - 1_000; // GitHub confirmed the grant just past the read window, by now
+  await setChecked(t.login, "app", new Date(confirmed).toISOString());
+  const began = confirmed + 1_000; // the claim began inside the window
+  assert.deepEqual(await claimUnit(db, who(t), unitOf("app", 514), "explore", began), { ok: false, reason: "permission-expired" });
+  assert.deepEqual(await leaseRowsOf("app", 514), [], "nothing was written");
+});
+
+test("a PR's head must be a git object id of exactly 40 or 64 digits: 39, 41 and 63 take no claim, while 40 and 64 are claimed", async () => {
+  const t = await tokenOf();
+  const cases: [number, string, boolean][] = [[515, "1".repeat(39), false], [516, "1".repeat(41), false], [517, "1".repeat(63), false], [518, "1".repeat(40), true], [519, "1".repeat(64), true]];
+  for (const [number, head, ok] of cases) {
+    await seedItem("app", number, { kind: "pr", head });
+    const r = await claimUnit(db, who(t), unitOf("app", number), "fix-draft");
+    assert.equal(r.ok, ok, `a head of ${head.length} digits`);
+    if (!r.ok) assert.deepEqual(r, { ok: false, reason: "no-head" });
+  }
+});
+
+test("a closed PR keeps its head and kind, but its lease holds nothing: the heartbeat is refused and ends it, and a submit is stored as stale, not current", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 520, { kind: "pr", head: oid("520") });
+  await seedItem("app", 521, { kind: "pr", head: oid("521") });
+  const held = await claimUnit(db, who(t), unitOf("app", 520), "fix-draft");
+  const sent = await claimUnit(db, who(t), unitOf("app", 521), "fix-draft");
+  assert.ok(held.ok && sent.ok);
+  if (!held.ok || !sent.ok) return;
+  await db.run(db.k.updateTable("items").set({ state: "CLOSED" }).where("repo", "=", "app").where("number", "in", [520, 521]));
+
+  assert.deepEqual(await heartbeat(db, who(t), held.lease, held.secret, "still going"), { ok: false, reason: "lost" }, "a closed item's lease holds nothing");
+  assert.equal((await leaseRow(held.lease))!.state, "revoked");
+  const sub = await submit(db, who(t), sent.lease, sent.secret, { summary: "after the close", patch: null });
+  assert.ok(sub.ok);
+  if (!sub.ok) return;
+  assert.equal(sub.lost, "item closed");
+  assert.equal(sub.stale, true);
+  assert.equal((await db.get(db.k.selectFrom("worker_submissions").select("state").where("id", "=", sub.submission)))?.state, "stale-head");
+});
+
+test("a lease whose repo stopped being tracked holds nothing: its submit is stored as stale, not current", async () => {
+  await trackRepo(db, "lapsed");
+  await writeSetting(db, laneKey("lapsed"), "on");
+  await seedItem("lapsed", 1);
+  const t = await tokenOf();
+  await grantWrite(db, t.login, ["lapsed"]);
+  const claim = await claimUnit(db, who(t), unitOf("lapsed", 1), "explore");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  assert.equal(await removeTrackedRepo(db, "lapsed", "cli"), true);
+  const sub = await submit(db, who(t), claim.lease, claim.secret, { summary: "after the repo left tracking", patch: null });
+  assert.ok(sub.ok);
+  if (!sub.ok) return;
+  assert.equal(sub.lost, "repo untracked");
+  assert.equal((await db.get(db.k.selectFrom("worker_submissions").select("state").where("id", "=", sub.submission)))?.state, "stale-head");
+});
+
+test("a lease whose holder's write access was withdrawn holds nothing: its heartbeat is refused and ends it, and its submit is stored as stale", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 522, { kind: "pr", head: oid("522") });
+  await seedItem("app", 523, { kind: "pr", head: oid("523") });
+  const a = await claimUnit(db, who(t), unitOf("app", 522), "fix-draft");
+  const b = await claimUnit(db, who(t), unitOf("app", 523), "fix-draft");
+  assert.ok(a.ok && b.ok);
+  if (!a.ok || !b.ok) return;
+  await savePermissions(db, [{ login: t.login, repo: "app", permission: "read", checkedAt: "2999-01-01T00:00:00.000Z" }]);
+
+  assert.deepEqual(await heartbeat(db, who(t), a.lease, a.secret, null), { ok: false, reason: "lost" }, "the withdrawn holder's lease ends at its call");
+  assert.equal((await leaseRow(a.lease))!.state, "revoked");
+  const sub = await submit(db, who(t), b.lease, b.secret, { summary: "after the grant went", patch: null });
+  assert.ok(sub.ok);
+  if (!sub.ok) return;
+  assert.equal(sub.lost, "permission withdrawn");
+  assert.equal((await db.get(db.k.selectFrom("worker_submissions").select("state").where("id", "=", sub.submission)))?.state, "stale-head");
+});
+
+test("a lease from before the identity columns (kind NULL) holds nothing: its heartbeat is refused, its submit is stored as stale, and a claim takes its unit over", async () => {
+  const t = await tokenOf();
+  for (const n of [524, 525, 526]) await seedItem("app", n);
+  // A lease as it was stored before the identity columns: no kind, no head.
+  const legacy = async (number: number): Promise<{ id: number; secret: string }> => {
+    const secret = `wkl_legacy_${number}`;
+    const now = new Date().toISOString();
+    await db.run(db.k.insertInto("worker_leases").values({ repo: "app", number, token_id: t.id, login: t.login, purpose: "explore", secret_hash: sha256hex(secret), state: "active", claimed_at: now, heartbeat_at: now, expires_at: new Date(Date.now() + HOUR).toISOString(), kind: null, head_oid: null }));
+    const row = await db.get(db.k.selectFrom("worker_leases").select("id").where("repo", "=", "app").where("number", "=", number).orderBy("id", "desc"));
+    return { id: Number(row!.id), secret };
+  };
+  const a = await legacy(524);
+  const b = await legacy(525);
+  assert.deepEqual(await heartbeat(db, who(t), a.id, a.secret, null), { ok: false, reason: "lost" }, "the legacy lease holds nothing");
+  assert.equal((await leaseRow(a.id))!.state, "revoked");
+  const sub = await submit(db, who(t), b.id, b.secret, { summary: "a legacy result", patch: null });
+  assert.ok(sub.ok);
+  if (!sub.ok) return;
+  assert.equal(sub.lost, "no identity");
+  assert.equal((await db.get(db.k.selectFrom("worker_submissions").select("state").where("id", "=", sub.submission)))?.state, "stale-head");
+
+  await legacy(526);
+  const taken = await claimUnit(db, who(await tokenOf()), unitOf("app", 526), "explore");
+  assert.equal(taken.ok, true, "the unit is free for a claim");
+  if (!taken.ok) return;
+  assert.equal(taken.requeued, true, "the legacy lease is taken over, not held");
 });

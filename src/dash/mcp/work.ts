@@ -118,6 +118,16 @@ const REFUSAL: Record<work.Refusal, string> = {
   ended: "the lease has ended (released, submitted or revoked, or taken over after its expiry); nothing was written",
   expired: "the lease expired and nothing was written; its unit is free for a new claim",
   "head-moved": "the item's head (or kind) moved since this lease was claimed: the lease is ended (revoked), and its unit is free for a claim at the new head",
+  lost: "the lease no longer holds its unit (its item closed, its repo stopped being tracked, its write access was withdrawn, or it predates the item identity): the lease is ended (revoked), and its unit is free for a claim",
+};
+
+/** Why a submission is stored as a stale result (work.Lost), for the reply. */
+const STALE: Record<work.Lost, string> = {
+  "item moved": "the item's head or kind moved after the lease was claimed, so the result is for an old head",
+  "item closed": "the item closed after the lease was claimed",
+  "repo untracked": "the repository stopped being tracked after the lease was claimed",
+  "permission withdrawn": "the holder's write access to the repository was withdrawn after the lease was claimed",
+  "no identity": "the lease predates the item identity it would be checked against",
 };
 
 /** A worker_* tool's reply. A refusal is an error result, never a success text. Only the work scope reaches here (callTool). */
@@ -139,22 +149,24 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
       const n = o.number;
       if (!Number.isSafeInteger(n) || (n as number) < 1 || (n as number) > 10_000_000) throw bad('"number" must be the item number');
       if (!(work.PURPOSES as readonly unknown[]).includes(o.purpose)) throw bad(`"purpose" must be one of ${work.PURPOSES.join(", ")}`);
-      const user = await env.user(true);
-      if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers take work");
       // The repo's key, as permissions and the tracked repos are keyed; a repo AutoCraft does not track is refused by name.
       const key = keyOfWritten(repo);
       if (!(await loadTrackedRepos(env.db)).has(key)) throw bad(`"${repo}" is not a repository AutoCraft tracks`);
       const unit = { repo: key, number: n as number };
-      // The snapshot is taken before the one live write check, so a change made during that check is seen inside the claim's write.
-      // The check is read once: a user's canWrite answers the same again, so a second read would repeat this answer, not a new one.
+      // The snapshot is read first, and the role that gates the claim is the snapshot's: a role read earlier (env.user) could be stale
+      // by now, and the write commits on the snapshot's role. The snapshot is taken before the one live write check, so a change made
+      // during that check is seen inside the claim's write. The check is read once: a user's canWrite answers the same again.
       const snap = await work.snapshotUnit(env.db, who.login, unit);
-      if (!(await user.canWrite(key))) throw new HttpError(403, `no write access to ${repo}`);
+      if (snap.role !== "operator" && snap.role !== "maintainer") throw new HttpError(403, "only operators and maintainers take work");
+      // An operator holds every repo's permission by its role (src/dash/repo-access.ts `may`), so only a maintainer's write is checked live.
+      const user = await env.user(true);
+      if (snap.role === "maintainer" && !(await user.canWrite(key))) throw new HttpError(403, `no write access to ${repo}`);
       const out = await work.claimUnit(env.db, who, unit, o.purpose as work.Purpose, Date.now(), { writable: true, snap });
       if (!out.ok) {
         if (out.reason === "off") return { text: "New claims are switched off (the worker_claims setting). Heartbeats, releases and submissions still run.", isError: true };
         if (out.reason === "ineligible") throw new HttpError(403, "this credential no longer takes work: it was revoked, expired, or its login is no longer an operator or maintainer");
         if (out.reason === "lane-off") return { text: `${work.unitName(unit)}: its repository is not opted in to worker claims (the worker_lane setting, off by default). An operator turns it on.`, isError: true };
-        if (out.reason === "no-write" || out.reason === "permission-changed") throw new HttpError(403, `write access to ${repo} changed during the claim; nothing was taken`);
+        if (out.reason === "no-write" || out.reason === "permission-changed") throw new HttpError(403, `your role or write access to ${repo} changed during the claim; nothing was taken`);
         if (out.reason === "permission-expired") throw new HttpError(403, `GitHub confirmed write access to ${repo} too long ago to take a claim on it; nothing was taken`);
         if (out.reason === "untracked") return { text: `${work.unitName(unit)}: its repository stopped being tracked during the claim; nothing was taken.`, isError: true };
         if (out.reason === "no-item") return { text: `${work.unitName(unit)} is not an item AutoCraft has; nothing was taken.`, isError: true };
@@ -185,8 +197,8 @@ export async function workerTool(env: McpEnv, name: string, raw: unknown): Promi
       const o = fields(raw, ["lease", "secret", "summary", "patch"]);
       const out = await work.submit(env.db, who, leaseOf(o), secretOf(o), { summary: textOf(o, "summary", 500, true)!, patch: textOf(o, "patch", 1048576) || null });
       if (!out.ok) return { text: REFUSAL[out.reason], isError: true };
-      return out.stale
-        ? { text: `Submission ${out.submission} is stored as a result for an old head: the item moved after lease ${leaseOf(o)} was claimed, so the result is kept apart from current ones for a person to read; lease ${leaseOf(o)} has ended. ${SHADOW}` }
+      return out.lost !== null
+        ? { text: `Submission ${out.submission} is stored as a stale result: ${STALE[out.lost]}. It is kept apart from current results for a person to read; lease ${leaseOf(o)} has ended. ${SHADOW}` }
         : { text: `Submission ${out.submission} is stored for a person to read; lease ${leaseOf(o)} has ended. ${SHADOW}` };
     }
     default:

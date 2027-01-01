@@ -6,19 +6,26 @@
 // Each lease has an opaque secret, shown once and kept as a hash, and a fencing token: the lease's id, which only grows. A
 // holder's calls must give the lease id and its secret, and the credential that claimed it. A lease ends only by its holder's
 // release or submission, by the revocation of its credential or its login's removal (both in the same write), by its holder
-// losing the operator or maintainer role (a demotion, ended at the holder's next call or by the next claim), by its item moving
-// (below), or by expiry: an expired lease writes nothing when its holder calls, and the next claim of the unit ends it and takes
-// the unit (a requeue), under a larger fencing token. So the old holder's later calls are refused.
+// losing the operator or maintainer role (a demotion, ended at the holder's next call or by the next claim), by its unit losing
+// its standing (below), or by expiry: an expired lease writes nothing when its holder calls, and the next claim of the unit ends
+// it and takes the unit (a requeue), under a larger fencing token. So the old holder's later calls are refused.
 //
 // Admission. A claim is admitted on what admission reads (Snapshot, one read wave): the repo's tracking, the item (kind, state and
-// head), the login's stored permission on the repo (level, the operator's lowering, when GitHub confirmed it) and its role. The
-// caller's live write check runs between that snapshot and the claim's write, once. The write re-reads everything and refuses any
-// change in the item's kind or head, or in the level, the lowering or the role; the confirmation time is not part of that, so a
-// live re-read of the same level does not refuse a claim. A PR must have a valid head (a git object id) to be claimed at all.
+// head), the login's role and, for a maintainer, its stored permission on the repo (level, the operator's lowering, when GitHub
+// confirmed it). An operator's authority is its role alone: it holds every repo's permission (src/dash/repo-access.ts `may`), so
+// its stored grant is not read. The caller's live write check runs between that snapshot and the claim's write, once, for a
+// maintainer. The gate reads the role from the snapshot, so a role read before the snapshot does not decide. The write re-reads
+// everything and refuses any change in the role, or for a maintainer in the level or the lowering. Then it checks a maintainer's
+// grant as it stands: write, not lowered, and confirmed within PERM_READ_TTL at the write's own clock. The confirmation time is
+// not compared with the snapshot's, so a live re-read of the same level does not refuse a claim. A PR must have a valid head (a
+// git object id of exactly 40 or 64 hex digits) to be claimed at all.
 //
-// Heads. A lease binds the item's kind and head as they were claimed. Once the item moves (another head, or another kind), the
-// lease holds nothing: its holder's heartbeat is refused and the lease ends `revoked`; a submit is stored as `stale-head`, apart
-// from current results, for a person to read; and a claim takes the unit over at once, without waiting for the lease's expiry.
+// Heads and loss. A lease binds the item's kind and head as they were claimed. It keeps its unit only while `lostBy` finds no
+// loss: the item is still the one claimed (same kind and head, and not gone), still OPEN, the repo is still tracked, and the
+// holder still has its authority. A lease with no identity (kind NULL, from before the identity columns) keeps nothing. Once a
+// lease loses its unit, its holder's heartbeat is refused and the lease ends `revoked`, with the loss as its reason; a submit is
+// stored as `stale-head`, apart from current results, for a person to read; and a claim takes the unit over at once, without
+// waiting for the lease's expiry.
 //
 // Bounded-cache policy. A claim given no live check (no admission) decides write from the stored grant alone, and counts it only
 // while GitHub confirmed it within PERM_READ_TTL: checked before the write and again inside it. An operator's lowering ends it at
@@ -44,9 +51,12 @@ export const PURPOSES = ["explore", "reproduce", "fix-draft", "test"] as const;
 export type Purpose = (typeof PURPOSES)[number];
 /**
  * Refusals of a holder's call: `unknown` covers a wrong secret, another credential's lease, and a missing one alike. `head-moved`:
- * the item moved since the lease was claimed, so the lease has ended (revoked) in that call's write.
+ * the item's head or kind moved since the lease was claimed. `lost`: the lease lost its unit for another reason (lostBy: closed,
+ * its repo untracked, its holder's authority withdrawn, or no identity). In both, the lease has ended (revoked) in that call's write.
  */
-export type Refusal = "unknown" | "ended" | "expired" | "head-moved";
+export type Refusal = "unknown" | "ended" | "expired" | "head-moved" | "lost";
+/** Why a lease no longer holds its unit (lostBy). */
+export type Lost = "item moved" | "item closed" | "repo untracked" | "permission withdrawn" | "no identity";
 export type Holder = { tokenId: number; login: string };
 export type Unit = { repo: string; number: number };
 /** Why a claim is refused. Nothing is written for any of them. */
@@ -57,16 +67,15 @@ export type ClaimRefusal = "off" | "held" | "ineligible" | "lane-off" | "no-writ
  */
 export type Snapshot = { tracked: boolean; item: data.ItemRowState | null; perm: data.PermissionRow; role: string | null };
 /**
- * A claim's admission: `writable` is the caller's write check, and `snap` the snapshot the caller took before that check. `stored`
- * marks a write decided from the stored grant alone, with no live check (storedAdmission): the write then also needs that grant
- * confirmed within PERM_READ_TTL. The write re-reads everything and refuses on any difference, so it fails closed.
+ * A claim's admission: `writable` is the caller's write check (for a maintainer; an operator's is its role), and `snap` the snapshot
+ * the caller took before that check. The write re-reads everything and refuses on any difference, so it fails closed.
  */
-export type Admission = { writable: boolean; snap: Snapshot; stored?: boolean };
+export type Admission = { writable: boolean; snap: Snapshot };
 
 const SECRET_PREFIX = "wkl_";
 const UNIQUE_VIOLATION = /unique|23505/i;
-/** A PR's head: a git object id, SHA-1 or SHA-256 (as src/build/clone-repair.ts reads them). */
-const HEAD_OID = /^[0-9a-f]{40,64}$/;
+/** A PR's head: a git object id, SHA-1 (40 hex digits) or SHA-256 (64), exactly (as src/build/clone-repair.ts reads them in a listing). */
+const HEAD_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const iso = (ms: number): string => new Date(ms).toISOString();
 /** The unit as people see it: the repo as the app shows it, then its number. */
 export const unitName = (u: Unit): string => shownRef(u.repo, u.number);
@@ -82,17 +91,33 @@ const confirmedWithin = (checkedAt: string | null, nowMs: number): boolean => !!
 const effectiveWrite = (perm: data.PermissionRow): boolean => perm.permission !== null && levelOfGithub(perm.permission) === "write" && !loweredBelow(perm.lowered, "act");
 
 /**
- * Whether the item is not the one a lease was claimed on: another kind, or another head (null: gone). A lease from before the
- * identity columns (kind NULL) has no identity to move.
+ * Whether a login may claim on the snapshot, by the stored state alone (no live check): an operator by its role; a maintainer by a
+ * write grant that is not lowered and was confirmed within PERM_READ_TTL at `nowMs`.
  */
-export const itemMoved = (lease: { kind: string | null; head_oid: string | null }, item: data.ItemRowState | null): boolean =>
-  lease.kind !== null && (item === null || item.kind !== lease.kind || item.head_oid !== lease.head_oid);
+const grantHeld = (snap: Snapshot, nowMs: number): boolean =>
+  snap.role === "operator" || (snap.role === "maintainer" && effectiveWrite(snap.perm) && confirmedWithin(snap.perm.checked_at, nowMs));
 
 /**
- * Whether a write finds the authority a claim was admitted on: the stored level, the operator's lowering and the role. The
- * confirmation time is left out on purpose (see the header).
+ * Why a lease no longer holds its unit, as `snap` reads it (null while it holds): no identity (kind NULL, from before the identity
+ * columns); its item is gone, of another kind or another head (`item moved`); its item is closed (`item closed`); its repo is no
+ * longer tracked; or its holder's authority is withdrawn (an operator's role, or a maintainer's write grant that is no longer
+ * effective). Reads only.
  */
-const sameAuthority = (a: Snapshot, b: Snapshot): boolean => a.perm.permission === b.perm.permission && a.perm.lowered === b.perm.lowered && a.role === b.role;
+export function lostBy(lease: { kind: string | null; head_oid: string | null }, snap: Snapshot): Lost | null {
+  if (lease.kind === null) return "no identity";
+  if (snap.item === null || snap.item.kind !== lease.kind || snap.item.head_oid !== lease.head_oid) return "item moved";
+  if (snap.item.state !== "OPEN") return "item closed";
+  if (!snap.tracked) return "repo untracked";
+  const held = snap.role === "operator" || (snap.role === "maintainer" && effectiveWrite(snap.perm));
+  return held ? null : "permission withdrawn";
+}
+
+/**
+ * Whether a write finds the authority a claim was admitted on: the role, and for a maintainer the stored level and the operator's
+ * lowering. The confirmation time is left out on purpose (see the header). An operator's authority is its role alone.
+ */
+const sameAuthority = (a: Snapshot, b: Snapshot): boolean =>
+  a.role === b.role && (a.role !== "maintainer" || (a.perm.permission === b.perm.permission && a.perm.lowered === b.perm.lowered));
 
 /**
  * Whether the credential still takes work: it exists and is unexpired with the work scope, and its login is still an operator or
@@ -115,23 +140,23 @@ export async function snapshotUnit(db: Db, login: string, unit: Unit): Promise<S
 }
 
 /**
- * A claim's admission when the caller gives none: no live check, so the stored grant decides write. Bounded-cache policy: the grant
- * counts only while GitHub confirmed it within PERM_READ_TTL, here and again in the claim's write (`stored`), and an operator's
- * lowering ends it at once. The grant, the lowering and the role come from one snapshot.
+ * A claim's admission when the caller gives none: no live check, so the stored state decides (grantHeld, at `nowMs`). The snapshot
+ * is the one the write is checked against.
  */
 async function storedAdmission(db: Db, who: Holder, unit: Unit, nowMs: number): Promise<Admission> {
   const snap = await snapshotUnit(db, who.login, unit);
-  return { writable: effectiveWrite(snap.perm) && confirmedWithin(snap.perm.checked_at, nowMs), snap, stored: true };
+  return { writable: grantHeld(snap, nowMs), snap };
 }
 
 /**
  * Takes the unit for `who`, unless a live lease holds it. A lease ends first, in the same write, when it holds nothing: an expired one
- * (the requeue), a live one whose holder no longer takes work (demoted, or its credential gone; `revoked`), or a live one whose item
- * moved (`revoked`, see the header). Everything a claim depends on is read in that same write: the operator's switch (SETTINGS.workerClaims,
- * `off`), the credential's eligibility (`ineligible`, see takesWork), the repo's opt-in (REPO_SETTINGS.workerLane, `lane-off`, off by
- * default), and admission (Admission): the write permission the caller read live, the repo still tracked, the authority unchanged since
- * the snapshot, the item open, present and at the head the snapshot saw, and a PR at a valid head. The lease stores the item's kind and
- * head, so the fencing identity is the exact item that was admitted. Nothing is written when a claim is refused.
+ * (the requeue), a live one whose holder no longer takes work (demoted, or its credential gone; `revoked`), or a live or expired one
+ * that has lost its unit (`revoked`, see lostBy). Everything a claim depends on is read in that same write: the operator's switch
+ * (SETTINGS.workerClaims, `off`), the credential's eligibility (`ineligible`, see takesWork), the repo's opt-in (REPO_SETTINGS.workerLane,
+ * `lane-off`, off by default), and admission: the role the caller read, the repo still tracked, the authority unchanged since the
+ * snapshot, a maintainer's grant still write, unlowered and confirmed within PERM_READ_TTL at the write's own clock, the item open,
+ * present and at the head the snapshot saw, and a PR at a valid head. The lease stores the item's kind and head, so the fencing
+ * identity is the exact item that was admitted. Nothing is written when a claim is refused.
  */
 export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpose, nowMs = Date.now(), admission?: Admission): Promise<{ ok: true; lease: number; secret: string; expiresAt: string; requeued: boolean; head: string | null } | { ok: false; reason: ClaimRefusal }> {
   const secret = `${SECRET_PREFIX}${randomBytes(32).toString("base64url")}`;
@@ -142,6 +167,8 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
   const pre = admission ?? await storedAdmission(db, who, unit, nowMs);
   try {
     return await db.write(async () => {
+      // The write's own clock, read inside the lock: a grant's freshness is judged when the write lands, not when the claim began.
+      const committed = Date.now();
       // The table, not a snapshot the request may hold: a switch or opt-in changed a moment ago counts (freshConfig's rule for a guard).
       const c = await storedConfig(db, [SETTINGS.workerClaims.name, settingKey(REPO_SETTINGS.workerLane.name, unit.repo)]);
       if (!c.workerClaims) return { ok: false as const, reason: "off" as const };
@@ -151,10 +178,10 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
       const now = await snapshotUnit(db, who.login, unit);
       if (!now.tracked) return { ok: false as const, reason: "untracked" as const };
       if (!sameAuthority(pre.snap, now)) return { ok: false as const, reason: "permission-changed" as const };
-      if (pre.stored) {
-        // A stored grant alone: it must still be confirmed, and still write, as this write reads it.
-        if (!confirmedWithin(now.perm.checked_at, nowMs)) return { ok: false as const, reason: "permission-expired" as const };
+      if (now.role === "maintainer") {
+        // A maintainer's grant as it stands in this write: still write and unlowered, and still confirmed within the read window.
         if (!effectiveWrite(now.perm)) return { ok: false as const, reason: "no-write" as const };
+        if (!confirmedWithin(now.perm.checked_at, committed)) return { ok: false as const, reason: "permission-expired" as const };
       }
       if (!now.item) return { ok: false as const, reason: "no-item" as const };
       if (now.item.state !== "OPEN") return { ok: false as const, reason: "closed" as const };
@@ -165,11 +192,11 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
       let requeued = false;
       if (last?.state === "active") {
         const live = Date.parse(last.expires_at) > nowMs;
-        const moved = itemMoved(last, now.item);
-        if (live && !moved && (await takesWork(db, Number(last.token_id), nowMs))) return { ok: false as const, reason: "held" as const };
-        if (moved) {
-          await data.revokeLease(db, last.id, nowMs, "item moved");
-          await audit(db, who.login, "worker-revoke", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker", reason: "item moved", head: last.head_oid, nowHead: now.item.head_oid });
+        const lost = lostBy(last, await snapshotUnit(db, last.login, unit));
+        if (!lost && live && (await takesWork(db, Number(last.token_id), nowMs))) return { ok: false as const, reason: "held" as const };
+        if (lost) {
+          await data.revokeLease(db, last.id, nowMs, lost);
+          await audit(db, who.login, "worker-revoke", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker", reason: lost, head: last.head_oid, nowHead: now.item.head_oid });
         } else if (live) {
           await data.revokeLease(db, last.id, nowMs, "holder no longer takes work");
           await audit(db, who.login, "worker-revoke", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker" });
@@ -215,21 +242,26 @@ async function revokeOfNoWork(db: Db, who: Holder, row: data.LeaseRow, nowMs: nu
   }
 }
 
+/** The unit of a lease, and the standing of the lease read inside the caller's write (snapshotUnit: the item, repo and holder's authority). */
+const standingOf = (db: Db, row: data.LeaseRow): Promise<Snapshot> => snapshotUnit(db, row.login, { repo: row.repo, number: Number(row.number) });
+
 /**
- * Ends a lease `revoked` when its item moved since the claim, read inside the call's write: its unit is then free for a claim at the
- * item as it is now. `live`: the item is as claimed; `moved`: the lease ended here; `ended`: it had ended already.
+ * Ends a lease `revoked` when it has lost its unit (lostBy), read inside the call's write: its unit is then free for a claim at the
+ * unit as it is now. Null: it still holds. `ended`: it had ended already. Otherwise the loss, which is the reason it ended.
  */
-async function endIfMoved(db: Db, who: Holder, row: data.LeaseRow, nowMs: number): Promise<"live" | "moved" | "ended"> {
-  const item = await data.itemOf(db, row.repo, Number(row.number));
-  if (!itemMoved(row, item)) return "live";
-  if (!(await data.revokeLease(db, Number(row.id), nowMs, "item moved"))) return "ended";
-  await audit(db, who.login, "worker-revoke", unitName(row), { lease: Number(row.id), tokenId: who.tokenId, via: "mcp-worker", shadow: true, reason: "item moved", head: row.head_oid, nowHead: item?.head_oid ?? null });
-  return "moved";
+async function endIfLost(db: Db, who: Holder, row: data.LeaseRow, nowMs: number): Promise<Lost | "ended" | null> {
+  const snap = await standingOf(db, row);
+  const lost = lostBy(row, snap);
+  if (!lost) return null;
+  if (!(await data.revokeLease(db, Number(row.id), nowMs, lost))) return "ended";
+  await audit(db, who.login, "worker-revoke", unitName(row), { lease: Number(row.id), tokenId: who.tokenId, via: "mcp-worker", shadow: true, reason: lost, head: row.head_oid, nowHead: snap.item?.head_oid ?? null });
+  return lost;
 }
 
 /**
- * Moves the holder's expiry on and records its progress line. An expired lease is refused before anything is written. The item is read
- * inside the write: a lease whose item moved ends (`head-moved`), and its holder's progress line is not written.
+ * Moves the holder's expiry on and records its progress line. An expired lease is refused before anything is written. The unit is read
+ * inside the write: a lease that has lost its unit ends (`head-moved` for a moved head, else `lost`), and its holder's progress line is
+ * not written.
  */
 export async function heartbeat(db: Db, who: Holder, lease: number, secret: string, progress: string | null, nowMs = Date.now()): Promise<{ ok: true; expiresAt: string } | { ok: false; reason: Refusal }> {
   const found = await holderOf(db, who, lease, secret, nowMs);
@@ -240,8 +272,8 @@ export async function heartbeat(db: Db, who: Holder, lease: number, secret: stri
       await revokeOfNoWork(db, who, found.row, nowMs);
       return "ended";
     }
-    const item = await endIfMoved(db, who, found.row, nowMs);
-    if (item !== "live") return item === "moved" ? "head-moved" : "ended";
+    const lost = await endIfLost(db, who, found.row, nowMs);
+    if (lost !== null) return lost === "ended" ? "ended" : lost === "item moved" ? "head-moved" : "lost";
     return (await data.touchLease(db, lease, nowMs, ends, progress)) ? "ok" : "ended";
   });
   return outcome === "ok" ? { ok: true, expiresAt: ends } : { ok: false, reason: outcome };
@@ -266,9 +298,10 @@ export async function release(db: Db, who: Holder, lease: number, secret: string
 /**
  * Stores what the holder submitted as data and ends the lease, in one write. Shadow: nothing is published from it. The patch is
  * checked the way a build task's patch is (src/worker/patch.ts): its size, and no symlinks, binary content or paths outside the tree.
- * When the item moved since the claim, the result is for an old head: it is stored as `stale-head`, apart from current results.
+ * When the lease has lost its unit (lostBy) since the claim, the result is stored as `stale-head`, apart from current results; `lost`
+ * says why (an old head, a closed item, an untracked repo, a withdrawn authority, or no identity).
  */
-export async function submit(db: Db, who: Holder, lease: number, secret: string, input: { summary: string; patch: string | null }, nowMs = Date.now()): Promise<{ ok: true; submission: number; stale: boolean } | { ok: false; reason: Refusal }> {
+export async function submit(db: Db, who: Holder, lease: number, secret: string, input: { summary: string; patch: string | null }, nowMs = Date.now()): Promise<{ ok: true; submission: number; stale: boolean; lost: Lost | null } | { ok: false; reason: Refusal }> {
   if (input.patch !== null) {
     if (Buffer.byteLength(input.patch) > PATCH_MAX_BYTES) throw new HttpError(400, "patch is larger than 1 MiB; a larger change cannot be submitted");
     const problem = patchProblem(input.patch);
@@ -282,15 +315,15 @@ export async function submit(db: Db, who: Holder, lease: number, secret: string,
       await revokeOfNoWork(db, who, found.row, nowMs);
       return null;
     }
-    const item = await data.itemOf(db, found.row.repo, Number(found.row.number));
-    const stale = itemMoved(found.row, item);
-    const ended = await data.endLease(db, lease, "submitted", stale ? "submitted after its item moved" : "submitted", nowMs);
+    const snap = await standingOf(db, found.row);
+    const lost = lostBy(found.row, snap);
+    const ended = await data.endLease(db, lease, "submitted", lost ? `submitted after it lost its unit: ${lost}` : "submitted", nowMs);
     if (!ended) return null;
-    const submission = await data.insertSubmission(db, { lease_id: lease, token_id: who.tokenId, login: who.login, summary: input.summary, patch: input.patch, patch_sha256: patchSha, created_at: iso(nowMs), state: stale ? "stale-head" : "stored" });
-    await audit(db, who.login, "worker-submit", unitName(found.row), { lease, submission, head: found.row.head_oid, nowHead: item?.head_oid ?? null, stale, tokenId: who.tokenId, patchBytes: input.patch === null ? 0 : Buffer.byteLength(input.patch), patchSha256: patchSha, via: "mcp-worker", shadow: true });
-    return { submission, stale };
+    const submission = await data.insertSubmission(db, { lease_id: lease, token_id: who.tokenId, login: who.login, summary: input.summary, patch: input.patch, patch_sha256: patchSha, created_at: iso(nowMs), state: lost ? "stale-head" : "stored" });
+    await audit(db, who.login, "worker-submit", unitName(found.row), { lease, submission, head: found.row.head_oid, nowHead: snap.item?.head_oid ?? null, stale: lost !== null, lost, tokenId: who.tokenId, patchBytes: input.patch === null ? 0 : Buffer.byteLength(input.patch), patchSha256: patchSha, via: "mcp-worker", shadow: true });
+    return { submission, lost };
   });
-  return done === null ? { ok: false, reason: "ended" } : { ok: true, submission: done.submission, stale: done.stale };
+  return done === null ? { ok: false, reason: "ended" } : { ok: true, submission: done.submission, stale: done.lost !== null, lost: done.lost };
 }
 
 /** Ends the active leases whose credential is gone. Run inside the write that removed the credential. */
