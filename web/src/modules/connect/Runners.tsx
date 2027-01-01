@@ -51,6 +51,7 @@ const readinessBadge = (h: RunnerInfo): { text: string; tone: Tone } => {
     "harness-missing": { text: "Harness missing", tone: "bad" },
     failing: { text: until("Calls failing"), tone: "bad" },
     "login-refresh": { text: until("Waiting for login refresh"), tone: "warn" },
+    unavailable: { text: "No tier can take calls", tone: "bad" },
   };
   return map[h.readiness];
 };

@@ -56,6 +56,7 @@ import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type
 import { cfAccessConfig } from "./cf-access.ts";
 import { callerOfRequest, isRestricted, pruneTokens, runServiceTokenSweep, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
+import { tiersOfRunner } from "../../remote/tiers.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
@@ -1104,7 +1105,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         // A runner still on a bearer credential that asks is moved onto a service token of the same credential.
         const credential = (raw as { credentialUpgrade?: unknown } | null)?.credentialUpgrade === true && !req.headers["cf-access-jwt-assertion"]
           ? await upgradeRunner(db, caller).catch((e: unknown) => { console.error(`runner credential upgrade: ${(e as Error).message}`); return null; }) : null;
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), ...(credential && { credential }) } satisfies StatusReply);
+        // The owner's tiers ride along, as on a claim reply: a runner that takes no calls still applies a change on its next status.
+        const tiers = await tiersOfRunner(db, caller.login, caller.tokenId);
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), tiers, ...(credential && { credential }) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {

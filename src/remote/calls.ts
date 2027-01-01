@@ -828,7 +828,9 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
     ...(restricted && { restricted: true }),
   });
   if (l === null || l === "limit" || l === "gone") return l;
-  return { id: l.id, secret: l.secret, title: titleOf(source.promptId, source.items), requiredHelper: REQUIRED_HELPER };
+  // The model the lease runs for its tier is the one it was leased with: the runner keeps it as the lease's pins, so a repeated
+  // claim whose own tiers moved cannot bind other pins to this lease (the runner takes these from the reply, not its own claim).
+  return { id: l.id, secret: l.secret, title: titleOf(source.promptId, source.items), requiredHelper: REQUIRED_HELPER, pins: { [r.tier]: claim.tiers[r.tier]! } };
 }
 
 /**
@@ -1180,7 +1182,8 @@ function refusalRetry(v: RemoteView, l: LiveLease): RefusalRetry {
 /**
  * The helper gives the lease back (it could not prepare or start the run, or it is stopping): the call returns to the queue without using an
  * attempt and is not offered to that Task Runner for RELEASE_SKIP_MS, or for SETUP_RETRY_MS after a setup failure while the call has had fewer such
- * short waits than attempts. A give-back because the helper is stopping (Release.stopped) skips nobody. False when the lease is gone.
+ * short waits than attempts. A give-back because the helper is stopping (Release.stopped), or because the owner's tiers moved since the
+ * claim (Release.moved), skips nobody. False when the lease is gone.
  */
 export async function releaseCall(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {
   const l = await liveLease(db, secret, nowMs);
@@ -1188,6 +1191,8 @@ export async function releaseCall(db: Db, secret: string | undefined, raw: unkno
   const body = raw as Release | undefined;
   const reason = progressLine(body?.reason) ?? "released by the helper";
   if (body?.stopped === true) return await runners.returnLease(db, l, `released by the helper: ${reason}`, { usage: null }, nowMs);
+  // The owner's tiers moved since the claim: the call is no fault of the runner, so it is offered again at once (no RELEASE_SKIP_MS).
+  if (body?.moved === true) return await runners.returnLease(db, l, `released by the helper: ${reason}`, { usage: null }, nowMs);
   const setupRetry = body?.setup === true && l.setupRetries < l.maxAttempts;
   return await runners.releaseLease(db, l, `released by the helper: ${reason}`, nowMs, { ms: setupRetry ? SETUP_RETRY_MS : null, setupRetry });
 }

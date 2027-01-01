@@ -78,6 +78,8 @@ export const ROUTES = {
 };
 
 /** @typedef {"top" | "mid" | "small"} Tier */
+/** The tiers, in order (the server's TIER_NAMES). */
+const TIER_NAMES = /** @type {const} */ (["top", "mid", "small"]);
 /** @typedef {"claude" | "codex"} HarnessId */
 /**
  * @typedef {object} Claim
@@ -103,8 +105,8 @@ export const ROUTES = {
 export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** @typedef {(typeof ENCODINGS)[number]} Encoding */
 /** @typedef {{ encoding: Encoding, body: string }} Envelope  `body`: base64 of the gzip of the plain JSON body */
-/** @typedef {({ lease: null, retryAfter: number, reserve: Reserve, reason?: string, until?: number, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number } | { lease: { id: number, secret: string, title: string, requiredHelper: string }, reserve: Reserve, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number }) & { currentHelper?: string, maxCalls?: number, tiers?: Partial<Record<Tier, string | null>> }} ClaimReply */
-/** @typedef {"ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh"} Readiness */
+/** @typedef {({ lease: null, retryAfter: number, reserve: Reserve, reason?: string, until?: number, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number } | { lease: { id: number, secret: string, title: string, requiredHelper: string, pins?: Partial<Record<Tier, string>> }, reserve: Reserve, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number }) & { currentHelper?: string, maxCalls?: number, tiers?: Partial<Record<Tier, string | null>> }} ClaimReply */
+/** @typedef {"ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh" | "unavailable"} Readiness */
 /** @typedef {{ usedPercent: number, resetsAt: string | null }} UsageWindow */
 /** @typedef {{ fiveHour: UsageWindow | null, weekly: UsageWindow | null, at: string }} UsageReading */
 /**
@@ -123,7 +125,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {Machine} [machine]
  * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
-/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string, credential?: { clientId: string, clientSecret: string } }} StatusReply */
+/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string, tiers?: Partial<Record<Tier, string | null>>, credential?: { clientId: string, clientSecret: string } }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
 /** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean }, runner?: boolean }} LoginStart */
 /** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number, discordConnect?: string }} LoginStartReply */
@@ -194,7 +196,7 @@ export const CLAIM_ID_TTL_MS = scaled(CLAIM_ID_TTL_S * 1000);
  * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then, or with any failure of a bundle with `idleSeconds`, the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
-/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
+/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean, moved?: boolean }} Release */
 
 // ---------------------------------------------------------------------------
 // Harness adapters: `claudeAdapter` and `codexAdapter`, listed in ADAPTERS.
@@ -3804,18 +3806,81 @@ const holdNow = (s, now) => (s.hold && alive(s.hold.pid) && (s.hold.until === nu
 const SAFE_MODEL = /^[a-z0-9][a-z0-9.-]{0,63}$/;
 
 /**
- * The models this runner runs per tier (adapter.models): config.json "tiers" over the harness's default, then the owner's tiers
- * the server last sent (ClaimReply.tiers, kept as serverTiers): a model replaces its tier's, and null takes the tier away.
+ * The models this runner runs per tier, and why a tier runs none (tierPlan). `served`: the owner's tiers the server last sent
+ * (ClaimReply.tiers or StatusReply.tiers, kept as serverTiers).
  * @param {Adapter} adapter @param {Config} cfg @param {Partial<Record<Tier, string | null>> | undefined} served @returns {Partial<Record<Tier, string>>}
  */
 export function modelsOf(adapter, cfg, served) {
+  return tierPlan(adapter, cfg, served).models;
+}
+
+/**
+ * The models this runner runs per tier, and for each tier that runs none, the reason (`unavailable`). config.json "tiers" over the
+ * harness's default, then the owner's tiers (serverTiers): a model replaces its tier's; null advertises no such tier. A tier the owner
+ * set to something that is no model name is unavailable: its config or default model is NOT run instead (no silent fallback). A tier
+ * with no model at all is unavailable too, with the harness's reason for it.
+ * @param {Adapter} adapter @param {Config} cfg @param {Partial<Record<Tier, string | null>> | undefined} served
+ * @returns {{ models: Partial<Record<Tier, string>>, unavailable: Partial<Record<Tier, string>> }}
+ */
+export function tierPlan(adapter, cfg, served) {
   /** @type {Record<string, string>} */
   const want = { ...cfg.tiers };
-  for (const [t, m] of Object.entries(served ?? {})) if (typeof m === "string" && SAFE_MODEL.test(m)) want[t] = m;
+  /** @type {Partial<Record<Tier, string>>} */
+  const invalid = {};
+  for (const [t, m] of Object.entries(served ?? {})) {
+    if (m === null) continue;
+    if (typeof m === "string" && SAFE_MODEL.test(m)) want[t] = m;
+    else invalid[/** @type {Tier} */ (t)] = `the owner's ${t} setting ${JSON.stringify(m)} is no model name`;
+  }
   /** @type {Record<string, string>} */
   const models = { ...adapter.models({ ...cfg, tiers: want }) };
   for (const [t, m] of Object.entries(served ?? {})) if (m === null) delete models[t];
-  return models;
+  for (const t of Object.keys(invalid)) delete models[t];
+  /** @type {Partial<Record<Tier, string>>} */
+  const unavailable = {};
+  for (const t of TIER_NAMES) {
+    if (models[t]) continue;
+    unavailable[t] = served?.[t] === null ? `its owner advertises no ${t} tier (set_runner_tiers)`
+      : invalid[t] ?? adapter.missingModels?.(cfg)[t] ?? `no ${adapter.id} model for the ${t} tier: set "tiers" in ${join(configDir(), "config.json")}`;
+  }
+  return { models, unavailable };
+}
+
+/** The tiers of the last ready check that run no model, as one line, so each change is logged once. @type {string} */
+let unavailableSaid = "";
+/** @param {Partial<Record<Tier, string>>} unavailable */
+function noteUnavailableTiers(unavailable) {
+  const line = TIER_NAMES.filter((t) => unavailable[t]).map((t) => `${t}: ${unavailable[t]}`).join("; ");
+  if (line === unavailableSaid) return;
+  unavailableSaid = line;
+  if (line) console.log(`not taking calls on ${line}`);
+}
+
+/**
+ * The owner's tiers a status or claim reply carries, kept as serverTiers; a reply without the field (an older server) keeps the
+ * stored ones. @param {{ tiers?: Partial<Record<Tier, string | null>> } | undefined} r
+ */
+export function takeServedTiers(r) {
+  if (r?.tiers !== undefined) updateHelperStatus((s) => ({ ...s, serverTiers: r.tiers }));
+}
+
+/**
+ * The pins a lease is kept with: the models the server leased its call with (ClaimReply lease.pins, which a repeated claim gets
+ * again whatever models it sent). A reply without pins (an older server) keeps the models this claim sent. Throws for pins that are
+ * no tier's model names, so a lease the runner cannot check is not run.
+ * @param {unknown} served @param {Partial<Record<Tier, string>>} sent @returns {Partial<Record<Tier, string>>}
+ */
+export function leasePins(served, sent) {
+  if (served === undefined) return sent;
+  if (!served || typeof served !== "object" || Array.isArray(served)) throw new Error("the server sent pins that are no object");
+  /** @type {Partial<Record<Tier, string>>} */
+  const out = {};
+  for (const [t, m] of Object.entries(served)) {
+    if (!(/** @type {readonly string[]} */ (TIER_NAMES)).includes(t) || typeof m !== "string" || !SAFE_MODEL.test(m)) throw new Error(`the server sent a pin that is no model of a tier: ${t}`);
+    out[/** @type {Tier} */ (t)] = m;
+  }
+  if (!Object.keys(out).length) throw new Error("the server sent no pins for the lease");
+  return out;
 }
 
 /**
@@ -3823,7 +3888,7 @@ export function modelsOf(adapter, cfg, served) {
  * the last report is STATUS_EVERY_MS old. `get`: whether it may download the harness (Adapter.ensure).
  * @param {Config} cfg @param {{ send?: boolean, get?: GetMode }} [opt] @returns {Promise<Ready>}
  */
-async function checkReady(cfg, opt = {}) {
+export async function checkReady(cfg, opt = {}) {
   const now = Date.now();
   const prev = readHelperStatus();
   const reserve = effectiveReserve(prev.serverReserve);
@@ -3832,7 +3897,8 @@ async function checkReady(cfg, opt = {}) {
   /** @type {Adapter | undefined} */
   let adapter;
   try { adapter = adapterOf(cfg); } catch { /* reported below */ }
-  let models = adapter ? modelsOf(adapter, cfg, prev.serverTiers) : { ...cfg.tiers };
+  const plan = adapter ? tierPlan(adapter, cfg, prev.serverTiers) : { models: { ...cfg.tiers }, unavailable: {} };
+  let models = plan.models, unavailable = plan.unavailable;
   let base = { reserve, reading: null, models, ...(adapter && { adapter }) };
   const problem = platformProblem();
   const hold = holdNow(prev, now);
@@ -3849,7 +3915,7 @@ async function checkReady(cfg, opt = {}) {
     let unprepared = null;
     if (adapter.prepare && d.bin && d.version && d.loggedIn && !old) {
       try { unprepared = await adapter.prepare(cfg, d.bin, d.version); } catch (e) { unprepared = msg(e); }
-      models = modelsOf(adapter, cfg, prev.serverTiers);
+      ({ models, unavailable } = tierPlan(adapter, cfg, prev.serverTiers));
       base = { ...base, models };
     }
     if (without) st = { ...base, readiness: "harness-missing", until: null, reason: without };
@@ -3857,7 +3923,9 @@ async function checkReady(cfg, opt = {}) {
     else if (!d.loggedIn) st = { ...base, readiness: "harness-missing", until: null, reason: `no ${adapter.id} login: run \`autocraft harness ${adapter.id}\`` };
     else if (old) st = { ...base, readiness: "harness-missing", until: null, reason: old };
     else if (unprepared) st = { ...base, readiness: "harness-missing", until: null, reason: unprepared };
-    else if (!Object.keys(models).length) st = { ...base, readiness: "harness-missing", until: null, reason: `no tier has a model: ${Object.values(adapter.missingModels?.(cfg) ?? {}).join("; ") || `set "tiers" in ${join(configDir(), "config.json")}`}` };
+    // No tier can take calls: the runner stays up and keeps reporting, claims nothing (no lease, no strike), and checks again with
+    // each hold check, so a changed owner's tier or config resumes it without a restart.
+    else if (!Object.keys(models).length) st = { ...base, readiness: "unavailable", until: null, reason: `no tier can take calls: ${TIER_NAMES.map((t) => `${t}: ${unavailable[t]}`).join("; ")}` };
     else if (canary) st = { ...base, readiness: "sandbox-failed", until: null, reason: canary.split("\n")[0] ?? canary };
     else if (!loginTakesCalls(adapter.loginRoom?.(cfg) ?? null) && !(adapter.id === "claude" && await refreshClaudeLogin(cfg, d.bin))) {
       // No call fits before the refresh point. The Task Runner refreshes the login itself when it can; otherwise the user must.
@@ -3889,6 +3957,7 @@ async function checkReady(cfg, opt = {}) {
     }
   }
   const usage = usageOfReading(st.reading) ?? prev.usage;
+  noteUnavailableTiers(st.readiness === "ready" ? unavailable : {});
   updateHelperStatus((s) => ({ ...s, readiness: st.readiness, until: st.until, reason: st.reason, reserve, at: now, ...(usage ? { usage } : {}) }));
   if (opt.send !== false) await sendStatus(cfg, adapter?.id ?? "claude", st, usage);
   return st;
@@ -3937,18 +4006,21 @@ async function sendStatus(cfg, harness, st, usage) {
   const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) };
   const key = JSON.stringify({ ...body, usage: undefined });
   const prev = readHelperStatus();
-  if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
+  // A runner with no tier to take calls reports at each check (every HOLD_RETRY_MS), so the owner's tiers reach it on the reply
+  // without waiting for STATUS_EVERY_MS; the reply is what resumes it.
+  if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS && st.readiness !== "unavailable") return;
   try {
     /** @type {StatusReply} */
     let r;
     let sent = body;
     try { r = await apiRetrying(cfg.server, ROUTES.status, token, body); } catch (e) {
-      // A server older than `login-refresh` refuses it: the closest readiness it knows, with the same reason.
-      if (!(e instanceof HttpError && e.status === 400 && body.readiness === "login-refresh")) throw e;
+      // A server older than `login-refresh` or `unavailable` refuses it: the closest readiness it knows, with the same reason.
+      if (!(e instanceof HttpError && e.status === 400 && (body.readiness === "login-refresh" || body.readiness === "unavailable"))) throw e;
       sent = { ...body, readiness: "harness-missing" };
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
     takeUpgrade(cfg.server, r, token);
+    takeServedTiers(r);
     updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
@@ -3996,6 +4068,7 @@ async function keepStatusFresh() {
     /** @type {StatusReply} */
     const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine(), ...upgradeAsk(cfg.server) });
     takeUpgrade(cfg.server, r, token);
+    takeServedTiers(r);
     updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
@@ -4348,7 +4421,7 @@ export function claimModelsFor(sent, requestId, models, now) {
  * `stageUpdate`: the work loop's way to stage a newer served runner; when it does, no claim is made and the result is a hold.
  * @param {Config} cfg @param {number} [slot] @param {boolean} [fastLane] @param {string} [requestId] @param {AbortSignal} [signal] @param {boolean} [ownLane] @param {boolean} [withOwnLane] @param {boolean} [interactiveLane] @param {(served: string) => Promise<boolean>} [stageUpdate] @returns {Promise<ClaimReply | { held: Ready }>}
  */
-async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false, stageUpdate = undefined) {
+export async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false, stageUpdate = undefined) {
   const { server, agentToken } = needLogin(cfg);
   const ready = await checkReady(cfg, { get: stageUpdate ? "start" : "wait" });
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
@@ -4381,7 +4454,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   updateHelperStatus((s) => withCurrentHelper({ ...(reply.reserve ? { ...s, serverReserve: reply.reserve } : s), ...(reply.tiers !== undefined && { serverTiers: reply.tiers }) }, reply.currentHelper));
   if (reply.lease) {
     /** @type {LeaseRecord} */
-    const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }), pins: tiers };
+    const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }), pins: leasePins(reply.lease.pins, tiers) };
     writePrivate(leaseFile(reply.lease.id), rec);
     if (raised) {
       const again = await checkReady(cfg);
@@ -4461,10 +4534,11 @@ export async function runLease(cfg, id, opt = {}) {
    * @param {string} reason @param {RunHold} [hold] the helper can take no call for a while @param {boolean} [noStrike] RunStatus.noStrike
    * @param {boolean} [setup] setting up the files or the slot failed here (Release.setup): this helper may take the call again soon
    * @param {boolean} [stopped] the helper is stopping (Release.stopped): any runner of this login may take the call again at once
+   * @param {boolean} [moved] the owner's tiers moved since the claim (Release.moved): the call goes back with no skip
    */
-  const giveBack = async (reason, hold, noStrike, setup, stopped) => {
+  const giveBack = async (reason, hold, noStrike, setup, stopped, moved) => {
     /** @type {Release} */
-    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }) };
+    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }), ...(moved && { moved: true }) };
     try { await call(ROUTES.release, body); } catch (e) { return undelivered(`the release (${reason})`, e); }
     return end("released", `released: ${lease.title}: ${reason}`, hold, noStrike);
   };
@@ -4506,8 +4580,8 @@ export async function runLease(cfg, id, opt = {}) {
     timeoutSeconds = capOf(b);
     const model = modelsOf(adapter, cfg, readHelperStatus().serverTiers)[b.tier];
     // The owner's tiers may have changed since this call was claimed: it runs the model its claim named, or goes back unused.
-    const moved = pinMismatch(lease.pins, b.tier, model);
-    if (moved) return await giveBack(`${moved}; the call goes back for a claim that takes the current tiers`, undefined, true);
+    const pinned = pinMismatch(lease.pins, b.tier, model);
+    if (pinned) return await giveBack(`${pinned}; the call goes back for a claim that takes the current tiers`, undefined, true, undefined, undefined, true);
     if (!model) return await giveBack(`no ${adapter.id} model for the ${b.tier} tier: ${adapter.missingModels?.(cfg)[b.tier] ?? 'set "tiers" in the config'}`);
     let runToken = token;
     if (adapter.tokenFor) {

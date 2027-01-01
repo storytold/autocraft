@@ -154,7 +154,10 @@ export type Encoding = (typeof ENCODINGS)[number];
 export type Envelope = { encoding: Encoding; body: string };
 
 export type ClaimReply = ({ lease: null; /** Seconds to wait before the next claim when nothing is queued. */ retryAfter: number; reserve: Reserve; /** Present while the token gets no calls: why (repeated lost leases, the user's limit of calls at once), and with a cool-off when it may claim again (ms since epoch). `retryAfter` then runs to `until`. */ reason?: string; until?: number; /** The body encodings the server accepts (ENCODINGS); absent from a server that takes plain JSON only. */ encodings?: Encoding[]; /** The server answered the claim's `ownLane`; a server without it ignores the field and leaves this out. */ ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }
-  | { lease: { id: number; secret: string; /** One line: prompt id and the item, e.g. "review.opus on designcraft#1502". */ title: string; requiredHelper: string }; reserve: Reserve; encodings?: Encoding[]; ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }) & {
+  | { lease: { id: number; secret: string; /** One line: prompt id and the item, e.g. "review.opus on designcraft#1502". */ title: string; requiredHelper: string; /**
+     * The model the lease runs for its call's tier, as the server leased it (the claim's model for that tier). Fixed at the first
+     * try and repeated with the lease on a repeated claim, so a runner keeps it as the lease's pins whatever its own claim sent then.
+     */ pins?: Partial<Record<Tier, string>> }; reserve: Reserve; encodings?: Encoding[]; ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }) & {
   /** The version of the Task Runner this server serves; a runner older than it may update itself. */
   currentHelper?: string;
   /**
@@ -175,12 +178,14 @@ export type ClaimReply = ({ lease: null; /** Seconds to wait before the next cla
  * server gives the helper's credential no calls for a while after its repeated lost leases or failed
  * replies (ClaimReply `reason`, `until`; src/remote/cooloff.ts). `failing`: the helper's last 5 calls failed or were given
  * back in a row; it claims again at `until` if its checks pass (`reason` names the last error). `login-refresh`: no call fits
- * before the helper has its harness refresh the login, at `until`; it claims again once the login is refreshed. A server
- * without it answers 400, and the helper reports `harness-missing` with the same reason instead. The rest need the user:
+ * before the helper has its harness refresh the login, at `until`; it claims again once the login is refreshed. `unavailable`: no
+ * tier of the helper can take calls (its owner's tiers advertise none, or name no usable model, or its config maps none); it takes
+ * no call and sends no claim until its tiers or config change, and its status reason names each tier. A server without it
+ * answers 400, and the helper reports `harness-missing` with the same reason instead. The rest need the user:
  * the sandbox check failed, the server refused the helper's version, or the harness or its login is missing.
  */
-export type Readiness = "ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh";
-export const READINESS: readonly Readiness[] = ["ready", "quota-held", "paused", "cooled-off", "sandbox-failed", "version-refused", "harness-missing", "failing", "login-refresh"];
+export type Readiness = "ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh" | "unavailable";
+export const READINESS: readonly Readiness[] = ["ready", "quota-held", "paused", "cooled-off", "sandbox-failed", "version-refused", "harness-missing", "failing", "login-refresh", "unavailable"];
 /** The longest time between two status reports of a running helper. */
 export const STATUS_EVERY_S = 300;
 
@@ -217,7 +222,7 @@ export type HelperStatus = {
   credentialUpgrade?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** As in ClaimReply: the tiers the owner set (ServedTiers), so a runner that takes no calls still applies a change. A server without the field leaves it out. */ tiers?: ServedTiers; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {
@@ -448,6 +453,7 @@ export type Release = {
   /** Why the helper gives the lease back, shown on the call. */ reason: string;
   /** Setting up the call's files or slot failed on the helper (a fetch, git, disk): the same login may take the call again after SETUP_RETRY_MS instead of RELEASE_SKIP_MS (src/remote/calls.ts). */ setup?: boolean;
   /** The helper process is stopping (a signal, a restart): the call goes back with no skip, so any of that login's runners, this one too, may take it again at once; helpers from 1.5.5. */ stopped?: boolean;
+  /** The owner's tiers moved since the call was claimed, so the runner's model for its tier is no longer the lease's pin: the call goes back with no skip, for a claim that takes the current tiers. */ moved?: true;
 };
 
 /** The machine a Task Runner runs on, as Node's `os.hostname()`, `process.platform` and `process.arch` give it. */

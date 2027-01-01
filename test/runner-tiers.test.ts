@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadRunnerSnapshot } from "../src/data/runners/runner-snapshot.ts";
@@ -126,9 +126,44 @@ test("a call runs the model its claim named: a tier the owner moved since, of an
   assert.equal(helper.pinMismatch(undefined, "top", "sonnet"), null);
 });
 
-test("the runner keeps its own setting for a model it cannot take as a name", () => {
-  // A stored value that is no safe name is left out: the runner's own model stands.
-  assert.equal(helper.modelsOf(helper.claudeAdapter, { tiers: { mid: "haiku" } }, { mid: "sonnet; rm" }).mid, "haiku");
+test("a tier the owner set to no model name is unavailable: the runner does not run its own model for it either", () => {
+  // No silent fallback: the config's haiku for mid is not run for the owner's unusable setting; the tier says why.
+  const plan = helper.tierPlan(helper.claudeAdapter, { tiers: { mid: "haiku" } }, { mid: "sonnet; rm" });
+  assert.equal(plan.models.mid, undefined);
+  assert.match(String(plan.unavailable.mid), /the owner's mid setting "sonnet; rm" is no model name/);
+  // The other tiers keep their own models.
+  assert.equal(plan.models.top, "opus");
+  assert.equal(plan.unavailable.top, undefined);
+});
+
+test("all tiers null or unusable: no tier runs a model and each says why; a usable setting resumes the runner", () => {
+  const none = helper.tierPlan(helper.claudeAdapter, {}, { top: null, mid: null, small: null });
+  assert.deepEqual(none.models, {});
+  assert.deepEqual(Object.keys(none.unavailable).sort(), ["mid", "small", "top"]);
+  for (const t of ["top", "mid", "small"] as const) assert.match(String(none.unavailable[t]), new RegExp(`advertises no ${t} tier`));
+  // An unusable setting on every tier is unavailable too, whatever the config maps for it.
+  const bad = helper.tierPlan(helper.claudeAdapter, { tiers: { top: "opus", mid: "sonnet", small: "haiku" } }, { top: 7, mid: "", small: "x y" } as never);
+  assert.deepEqual(bad.models, {});
+  assert.match(String(bad.unavailable.top), /the owner's top setting 7 is no model name/);
+  // Once one tier takes a model again, only the others stay unavailable.
+  const back = helper.tierPlan(helper.claudeAdapter, {}, { top: "opus", mid: null, small: null });
+  assert.deepEqual(back.models, { top: "opus" });
+  assert.deepEqual(Object.keys(back.unavailable).sort(), ["mid", "small"]);
+  // Absent from the owner's tiers is the runner's own setting again: every tier runs.
+  assert.deepEqual(helper.tierPlan(helper.claudeAdapter, {}, {}).unavailable, {});
+});
+
+test("a lease keeps the pins the server leased it with, whatever models a repeated claim sent", () => {
+  // The repeat sent the owner's moved model; the reply's pins are what the server leased, and they are what the lease checks.
+  const sentAfterMove = { top: "claude-sonnet-5-5" } as const;
+  assert.deepEqual(helper.leasePins({ top: "opus" }, sentAfterMove), { top: "opus" });
+  // A reply without pins (an older server) keeps the models this claim sent.
+  assert.deepEqual(helper.leasePins(undefined, { top: "opus" }), { top: "opus" });
+});
+
+test("pins a lease cannot be checked against are refused, not kept", () => {
+  for (const bad of [{}, "opus", null, { large: "opus" }, { top: 7 }, { top: "x;rm" }, { top: "x".repeat(65) }, []])
+    assert.throws(() => helper.leasePins(bad, { top: "opus" }), /pin|pins/, JSON.stringify(bad));
 });
 
 test("each change is audited with its tiers, and a change that changes nothing is not", async () => {
@@ -262,14 +297,14 @@ test("the owner's tiers overlay a copy: the adapter's own models and the config 
 test("a lease whose tier the owner moved since its claim is released by the runner, with the pinned model's reason", async () => {
   // Stub server: the call's bundle, and the release the runner sends. The harness is a stub binary; the pin check stops the run before it.
   const dir = mkdtempSync(join(SCRATCH, "release-"));
-  const releases: { id: number; reason: string }[] = [];
+  const releases: { id: number; reason: string; moved: boolean }[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let body = "";
     req.on("data", (d) => { body += d; });
     req.on("end", () => {
       res.setHeader("Content-Type", "application/json");
       if (req.url === "/api/remote/bundle") res.end(JSON.stringify({ callId: 7, stdin: "", mounts: [], mcpServers: [], tier: "small", hints: { claude: { args: [] } } }));
-      else if (req.url === "/api/remote/release") { releases.push({ id: 0, reason: String(JSON.parse(body).reason) }); res.end("{}"); }
+      else if (req.url === "/api/remote/release") { const b = JSON.parse(body); releases.push({ id: 0, reason: String(b.reason), moved: b.moved === true }); res.end("{}"); }
       else res.end("{}");
     });
   });
@@ -286,25 +321,160 @@ test("a lease whose tier the owner moved since its claim is released by the runn
   const leaseDir = join(dir, "config", "autocraft-runner", "leases");
   const writeLease = (id: number, pins: Record<string, string>) => {
     mkdirSync(leaseDir, { recursive: true });
-    writeFileSync(join(leaseDir, `${id}.json`), JSON.stringify({ secret: `s${id}`, title: `job ${id}`, requiredHelper: "1.0.0", server: base, claimedAt: Date.now(), pins }));
+    // A macOS runner refuses a lease with no slot or root before it checks the pins (runLease): the fixture names both on every
+    // platform, and `slotHeld` keeps a macOS run from taking a real slot of the user's cache (the slot is not what this checks).
+    writeFileSync(join(leaseDir, `${id}.json`), JSON.stringify({ secret: `s${id}`, title: `job ${id}`, requiredHelper: "1.0.0", server: base, claimedAt: Date.now(), slot: 1, root: join(dir, "root"), pins }));
   };
   const cfg = { claudeBin: bin, claudeToken: "test-token" } as never;
   try {
     // The owner moved small from haiku (the call's claim) to opus: the runner has opus, not the pinned model, so the call goes back.
     writeLease(41, { small: "opus" });
-    const moved = await helper.runLease(cfg, 41, {});
+    const moved = await helper.runLease(cfg, 41, { slotHeld: true });
     assert.equal(moved.state, "released");
     assert.equal(moved.noStrike, true, "a lease that goes back for the owner's tiers is not counted against the runner");
     assert.match(releases.at(-1)!.reason, /the small tier runs haiku now, not the opus its call was claimed for/);
+    assert.equal(releases.at(-1)!.moved, true, "the server is told the tiers moved: no skip for this runner");
     assert.equal(existsSync(join(leaseDir, "41.json")), false, "the released lease is dropped");
 
     // The owner took small away since the claim: the runner runs no model for it, which is also a mismatch.
     mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
     writeFileSync(join(dir, "cache", "autocraft-runner", "status.json"), JSON.stringify({ serverTiers: { small: null } }));
     writeLease(42, { small: "haiku" });
-    const taken = await helper.runLease(cfg, 42, {});
+    const taken = await helper.runLease(cfg, 42, { slotHeld: true });
     assert.equal(taken.state, "released");
     assert.match(releases.at(-1)!.reason, /the small tier runs no model now, not the haiku/);
+    assert.equal(releases.at(-1)!.moved, true);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("a runner with no tier to take calls reports why, claims nothing, and resumes from the owner's tiers in a status reply", async () => {
+  // Stub server: the status reply carries the owner's tiers (the variable `served`), and every claim is counted. No call is queued.
+  const dir = mkdtempSync(join(SCRATCH, "unavailable-"));
+  const claims: string[] = [];
+  let served: Record<string, unknown> = { top: null, mid: null, small: null };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/remote/status") res.end(JSON.stringify({ ok: true, reserve: { fiveHour: 0, weekly: 0 }, tiers: served }));
+      else if (req.url === "/api/remote/claim") { claims.push(body); res.end(JSON.stringify({ lease: null, retryAfter: 15, reserve: { fiveHour: 0, weekly: 0 }, tiers: served })); }
+      else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  // A paused runner reads no usage, so the check stops at readiness and never asks the provider.
+  mkdirSync(join(dir, "config", "autocraft-runner"), { recursive: true });
+  writeFileSync(join(dir, "config", "autocraft-runner", "control.json"), JSON.stringify({ pause: { until: null, at: Date.now() } }));
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_test" } as never;
+  try {
+    // The first check reports to the server, whose reply carries the owner's tiers (all null); the next check reads them.
+    await helper.checkReady(cfg);
+    // All three tiers null: unavailable, with each tier's reason and no model.
+    const none = await helper.checkReady(cfg);
+    assert.equal(none.readiness, "unavailable");
+    assert.deepEqual(none.models, {});
+    assert.match(String(none.reason), /top: its owner advertises no top tier/);
+
+    // A claim takes nothing: held with the same readiness, and the server gets no claim.
+    const held = await helper.claimOnce(cfg, undefined, false, "unavailable-claim-0001");
+    assert.ok("held" in held);
+    assert.equal(held.held.readiness, "unavailable");
+    assert.equal(claims.length, 0, "no claim reached the server");
+
+    // An invalid setting is unavailable too, and names its tier: no model is run for it, and no claim is sent.
+    served = { top: "sonnet; rm", mid: null, small: null };
+    await helper.checkReady(cfg);
+    const bad = await helper.checkReady(cfg);
+    assert.equal(bad.readiness, "unavailable");
+    assert.deepEqual(bad.models, {});
+    assert.match(String(bad.reason), /top: the owner's top setting "sonnet; rm" is no model name/);
+    const badHeld = await helper.claimOnce(cfg, undefined, false, "unavailable-claim-0002");
+    assert.ok("held" in badHeld);
+    assert.equal(badHeld.held.readiness, "unavailable");
+    assert.equal(claims.length, 0, "an invalid setting sends no claim");
+
+    // The owner sets the tiers again: the next status reply carries them, and the check after it resumes the runner, no restart.
+    served = {};
+    await helper.checkReady(cfg);
+    const resumed = await helper.checkReady(cfg);
+    assert.notEqual(resumed.readiness, "unavailable");
+    assert.ok(Object.keys(resumed.models).length > 0, "the runner's own models are back");
+
+    // Control: the pause still holds the claim, and it is the reason now, not the tiers.
+    const paused = await helper.claimOnce(cfg, undefined, false, "resumed-claim-0001");
+    assert.ok("held" in paused);
+    assert.equal(paused.held.readiness, "paused");
+    assert.equal(claims.length, 0, "the pause holds the claim");
+
+    // Positive control: with the pause lifted and a fresh usage reading cached (no provider call), the same runner sends its claim
+    // with its own models, so the no-claim assertions above are not passing for want of a claim path.
+    writeFileSync(join(dir, "config", "autocraft-runner", "control.json"), "{}");
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: [...new Set(Object.values(resumed.models))], reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    const taken = await helper.claimOnce(cfg, undefined, false, "resumed-claim-0002");
+    assert.ok(!("held" in taken), "the resumed runner takes the claim path");
+    assert.equal(claims.length, 1, "one claim reached the server");
+    assert.deepEqual(JSON.parse(claims[0]!).tiers, resumed.models, "and it names the runner's own models");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("a claim whose reply carries the server's pins records them with the lease, whatever models this claim sent", async () => {
+  // The server's reply (a repeat the client no longer remembers, or a reply it kept) leases the call with opus. This claim sent the
+  // owner's moved model for top, so the lease must keep opus, not the model the claim sent.
+  const dir = mkdtempSync(join(SCRATCH, "lease-pins-"));
+  const claims: string[] = [];
+  let served: Record<string, unknown> = { top: "claude-opus-5-5" };
+  const reserve = { fiveHour: 0, weekly: 0 };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/remote/status") res.end(JSON.stringify({ ok: true, reserve, tiers: served }));
+      else if (req.url === "/api/remote/claim") {
+        claims.push(body);
+        res.end(JSON.stringify({ lease: { id: 55, secret: "s55", title: "job 55", requiredHelper: "1.0.0", pins: { top: "opus" } }, reserve, tiers: served }));
+      } else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_test" } as never;
+  try {
+    // The owner's tiers are already stored (the runner applies them from its status), and a fresh usage reading is cached, so no provider call.
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    writeFileSync(join(dir, "cache", "autocraft-runner", "status.json"), JSON.stringify({ serverTiers: served }));
+    const models = helper.tierPlan(helper.claudeAdapter, {}, served as never).models;
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: [...new Set(Object.values(models))], reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    const r = await helper.claimOnce(cfg, undefined, false, "lease-pins-0001");
+    assert.ok("lease" in r && r.lease, "the claim takes the server's lease");
+    assert.equal(JSON.parse(claims[0]!).tiers.top, "claude-opus-5-5", "the claim sent the owner's moved model");
+    const rec = JSON.parse(readFileSync(join(dir, "config", "autocraft-runner", "leases", "55.json"), "utf8")) as { pins: Record<string, string> };
+    assert.deepEqual(rec.pins, { top: "opus" }, "the lease keeps the pins the server leased it with");
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     await new Promise<void>((r) => server.close(() => r()));

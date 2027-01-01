@@ -47,6 +47,11 @@ export function checkTierChange(change: TierChange, harness: HarnessId, accepted
   }
 }
 
+/** The tiers the owner set for `login`'s Task Runner `tokenId` as its status reply carries them: {} while none is set, or no live credential. */
+export async function tiersOfRunner(db: Db, login: string, tokenId: number, now: number = Date.now()): Promise<ServedTiers> {
+  return (await loadRunnerTiers(db, login, tokenId, now))?.tiers ?? {};
+}
+
 /** The tiers after a change: a model or null sets the tier, "" takes its entry away. */
 export function mergeTierChange(prev: ServedTiers, change: TierChange): ServedTiers {
   const next: ServedTiers = { ...prev };
