@@ -2087,6 +2087,33 @@ describe("next() on a pull request", () => {
     assert.ok(unread.type === "wait" && unread.wait.kind === "github");
   });
 
+  test("a content question holds until the check answers with no reasons or the approval is no longer the rule's; other decisions of its stored shape stay", () => {
+    const rule = { login: AUTO_RULE, at: NOW, via: "auto" as const };
+    const ruled = (over: Partial<PrFacts> = {}) => pr({ row: approved({ approved: rule, started: rule }), review: { ...pr().review, finalCovered: true }, ...over });
+    const asks = decide(ruled({ sensitive: ["changes the README"] }));
+    assert.ok(asks.type === "ask");
+    const head = pr().github.head;
+    const open = (cause: Question["cause"], text = asks.ask.text) => ({ id: 3, item: pr().item, kind: "decision", text, recommendation: asks.ask.recommendation, options: asks.ask.options, cause, taskId: null, askedAt: NOW, inbox: [], state: "open" }) as Question;
+    const failed = { error: "HTTP 502", failures: 1, retryAt: NOW };
+    const bare = { kind: "decision" as const, head, taskId: null };
+    for (const q of [open(asks.ask.cause), open(bare), open(bare, `Since this was asked, mira's fix task pushed aaa1111; the head is now aaa1111. ${asks.ask.text}`)]) {
+      for (const sensitive of [["changes the README"], "unread" as const, failed]) assert.ok(causeHolds(q, ruled({ sensitive })), JSON.stringify(sensitive));
+      assert.ok(causeHolds(q, ruled({ sensitive: failed, sensitiveEarlier: [] })), "an earlier answer with no reasons does not stand in for a PR in no car");
+      assert.ok(!causeHolds(q, ruled({ sensitive: [] })));
+      assert.ok(!causeHolds(q, ruled({ row: approved(), sensitive: undefined })), "a person's approval");
+      assert.ok(!causeHolds(q, ruled({ row: approved({ approved: null, started: rule }), sensitive: undefined })), "no approval");
+      const same = decide(ruled({ sensitive: ["changes the README"], question: q }));
+      assert.ok(same.type === "done" && same.state === "asking", "the same reasons ask nothing new");
+    }
+    // AutoCraft's own update moved the head: the reasons are the same, so the question stays as it is.
+    const updated = { ...pr().github, head: "ccc3333" };
+    const kept = decide(ruled({ github: updated, sensitive: ["changes the README"], question: open(asks.ask.cause) }));
+    assert.ok(kept.type === "done" && kept.state === "asking");
+
+    assert.ok(causeHolds(open(bare, "Keep the old name?"), ruled({ sensitive: [] })), "another decision with no task and no rule");
+    assert.ok(causeHolds({ ...open({ ...bare, taskId: 12 }), taskId: 12 }, ruled({ sensitive: [] })), "a task's decision");
+  });
+
   test("re-running next() on its own wait changes nothing", () => {
     const f = pr({ row: approved(), review: { ...pr().review, finalCovered: true }, ci: { ...pr().ci, state: "pending" } });
     const first = decide(f);

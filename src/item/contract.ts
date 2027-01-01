@@ -645,8 +645,10 @@ export type Cause =
    */
   | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number; proposal?: { from: string; via?: Via } }
   /**
-   * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
-   * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
+   * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7, `content`), or `rule`
+   * names a decision about the PR's dependency links. `rule` `content`: the sensitive-content check found reasons at a rule-approved
+   * head (PrFacts.sensitive); an answer of the check that names none, or the approval no longer being the rule's, ends it, and a check
+   * with no answer does not. One stored before the rule was written has none (next.ts isContentQuestion). `uncovered`: the newest review (`taskId`) of a rule-approved head
    * did not read every changed file (ReviewFacts.uncovered); a later review ends it. `change-type`: a review (`taskId`) of a
    * rule-approved PR found a public API, a default change or a feature, or left the type unstated (ReviewFacts.changeType). `dropped-work`: work a person asked for did
    * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. When a push refused for good
@@ -659,7 +661,7 @@ export type Cause =
    * `regression`: a review (`taskId`) of a PR a person approved found a regression (Part.stop) that is neither fixed, dropped nor
    * accepted; a person's answer that merges as is accepts those parts (Part.accepted), which ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string; carry?: true }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "content" | "uncovered" | "change-type" | "auto-stop" | "fixes-off" | "regression" | "verify" | "dropped-work" | TakeoverRule; detail?: string; carry?: true }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
