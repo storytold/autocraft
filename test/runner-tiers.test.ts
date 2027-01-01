@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, type PathLike } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadRunnerSnapshot } from "../src/data/runners/runner-snapshot.ts";
@@ -44,6 +45,24 @@ const claimOf = (caller: Caller) => {
     tiers: { top: "opus", mid: "sonnet", small: "haiku" },
   };
   return claimCall(db, caller, claim, async () => true, Date.now());
+};
+
+/**
+ * The runner's checks (checkReady, runLease) report sandbox-failed before any tier is looked at when /usr/bin/bwrap is not there,
+ * and a CI container has no bubblewrap. These fixtures are about tiers and claims, so for their run that one path answers as
+ * present, and the rest of the filesystem answers as before. Nothing they run starts bubblewrap: each call stops at its pin
+ * check or at the stub server, whether or not the host has one.
+ */
+const BWRAP_PATH = "/usr/bin/bwrap";
+const sandboxed = (name: string, body: () => Promise<void> | void): void => {
+  void test(name, async () => {
+    // The builtin's object, not the namespace import (read-only): syncBuiltinESMExports then updates the named bindings the runner uses.
+    const fsObj = createRequire(import.meta.url)("node:fs") as { existsSync: (p: PathLike) => boolean };
+    const real = fsObj.existsSync;
+    fsObj.existsSync = (p) => p === BWRAP_PATH || real(p);
+    syncBuiltinESMExports();
+    try { await body(); } finally { fsObj.existsSync = real; syncBuiltinESMExports(); }
+  });
 };
 
 test("only a runner's own user sets its tiers: another user, an operator included, finds no such runner", async () => {
@@ -357,7 +376,7 @@ test("the owner's tiers overlay a copy: the adapter's own models and the config 
   assert.deepEqual(served, { small: null, top: "sonnet" });
 });
 
-test("a lease whose tier the owner moved since its claim is released by the runner, with the pinned model's reason", async () => {
+sandboxed("a lease whose tier the owner moved since its claim is released by the runner, with the pinned model's reason", async () => {
   // Stub server: the call's bundle, and the release the runner sends. The harness is a stub binary; the pin check stops the run before it.
   const dir = mkdtempSync(join(SCRATCH, "release-"));
   const releases: { id: number; reason: string; moved: boolean }[] = [];
@@ -414,7 +433,7 @@ test("a lease whose tier the owner moved since its claim is released by the runn
   }
 });
 
-test("a runner with no tier to take calls reports why, claims nothing, and resumes from the owner's tiers in a status reply", async () => {
+sandboxed("a runner with no tier to take calls reports why, claims nothing, and resumes from the owner's tiers in a status reply", async () => {
   // Stub server: the status reply carries the owner's tiers (the variable `served`), and every claim is counted. No call is queued.
   const dir = mkdtempSync(join(SCRATCH, "unavailable-"));
   const claims: string[] = [];
@@ -499,7 +518,7 @@ test("a runner with no tier to take calls reports why, claims nothing, and resum
   }
 });
 
-test("a lease whose pins the runner cannot check goes back to the server at once, and no lease file is kept", async () => {
+sandboxed("a lease whose pins the runner cannot check goes back to the server at once, and no lease file is kept", async () => {
   const dir = mkdtempSync(join(SCRATCH, "lease-refused-"));
   const claims: string[] = [];
   const releases: string[] = [];
@@ -545,7 +564,7 @@ test("a lease whose pins the runner cannot check goes back to the server at once
   }
 });
 
-test("a claim reply delayed past a newer status does not undo the owner's newer tiers", async () => {
+sandboxed("a claim reply delayed past a newer status does not undo the owner's newer tiers", async () => {
   // The claim is answered with the tiers of its own moment (revision 1). The owner then takes top away (revision 2), a status carries
   // that to the runner, and only after it does the claim's reply arrive.
   const dir = mkdtempSync(join(SCRATCH, "tier-order-"));
@@ -612,7 +631,7 @@ test("a claim reply delayed past a newer status does not undo the owner's newer 
   }
 });
 
-test("a claim sent with the bearer credential and answered after the upgrade to a service token does not undo newer tiers", async () => {
+sandboxed("a claim sent with the bearer credential and answered after the upgrade to a service token does not undo newer tiers", async () => {
   // A claim goes out with the bearer credential and is held. A status then upgrades the runner to a service token (the reply carries
   // it) and brings revision 2. A status sent with the service token follows, and only after it does the claim's reply (revision 1) arrive.
   const dir = mkdtempSync(join(SCRATCH, "tier-upgrade-"));
@@ -735,7 +754,7 @@ test("a reply sent for a runner approved again since is superseded: it keeps no 
   }
 });
 
-test("a claim reply that comes back after a new approval keeps no tiers and takes no lease for the runner it was not sent to", async () => {
+sandboxed("a claim reply that comes back after a new approval keeps no tiers and takes no lease for the runner it was not sent to", async () => {
   // A claim goes out with the first runner's credential and is held. The runner is approved again, then the held reply arrives with
   // the owner's tiers and a lease. Neither is kept: the claim returns as held, and the status file holds no tiers of the old owner.
   const dir = mkdtempSync(join(SCRATCH, "claim-supersede-"));
@@ -789,7 +808,7 @@ test("a claim reply that comes back after a new approval keeps no tiers and take
   }
 });
 
-test("a new approval while a claim is checked, before it is sent: the claim goes out with no login, and no lease of that runner is kept", async () => {
+sandboxed("a new approval while a claim is checked, before it is sent: the claim goes out with no login, and no lease of that runner is kept", async () => {
   // The check before a claim reports its status to the server. That status request is where the new approval comes in, so the
   // approval lands after the claim started with the first runner's login and before it is sent. The claim must not be sent with
   // that login: it returns as held, and a lease the old runner would have been given (non-null here, if it were sent) is kept nowhere.
@@ -840,7 +859,7 @@ test("a new approval while a claim is checked, before it is sent: the claim goes
   }
 });
 
-test("a 409 to a claim sent before a new approval writes no refusal for the runner approved since; a 409 to the current runner still does", async () => {
+sandboxed("a 409 to a claim sent before a new approval writes no refusal for the runner approved since; a 409 to the current runner still does", async () => {
   // A 409 is the server refusing this helper's protocol: the refusal is recorded for the runner the claim was sent for. One that
   // comes back after a new approval must not mark the new runner refused; the same refusal to the current runner still does.
   const dir = mkdtempSync(join(SCRATCH, "claim-409-"));
@@ -898,7 +917,7 @@ test("a 409 to a claim sent before a new approval writes no refusal for the runn
   }
 });
 
-test("a raised reserve that a new approval lands on during the recheck: the lease is kept for no runner, and the new runner is given none", async () => {
+sandboxed("a raised reserve that a new approval lands on during the recheck: the lease is kept for no runner, and the new runner is given none", async () => {
   // The claim's reply raises the reserve, so the runner checks its readiness again (a status report to the server). An approval that
   // lands during that check makes the lease the first runner's: the helper drops its record and returns a hold, and the new runner
   // is given nothing from it.
@@ -958,7 +977,7 @@ test("the macOS sandbox profile is built for the home's real path, which a fixtu
   for (const secret of [".ssh", ".aws", "Library/Keychains", ".codex"]) assert.ok(profile.includes(`${realpathSync(home)}/${secret}`), secret);
 });
 
-test("a claim whose reply carries the server's pins records them with the lease, whatever models this claim sent", async () => {
+sandboxed("a claim whose reply carries the server's pins records them with the lease, whatever models this claim sent", async () => {
   // The server's reply (a repeat the client no longer remembers, or a reply it kept) leases the call with opus. This claim sent the
   // owner's moved model for top, so the lease must keep opus, not the model the claim sent.
   const dir = mkdtempSync(join(SCRATCH, "lease-pins-"));
