@@ -7,4 +7,4 @@ export { loadBlames } from "./blames.ts";
 export { atHead, loadOwnWork, sharedHeads, SHADOW_ACTION } from "./own.ts";
 export { carDetails, lastLooks, lineRows, loadLineFacts, type DayCar, type DayExit, type LineRows, type StoredLook } from "./line-look.ts";
 export { claimWaits, holdJobs, jobWait, keepResults, noteCall, waitedFor } from "./jobs.ts";
-export { lastMends, mendText, type StoredMend } from "./mends.ts";
+export { entriesOut, lastMends, mendText, type StoredMend } from "./mends.ts";

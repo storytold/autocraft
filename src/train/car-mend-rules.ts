@@ -9,6 +9,8 @@ import { ask, CONFIDENT, isLive, jobKey, type View } from "./view.ts";
 export const MEND_MS = 30 * 60_000;
 /** Why a repair that took too long is none. */
 export const NO_REPAIR_IN_TIME = "no repair in time";
+/** Why an entry that went out of the train before its session began gets no repair. */
+export const LEFT_TRAIN = "the pull request left the train and is fixed on its own";
 
 /** An entry is repaired once, whatever failed: its key is the entry's alone. */
 export const mendKey = (entry: number): string => jobKey({ kind: "car mend", input: { entry } });
@@ -50,19 +52,20 @@ function carOf(s: Pick<Snapshot, "cars">, sha: string): { car: Car; on: string; 
 /**
  * The entry a verdict that decides for the repo blames alone for a small failure, the moment it is said: the rules of decide.ts named()
  * apart from whether the failure still stands, so that the repair begins while the rest of the car's CI runs. A verdict of the check of the
- * build pods decides only where that check is on, and one of the single checks of a car whose read may still come does not decide yet.
+ * build pods decides only where that check is on, and one of the single checks of a car whose read may still come does not decide yet. An
+ * entry that is out, or goes out in this step, gets none: the CI fix of its PR pushes a new commit, and a repair of the old one is of no use.
  */
 export function mendable(v: View, verdict: Verdict): Entry | null {
   if (verdict.cause !== "entry" || verdict.confidence < CONFIDENT || verdict.entries.length !== 1) return null;
   const entry = v.s.entries.find(({ id }) => id === verdict.entries[0]);
-  if (!isLive(entry) || entry.admittedAt >= verdict.at) return null;
+  if (!isLive(entry) || v.leaving.has(entry.id) || entry.admittedAt >= verdict.at) return null;
   if (isCarCheck(verdict.signature) ? v.s.train.carCheck !== "on" : readIsComing(v.s, verdict.sha, v.now)) return null;
   const placed = v.line.find(({ car }) => car.tip.sha === verdict.sha);
   if (placed && !isCarCheck(verdict.signature) && readMayStillCome(v, placed)) return null;
   return isSmall(v.s, verdict) ? entry : null;
 }
 
-/** Once for each entry, as soon as such a verdict is there and its car still runs. After every rule, so that none of them sees it. */
+/** Once for each entry, as soon as such a verdict is there and its car still runs. After every rule, so that none of them sees it and it sees who goes out. */
 export function askCarMends(v: View): void {
   if (!v.s.train.carMend) return;
   for (const verdict of v.s.verdicts) {

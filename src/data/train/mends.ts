@@ -1,4 +1,5 @@
-// The repairs of an entry's merge in a red car (src/train/car-mend.ts) as the CLI shows them: what each came to, or that it is under way.
+// The repairs of an entry's merge in a red car (src/train/car-mend.ts) as the CLI shows them: what each came to, or that it is under way;
+// and which of their entries went out meanwhile.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { CarMend, Job } from "../../train/types.ts";
@@ -21,6 +22,14 @@ export async function lastMends(db: Db, repo: string, n: number): Promise<Stored
     const one = input[i]!, e = byId.get(one.entry);
     return { key: String(r.key), requestedAt: Number(r.requested_at), pr: e ? Number(e.pr) : null, sha: e ? String(e.sha) : null, input: one, result: r.result === null ? null : json<CarMend>(r.result) };
   });
+}
+
+/** Those of these entries that are out of the train. 1 statement. */
+export async function entriesOut(db: Db, repo: string, ids: readonly number[]): Promise<Set<number>> {
+  if (!ids.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("train_entries").select("id").where("repo", "=", repo).where("state", "=", "out").where("id", "in", [...new Set(ids)]), { label: "train.mendOut" });
+  return new Set(rows.map((r) => Number(r.id)));
 }
 
 const minutes = (ms: number): string => `${Math.max(0, Math.round(ms / 60_000))} min`;

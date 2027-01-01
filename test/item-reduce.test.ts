@@ -1857,3 +1857,50 @@ test("the train's ask for the repair of a merge in a red car starts one conflict
   assert.ok(stop("car mend:k").moves.some((m) => m.id === 61 && m.patch.state === "cancelled"), "the train no longer waits: the session stops");
   assert.equal(stop("car mend:other").moves.length, 0);
 });
+
+test("the repair of a merge in a red car never delays the CI fix of a PR the train ejected: that fix starts in the step of the exit", async () => {
+  const mend = { key: "car mend:k", tip: "t1", base: "b1", merged: "m1", errors: ["src/a.rs: error[E0061]: missing argument"], log: "log", diagnosis: "why", files: ["src/a.rs"] };
+  const ejected = { car: 3, commit: "t1", reason: "it breaks the build", failing: [], onMain: null, source: "model" as const, held: false };
+  const held = { by: ["rev"], reviews: [], clock: null, takeoverAt: null, takeover: {} } as unknown as PrFacts["merge"]["changesRequested"];
+  const exit: ItemEvent = { item: key(7), at: at(11), kind: "merge-event", event: { kind: "ejected", item: key(7), head: "h1", car: 3, source: "model", reason: "it breaks the build", failing: [{ id: "build", check: "build" }] } };
+  /** The PR's tasks after this event, with a repair session in this state before it. `hold`: a writer's review holds the PR, so no CI fix is due. */
+  const after = async (event: ItemEvent, session: "queued" | "running" | null, o: { hold?: boolean; out?: boolean } = {}) => {
+    const db = await connectDb(":memory:");
+    try {
+      await ensureItemRow(db, key(7), "pr", T0);
+      const row = (await loadItemRow(db, key(7)))!;
+      await writeItemRow(db, { ...row, state: "working", goal: "merge", approved: MIRA, started: MIRA, acceptedHead: "h1" }, row.version);
+      const runs = new Map<number, TaskRun>(), base = realDeps({ optedIn: true, runs });
+      const deps: Partial<ReduceDeps> = {
+        ...base,
+        loadFacts: async (...args) => {
+          const f = await base.loadFacts!(...args);
+          return f?.kind === "pr" ? { ...f, review: { ...f.review, headAccepted: true, finalCovered: true }, merge: { ...f.merge, ejected: o.out === false ? null : ejected, ...(o.hold ? { changesRequested: held } : {}) } } : f;
+        },
+      };
+      if (session) {
+        const task = await insertTask(db, { item: key(7), kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { batchResolve: true, base: "b1", ownFaults: true, carMend: mend }, requestedBy: null, headAtStart: "h1" }, T0);
+        if (session === "running") {
+          await moveTask(db, task.id, ["queued"], { state: "running", at: T0 });
+          runs.set(1, { id: 1, taskId: task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: T0, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null });
+        }
+        if (event.kind === "run-lost") event = { ...event, taskId: task.id };
+      }
+      await reduceItem(db, event, deps);
+      return (await tasksOf(db, key(7))).map((t) => `${t.trigger.carMend ? "repair" : t.kind} ${t.state}`);
+    } finally {
+      await db.close();
+    }
+  };
+  assert.deepEqual(await after(exit, null), ["ci-fix queued"], "without a repair");
+  assert.deepEqual(await after(exit, "queued"), ["repair cancelled", "ci-fix queued"]);
+  assert.deepEqual(await after(exit, "running"), ["repair cancelled", "ci-fix queued"]);
+  assert.deepEqual(await after(exit, "running", { hold: true }), ["repair running"], "a session that holds no CI fix back may finish");
+  assert.deepEqual(await after(exit, "queued", { hold: true }), ["repair cancelled"], "one that has not begun never does");
+  const lost: ItemEvent = { item: key(7), at: at(11), kind: "run-lost", taskId: 0, runId: 1, layer: "runner", error: "the runner is gone" };
+  assert.deepEqual(await after(lost, "running", { hold: true }), ["repair cancelled"], "nor does one that would begin again");
+  // An ask that comes after the exit starts nothing, and one before it does.
+  const ask: ItemEvent = { item: key(7), at: at(12), kind: "merge-event", event: { kind: "needs-car-mend", item: key(7), head: "h1", ...mend } };
+  assert.deepEqual(await after(ask, null), ["ci-fix queued"]);
+  assert.deepEqual(await after(ask, null, { out: false }), ["repair queued"]);
+});

@@ -4,13 +4,14 @@
 // result: the repaired merge commit, or why there is none. With `watch` nothing reads it. Nothing is pushed to the PR's branch.
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { tasksOfAll } from "../data/task/index.ts";
+import { entriesOut } from "../data/train/index.ts";
 import type { ItemEvent } from "../item/contract.ts";
 import { emitTogether } from "../item/events.ts";
 import type { Task } from "../task/contract.ts";
 import type { Reach } from "./ask.ts";
 import { foundFor, inShort, isCarCheck } from "./car-check-rules.ts";
 import { mendCheck } from "./car-mend-limits.ts";
-import { fileOf, MEND_MS, NO_REPAIR_IN_TIME } from "./car-mend-rules.ts";
+import { fileOf, LEFT_TRAIN, MEND_MS, NO_REPAIR_IN_TIME } from "./car-mend-rules.ts";
 import { mergesOf } from "./chain.ts";
 import { failuresIn } from "./checks.ts";
 import { known, refused, unknown } from "./git.ts";
@@ -35,6 +36,8 @@ const stored = (key: string, result: CarMend): Done => known([{ is: "job", key, 
 
 /** The session of this repair: the conflict task whose trigger has the job's key. */
 export const mendTasks = (tasks: readonly Task[], key: string): Task[] => tasks.filter((task) => task.kind === "conflict" && task.trigger.carMend?.key === key);
+
+const sessionsOf = async (reach: Reach, repo: string, pr: number, key: string): Promise<Task[]> => mendTasks((await tasksOfAll(reach.db, [{ repo, number: pr }])).get(`${repo}#${pr}`) ?? [], key);
 
 /** The errors as the signature names them, the files they name, and the failed log they come from. */
 async function errorsOf(reach: Reach, rows: Rows, { tip, signature }: Of["input"]): Promise<Answer<{ errors: string[]; named: string[]; log: string }>> {
@@ -67,14 +70,16 @@ async function askOf(reach: Reach, rows: Rows, { input }: Of, entry: Entry): Pro
 /**
  * Runs the repair of one entry's merge: asks the item core for its session and waits for that to end, at most MEND_MS from when the job was
  * asked. Then it ends as refused (NO_REPAIR_IN_TIME), a session still under way is stopped, and no other is asked for the entry. An entry
- * that left the train for another reason than a failure blamed on it, one that landed, and a PR with a newer commit get none.
+ * that went out before its session began (LEFT_TRAIN), one that landed, and a PR with a newer commit get none. A session that runs when its
+ * entry goes out is waited for; the item core stops it when it holds back the CI fix of the PR (src/item/reduce.ts mendGivesWay).
  */
 export async function mendJob(reach: Reach, rows: Rows, job: Of, every = ROUND_MS): Promise<Done> {
   const none = (why: string, more: Partial<CarMend> = {}): Done => stored(job.key, { at: Date.now(), errors: [], task: null, ...more, mended: false, why: cut(why, WHY_CHARS) } as CarMend);
   const entry = [...rows.entries, ...rows.culprits].find(({ id }) => id === job.input.entry);
   if (!entry) return none("the entry is not in the train any more");
   if (entry.state === "landed") return none("the entry landed");
-  if (entry.state === "out" && entry.out?.reason !== "culprit") return none(`the entry left the train (${entry.out?.reason ?? "out"})`);
+  // Another process may have begun its session before it went out. One that only waits to begin is ended by the first round.
+  if (entry.state === "out" && !(await sessionsOf(reach, rows.repo, entry.pr, job.key)).some(({ state }) => state !== "cancelled")) return none(LEFT_TRAIN);
   const asked = await askOf(reach, rows, job, entry).catch(unknown);
   if (asked.is === "refused") return none(asked.reason);
   // Past its time a job that cannot even be looked at again ends: nobody waits for it any more.
@@ -114,7 +119,7 @@ async function round(reach: Reach, all: readonly Mend[], end: (one: Mend, done: 
   const { db } = reach, { repo } = reach.git;
   const item = (one: Mend) => ({ repo, number: one.entry.pr });
   const prs = [...new Map(all.map((one) => [one.entry.pr, item(one)])).values()];
-  const [tasks, mirrored] = await db.together(() => Promise.all([tasksOfAll(db, prs), loadItems(db, prs, "pr")]));
+  const [tasks, mirrored, left] = await db.together(() => Promise.all([tasksOfAll(db, prs), loadItems(db, prs, "pr"), entriesOut(db, repo, all.map((one) => one.entry.id))]));
   const events: ItemEvent[] = [];
   const at = new Date().toISOString();
   for (const one of all) {
@@ -130,14 +135,21 @@ async function round(reach: Reach, all: readonly Mend[], end: (one: Mend, done: 
       end(one, said.is !== "known" && late ? none(NO_REPAIR_IN_TIME, done.id) : said);
       continue;
     }
+    const cancelled = mine.findLast((task) => task.state === "cancelled");
+    const stop = (reason: string) => events.push({ item: item(one), at, key: `train-mend-ended:${job.key}`, kind: "merge-event", event: { kind: "car-mend-ended", item: item(one), head: entry.sha, key: job.key, reason } });
+    // Its entry went out. A session that runs may finish; one that has not begun, or that the core stopped for the CI fix, makes no repair.
+    if (left.has(entry.id) && live?.state !== "running") {
+      if (live) stop(LEFT_TRAIN);
+      end(one, none(LEFT_TRAIN, live?.id ?? cancelled?.id ?? null));
+      continue;
+    }
     if (late) {
       // The session that is still under way stops: nobody waits for what it makes.
-      if (live) events.push({ item: item(one), at, key: `train-mend-ended:${job.key}`, kind: "merge-event", event: { kind: "car-mend-ended", item: item(one), head: entry.sha, key: job.key, reason: NO_REPAIR_IN_TIME } });
+      if (live) stop(NO_REPAIR_IN_TIME);
       end(one, none(NO_REPAIR_IN_TIME, live?.id ?? null));
       continue;
     }
     if (live) continue;
-    const cancelled = mine.findLast((task) => task.state === "cancelled");
     if (cancelled) { end(one, none("its session was stopped", cancelled.id)); continue; }
     const head = mirrored.get(refKey(repo, entry.pr))?.head_oid;
     if (head && head !== entry.sha) { end(one, none("the pull request has a newer commit")); continue; }

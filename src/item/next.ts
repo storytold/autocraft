@@ -541,9 +541,10 @@ export function nextPr(f: PrFacts): Next {
   if (linked) return linked;
   // 13a. The new train asks for the repair of the PR's merge in a red car at this head (MergeFacts.carMend, only in the step of its event):
   // a conflict onto the car's commit below that merge, seeded at the car's merge, kept on AutoCraft's side. It has one try, asks nobody and
-  // pushes nothing to the branch; the train stores what it came to. A PR a writer's review holds gets none: it leaves the train.
+  // pushes nothing to the branch; the train stores what it came to. A PR a writer's review holds gets none: it leaves the train. Nor does
+  // one the train ejected at this head, also when the ask comes late: its CI fix (18a) goes first and makes the repair useless.
   const mend = f.merge.carMend;
-  if (mend && mend.head === head && !reviewHold(f)) {
+  if (mend && mend.head === head && !f.merge.ejected && !reviewHold(f)) {
     const { key, tip, base, merged, errors, log, diagnosis, files } = mend;
     const many = errors.length === 1 ? "an error" : `${errors.length} errors`;
     return start(f, "conflict", null, { batchResolve: true, base, ownFaults: true, carMend: { key, tip, base, merged, errors, log, diagnosis, files } },

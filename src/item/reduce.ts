@@ -1121,6 +1121,21 @@ function keptReview(f: Facts | null, t: Task, kept: ReadonlySet<string> | undefi
 
 const cancelMove = (id: number, at: string): TaskMove => ({ id, from: LIVE, patch: { state: "cancelled", at } });
 
+/**
+ * The live repair of the PR's merge in a red car (TaskTrigger.carMend) that this step stops, since the train ejected the PR at its head: one
+ * whose session has not begun, or is to begin again after this step (`moves`), and one that runs while the PR's CI fix would start without
+ * it. One that holds no CI fix back may finish. Null: none. Read at every step, as the CI fix may become due after the ejection.
+ */
+function mendGivesWay(f: Facts, moves: readonly TaskMove[], next: (f: Facts) => Next): Task | null {
+  const live = f.live.pushing;
+  if (f.kind !== "pr" || !live?.task.trigger.carMend || !f.merge.ejected) return null;
+  const moved = moves.findLast((m) => m.id === live.task.id);
+  if (moved?.patch.state === "cancelled" || moved?.patch.state === "done") return null;
+  if (!live.claimed || moved?.patch.state === "queued") return live.task;
+  const n = next({ ...f, live: { ...f.live, pushing: null } });
+  return n.type === "start-task" && n.task.kind === "ci-fix" ? live.task : null;
+}
+
 function triesOf(f: Facts | null, task: Task): Tries {
   const key = triesKey(task);
   return (key && f?.tries[key]) || resetTries(task.headAtStart, f?.row.triesSince ?? null);
@@ -2770,6 +2785,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     if (waiting && !waiting.claimed && waiting.task.trigger.outsideOnly && facts0.paused.fix?.by === "switch" && !it.moves.some((m) => m.id === waiting.task.id)) {
       it.moves.push({ id: waiting.task.id, from: ["queued"], patch: { state: "cancelled", at } });
       notes.push("the fix-up for other reviewers' findings is cancelled: automatic fixes are off");
+    }
+
+    // The repair of the PR's merge in a car never delays the CI fix of a PR the train ejected.
+    const mending = it.cancel === "all" || it.merged !== null ? null : mendGivesWay(withMergeEvent({ ...facts0, row: row1 } as Facts, evs), it.moves, d.next);
+    if (mending) {
+      it.moves.push(cancelMove(mending.id, at));
+      notes.push("the repair of its merge in a car is stopped: the pull request left the train and is fixed on its own");
     }
 
     // 2. Its writes, before next() reads the facts again.

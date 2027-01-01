@@ -1,5 +1,5 @@
-// The repair of an entry's merge in a red car (src/train/car-mend*.ts): which verdicts start it, that a train that only watches it decides as
-// without it, the limits a repair is held to on a real git repo, and that a repair nobody made in time ends as none.
+// The repair of an entry's merge in a red car (src/train/car-mend*.ts): which verdicts start it, that none starts for an entry that leaves the
+// train and what then becomes of its job, that a train that only watches it decides as without it, the limits a repair is held to on a real git repo, and that a repair nobody made in time ends as none.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,10 +9,12 @@ import { EMPTY_TREE, exec, Git } from "../src/github/git.ts";
 import type { Reach } from "../src/train/ask.ts";
 import { MEND_LINES, mendCheck } from "../src/train/car-mend-limits.ts";
 import { mendJob } from "../src/train/car-mend.ts";
-import { mendKey, MEND_MS, NO_REPAIR_IN_TIME } from "../src/train/car-mend-rules.ts";
+import { isSmall, LEFT_TRAIN, mendKey, MEND_MS, NO_REPAIR_IN_TIME } from "../src/train/car-mend-rules.ts";
 import { decide } from "../src/train/decide.ts";
 import type { Rows } from "../src/train/io.ts";
-import type { Action, Answer, Attempt, CarChecked, Commit, Job, Snapshot, Train, Verdict } from "../src/train/types.ts";
+import type { Action, Answer, Attempt, CarChecked, CarMend, Commit, Job, Snapshot, Train, Verdict } from "../src/train/types.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { testDatabase } from "./test-db.ts";
 
 const MIN = 60_000, NOW = 1_000 * MIN;
 const known = <T>(value: T): Answer<T> => ({ is: "known", value });
@@ -42,16 +44,44 @@ const isMend = (act: Action): act is Action & { do: "job"; job: Mend } => act.do
 const mends = (s: Snapshot) => decide(s, NOW).filter(isMend).map(({ job }) => job);
 const watch = (o: Car = {}): Snapshot => snapshot({ ...o, train: { carMend: "watch", ...o.train } });
 
+const goesOut = (actions: Action[]) => actions.flatMap((act) => (act.do === "out" ? [act.entry] : []));
+
 test("a sure verdict on a compile error asks one repair at once, while the rest of the car's CI runs, and the train decides as without it", () => {
   for (const test of ["running", "success", "failed"] as const) {
     const off = decide(snapshot({ test }), NOW), watched = decide(watch({ test }), NOW);
     const asked = watched.filter(isMend).map(({ job }) => job);
-    assert.deepEqual(asked.map(({ key, input }) => ({ key, input })), [{ key: mendKey(2), input: { entry: 2, tip: TIP, on: "main0", signature: `build\n${ERROR}`, reason: "#102 adds the field and #101 builds the struct without it", verdictAt: NOW - MIN } }], test);
+    // Once the run has ended the verdict takes the entry out in this step, and the CI fix of its PR makes a repair useless.
+    assert.deepEqual(goesOut(watched), test === "running" ? [] : [2], test);
+    assert.deepEqual(asked.map(({ key, input }) => ({ key, input })), test !== "running" ? [] : [{ key: mendKey(2), input: { entry: 2, tip: TIP, on: "main0", signature: `build\n${ERROR}`, reason: "#102 adds the field and #101 builds the struct without it", verdictAt: NOW - MIN } }], test);
     assert.deepEqual(watched.filter((act) => !isMend(act)), off, test);
     assert.ok(!off.some(isMend));
   }
   // The limits of clippy on a function's size and a file that is not formatted are small errors too.
   for (const error of ["src/big.rs: error: this function has too many lines (/100)", "src/shape.rs: not formatted"]) assert.equal(mends(watch({ error })).length, 1, error);
+});
+
+test("where the read of a red car decides too, a repair is asked while the car's run goes on, and none for an entry that the read takes out in the same step or that is out", () => {
+  // The run has not ended, so no read of it is asked yet: the verdict on the single check is the one there is.
+  const early = decide(watch({ train: { carRead: "on" } }), NOW);
+  assert.deepEqual(early.filter(isMend).map(({ job }) => [job.key, job.input.entry]), [[mendKey(2), 2]]);
+  assert.deepEqual(goesOut(early), []);
+
+  // The run has ended and the read has answered. No single check's verdict is there, so only the read names the entry.
+  const read = (answered: boolean): Job => ({
+    key: "car read:1", requestedAt: NOW - 5 * MIN, kind: "car read", input: { sha: TIP, asked: { call: 1, failures: [], members: [101, 102], related: [], commits: [TIP], nonPublic: false } },
+    result: answered ? { call: 1, at: NOW - MIN, failures: [{ id: "F1", check: "build", test: ERROR }], answer: { causes: [{ failures: ["F1"], cause: "car_pr", prs: [102], commits: [], why: "#102 lacks the field", evidence: [], confidence: 0.9, step: null, stepConfidence: 0, missing: "" }] } } : null,
+  });
+  const ended = (o: Car) => watch({ test: "success", train: { carRead: "on" }, ...o });
+  const decided = decide(ended({ verdict: null, jobs: [read(true)] }), NOW);
+  assert.deepEqual(goesOut(decided), [2], "the read takes the entry out");
+  assert.deepEqual(decided.filter(isMend), [], "its PR gets its own CI fix, so its merge gets no repair");
+  // While the read may still come nobody goes out, and the single check's verdict asks nothing.
+  const waiting = decide(ended({ jobs: [read(false)] }), NOW);
+  assert.deepEqual([goesOut(waiting), waiting.filter(isMend)], [[], []]);
+  // The step after: the entry is out, while its car stands until the next is built.
+  const s = ended({ verdict: null, jobs: [read(true)] });
+  const gone = { ...s, entries: s.entries.map((e) => (e.id === 2 ? { ...e, state: "out" as const, carId: null, out: { reason: "culprit" as const, evidence: "x", failure: null } } : e)) };
+  assert.deepEqual(mends(gone), []);
 });
 
 test("a failing test, an unsure verdict, an error in no file, a verdict on two entries or on one admitted after it, and a train with the switch off start nothing", () => {
@@ -74,7 +104,7 @@ test("an entry is repaired once, whatever its car fails with later", () => {
   assert.deepEqual(mends(watch({ jobs: [{ ...before, result: null }] })), []);
 });
 
-test("what the check of the build pods found starts a repair only where that check decides, and only for lint and format in a named file", () => {
+test("what the check of the build pods found is small only as lint or format in a named file, and where that check decides the entry goes out at once and gets no repair", () => {
   const found = (one: Partial<CarChecked["failed"][number]>): Job => ({
     key: "car check:1", requestedAt: NOW - 30 * MIN, kind: "car check", input: { sha: TIP, on: "main0" },
     result: { ran: ["fmt", "lint", "tests"], failed: [{ step: "lint", file: "src/big.rs", line: 3, name: "clippy::too_many_lines", text: "error: this function has too many lines", ...one }], task: 1 },
@@ -82,13 +112,14 @@ test("what the check of the build pods found starts a repair only where that che
   const of = (one: Partial<CarChecked["failed"][number]>, carCheck: "watch" | "on") => {
     const step = one.step ?? "lint", file = one.file === undefined ? "src/big.rs" : one.file, name = one.name ?? "clippy::too_many_lines";
     const signature = `\n${step}: ${step === "tests" ? name : [file, name].filter(Boolean).join(" ")}`;
-    return mends(watch({ train: { carCheck }, jobs: [found(one)], verdict: { signature, source: "check" } }));
+    const s = watch({ train: { carCheck }, jobs: [found(one)], verdict: { signature, source: "check" } }), actions = decide(s, NOW);
+    return { small: isSmall(s, s.verdicts[0]!), out: goesOut(actions), asked: actions.filter(isMend).length };
   };
-  assert.equal(of({}, "on").length, 1);
-  assert.equal(of({ step: "fmt", name: "" }, "on").length, 1);
-  assert.deepEqual(of({}, "watch"), [], "a check that is only watched decides nothing");
-  assert.deepEqual(of({ file: null }, "on"), [], "no file");
-  assert.deepEqual(of({ step: "tests", name: "shape::tests::depth" }, "on"), [], "a test");
+  assert.deepEqual(of({}, "on"), { small: true, out: [2], asked: 0 });
+  assert.deepEqual(of({ step: "fmt", name: "" }, "on"), { small: true, out: [2], asked: 0 });
+  assert.deepEqual(of({}, "watch"), { small: true, out: [], asked: 0 }, "a check that is only watched decides nothing");
+  assert.equal(of({ file: null }, "on").small, false, "no file");
+  assert.equal(of({ step: "tests", name: "shape::tests::depth" }, "on").small, false, "a test");
 });
 
 /** A git repo with one commit of these files on top of `parent`. */
@@ -139,4 +170,47 @@ test("a repair that cannot be made in its time ends as none, and one for an entr
   assert.equal((await mendJob(reach, rows, { ...job, requestedAt: Date.now() })).is, "unknown");
   const gone = await mendJob(reach, { ...rows, entries: [] } as Rows, job);
   assert.ok(gone.is === "known" && gone.value[0]?.is === "job" && JSON.stringify(gone.value[0].result).includes("not in the train"));
+});
+
+test("a job whose entry went out before its session began ends, also for a session that only waits to begin; one that runs then is waited for", async () => {
+  const root = mkdtempSync(join(tmpdir(), "car-mend-out-")), t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    await putRepos(db, { name: "app" });
+    const { git, at } = await repo(root);
+    const main = await at({ "src/big.rs": "fn a() {}\n" }), head = await at({ "src/big.rs": "fn a() {}\nfn b() {}\n" }, [main]), tip = await at({ "src/big.rs": "fn a() {}\nfn b() {}\n" }, [main, head]);
+    const reach = { db, git: { repo: "app", git, have: async (shas: string[]) => new Map(shas.map((sha) => [sha, known(true)])) } } as unknown as Reach;
+    const found: Job = { key: "car check:1", requestedAt: 1, kind: "car check", input: { sha: tip, on: main }, result: { ran: ["lint"], failed: [{ step: "lint", file: "src/big.rs", line: 1, name: "clippy::x", text: "error: x" }], task: 1 } };
+    const job: Mend = { key: mendKey(2), requestedAt: Date.now(), kind: "car mend", input: { entry: 2, tip, on: main, signature: "\nlint: src/big.rs clippy::x", reason: "r", verdictAt: Date.now() }, result: null };
+    const entry = { ...snapshot().entries[1]!, sha: head };
+    // As the pass that started the job read them, and as one reads them after the exit.
+    const before = { repo: "app", entries: [entry], culprits: [], jobs: [found] } as unknown as Rows;
+    const after = { ...before, entries: [], culprits: [{ ...entry, state: "out", carId: null, out: { reason: "culprit", evidence: "x", failure: null } }] } as Rows;
+    await db.prepare("INSERT INTO train_entries (id, repo, pr, sha, admitted_at, approved_by, approved_at, approved_how, state, out_reason) VALUES (2, 'app', 102, ?, 1, 'ann', 1, 'person', 'out', 'culprit')").run(head);
+    const session = async (id: number, state: string) => void (await db.prepare("INSERT INTO tasks (id, repo, number, kind, pushes, state, head_at_start, trigger, created_at) VALUES (?, 'app', 102, 'conflict', 1, ?, ?, ?, ?)").run(id, state, head, JSON.stringify({ batchResolve: true, base: main, carMend: { key: job.key } }), new Date().toISOString()));
+    const cameTo = async (rows: Rows) => {
+      const done = await mendJob(reach, rows, job, 20);
+      assert.ok(done.is === "known" && done.value[0]?.is === "job", JSON.stringify(done));
+      const result = done.value[0].result as Extract<CarMend, { mended: false }>;
+      return [result.mended, result.why, result.task];
+    };
+    for (const rows of [before, after]) assert.deepEqual(await cameTo(rows), [false, LEFT_TRAIN, null], "no session");
+    await session(1, "queued");
+    for (const rows of [before, after]) assert.deepEqual(await cameTo(rows), [false, LEFT_TRAIN, 1], "a session that has not begun");
+    await db.prepare("UPDATE tasks SET state = 'cancelled', ended_at = created_at WHERE id = 1").run();
+    for (const rows of [before, after]) assert.deepEqual((await cameTo(rows)).slice(0, 2), [false, LEFT_TRAIN], "a session that the core stopped");
+    await session(2, "running");
+    for (const rows of [before, after]) {
+      let ended = false;
+      const waits = cameTo(rows).finally(() => { ended = true; });
+      await new Promise((next) => setTimeout(next, 200));
+      assert.equal(ended, false, "a session that runs may finish");
+      await db.prepare("UPDATE tasks SET state = 'done', outcome = 'failed', result = ?, ended_at = created_at WHERE id = 2").run(JSON.stringify({ summary: "no small repair" }));
+      assert.deepEqual(await waits, [false, "no small repair", 2]);
+      await db.prepare("UPDATE tasks SET state = 'running', outcome = NULL, result = NULL, ended_at = NULL WHERE id = 2").run();
+    }
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

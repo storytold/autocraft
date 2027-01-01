@@ -23,8 +23,10 @@ import { conflictKind, conflictSeedRef, failuresOfBase, OWN_DELTA_CAP, type Conf
 import { turnText } from "./prompt-text.ts";
 import { defaultIdentity, harnessError, mergeSource, type MergeSide } from "./update.ts";
 
+/** What a repair may do in a test: a call in a test may lack the argument that a pull request ahead added. */
+const IN_TESTS = "in a test, change only what it needs to compile, pass its lint and be formatted (a missing argument, field or import), and nothing it checks: no expected value, no assertion, no test removed, renamed, ignored or skipped";
 /** The scope sentence of a repair, in place of the conflict's. */
-export const MEND_SCOPE = `Keeps the merge train car's merge of the pull request, and changes only what that merge needs to build, pass its lint checks and be formatted with the pull requests ahead of it: at most ${MEND_LINES} changed lines against that merge, only in the files its errors name or the pull request changes, keeping what each side does, with no lint switched off and no test changed.`;
+export const MEND_SCOPE = `Keeps the merge train car's merge of the pull request, and changes only what that merge needs to build, pass its lint checks and be formatted with the pull requests ahead of it: at most ${MEND_LINES} changed lines against that merge, only in the files its errors name or the pull request changes, keeping what each side does, with no lint switched off; ${IN_TESTS}.`;
 /** The ref that keeps an item's repaired merge in AutoCraft's clone. */
 export const mendedRef = (number: number): string => `refs/item-session/mended/${number}`;
 /** Fixed author, committer and dates: the same merge is the same seed commit at every try. */
@@ -48,7 +50,8 @@ export function mendPrompt(input: SessionInput, m: CarMendAsk, head: string): st
     "Repair the merge so that these errors are gone and both sides keep doing what they do: a call gets the argument the other side added, a struct literal the field, a list the entry, a file its formatting.",
     `- Change at most ${MEND_LINES} lines against this merge, and only these files:`,
     ...m.files.map((f) => `  - ${f}`),
-    "- Add no `allow` or `expect` attribute, no other way to switch a lint off, and no change to a lint, format or compiler configuration; change no test.",
+    "- Add no `allow` or `expect` attribute, no other way to switch a lint off, and no change to a lint, format or compiler configuration.",
+    `- ${IN_TESTS.replace(/^i/, "I")}.`,
     "- Format what you change as the repository's formatter does.",
     "- When no repair within these limits removes the errors, change nothing and report failed, saying why in the summary.",
     "",
