@@ -86,7 +86,7 @@ jobs:
   rust-stable:
     needs: repository-name
     if: github.event_name == 'workflow_dispatch' && inputs.image == 'rust-stable'
-    uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@0bef64f155fcea81edbd9542381777358bfbdcf4
+    uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@main
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -101,6 +101,12 @@ jobs:
       cache-from: type=gha,scope=rust-stable
       cache-to: type=gha,scope=rust-stable,mode=max
       timeout-minutes: 60
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      # plus the hosts this app's build reached in the audit logs.
+      egress-policy: block
+      allowed-endpoints: >
+        deb.debian.org:80
+        release-assets.githubusercontent.com:443
 
   # Toolchain image for build and workspace pods of Node repositories, pushed as
   # docker.io/<repository>:node-24. Register its digest with
@@ -109,7 +115,7 @@ jobs:
   node-24:
     needs: repository-name
     if: github.event_name == 'workflow_dispatch' && inputs.image == 'node-24'
-    uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@0bef64f155fcea81edbd9542381777358bfbdcf4
+    uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@main
     secrets:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
