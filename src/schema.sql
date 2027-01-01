@@ -283,8 +283,43 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   discord_user TEXT,                  -- restricted: the keyed hash of the Discord user who connected it
   discord_guild TEXT,                 -- restricted: the Discord server they connected it on
   discord_roles TEXT,                 -- restricted: the role ids they held there (at connect, then at each member check), space-separated with a space at each end
-  discord_user_sealed TEXT            -- restricted: the Discord user id, sealed with the Discord key (AAD restrictedAad), for the member check
+  discord_user_sealed TEXT,           -- restricted: the Discord user id, sealed with the Discord key (AAD restrictedAad), for the member check
+  can_work INTEGER NOT NULL DEFAULT 0 -- 1: a connector token for the worker tools (src/work/leases.ts); never with can_answer, lasts 7 days
 );
+-- Work leases of the worker tools (MCP worker_claim, src/work/leases.ts): one live holder per work unit (an item) at a time. Shadow
+-- pilot: a lease takes no model call and publishes nothing. `id` is the fencing token, so a later lease of the same unit has a larger
+-- one. Only the hash of the lease secret is stored. A lease ends as submitted, released, expired (its holder went quiet past its
+-- expiry; that writes nothing, and the next claim of the unit ends it), or revoked (its credential went).
+CREATE TABLE IF NOT EXISTS worker_leases (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,                 -- owner/name, lower case
+  number INTEGER NOT NULL,            -- the item's number
+  token_id INTEGER NOT NULL,          -- the work credential that claimed it (mcp_tokens.id)
+  login TEXT NOT NULL COLLATE NOCASE,
+  purpose TEXT NOT NULL,
+  secret_hash TEXT NOT NULL,          -- sha256 of the lease secret, shown once
+  state TEXT NOT NULL,                -- active | submitted | released | expired | revoked
+  claimed_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+  ended_at TEXT, end_reason TEXT,
+  progress TEXT,                      -- the holder's last progress line: data, never run
+  kind TEXT,                          -- the item's kind when claimed: pr | issue (NULL: claimed before the column)
+  head_oid TEXT                       -- a PR's head commit when claimed: the unit's identity for fencing (NULL for an issue)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS worker_leases_active ON worker_leases(repo, number) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS worker_leases_token ON worker_leases(token_id, state);
+-- What a holder submitted, stored as data for a person to read. Nothing is published from it (state 'stored').
+CREATE TABLE IF NOT EXISTS worker_submissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lease_id INTEGER NOT NULL,
+  token_id INTEGER NOT NULL,
+  login TEXT NOT NULL COLLATE NOCASE,
+  summary TEXT,
+  patch TEXT,                         -- git format, at most PATCH_MAX_BYTES, checked by patchProblem
+  patch_sha256 TEXT,
+  state TEXT NOT NULL DEFAULT 'stored',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS worker_submissions_lease ON worker_submissions(lease_id);
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
 -- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
 CREATE TABLE IF NOT EXISTS remote_lease_drops (

@@ -169,6 +169,11 @@ export const SETTINGS = {
    */
   agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
+   * Whether the worker tools take new leases (worker_claim, src/work/leases.ts). Off until an operator turns it on ("on"), and "off"
+   * refuses new claims at once. Heartbeats, releases and submissions still run, so the holders of live leases end cleanly. Read at each claim.
+   */
+  workerClaims: reg("worker_claims", "bool", false, { live: true, owner: "mcp" }, (r) => r === "on"),
+  /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
    * runs a cargo check, clippy, test or `fmt --check` on another node, from a snapshot of the working tree over that node's warm
    * cache (src/build/workspace-move.ts, which also says what comes back of the files it writes into the tree). "off" keeps every such command waiting for the workspace's node. Read at each look.
@@ -333,6 +338,8 @@ export const REPO_SETTINGS = {
   reviewTakeoverHours: reg("review_takeover_hours", "int", 24, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 2160, 24)),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
+  /** The repo is opted in to worker lanes: a work token may claim its items (worker_claim, src/work/leases.ts). Off by default. */
+  workerLane: reg("worker_lane", "bool", false, { owner: "mcp", scope: "repo" }, (r) => r === "on"),
   /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
   toolchain: reg<string | null>("toolchain", "text", null, { owner: "build", scope: "repo" }, (r) => (r !== undefined && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(r) ? r : null)),
   /** Who runs the repo's CI: "autocraft" runs it in AutoCraft's build pods and reports the "AutoCraft CI" check (src/autoci); null: the repo's own CI. */
@@ -402,6 +409,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
     get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
     get sourceMaxMib() { return at(REPO_SETTINGS.sourceMaxMib) as number | null; },
+    get workerLane() { return at(REPO_SETTINGS.workerLane) as boolean; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }

@@ -1987,6 +1987,7 @@ export interface McpTokens {
   discord_guild: string | null;
   discord_roles: string | null;
   discord_user_sealed: string | null;
+  can_work: Generated<number>;
   task_runner: Generated<number>;
   cf_token_id: string | null;
   cf_client_hash: string | null;
@@ -3739,6 +3740,37 @@ export interface WorkLeases {
   taken_at: string;
 }
 
+export interface WorkerLeases {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  token_id: number;
+  login: string;
+  purpose: string;
+  secret_hash: string;
+  state: string;
+  claimed_at: string;
+  heartbeat_at: string;
+  expires_at: string;
+  ended_at: string | null;
+  end_reason: string | null;
+  progress: string | null;
+  kind: string | null;
+  head_oid: string | null;
+}
+
+export interface WorkerSubmissions {
+  id: Generated<number>;
+  lease_id: number;
+  token_id: number;
+  login: string;
+  summary: string | null;
+  patch: string | null;
+  patch_sha256: string | null;
+  state: Generated<string>;
+  created_at: string;
+}
+
 export interface WorkflowActions {
   id: Generated<number>;
   workflow_id: number;
@@ -4152,6 +4184,8 @@ export interface DB {
   webhook_redeliveries: WebhookRedeliveries;
   whitelist_overrides: WhitelistOverrides;
   work_leases: WorkLeases;
+  worker_leases: WorkerLeases;
+  worker_submissions: WorkerSubmissions;
   workflow_actions: WorkflowActions;
   workflow_events: WorkflowEvents;
   workspace_calls: WorkspaceCalls;
@@ -4446,6 +4480,8 @@ export interface DB {
   "main.webhook_redeliveries": WebhookRedeliveries;
   "main.whitelist_overrides": WhitelistOverrides;
   "main.work_leases": WorkLeases;
+  "main.worker_leases": WorkerLeases;
+  "main.worker_submissions": WorkerSubmissions;
   "main.workflow_actions": WorkflowActions;
   "main.workflow_events": WorkflowEvents;
   "main.workspace_calls": WorkspaceCalls;
@@ -4607,7 +4643,7 @@ export const COLUMNS = {
   main_ci: ["repo", "head_sha", "branch", "state", "failing", "checks", "committed_at", "headline", "first_seen_at", "state_changed_at", "updated_at", "settled_state"],
   main_ci_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   main_fixes: ["repo", "head_sha", "check", "verdict", "state", "reason", "run_id", "run_url", "excerpt", "decision_id", "issue_number", "pr_number", "pr_url", "created_at", "updated_at", "session", "patch", "files", "lint_task", "lint_round", "lint_state", "tries", "session_turn"],
-  mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id", "restricted", "discord_user", "discord_guild", "discord_roles", "discord_user_sealed", "task_runner", "cf_token_id", "cf_client_hash", "cf_offered_at"],
+  mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id", "restricted", "discord_user", "discord_guild", "discord_roles", "discord_user_sealed", "can_work", "task_runner", "cf_token_id", "cf_client_hash", "cf_offered_at"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of", "rebuild_reason", "fix_at", "fix_task", "car_fixes", "moved", "train_car", "alone", "rerun_refused_at", "pr_retired", "runs_ended"],
   merge_car_checks: ["repo", "batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"],
@@ -4744,6 +4780,8 @@ export const COLUMNS = {
   webhook_redeliveries: ["guid", "asked", "asked_at", "updated_at"],
   whitelist_overrides: ["login", "status", "note", "by", "at", "github_id"],
   work_leases: ["key", "job_id", "step", "taken_at"],
+  worker_leases: ["id", "repo", "number", "token_id", "login", "purpose", "secret_hash", "state", "claimed_at", "heartbeat_at", "expires_at", "ended_at", "end_reason", "progress", "kind", "head_oid"],
+  worker_submissions: ["id", "lease_id", "token_id", "login", "summary", "patch", "patch_sha256", "state", "created_at"],
   workflow_actions: ["id", "workflow_id", "repo", "number", "kind", "by", "head", "state", "reason", "comment_url", "attempts", "created_at", "updated_at", "done_at", "close_as"],
   workflow_events: ["id", "workflow_id", "repo", "number", "login", "via", "kind", "parsed", "line", "at", "seen_at"],
   workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login", "progress", "parent_id", "held_by"],

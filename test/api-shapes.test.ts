@@ -47,7 +47,7 @@ const OBJECTS: [string, string[]][] = [
   ["/api/access", keys<AccessOverview>()("entries", "sessions")],
   ["/api/audit", ["entries", "total", "actions"]],
   ["/api/contributors", ["rule", "total", "byTier", "contributors"]],
-  ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "on", "canSwitch", "mainFixing"]],
+  ["/api/repos/all", ["name", "tracked", "openPrs", "openIssues", "on", "canSwitch", "mainFixing", "workerLane"]],
   ["/api/search?q=PR", ["repo", "number", "kind", "title", "state"]],
 ];
 

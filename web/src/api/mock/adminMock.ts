@@ -122,9 +122,9 @@ function buildRepos(role: string): TrackedRepo[] {
     return { name, owner: MOCK_REPO_OWNERS[name] ?? MOCK_HOME, tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
       mainFixing: mainFixingMock(name),
       buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
-        { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
+        { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }], workerLane: name === "designcraft" };
   });
-  const rest = UNTRACKED.map((name) => ({ name, owner: MOCK_HOME, tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
+  const rest = UNTRACKED.map((name) => ({ name, owner: MOCK_HOME, tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [], workerLane: false }));
   return [...tracked, ...rest];
 }
 
@@ -234,9 +234,9 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
 
   let sessions = buildSessions();
   let agentTokens: AccessToken[] = [
-    { id: 11, login: ACCESS[0]!.login, label: "laptop", kind: "connector", canAnswer: true, canRun: false, createdAt: new Date(NOW - 2 * 86_400_000).toISOString(), lastUsedAt: new Date(NOW - 3_600_000).toISOString(), expiresAt: new Date(NOW + 5 * 86_400_000).toISOString() },
-    { id: 13, login: ACCESS[0]!.login, label: "studio", kind: "runner", canAnswer: false, canRun: true, createdAt: new Date(NOW - 2 * 3_600_000).toISOString(), lastUsedAt: new Date(NOW - 25_000).toISOString(), expiresAt: new Date(NOW + 90 * 86_400_000).toISOString() },
-    { id: 12, login: ACCESS[1]!.login, label: null, kind: "connector", canAnswer: false, canRun: false, createdAt: new Date(NOW - 20 * 86_400_000).toISOString(), lastUsedAt: null, expiresAt: new Date(NOW + 70 * 86_400_000).toISOString() },
+    { id: 11, login: ACCESS[0]!.login, label: "laptop", kind: "connector", canAnswer: true, canWork: false, canRun: false, createdAt: new Date(NOW - 2 * 86_400_000).toISOString(), lastUsedAt: new Date(NOW - 3_600_000).toISOString(), expiresAt: new Date(NOW + 5 * 86_400_000).toISOString() },
+    { id: 13, login: ACCESS[0]!.login, label: "studio", kind: "runner", canAnswer: false, canWork: false, canRun: true, createdAt: new Date(NOW - 2 * 3_600_000).toISOString(), lastUsedAt: new Date(NOW - 25_000).toISOString(), expiresAt: new Date(NOW + 90 * 86_400_000).toISOString() },
+    { id: 12, login: ACCESS[1]!.login, label: null, kind: "connector", canAnswer: false, canWork: false, canRun: false, createdAt: new Date(NOW - 20 * 86_400_000).toISOString(), lastUsedAt: null, expiresAt: new Date(NOW + 70 * 86_400_000).toISOString() },
   ];
   const auditLog = buildAudit();
   let rule: WhitelistRule = { minMerged: 5, minRate: 0.6 };
@@ -372,7 +372,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
         if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: operator, canManage: operator,
-          buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })) }));
+          buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })), workerLane: false }));
         r.tracked = true;
         r.labels ??= { toAdd: 0, skipped: 0, conflicts: 0 };
         r.mainFixing ??= { approved: false, approvedBy: null, approvedAt: null };
@@ -427,6 +427,16 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         trusted.set(name, trustedOf(name).filter((x) => x !== u));
         log("trusted-remove", name, { login: u.login, githubId: u.githubId });
         return write(trustedOf(name));
+      },
+      async setWorkerLane(name, on) {
+        const r = repos.find((x) => x.name === name);
+        if (!r?.tracked) throw new Error(`${name} is not tracked`);
+        if (!r.canManage) throw new Error("only an operator, or a maintainer with write access to the repo, opts it in to worker claims");
+        if (r.workerLane === on) throw new Error(`worker claims are already ${on ? "on" : "off"} for ${name}`);
+        r.workerLane = on;
+        log("worker-lane", name, { on });
+        changed();
+        return wait(structuredClone(r), 40);
       },
       async setBuildFeature(name, feature, on) {
         const r = repos.find((x) => x.name === name);

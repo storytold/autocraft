@@ -152,6 +152,7 @@ export function createHttpApi(): Api {
       untrack: (name) => post("/api/repos/untrack", { name }),
       setOptionalCheck: (name, check, on) => post(on ? "/api/repos/optional-check-add" : "/api/repos/optional-check-remove", { name: apiRepo(name), check }),
       setBuildFeature: (name, feature, on) => post("/api/repos/build-feature", { name: apiRepo(name), feature, on }),
+      setWorkerLane: (name, on) => post("/api/repos/worker-lane", { name: apiRepo(name), on }),
       trustedUsers: (name) => get(`/api/repos/${repoSegments(name)}/trusted`),
       addTrustedUser: (name, login) => post(`/api/repos/${repoSegments(name)}/trusted/add`, { login }),
       removeTrustedUser: (name, githubId) => post(`/api/repos/${repoSegments(name)}/trusted/remove`, { githubId }),
@@ -164,7 +165,7 @@ export function createHttpApi(): Api {
     },
     mcp: {
       tokens: () => get("/api/mcp/tokens"),
-      create: (label, answer = false) => post("/api/mcp/tokens", { label, answer }),
+      create: (label, answer = false, work = false) => post("/api/mcp/tokens", { label, answer, work }),
       revoke: (id) => post("/api/mcp/tokens/revoke", { id }),
       replace: (id) => post("/api/mcp/tokens/replace", { id }),
     },

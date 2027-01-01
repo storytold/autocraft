@@ -76,6 +76,7 @@ import { STDIN_MAX_BYTES } from "../../build/workspace-tool-specs.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
+import { PATCH_MAX_BYTES } from "../../worker/patch.ts";
 import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate, useBranding } from "./util.ts";
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
@@ -87,6 +88,14 @@ export const SESSION_COOKIE = "__Host-craft_session";
 const AUTHORIZE_PREFIX = "authorize:";
 const STATE_COOKIE = "__Host-craft_oauth";
 const BODY_LIMIT = 64 * 1024;
+/**
+ * A work token's MCP message. A worker_submit carries a patch of up to PATCH_MAX_BYTES, which JSON escaping can grow to six times (a
+ * control character is \u00XX). The rest of the message is budgeted at the same six times for each text it can hold: the secret (200
+ * characters), the summary (500) and the JSON-RPC id (256, a budget: a longer id than that is refused by size). Plus 512 bytes for
+ * the fixed JSON-RPC and argument names and the lease number.
+ */
+const WORK_TEXT_BUDGET = 6 * (200 + 500 + 256) + 512;
+export const WORK_BODY_LIMIT = 6 * PATCH_MAX_BYTES + WORK_TEXT_BUDGET;
 /** A helper's submit carries the whole reply (a patch can be large). */
 export const SUBMIT_BODY_LIMIT = 8 * 1024 * 1024;
 /** A transcript upload: src/remote/protocol.ts TRANSCRIPT_MAX characters of base64 (gzip barely shrinks them, so as an Envelope they arrive a little larger). */
@@ -961,7 +970,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
-      msg = await readJson(req, caller.canAnswer && caller.mayUseWorkspaces && caller.role !== "viewer" ? MCP_BODY_LIMIT : BODY_LIMIT);
+      msg = await readJson(req, caller.canWork ? WORK_BODY_LIMIT : caller.canAnswer && caller.mayUseWorkspaces && caller.role !== "viewer" ? MCP_BODY_LIMIT : BODY_LIMIT);
     } catch (e) {
       if (e instanceof HttpError) return reply(e.status, rpcError(e.status === 400 ? -32700 : -32600, e.message));
       throw e;
@@ -973,7 +982,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
       db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
-      commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
+      commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces, work: caller.canWork,
       ...(opts.vectors && { vectors: opts.vectors }),
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.

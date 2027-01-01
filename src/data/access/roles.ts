@@ -10,6 +10,7 @@ import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
 import { copyRepoLimits, limitCounts, moveRepoLimits } from "./limits.ts";
 import type { LoweredLevel } from "../../permissions/model.ts";
 import { holdsCredentialsExpr } from "./fragments.ts";
+import { revokeLeasesOfLogin } from "../work/leases.ts";
 
 /** Why a change to the access list was refused; `message` is the text the dashboard and the CLI show. */
 export class AccessRefused extends Error {
@@ -207,6 +208,8 @@ export async function removeLogin(db: Db, by: string, login: Login, o?: { keepOp
     const sessions = await endLoginSessions(db, row.login);
     // Re-adding the login later must not bring its old agent tokens back.
     const tokens = Number((await q.run(q.k.deleteFrom("main.mcp_tokens").where((eb) => kx.ciEq(db, "login", eb.val(row.login))))).changes);
+    // Its work leases end in this write too (src/work/leases.ts): with the credential gone, nothing else would end them.
+    const workLeases = await revokeLeasesOfLogin(db, row.login, Date.now());
     const userTokens = Number(await dropLoginUserTokens(db, row.login));
     // A linked Discord account acts as the login; the delete trigger takes the alert opt-ins with the links.
     const links = Number((await q.run(q.k.deleteFrom("main.discord_links").where((eb) => kx.ciEq(db, "login", eb.val(row.login))))).changes);
@@ -217,7 +220,7 @@ export async function removeLogin(db: Db, by: string, login: Login, o?: { keepOp
       await q.run(q.k.insertInto("main.access_blocks").values({ login: row.login, github_id: row.github_id, by, at })
         .onConflict((oc) => oc.column("login").doUpdateSet({ github_id: row.github_id, by, at })));
     }
-    await addAudit(db, [{ login: by, action: "access-remove", target: row.login, details: { role: row.role, ...(row.source ? { source: row.source } : {}), ...(o?.lapsed ? { reason: o.lapsed } : {}), ...(o?.block ? { blocked: true } : {}), sessions, ...(tokens ? { mcpTokens: tokens } : {}), ...(userTokens ? { userTokens } : {}), ...(links ? { discordLinks: links } : {}), ...(setupLinks ? { setupLinks } : {}) } }]);
+    await addAudit(db, [{ login: by, action: "access-remove", target: row.login, details: { role: row.role, ...(row.source ? { source: row.source } : {}), ...(o?.lapsed ? { reason: o.lapsed } : {}), ...(o?.block ? { blocked: true } : {}), sessions, ...(tokens ? { mcpTokens: tokens } : {}), ...(workLeases ? { workLeases } : {}), ...(userTokens ? { userTokens } : {}), ...(links ? { discordLinks: links } : {}), ...(setupLinks ? { setupLinks } : {}) } }]);
     return { login: row.login, role: row.role, sessions, tokens, userTokens, links };
   });
 }

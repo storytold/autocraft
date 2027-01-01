@@ -307,6 +307,8 @@ export interface TrackedRepo {
   canManage: boolean;
   /** The build features shown for the repo, each with its switch; empty for repos that are not tracked. */
   buildFeatures: RepoBuildFeature[];
+  /** The repo is opted in to worker claims (the worker_claim tool takes its items only then); off by default, and for repos that are not tracked. */
+  workerLane: boolean;
 }
 
 export type RepoBuildFeature = { feature: BuildFeatureName; on: boolean };
@@ -1419,7 +1421,7 @@ export type FindingSeverity = "critical" | "high" | "medium" | "low";
 export type FindingState = "new" | "dismissed" | "backlog" | "fixing" | "ready" | "landing" | "landed" | "advisory" | "awaiting-admin" | "published";
 
 /** One of the signed-in user's agent tokens for the MCP Connector; the token itself is shown only when made. `canAnswer`: the token's agent may send commands. */
-export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token (made before Cloudflare Access service tokens): replace it. */ bearer?: boolean };
+export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** A work token: the worker tools (worker_*) and the read tools only, for 7 days (src/work/leases.ts). Never with canAnswer. */ canWork: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token (made before Cloudflare Access service tokens): replace it. */ bearer?: boolean };
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
 export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean; /** The server issues Cloudflare Access service tokens, so an old bearer token can be replaced. */ serviceTokens?: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */

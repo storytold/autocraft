@@ -29,11 +29,14 @@ export async function create(db: Db, req: Req, parent?: TokenParent): Promise<Mc
   if (b.answer !== undefined && typeof b.answer !== "boolean") throw new HttpError(400, "answer must be true or false");
   if (b.run === true) throw new HttpError(400, "a Task Runner gets its credential from Add Task Runner on the Connect page");
   if (b.answer === true && req.user.role !== "operator" && req.user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers make tokens that send commands");
-  const made = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true, ...(parent && { parent }) });
+  // A work token (src/work/leases.ts) is for the worker tools only: an operator or maintainer makes it, and it never sends commands.
+  if (b.work !== undefined && typeof b.work !== "boolean") throw new HttpError(400, "work must be true or false");
+  if (b.work === true && req.user.role !== "operator" && req.user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers make work tokens");
+  const made = await createToken(db, req.user.login, b.label, { canAnswer: b.answer === true, canWork: b.work === true, ...(parent && { parent }) });
   const row = made.row;
   // The credential is shown only in this reply: when the audit or the list fails, it is revoked again, not left unseen in the list.
   try {
-    await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
+    await audit(db, req.user.login, "mcp-token-create", req.user.login, { id: row.id, label: row.label ?? undefined, ...(row.canAnswer ? { canAnswer: true } : {}), ...(row.canWork ? { canWork: true } : {}), ...(parent ? { parentId: parent.id } : {}) });
     const list = await tokens(db, req);
     return { ...list, id: row.id, token: made.token, ...(made.service && { service: made.service }) };
   } catch (e) {

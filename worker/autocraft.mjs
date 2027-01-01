@@ -6937,6 +6937,7 @@ export const CLI_COMMANDS = [
   { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy, needs: N_REPO, example: `autocraft repos optional-check designcraft Lint on` },
   { path: ["repos", "trusted"], tool: "set_trusted_user", args: ["repo", "login", "trusted"], usage: "<repo> <login> on|off", summary: "add or remove a GitHub user who may send only review, investigate and fix-up on a repository's items from GitHub comments", why: repoWhy, needs: N_REPO, example: `autocraft repos trusted designcraft octocat on` },
   { path: ["repos", "build-feature"], tool: "set_build_feature", args: ["repo", "feature", "on"], usage: "<repo> <feature> on|off", summary: "switch a build feature for a repository", why: repoWhy, needs: N_REPO },
+  { path: ["repos", "worker-lane"], tool: "set_worker_lane", args: ["repo", "on"], usage: "<repo> on|off", summary: "open or close a repository to worker claims (work tokens' worker_claim; closed by default)", why: repoWhy, needs: N_REPO },
   { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's merge train settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
   { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's merge train dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
   { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy, needs: N_REPO },
@@ -6975,7 +6976,7 @@ export const CLI_COMMANDS = [
  * refused to a Task Runner credential, the one these commands use; find_related_items has no command yet.
  * `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items", "worker_status", "worker_claim", "worker_heartbeat", "worker_release", "worker_submit"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 

@@ -20,6 +20,9 @@ import { AGENT, ANSWER, platform, withAgent, withAnswer } from "./Runners";
 import { SectionTitle, touch } from "./SectionTitle";
 import { holdsCredentials } from "../../registry/permissions";
 
+/** The work token's switch: the worker tools and the reads only, 7 days (src/work/leases.ts). */
+const WORK = "Worker tools only";
+
 type Service = McpTokenCreated["service"];
 /** The headers an agent sends: a Cloudflare Access service token's pair where the server is behind Access, else the bearer token. */
 const headersOf = (token: string, service: Service): Record<string, string> =>
@@ -50,6 +53,7 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const [form, setForm] = useState(false);
   const [label, setLabel] = useState("");
   const [answer, setAnswer] = useState(false);
+  const [work, setWork] = useState(false);
   const [made, setMade] = useState<Pick<McpTokenCreated, "id" | "token" | "service"> | null>(null);
   // The one-time value takes focus when it appears (the button that made it, or the form's field, is gone by then) and the button
   // returns it when the value is dismissed.
@@ -63,15 +67,18 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
   const logins = runners.data?.runners.filter((r) => !r.taskRunner) ?? [];
   const answering = !!runners.data?.answering;
   const full = !!data && tokens.length >= data.max;
+  // A work token (the worker tools, src/work/leases.ts) is made by an operator or a maintainer, as a token that sends commands is.
+  const canWork = held && (user.role === "operator" || user.role === "maintainer");
 
   const close = () => {
     setForm(false);
     setLabel("");
     setAnswer(false);
+    setWork(false);
   };
   const create = () =>
     void write.run("create", async () => {
-      const r = await api.mcp.create(label, held && !!data?.answering && answer);
+      const r = await api.mcp.create(label, held && !!data?.answering && answer, canWork && work);
       setMade({ id: r.id, token: r.token, service: r.service });
       close();
     });
@@ -109,8 +116,14 @@ export function AgentAccess({ user }: Pick<ViewProps, "user">) {
           <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Label, e.g. laptop")} aria-label={t("Token label")} className="min-w-[12rem] flex-1 sm:max-w-xs" />
           {held && data?.answering && (
             <span className="flex items-center gap-2 text-sm text-ink/80">
-              <Switch on={answer} onChange={setAnswer} label={t(ANSWER)} />
+              <Switch on={answer} onChange={(on) => { setAnswer(on); if (on) setWork(false); }} label={t(ANSWER)} />
               {t(ANSWER)}
+            </span>
+          )}
+          {canWork && (
+            <span className="flex items-center gap-2 text-sm text-ink/80">
+              <Switch on={work} onChange={(on) => { setWork(on); if (on) setAnswer(false); }} label={t(WORK)} />
+              {t(WORK)}
             </span>
           )}
           <span className="flex gap-2 max-sm:ml-auto">
@@ -217,7 +230,7 @@ function TokenRow({ token: x, fresh, write, onReplace, locked }: { token: McpTok
           {x.lastUsedAt ? <>{t("used")} <TimeAgo iso={x.lastUsedAt} /></> : t("never used")} · {t("expires {date}", { date: day(x.expiresAt) })}
         </span>
       </div>
-      <span className="text-sm text-ink/80" title={t("Set when the token is made")}>{x.canAnswer ? t("Sends commands") : t("Read only")}</span>
+      <span className="text-sm text-ink/80" title={t("Set when the token is made")}>{x.canAnswer ? t("Sends commands") : x.canWork ? t("Worker tools only") : t("Read only")}</span>
       {onReplace && x.bearer && (
         <ConfirmButton
           label={t("Replace")}

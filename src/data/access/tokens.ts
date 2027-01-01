@@ -26,7 +26,7 @@ export class TokenLimitError extends Error {
   }
 }
 
-const TOKEN_COLS = ["id", "login", "label", "kind", "can_answer", "can_agent", "can_run", "created_at", "last_used_at", "expires_at", "restricted", "token_hash", "cf_client_hash"] as const;
+const TOKEN_COLS = ["id", "login", "label", "kind", "can_answer", "can_agent", "can_run", "can_work", "created_at", "last_used_at", "expires_at", "restricted", "token_hash", "cf_client_hash"] as const;
 const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** A person's live tokens, newest first. */
@@ -51,10 +51,10 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const runner = row.kind === "runner";
   const values = {
     login: row.login, token_hash: row.hash, label: row.label, kind: row.kind, can_answer: row.scopes.canAnswer ? 1 : 0,
-    can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
+    can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, can_work: row.scopes.canWork && !runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
     task_runner: runner && row.taskRunner ? 1 : 0, cf_token_id: row.cfTokenId ?? null, cf_client_hash: row.cfTokenId ? row.hash : null,
   };
-  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint", cf_token_id: "text", cf_client_hash: "text" } as const;
+  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", can_work: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint", cf_token_id: "text", cf_client_hash: "text" } as const;
   const names = Object.keys(types);
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
@@ -393,12 +393,15 @@ export async function revokeRestrictedUnqualified(db: Db): Promise<{ id: number;
  * Deletes expired tokens and runner logins an hour past expiry; one `rows` write: the deletes need no other row and are safe to
  * run again, so it takes no writer lock and does not meet the pipeline's serializable writes. retryRows runs it again after a
  * deadlock. Returns the logins of the restricted runner credentials that went, whose posting authorization goes with them.
+ * `afterDelete` runs inside the same write, after the deletes, so whatever depends on the deleted credentials (the worker leases,
+ * src/work/leases.ts) ends in that write too.
  */
-export async function pruneTokens(db: Db, now: number): Promise<string[]> {
+export async function pruneTokens(db: Db, now: number, afterDelete?: () => Promise<unknown>): Promise<string[]> {
   const q = queryDb(db);
   return await retryRows(db, () => db.write(async () => {
     const gone = await q.all(q.k.deleteFrom("mcp_tokens").where("expires_at", "<=", iso(now)).returning(["login", "restricted"]));
     await q.run(q.k.deleteFrom("runner_logins").where("expires_at", "<=", now - LOGIN_KEEP_MS));
+    await afterDelete?.();
     return [...new Set(gone.filter((r) => Number(r.restricted) === 1).map((r) => r.login))];
   }, { rows: true }));
 }

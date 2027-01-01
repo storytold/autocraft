@@ -15,11 +15,14 @@ import * as access from "../../data/access/index.ts";
 import * as runners from "../../data/runners/index.ts";
 import { refreshLeaseLevels } from "../../remote/permission.ts";
 import * as jobs from "../../data/jobs/index.ts";
+import * as work from "../../work/leases.ts";
 
 const DAY = 86_400_000;
 export const MCP_TOKEN_TTL = 90 * DAY;
 /** A connector token that may send commands lasts as long as an operator's dashboard session at most (OPERATOR_SESSION_MAX). */
 export const MCP_ANSWER_TOKEN_TTL = 7 * DAY;
+/** A connector token for the worker tools (src/work/leases.ts) is short: it lasts this long, and it never sends commands. */
+export const MCP_WORK_TOKEN_TTL = 7 * DAY;
 /** A Task Runner credential lasts this long after its last use, whatever its scopes. */
 export const RUNNER_TOKEN_TTL = 90 * DAY;
 /** Live Connector tokens per login. */
@@ -31,7 +34,7 @@ export const RUNNER_TOKEN_PREFIX = "acrun_";
 const LABEL_MAX = 60;
 
 export type TokenKind = "connector" | "runner";
-export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; /** A restricted Task Runner (src/remote/restricted.ts): connected from Discord, with no scope. */ restricted: boolean; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token: not (only) a Cloudflare Access service token yet. */ bearer: boolean };
+export type McpTokenRow = { id: number; label: string | null; kind: TokenKind; /** A restricted Task Runner (src/remote/restricted.ts): connected from Discord, with no scope. */ restricted: boolean; canAnswer: boolean; /** A runner credential may also use /mcp; true for every connector. */ canAgent: boolean; /** Equal to `kind === "runner"`: the credential may claim model calls in the user-local inference mode (src/remote/). */ canRun: boolean; /** The worker tools only (src/work/leases.ts): the credential reaches no command, setting or revoke. */ canWork: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token: not (only) a Cloudflare Access service token yet. */ bearer: boolean };
 /**
  * The login's workspaces permission (the MCP Connector's workspace tools): `granted` by an operator, `default` for operators and
  * maintainers whose permission no operator turned off, `off` when one did, null for a viewer without a grant. A workspace also needs
@@ -47,7 +50,7 @@ export function workspacesPermission(r: { role: Role | null; workspaces: number 
  * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
  */
 /** `taskRunner`: a runner credential that is a Task Runner (taskRunnerOf), not a CLI login; false for a connector. */
-export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; taskRunner: boolean; expiresAt: string };
+export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canWork: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; taskRunner: boolean; expiresAt: string };
 
 /**
  * A restricted Task Runner's credential (src/remote/restricted.ts): its own caller type, with no role and no scope. Only the Task
@@ -58,9 +61,9 @@ export type RestrictedCaller = { kind: "restricted"; tokenId: number; login: str
 /** Whether a caller is a restricted Task Runner's. */
 export const isRestricted = (c: McpCaller | RestrictedCaller): c is RestrictedCaller => c.kind === "restricted";
 
-type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted" | "token_hash" | "cf_client_hash">;
+type Raw = Pick<access.McpTokenRow, "id" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "can_work" | "created_at" | "last_used_at" | "expires_at" | "restricted" | "token_hash" | "cf_client_hash">;
 const toRow = (r: Raw): McpTokenRow =>
-  ({ id: Number(r.id), label: r.label, kind: r.kind as TokenKind, restricted: Number(r.restricted) === 1, canAnswer: Number(r.can_answer) === 1, canAgent: r.kind === "connector" || Number(r.can_agent) === 1, canRun: Number(r.can_run) === 1, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at, bearer: !r.cf_client_hash || r.cf_client_hash !== r.token_hash });
+  ({ id: Number(r.id), label: r.label, kind: r.kind as TokenKind, restricted: Number(r.restricted) === 1, canAnswer: Number(r.can_answer) === 1, canAgent: r.kind === "connector" || Number(r.can_agent) === 1, canRun: Number(r.can_run) === 1, canWork: Number(r.can_work) === 1, createdAt: r.created_at, lastUsedAt: r.last_used_at, expiresAt: r.expires_at, bearer: !r.cf_client_hash || r.cf_client_hash !== r.token_hash });
 
 /** A label as shown: control characters become spaces, trimmed, at most LABEL_MAX characters; null when empty. */
 export function cleanLabel(raw: unknown): string | null {
@@ -73,18 +76,18 @@ export async function listTokens(db: Db, login: string, kind?: TokenKind): Promi
   return (await access.listTokens(db, login, kind)).map(toRow);
 }
 
-export type Scopes = { agent: boolean; answer: boolean };
+export type Scopes = { agent: boolean; answer: boolean; work?: boolean };
 
 /** The token that makes another: its id and expiry cap the new token's. */
 export type TokenParent = { id: number; expiresAt: string };
 
 /** When a new credential of `kind` ends: its lifetime, never past the token that made it. */
 const endsAt = (kind: TokenKind, scopes: Scopes, parent: TokenParent | null): number =>
-  Math.min(Date.now() + (kind === "runner" ? RUNNER_TOKEN_TTL : scopes.answer ? MCP_ANSWER_TOKEN_TTL : MCP_TOKEN_TTL), parent ? Date.parse(parent.expiresAt) : Infinity);
+  Math.min(Date.now() + (kind === "runner" ? RUNNER_TOKEN_TTL : scopes.answer ? MCP_ANSWER_TOKEN_TTL : scopes.work ? MCP_WORK_TOKEN_TTL : MCP_TOKEN_TTL), parent ? Date.parse(parent.expiresAt) : Infinity);
 
 async function insert(db: Db, login: string, hash: string, label: string | null, kind: TokenKind, scopes: Scopes, machine: string | null, helperVersion: string | null = null, parent: TokenParent | null = null, cfTokenId: string | null = null, ends = endsAt(kind, scopes, parent)): Promise<McpTokenRow> {
   const row = await db.write(async () => {
-    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null, taskRunner: kind === "runner", cfTokenId });
+    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent, canWork: scopes.work === true }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null, taskRunner: kind === "runner", cfTokenId });
     // The helper row carries the machine the device login reported, so it is known before the first status report.
     if (added && machine) await runners.addHelper(db, { tokenId: Number(added.id), login, machine: JSON.parse(machine) as runners.Machine, helperVersion });
     return added;
@@ -107,10 +110,12 @@ export type NewCredential = { row: McpTokenRow; token: string; service?: Service
  * Runners on the Connect page, in Discord or by the server CLI. The caller checks who may make an answering credential.
  * `canAgent` applies to runners only. With Cloudflare Access configured the credential is a service token that lasts as long.
  */
-export async function createToken(db: Db, login: string, rawLabel: unknown, opts: { kind?: TokenKind; canAnswer?: boolean; canAgent?: boolean; parent?: TokenParent } = {}, cf: CfAccessConfig | null = cfAccessConfig()): Promise<NewCredential> {
+export async function createToken(db: Db, login: string, rawLabel: unknown, opts: { kind?: TokenKind; canAnswer?: boolean; canAgent?: boolean; canWork?: boolean; parent?: TokenParent } = {}, cf: CfAccessConfig | null = cfAccessConfig()): Promise<NewCredential> {
   const kind = opts.kind ?? "connector";
   const label = cleanLabel(rawLabel);
-  const scopes = { agent: opts.canAgent === true, answer: opts.canAnswer === true };
+  // A work token reaches the worker tools only, so it never also sends commands (src/work/leases.ts).
+  if (opts.canWork === true && opts.canAnswer === true) throw new HttpError(400, "a work token cannot also send commands");
+  const scopes = { agent: opts.canAgent === true, answer: opts.canAnswer === true, work: opts.canWork === true };
   const parent = opts.parent ?? null;
   if (!cf) {
     const token = `${kind === "runner" ? RUNNER_TOKEN_PREFIX : MCP_TOKEN_PREFIX}${randomToken(32)}`;
@@ -142,13 +147,18 @@ export async function revokeToken(db: Db, login: string, id: number, kind: Token
   return await db.write(async () => {
     const gone = await access.revokeToken(db, login, id, kind);
     if (gone) await runners.removeHelpers(db, [id]);
+    if (gone) await work.endLeasesOfGoneTokens(db, Date.now());
     return gone;
   });
 }
 
-/** Ends every token of a login (it left the access list). Their helper rows go with `runners.deleteOrphanHelpers`. */
+/** Ends every token of a login (it left the access list, or its session was revoked). Their helper rows go with `runners.deleteOrphanHelpers`; their live worker leases end in the same write. */
 export async function endTokens(db: Db, login: string): Promise<number> {
-  return await access.endTokens(db, [login]);
+  return await db.write(async () => {
+    const ended = await access.endTokens(db, [login]);
+    if (ended) await work.endLeasesOfGoneTokens(db, Date.now());
+    return ended;
+  });
 }
 
 /** Ends a login's answering connector tokens and takes answering from its runners (its role was lowered); the rest stay. */
@@ -168,6 +178,7 @@ export async function revokeAnyToken(db: Db, id: number): Promise<{ login: strin
   return await db.write(async () => {
     const gone = await access.revokeAnyToken(db, id);
     if (gone) await runners.removeHelpers(db, [id]);
+    if (gone) await work.endLeasesOfGoneTokens(db, Date.now());
     return gone as { login: string; kind: TokenKind; restricted: boolean } | null;
   });
 }
@@ -213,7 +224,7 @@ async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Pro
   if (prefix === "runner" && row.kind !== "runner") return null;
   // A service token's row is found by its client id alone; one that is not ours (no cf_token_id) is no credential.
   if (prefix === null && !row.cf_token_id) return null;
-  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, taskRunner: row.kind === "runner" && runners.taskRunnerOf(row), expiresAt: row.expires_at };
+  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canWork: Number(row.can_work) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, taskRunner: row.kind === "runner" && runners.taskRunnerOf(row), expiresAt: row.expires_at };
 }
 
 /**
@@ -221,7 +232,8 @@ async function callerOfHash(db: Db, hash: string, prefix: TokenKind | null): Pro
  * logins of the restricted Task Runner credentials that went (their posting authorization goes with them: dropPostingAuthorization).
  */
 export async function pruneTokens(db: Db): Promise<string[]> {
-  return await access.pruneTokens(db, Date.now());
+  // The worker leases of the credentials that went end in the same write as their deletion (one write, no window between).
+  return await access.pruneTokens(db, Date.now(), () => work.endLeasesOfGoneTokens(db, Date.now()));
 }
 
 /**
