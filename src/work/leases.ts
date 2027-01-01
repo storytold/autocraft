@@ -22,7 +22,9 @@
 //
 // Heads and loss. A lease binds the item's kind and head as they were claimed. It keeps its unit only while `lostBy` finds no
 // loss: the item is still the one claimed (same kind and head, and not gone), still OPEN, the repo is still tracked, and the
-// holder still has its authority. A lease with no identity (kind NULL, from before the identity columns) keeps nothing. Once a
+// holder still has its authority, which for a maintainer is a write grant GitHub confirmed within PERM_READ_TTL at the write's
+// own clock (so a grant that ages out is not renewed by a heartbeat). A lease with no identity (kind NULL, from before the
+// identity columns) keeps nothing. Once a
 // lease loses its unit, its holder's heartbeat is refused and the lease ends `revoked`, with the loss as its reason; a submit is
 // stored as `stale-head`, apart from current results, for a person to read; and a claim takes the unit over at once, without
 // waiting for the lease's expiry.
@@ -52,11 +54,11 @@ export type Purpose = (typeof PURPOSES)[number];
 /**
  * Refusals of a holder's call: `unknown` covers a wrong secret, another credential's lease, and a missing one alike. `head-moved`:
  * the item's head or kind moved since the lease was claimed. `lost`: the lease lost its unit for another reason (lostBy: closed,
- * its repo untracked, its holder's authority withdrawn, or no identity). In both, the lease has ended (revoked) in that call's write.
+ * its repo untracked, its holder's authority withdrawn or its grant unconfirmed, or no identity). In both, the lease has ended (revoked) in that call's write.
  */
 export type Refusal = "unknown" | "ended" | "expired" | "head-moved" | "lost";
-/** Why a lease no longer holds its unit (lostBy). */
-export type Lost = "item moved" | "item closed" | "repo untracked" | "permission withdrawn" | "no identity";
+/** Why a lease no longer holds its unit (lostBy). `permission expired`: a maintainer's write grant was not confirmed by GitHub within PERM_READ_TTL. */
+export type Lost = "item moved" | "item closed" | "repo untracked" | "permission withdrawn" | "permission expired" | "no identity";
 export type Holder = { tokenId: number; login: string };
 export type Unit = { repo: string; number: number };
 /** Why a claim is refused. Nothing is written for any of them. */
@@ -98,18 +100,20 @@ const grantHeld = (snap: Snapshot, nowMs: number): boolean =>
   snap.role === "operator" || (snap.role === "maintainer" && effectiveWrite(snap.perm) && confirmedWithin(snap.perm.checked_at, nowMs));
 
 /**
- * Why a lease no longer holds its unit, as `snap` reads it (null while it holds): no identity (kind NULL, from before the identity
- * columns); its item is gone, of another kind or another head (`item moved`); its item is closed (`item closed`); its repo is no
- * longer tracked; or its holder's authority is withdrawn (an operator's role, or a maintainer's write grant that is no longer
- * effective). Reads only.
+ * Why a lease no longer holds its unit, as `snap` reads it at `nowMs` (null while it holds): no identity (kind NULL, from before the
+ * identity columns); its item is gone, of another kind or another head (`item moved`); its item is closed (`item closed`); its repo is
+ * no longer tracked; its holder's authority is withdrawn (an operator's role, or a maintainer's write grant that is no longer
+ * effective: `permission withdrawn`); or a maintainer's write grant GitHub confirmed longer ago than PERM_READ_TTL (`permission
+ * expired`). A grant's age is its confirmation time against `nowMs`, so pass the write's own clock. Reads only.
  */
-export function lostBy(lease: { kind: string | null; head_oid: string | null }, snap: Snapshot): Lost | null {
+export function lostBy(lease: { kind: string | null; head_oid: string | null }, snap: Snapshot, nowMs: number): Lost | null {
   if (lease.kind === null) return "no identity";
   if (snap.item === null || snap.item.kind !== lease.kind || snap.item.head_oid !== lease.head_oid) return "item moved";
   if (snap.item.state !== "OPEN") return "item closed";
   if (!snap.tracked) return "repo untracked";
-  const held = snap.role === "operator" || (snap.role === "maintainer" && effectiveWrite(snap.perm));
-  return held ? null : "permission withdrawn";
+  if (snap.role === "operator") return null;
+  if (snap.role === "maintainer" && effectiveWrite(snap.perm)) return confirmedWithin(snap.perm.checked_at, nowMs) ? null : "permission expired";
+  return "permission withdrawn";
 }
 
 /**
@@ -172,7 +176,7 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
       // The table, not a snapshot the request may hold: a switch or opt-in changed a moment ago counts (freshConfig's rule for a guard).
       const c = await storedConfig(db, [SETTINGS.workerClaims.name, settingKey(REPO_SETTINGS.workerLane.name, unit.repo)]);
       if (!c.workerClaims) return { ok: false as const, reason: "off" as const };
-      if (!(await takesWork(db, who.tokenId, nowMs))) return { ok: false as const, reason: "ineligible" as const };
+      if (!(await takesWork(db, who.tokenId, committed))) return { ok: false as const, reason: "ineligible" as const };
       if (!c.repo(unit.repo).workerLane) return { ok: false as const, reason: "lane-off" as const };
       if (!pre.writable) return { ok: false as const, reason: "no-write" as const };
       const now = await snapshotUnit(db, who.login, unit);
@@ -192,8 +196,8 @@ export async function claimUnit(db: Db, who: Holder, unit: Unit, purpose: Purpos
       let requeued = false;
       if (last?.state === "active") {
         const live = Date.parse(last.expires_at) > nowMs;
-        const lost = lostBy(last, await snapshotUnit(db, last.login, unit));
-        if (!lost && live && (await takesWork(db, Number(last.token_id), nowMs))) return { ok: false as const, reason: "held" as const };
+        const lost = lostBy(last, await snapshotUnit(db, last.login, unit), committed);
+        if (!lost && live && (await takesWork(db, Number(last.token_id), committed))) return { ok: false as const, reason: "held" as const };
         if (lost) {
           await data.revokeLease(db, last.id, nowMs, lost);
           await audit(db, who.login, "worker-revoke", name, { lease: last.id, tokenId: Number(last.token_id), via: "mcp-worker", reason: lost, head: last.head_oid, nowHead: now.item.head_oid });
@@ -246,12 +250,13 @@ async function revokeOfNoWork(db: Db, who: Holder, row: data.LeaseRow, nowMs: nu
 const standingOf = (db: Db, row: data.LeaseRow): Promise<Snapshot> => snapshotUnit(db, row.login, { repo: row.repo, number: Number(row.number) });
 
 /**
- * Ends a lease `revoked` when it has lost its unit (lostBy), read inside the call's write: its unit is then free for a claim at the
- * unit as it is now. Null: it still holds. `ended`: it had ended already. Otherwise the loss, which is the reason it ended.
+ * Ends a lease `revoked` when it has lost its unit (lostBy), read inside the call's write at `nowMs` (the write's clock): its unit is
+ * then free for a claim at the unit as it is now. Null: it still holds. `ended`: it had ended already. Otherwise the loss, which is
+ * the reason it ended.
  */
 async function endIfLost(db: Db, who: Holder, row: data.LeaseRow, nowMs: number): Promise<Lost | "ended" | null> {
   const snap = await standingOf(db, row);
-  const lost = lostBy(row, snap);
+  const lost = lostBy(row, snap, nowMs);
   if (!lost) return null;
   if (!(await data.revokeLease(db, Number(row.id), nowMs, lost))) return "ended";
   await audit(db, who.login, "worker-revoke", unitName(row), { lease: Number(row.id), tokenId: who.tokenId, via: "mcp-worker", shadow: true, reason: lost, head: row.head_oid, nowHead: snap.item?.head_oid ?? null });
@@ -268,11 +273,13 @@ export async function heartbeat(db: Db, who: Holder, lease: number, secret: stri
   if (!found.ok) return found;
   const ends = iso(nowMs + WORK_LEASE_MS);
   const outcome = await db.write(async (): Promise<"ok" | Refusal> => {
-    if (!(await takesWork(db, who.tokenId, nowMs))) {
-      await revokeOfNoWork(db, who, found.row, nowMs);
+    // The write's own clock: a credential's expiry, and a grant's confirmation age, are judged when the write lands.
+    const committed = Date.now();
+    if (!(await takesWork(db, who.tokenId, committed))) {
+      await revokeOfNoWork(db, who, found.row, committed);
       return "ended";
     }
-    const lost = await endIfLost(db, who, found.row, nowMs);
+    const lost = await endIfLost(db, who, found.row, committed);
     if (lost !== null) return lost === "ended" ? "ended" : lost === "item moved" ? "head-moved" : "lost";
     return (await data.touchLease(db, lease, nowMs, ends, progress)) ? "ok" : "ended";
   });
@@ -284,8 +291,9 @@ export async function release(db: Db, who: Holder, lease: number, secret: string
   const found = await holderOf(db, who, lease, secret, nowMs);
   if (!found.ok) return found;
   const done = await db.write(async () => {
-    if (!(await takesWork(db, who.tokenId, nowMs))) {
-      await revokeOfNoWork(db, who, found.row, nowMs);
+    const committed = Date.now();
+    if (!(await takesWork(db, who.tokenId, committed))) {
+      await revokeOfNoWork(db, who, found.row, committed);
       return false;
     }
     const ended = await data.endLease(db, lease, "released", reason, nowMs);
@@ -311,12 +319,13 @@ export async function submit(db: Db, who: Holder, lease: number, secret: string,
   if (!found.ok) return found;
   const patchSha = input.patch === null ? null : sha256hex(input.patch);
   const done = await db.write(async () => {
-    if (!(await takesWork(db, who.tokenId, nowMs))) {
-      await revokeOfNoWork(db, who, found.row, nowMs);
+    const committed = Date.now();
+    if (!(await takesWork(db, who.tokenId, committed))) {
+      await revokeOfNoWork(db, who, found.row, committed);
       return null;
     }
     const snap = await standingOf(db, found.row);
-    const lost = lostBy(found.row, snap);
+    const lost = lostBy(found.row, snap, committed);
     const ended = await data.endLease(db, lease, "submitted", lost ? `submitted after it lost its unit: ${lost}` : "submitted", nowMs);
     if (!ended) return null;
     const submission = await data.insertSubmission(db, { lease_id: lease, token_id: who.tokenId, login: who.login, summary: input.summary, patch: input.patch, patch_sha256: patchSha, created_at: iso(nowMs), state: lost ? "stale-head" : "stored" });

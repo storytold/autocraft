@@ -118,7 +118,7 @@ const REFUSAL: Record<work.Refusal, string> = {
   ended: "the lease has ended (released, submitted or revoked, or taken over after its expiry); nothing was written",
   expired: "the lease expired and nothing was written; its unit is free for a new claim",
   "head-moved": "the item's head (or kind) moved since this lease was claimed: the lease is ended (revoked), and its unit is free for a claim at the new head",
-  lost: "the lease no longer holds its unit (its item closed, its repo stopped being tracked, its write access was withdrawn, or it predates the item identity): the lease is ended (revoked), and its unit is free for a claim",
+  lost: "the lease no longer holds its unit (its item closed, its repo stopped being tracked, its write access was withdrawn or not confirmed by GitHub recently enough, or it predates the item identity): the lease is ended (revoked), and its unit is free for a claim",
 };
 
 /** Why a submission is stored as a stale result (work.Lost), for the reply. */
@@ -127,6 +127,7 @@ const STALE: Record<work.Lost, string> = {
   "item closed": "the item closed after the lease was claimed",
   "repo untracked": "the repository stopped being tracked after the lease was claimed",
   "permission withdrawn": "the holder's write access to the repository was withdrawn after the lease was claimed",
+  "permission expired": "GitHub last confirmed the holder's write access to the repository too long ago to count it, so the result is stored as stale",
   "no identity": "the lease predates the item identity it would be checked against",
 };
 

@@ -1048,3 +1048,65 @@ test("a lease from before the identity columns (kind NULL) holds nothing: its he
   if (!taken.ok) return;
   assert.equal(taken.requeued, true, "the legacy lease is taken over, not held");
 });
+
+test("a maintainer's grant GitHub confirmed long ago holds no lease, though the stored grant still says write: heartbeats cannot renew it, and a submit is stored as stale", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 530, { kind: "pr", head: oid("530") });
+  await seedItem("app", 531, { kind: "pr", head: oid("531") });
+  const a = await claimUnit(db, who(t), unitOf("app", 530), "fix-draft");
+  const b = await claimUnit(db, who(t), unitOf("app", 531), "fix-draft");
+  assert.ok(a.ok && b.ok);
+  if (!a.ok || !b.ok) return;
+  // Time passes with no new GitHub check: the confirmation is past the read window when the holder calls.
+  await setChecked(t.login, "app", new Date(Date.now() - PERM_READ_TTL - 1_000).toISOString());
+
+  assert.deepEqual(await heartbeat(db, who(t), a.lease, a.secret, "still going"), { ok: false, reason: "lost" }, "a stale confirmation ends the lease at the call");
+  assert.equal((await leaseRow(a.lease))!.state, "revoked");
+  assert.equal((await leaseRow(a.lease))!.end_reason, "permission expired");
+  assert.deepEqual(await heartbeat(db, who(t), a.lease, a.secret, "again"), { ok: false, reason: "ended" }, "the next heartbeat finds it ended, not renewed");
+  const sub = await submit(db, who(t), b.lease, b.secret, { summary: "after the confirmation aged out", patch: null });
+  assert.ok(sub.ok);
+  if (!sub.ok) return;
+  assert.equal(sub.lost, "permission expired");
+  assert.equal(sub.stale, true);
+  assert.equal((await db.get(db.k.selectFrom("worker_submissions").select("state").where("id", "=", sub.submission)))?.state, "stale-head");
+});
+
+test("a claim takes over a maintainer's lease whose confirmation went stale, without waiting for its expiry; the old holder is refused after", async () => {
+  const t = await tokenOf();
+  await seedItem("app", 532);
+  const unit = unitOf("app", 532);
+  const claim = await claimUnit(db, who(t), unit, "explore");
+  assert.ok(claim.ok);
+  if (!claim.ok) return;
+  await setChecked(t.login, "app", new Date(Date.now() - PERM_READ_TTL - 1_000).toISOString());
+
+  const next = await claimUnit(db, who(await tokenOf()), unit, "explore");
+  assert.equal(next.ok, true, "the unit is taken over at once, while the old lease is still within its expiry");
+  if (!next.ok) return;
+  assert.equal(next.requeued, true);
+  assert.ok(next.lease > claim.lease, "under a larger fencing token");
+  assert.equal((await leaseRow(claim.lease))!.end_reason, "permission expired");
+  assert.deepEqual(await heartbeat(db, who(t), claim.lease, claim.secret, null), { ok: false, reason: "ended" }, "the old holder is refused after the takeover");
+});
+
+test("a credential's expiry is read at the write's own clock: a claim, heartbeat or submit begun before the expiry is refused once it has passed", async () => {
+  const o = await tokenOf({ role: "operator" });
+  await seedItem("app", 533, { kind: "pr", head: oid("533") });
+  await seedItem("app", 534, { kind: "pr", head: oid("534") });
+  await seedItem("app", 535);
+  const a = await claimUnit(db, who(o), unitOf("app", 533), "fix-draft");
+  const b = await claimUnit(db, who(o), unitOf("app", 534), "fix-draft");
+  assert.ok(a.ok && b.ok);
+  if (!a.ok || !b.ok) return;
+  // The credential expired a second ago; the calls below began a minute ago, while it was still valid.
+  await db.run(db.k.updateTable("mcp_tokens").set({ expires_at: new Date(Date.now() - 1_000).toISOString() }).where("id", "=", o.id));
+  const began = Date.now() - 60_000;
+
+  assert.deepEqual(await claimUnit(db, who(o), unitOf("app", 535), "explore", began), { ok: false, reason: "ineligible" }, "a claim is refused at the write's clock");
+  assert.deepEqual(await heartbeat(db, who(o), a.lease, a.secret, null, began), { ok: false, reason: "ended" }, "a heartbeat is refused at the write's clock");
+  assert.equal((await leaseRow(a.lease))!.state, "revoked");
+  assert.deepEqual(await submit(db, who(o), b.lease, b.secret, { summary: "late", patch: null }, began), { ok: false, reason: "ended" }, "a submit is refused at the write's clock");
+  assert.equal((await leaseRow(b.lease))!.state, "revoked");
+  assert.equal((await db.all(db.k.selectFrom("worker_submissions").select("id").where("lease_id", "=", b.lease))).length, 0, "no submission was stored");
+});
