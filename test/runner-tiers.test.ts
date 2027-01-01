@@ -297,6 +297,20 @@ test("a tier the owner set to null is not offered, though the runner still repor
   assert.equal(row.models.small, undefined);
 });
 
+test("a claim whose only tier the owner set to none gets an empty reply with the tiers and their revision, not a refusal, so the runner learns them", async () => {
+  // A claim of one tier (top), which the owner has set to no model: no tier takes calls. The reply must still carry the owner's tiers and
+  // revision; a 400 would leave the runner with neither and make it retry.
+  const id = await reportingTaskRunner(db, "lee", 4, "operator");
+  const lee = env("lee", "operator");
+  assert.equal((await call(lee, "set_runner_tiers", { runner: String(id), top: null })).result.isError, undefined);
+  const caller: Caller = { tokenId: id, login: "lee", role: "operator" };
+  const reply = await claimCall(db, caller, { requestId: `tiers-single-${id}-${Math.random().toString(36).slice(2)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.19.0", harness: "claude", harnessVersion: "2.1.323", tiers: { top: "opus" } }, async () => true, Date.now());
+  assert.equal(reply.lease, null);
+  assert.ok(reply.reason, "the empty reply says why");
+  assert.deepEqual(reply.tiers, { top: null }, "the owner's tiers ride along");
+  assert.ok((reply.tiersRev ?? 0) > 0, "and their revision");
+});
+
 test("a change that would leave every tier not advertised is refused, alone or as the last of several", async () => {
   const id = await reportingTaskRunner(db, "kit", 4, "maintainer");
   const kit = env("kit", "maintainer");

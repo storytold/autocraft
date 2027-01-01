@@ -339,13 +339,19 @@ describe("user-local remote calls", async () => {
   test("a claim whose declared effort is below a tier's minimum gets nothing, and the refusal names the families and the floor", async () => {
     await setAcceptedModels(db, undefined, "test", { top: "high" });
     const claimant = callers.bob!;
-    await assert.rejects(claimCall(db, claimant, claim(), canWrite), /opus\/astra at effort high or higher/);
-    await assert.rejects(claimCall(db, claimant, { ...claim(), efforts: { top: "medium" } }, canWrite), /at effort high or higher/);
+    // Below the floor the claim gets an empty reply that names the floor, not a refusal: the runner keeps its tiers and revision from it.
+    const below = async (c: Claim): Promise<string> => {
+      const r = await claimCall(db, claimant, c, canWrite);
+      assert.equal(r.lease, null);
+      return "reason" in r ? (r.reason ?? "") : "";
+    };
+    assert.match(await below(claim()), /opus\/astra at effort high or higher/);
+    assert.match(await below({ ...claim(), efforts: { top: "medium" } }), /at effort high or higher/);
     assert.equal((await claimCall(db, claimant, { ...claim(), efforts: { top: "xhigh" } }, canWrite)).lease, null, "meets the floor; nothing is queued");
     await setAcceptedModels(db, undefined, "test", { top: "max" });
     const codex: Claim = { ...claim(), harness: "codex", tiers: { top: "gpt-6-astra" }, efforts: { top: "xhigh" } };
     assert.equal((await claimCall(db, claimant, codex, canWrite)).lease, null, "Codex's top level, xhigh, meets a max floor");
-    await assert.rejects(claimCall(db, claimant, { ...claim(), efforts: { top: "xhigh" } }, canWrite), /effort max/);
+    assert.match(await below({ ...claim(), efforts: { top: "xhigh" } }), /effort max/);
     await setAcceptedModels(db, undefined, "test", { top: null });
     assert.equal((await claimCall(db, claimant, claim(), canWrite)).lease, null, "no floor: any helper");
   });

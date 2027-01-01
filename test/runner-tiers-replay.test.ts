@@ -119,14 +119,18 @@ test("past the id's TTL the server forgets the reply: a repeat is answered afres
   assert.deepEqual(later.lease.pins, { top: "claude-opus-5-5" });
 });
 
-test("a tier the owner advertises no longer is not leased, and a claim naming no usable model is refused", async () => {
+test("a tier the owner advertises no longer is not leased, and a claim naming no usable model gets an empty reply that says why", async () => {
   await fresh();
   const caller = await runner();
   await setRunnerTiers(db, caller.login, caller.tokenId, { top: null });
   await queue(1);
   const none = await claimCall(db, caller, claimOf(requestId(), TIERS), canWrite);
   assert.equal(none.lease, null, "a top call is not leased to a runner that advertises no top tier");
-  await assert.rejects(claimCall(db, caller, claimOf(requestId(), { top: "x;rm" }), canWrite), /accepted model|no tier/);
+  // No usable tier is an empty reply, not a refusal: it carries the owner's tiers, so the runner still learns them.
+  const unusable = await claimCall(db, caller, claimOf(requestId(), { top: "x;rm" }), canWrite);
+  assert.equal(unusable.lease, null);
+  assert.match("reason" in unusable ? unusable.reason ?? "" : "", /accepted model|no tier/);
+  assert.ok("tiers" in unusable && unusable.tiers, "the reply carries the owner's tiers");
 });
 
 test("a give-back for a moved tier is offered to the runner again at once; any other give-back is skipped", async () => {

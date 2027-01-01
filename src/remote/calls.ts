@@ -673,7 +673,9 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     if (cooled && !coolStarted) return coolReply(cooled);
     tiers = claimTiers(claim, x.accepted, x.floors, f.tiers);
     if (!tiers.size && cooled) return coolReply(cooled);
-    if (!tiers.size) throw new HttpError(400, `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`);
+    // No tier to take calls: an empty reply, which answer() fills with the stored tiers and their revision, so the runner learns
+    // what the owner set (a 400 here never delivered them, and a runner that retries a 400 loops).
+    if (!tiers.size) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`, reserve: set.reserve };
     const can = memoWrite(canWrite);
     repos = claimReposOf(set.repos);
     const max = f.maxCalls;
