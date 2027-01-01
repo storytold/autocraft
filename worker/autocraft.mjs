@@ -44,7 +44,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createGunzip, gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.18.0";
+export const HELPER_VERSION = "1.18.1";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -710,7 +710,7 @@ export const LAST_TEXT_CAP = 4000;
 
 const MOUNT_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/;
 /** Paths the sandbox itself uses; a bundle mount may not sit on or under them. */
-const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
+const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/var", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
 
 /** Throws unless `p` is a safe absolute mount point inside the sandbox. @param {string} p */
 export function checkMountPath(p) {
@@ -723,6 +723,14 @@ const SANDBOX_CONFIG = `${SANDBOX_HOME}/.claude`;
 const SANDBOX_CLAUDE = "/opt/claude/claude";
 const WORK_PATH = "/work";
 export const BWRAP = "/usr/bin/bwrap";
+
+// System CA bundles can link outside /etc/ssl. Mount these known targets when present.
+const CA_BINDS = [
+  "--ro-bind", "/etc/ssl", "/etc/ssl",
+  "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+  "--ro-bind-try", "/etc/pki/ca-trust/extracted", "/etc/pki/ca-trust/extracted",
+  "--ro-bind-try", "/var/lib/ca-certificates", "/var/lib/ca-certificates",
+];
 
 /**
  * The bwrap command for `claude`, the same sandbox as src/sandbox/command.ts `sandboxCommand`: fixed
@@ -743,7 +751,8 @@ export function claudeSandbox(s) {
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
     "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-    "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+    ...CA_BINDS,
+    "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--tmpfs", SANDBOX_HOME, "--tmpfs", SANDBOX_CONFIG,
     ...(s.sessionDir ? ["--bind", s.sessionDir, `${SANDBOX_CONFIG}/projects`] : []),
@@ -1654,7 +1663,8 @@ export function codexSandbox(s) {
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
     "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-    "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
+    ...CA_BINDS,
+    "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--tmpfs", SANDBOX_HOME,
     ...(s.codexHome ? ["--bind", s.codexHome, CODEX_HOME_PATH] : ["--tmpfs", CODEX_HOME_PATH]),
@@ -5964,8 +5974,10 @@ async function cmdDoctor() {
     check(canaryResult.ok, canaryResult.ok ? `the sandbox canary passed; slot 0 is ${slotRoot(slotBase(), 0)}` : "the sandbox canary failed: no call will be claimed");
     for (const l of canaryResult.lines) console.log(`       ${l}`);
   } else {
-    const ns = sandboxProbe();
-    check(ns.ok, ns.ok ? "a sandbox starts" : `a sandbox does not start: ${ns.error.slice(0, 200)}`);
+    const bundle = hostCaBundle();
+    const ns = sandboxProbe(bundle);
+    const success = bundle ? `a sandbox starts and can read the system CA bundle at ${bundle}` : "a sandbox starts (no known readable system CA bundle found on the host)";
+    check(ns.ok, ns.ok ? success : `sandbox probe failed: ${ns.error}`);
   }
   for (const tool of ["git", "tar"]) { const r = spawnSync(tool, ["--version"], { encoding: "utf8" }); check(r.status === 0, r.status === 0 ? `${tool} found` : `${tool} not found`); }
   const cfg = loadConfig();
@@ -6035,10 +6047,40 @@ async function cmdDoctor() {
   return bad ? 1 : 0;
 }
 
-/** Whether a bubblewrap sandbox starts here, and bubblewrap's error when it does not. */
-function sandboxProbe() {
-  const r = spawnSync(BWRAP, ["--unshare-all", "--share-net", "--die-with-parent", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "/usr/bin/true"], { encoding: "utf8", timeout: 20_000 });
-  return r.status === 0 ? { ok: true, error: "" } : { ok: false, error: (r.stderr || String(r.error ?? `exit code ${r.status}`)).trim() };
+/** Find a readable system CA file while retaining the path applications open. */
+function hostCaBundle() {
+  return [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/var/lib/ca-certificates/ca-bundle.pem",
+  ].find((path) => {
+    try {
+      if (!statSync(path).isFile()) return false;
+      accessSync(path, constants.R_OK);
+      return true;
+    } catch { return false; }
+  });
+}
+
+/** Checks sandbox startup and, when given a bundle, whether the sandbox can read that path. @param {string} [bundle] */
+export function sandboxProbe(bundle) {
+  const args = [
+    "--unshare-all", "--share-net", "--die-with-parent",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+    // Setup checks namespace startup alone before suggesting system fixes.
+    ...(bundle ? CA_BINDS : []),
+    "--proc", "/proc", "--dev", "/dev",
+    ...(bundle ? ["/usr/bin/test", "-r", bundle] : ["/usr/bin/true"]),
+  ];
+  const r = spawnSync(BWRAP, args, { encoding: "utf8", timeout: 20_000 });
+  if (r.status === 0) return { ok: true, error: "" };
+  const detail = [r.stderr?.trim(), r.error && String(r.error)].filter(Boolean).join("\n");
+  if (detail) return { ok: false, error: detail };
+  if (bundle && r.status === 1) return { ok: false, error: `the system CA bundle is not readable inside the sandbox: ${bundle}` };
+  return { ok: false, error: r.signal ? `terminated by ${r.signal}` : `exit code ${r.status}` };
 }
 
 // ---------------------------------------------------------------------------
