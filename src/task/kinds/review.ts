@@ -1,7 +1,7 @@
 // Task kind `review` (design 3.3): eight scopes on a read-only session; `investigate` is the issue review of a bug, whose
 // recommendation the harness builds from its verdict (src/task/investigate.ts). Findings come back as parts (the reducer numbers them:
-// on an item approved for merge the blocking ones, those the full review's recommendation names for fixing and the pre-merge
-// review's non-blocking ones in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
+// on an item approved for merge the blocking ones, those the full review's recommendation names for fixing and the non-blocking ones of the
+// pre-merge review and of the check of AutoCraft's own changes in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
 import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Suggestion, type PrReview, type Task, type TaskResult, type ChangeType, type ItemStanding } from "../contract.ts";
@@ -316,7 +316,8 @@ function questionOf(v: unknown, repo: string, kind: "decision" | "author-work"):
 
 /**
  * Whether a review's text is posted on the item: a full or issue review always; others when they found something or did not
- * accept. A post-merge review files its findings as issues, and the check of AutoCraft's own fix-up says nothing on the item.
+ * accept (the reducer leaves out one whose findings AutoCraft all fixes itself: src/item/reduce.ts fixesAll). A post-merge review files
+ * its findings as issues, and the check of AutoCraft's own changes says nothing on the item.
  */
 function posts(scope: ReviewScope, r: TaskResult): boolean {
   switch (scope) {
@@ -330,21 +331,32 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
 /**
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
  * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
- * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
- * targeted that part. A fix-check also keeps a finding that restates a targeted part of `parts` (its title, file and line) with no
+ * the changes targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when they
+ * targeted that part. A batched one (TaskTrigger.checkFrom) also keeps and marks a non-blocking finding in a file the PR's diff changes
+ * as the pre-merge review does, other than a placement finding. A fix-check also keeps a finding that restates a targeted part of `parts` (its title, file and line) with no
  * part named, whatever its class: the reducer reads it as that part not made (src/item/reduce.ts fixCheckEnds).
  */
 function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined, parts: readonly Part[] = []): Finding[] {
-  if (scope === "pre-merge") {
+  const inPr = (): ((f: Finding) => boolean) => {
     const changed = new Set(diff ? splitDiff(diff).map((f) => f.path) : []);
-    return findings.map((f) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
+    return (f) => !f.blocking && !!f.file && changed.has(f.file);
+  };
+  if (scope === "pre-merge") {
+    const inFile = inPr();
+    return findings.map((f) => (inFile(f) ? { ...f, inPr: true as const } : f));
   }
   if (scope === "fix-check") {
     const targeted = new Set(task.trigger.parts ?? []);
     const names = (f: Finding): boolean => f.part !== undefined && targeted.has(f.part);
     const keyOf = (x: { title: string; file?: string | null; line?: number | null }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
     const restated = new Set(parts.filter((p) => targeted.has(p.n)).map(keyOf));
-    return findings.filter((f) => f.blocking || names(f) || restated.has(keyOf(f))).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
+    const inFile = task.trigger.checkFrom !== undefined ? inPr() : () => false;
+    return findings.flatMap((found) => {
+      const { part, ...f } = found;
+      if (names(found)) return [found];
+      if (f.blocking || restated.has(keyOf(f))) return [f];
+      return inFile(f) && !f.placement ? [{ ...f, inPr: true as const }] : [];
+    });
   }
   const verifying = scope === "final" ? task.trigger.verify : undefined;
   return findings.map(({ part, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));

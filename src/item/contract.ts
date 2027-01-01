@@ -212,7 +212,7 @@ export type Part = {
   notMade?: string;
   /**
    * Planned only because a review of an item approved for merge recommended fixing it (it does not block): the full review's
-   * recommendation names it, or the pre-merge review found it in a file the PR changes. A fix of it that will not be tried again
+   * recommendation names it, or the pre-merge review or the check of AutoCraft's own changes found it in a file the PR changes. A fix of it that will not be tried again
    * at the head lists it again, as a follow-up, and the merge goes on.
    */
   recommended?: true;
@@ -1370,19 +1370,35 @@ export type ReviewFacts = {
   /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
   ownPushUndone?: string | null;
   /**
-   * The pre-merge review (scope `pre-merge`): `due`, the merge of this approved, not quiet PR waits for one (the automatic rule
-   * approved it, or AutoCraft pushed a change other than an update or a conflict merge after the approval); `covered`, a done one
-   * read a head the current head is reached from through AutoCraft's updates, conflict merges and checked fix-ups alone, so the
-   * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts). `base`: the base branch the
-   * newest such review read its diff against (TaskResult.base), when it recorded one.
+   * The pre-merge review (scope `pre-merge`), which only a PR the automatic rule approved and the red-main PR get: on one a person
+   * approved the check of AutoCraft's own changes (`fixCheck`) stands in its place. `due`, the merge of this approved, not quiet PR
+   * waits for one (the automatic rule approved it, or AutoCraft pushed a change other than an update or a conflict merge after the
+   * approval); `covered`, a done one read a head the current head is reached from through AutoCraft's updates, conflict merges and
+   * checked pushes alone, so the merge goes on and the post-merge review reads only what the merge lands beyond it
+   * (src/item/reduce.ts); one done before the rule changed still covers. `base`: the base branch the newest such review read its diff
+   * against (TaskResult.base), when it recorded one.
    */
   preMerge?: { due: boolean; covered: boolean; base?: string };
   /**
-   * AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks
-   * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
-   * parts it answered.
+   * The check of AutoCraft's own changes (scope `fix-check`) that is due (src/item/facts.ts ownCheckOf), as the trigger next() starts it
+   * with: everything AutoCraft changed from `checkFrom`, the last head a review read whole, to the head, in one go. `fixTasks`: the
+   * tasks whose work no check read yet, oldest first; `fixTask`, the newest that pushed; `parts`, every part and outside part they were
+   * to make or settled; `doParts`, those of them a push `do` that answered a recommendation (TaskTrigger.questionId) was to make, by the
+   * head it pushed; `outsideLast`, one of the fix-ups carried it. `finalIfUnread`: TaskTrigger.finalIfUnread.
    */
-  fixCheck?: { fixTask: number; parts: number[]; doHead?: string; outsideLast?: true };
+  fixCheck?: { fixTask: number; fixTasks: number[]; checkFrom: string; parts: number[]; doParts?: { head: string; parts: number[] }[]; outsideLast?: true; finalIfUnread?: true };
+  /**
+   * A PR approved for merge holds a change of AutoCraft's that check cannot read: no head read whole lies under the head through own
+   * pushes and accepted delta reviews, or its own diff could not be read. The final review is due again, whatever reviews are done.
+   */
+  finalAgain?: true;
+  /**
+   * On a PR a person approved, where the check stands in the pre-merge review's place: AutoCraft pushed changes since the approval and
+   * all of them are read, by done checks or a later whole read. The post-merge review then reads only what the merge lands beyond the
+   * head. `ownCheckedBase`: the base branch the newest of those reviews read its diff against, when it recorded one.
+   */
+  ownChecked?: true;
+  ownCheckedBase?: string;
   /**
    * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
    * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
@@ -1520,8 +1536,8 @@ export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: 
  * before every other task (core-route.ts claimOrder, the runner's task-job order). That is every pushing task on such a PR (a
  * fix-up of its planned parts, a CI fix, a merge-train ejection's fix, a conflict resolution on the branch or for a merge car, a
  * default-branch update, the automatic repin, a person's change before the merge) and every review of it before the merge (the
- * full review of `review and merge`, the delta review of a moved head, the final check, the pre-merge review that runs beside CI,
- * the check of AutoCraft's own fix-up): next() merges none of these PRs until they end, and they take the approved lane's priority.
+ * full review of `review and merge`, the delta review of a moved head, the final check, and, beside CI, the check of AutoCraft's own
+ * changes or the pre-merge review): next() merges none of these PRs until they end, and they take the approved lane's priority.
  * A queued question on such a PR (a read-only `do`) does not hold its merge, and a post-merge review runs after it.
  */
 export const onMergePath = (task: Pick<Task, "kind" | "scope" | "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean =>
@@ -1532,8 +1548,8 @@ export const tookOption = (t: Pick<Task, "kind" | "requestedBy" | "trigger">): b
 
 /**
  * Whether an approved item's code changed under AutoCraft after the approval, so its merge gets the post-merge review's check
- * (before the merge: ReviewFacts.preMerge; after it, when no pre-merge review covered the merged head: src/effects/followups.ts
- * postMergeReviewDue): the automatic merge rule approved it, or a pushing task other than an `update` or a `conflict` ended with a
+ * (before the merge: ReviewFacts.preMerge, on a PR whose own changes no check reads in its place; after it, when neither a pre-merge
+ * review nor the check of AutoCraft's own changes covered the merged head: src/effects/followups.ts postMergeReviewDue): the automatic merge rule approved it, or a pushing task other than an `update` or a `conflict` ended with a
  * push at or after the approval. An update (a merge of the default branch) and a conflict merge change nothing of the PR's own diff:
  * the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence). A conflict merge that ran again with
  * an option AutoCraft took for itself (tookOption) may change that diff as the option says, and no person read it: it counts.

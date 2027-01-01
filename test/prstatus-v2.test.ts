@@ -179,3 +179,19 @@ test("the status comment names a person's merge approval with its time and surfa
   const rule = statusText({ ...base, people: { ...people, startedBy: "automatic merge rule", approvedBy: "automatic merge rule", approval: { at: people.approval.at, via: "auto" } } }, o).line;
   assert.doesNotMatch(rule, /Approved for merge/);
 });
+
+test("on a PR approved for merge the comment says what became of each finding: being fixed, or the commit that fixed it", () => {
+  const sha = "abcdef1234567890abcdef1234567890abcdef12";
+  const part = (n: number, o: Partial<View["parts"][number]>): View["parts"][number] => ({ n, title: `Finding ${n}`, source: "review", blocking: true, state: "planned", ...o });
+  const parts = [part(1, {}), part(2, { state: "fixed", fixedAt: sha })];
+  const text = (o1: Partial<View>): string => statusText({ ...base, parts, ...o1 }, o).line;
+  assert.match(text({}), /\*\*1\*\* Finding 1 \(being fixed\)/);
+  assert.match(text({}), /\*\*2\*\* Finding 2 \(fixed in abcdef1\)/);
+  const unapproved = text({ goal: "review", people: { ...base.people, approvedBy: null } });
+  assert.ok(!unapproved.includes("being fixed") && /Finding 2 \(fixed\)/.test(unapproved), unapproved);
+  // Nothing fixes it while a question names it or asks about the fix that stopped, or once the PR merged.
+  const question = (kind: "recommendation" | "failed-twice", yesRuns: Command[]): View["question"] => ({ id: 1, askedAt: "2026-12-01T00:00:00Z", kind, text: "?", yesRuns, yesLine: "", options: [] });
+  for (const stopped of [{ question: question("recommendation", [{ word: "fix", parts: [1] }]) }, { question: question("failed-twice", []) }, { state: "merged" as const }]) assert.ok(!text(stopped).includes("being fixed"));
+  const outside = part(3, { source: "outside", outside: { id: "T", login: "bot", url: null, at: "2026-12-01T00:00:00Z", text: "x" } });
+  assert.match(text({ parts: [outside] }), /from bot; being fixed/);
+});

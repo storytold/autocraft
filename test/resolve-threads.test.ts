@@ -44,7 +44,8 @@ test("a posted finding names its part, and a fix-check resolves the threads of t
     { n: 5, title: "Off by one", detail: "", blocking: true, file: "src/row.rs", line: 3 },
   ];
   const prReview = { head: FIXED, body: "The review.", comments: [{ path: "src/row.rs", line: 3, body: "b", finding: 1 }, { path: "src/table.rs", line: 10, body: "a", finding: 0 }] };
-  const posted = ended(rowWith([part(1, { state: "listed", fixedAt: undefined })]), review("pre-merge"), { end: "outcome", outcome: "replied", result: { summary: "s", findings, reply: "The review.", prReview } });
+  // A person asked for it: AutoCraft posts none of its own whose findings it fixes itself.
+  const posted = ended(rowWith([part(1, { state: "listed", fixedAt: undefined })]), review("final", { requestedBy: MIRA }), { end: "outcome", outcome: "replied", result: { summary: "s", findings, reply: "The review.", prReview } });
   const comment = posted.effects.find((e) => e.kind === "comment");
   assert.deepEqual(comment?.kind === "comment" && comment.review?.comments.map((c) => c.part), [5, 1]);
   assert.equal(resolves(posted.effects).length, 0, "a review other than the fix-check confirms no fix");
@@ -187,7 +188,7 @@ test("a resolve GitHub refuses waits for its retry and leaves the item and its o
 test("a finding a review states twice names one part for both of its comments", () => {
   const dup = { title: "Off by one", detail: "", blocking: true, file: "src/row.rs", line: 3 };
   const prReview = { head: FIXED, body: "The review.", comments: [{ path: "src/row.rs", line: 3, body: "a", finding: 0 }, { path: "src/row.rs", line: 3, body: "b", finding: 1 }] };
-  const posted = ended(rowWith([]), review("pre-merge"), { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ ...dup, n: 1 }, { ...dup, n: 2 }], reply: "The review.", prReview } });
+  const posted = ended(rowWith([]), review("final", { requestedBy: MIRA }), { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ ...dup, n: 1 }, { ...dup, n: 2 }], reply: "The review.", prReview } });
   const comment = posted.effects.find((e) => e.kind === "comment");
   assert.deepEqual(comment?.kind === "comment" && comment.review?.comments.map((c) => c.part), [1, 1]);
 });

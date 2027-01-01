@@ -55,7 +55,7 @@ function partWithDetail(p: Part): string {
   return detail ? `${partLine(p)}\n  ${data(detail).replace(/\n/g, "\n  ")}` : partLine(p);
 }
 
-/** A part that asks only for a new title or description of the pull request is no change to the files, so the fix-up's diff cannot show it. */
+/** A part that asks only for a new title or description of the pull request is no change to the files, so the diff of AutoCraft's changes cannot show it. */
 const DESCRIPTION_PARTS_NOTE = "A part that asks only for a change to the pull request's title or description is not a change to the files: the fix-up's diff cannot show it, so do not report it as not made.";
 
 const person = (login: string): boolean => login !== AUTO_RULE;
@@ -89,7 +89,7 @@ function headsLine(scope: ReviewScope, from: string, to: string): string | null 
 
 /**
  * What the shared post-merge prompt leaves to the task (task.review.post-merge): where the tree stands and what becomes of the
- * findings, before the merge (`pre-merge`) or after it. `reviewed`: the head a pre-merge review covered, when the post-merge review
+ * findings, before the merge (`pre-merge`) or after it. `reviewed`: the head a pre-merge review or the check of AutoCraft's own changes covered, when the post-merge review
  * reads only what the merge landed beyond it. `ruleApproved`: the automatic merge rule approved it, so the review before the merge
  * also checks the title and body against the code, and a mismatch stops the rule's merge (Part.stop).
  */
@@ -168,12 +168,12 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
   const standing = standingLines(input.standing, scope);
   const next = firstNewPart(input.parts, input.standing?.outsideN);
   // Outside parts are other reviewers' words: no review reads them, so each review stays blind to other reviewers. Only their
-  // numbers count (firstNewPart), and the fix-check of the fix-up that settled them reads them as claims (below).
+  // numbers count (firstNewPart), and the check of the fix-ups that settled them reads them as claims (below).
   const parts = input.parts.filter((p) => p.state !== "dropped" && p.outside === undefined);
   const verifying = scope === "final" ? parts.filter((p) => task.trigger.verify?.includes(p.n)) : [];
-  // A fix-up's check reads only the fix-up's own diff and its parts (the context's text and DELTA_PATH).
+  // The check of AutoCraft's own changes reads only their diff and the parts they were to make (the context's text and DELTA_PATH).
   const narrow = scope === "fix-check";
-  // The head a pre-merge review covered, unless its diff could not be read: the whole merged change is then what the review gets.
+  // The head a review before the merge covered, unless its diff could not be read: the whole merged change is then what the review gets.
   const reviewed = input.context?.whole ? null : task.trigger.reviewed ?? null;
   const merged = reviewed ? `change the merge landed beyond ${short(reviewed)}` : "merged change";
   const files = [
@@ -182,8 +182,8 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
   ];
   const heads = headsLine(scope, from, to);
   const stage = stageLines(scope, reviewed, input.standing?.approved?.login === AUTO_RULE);
-  // The diff the review judges: a delta review's delta when it has one, else the PR's diff (or what the merge landed). A fix-up's
-  // check judges only the fix-up's own diff: with none it has no large change to work through.
+  // The diff the review judges: a delta review's delta when it has one, else the PR's diff (or what the merge landed). The check
+  // of AutoCraft's own changes judges only their diff: with none it has no large change to work through.
   const delta = input.context?.files.find((f) => f.path === DELTA_PATH);
   const judged = narrow ? delta ?? null : delta ?? (input.diff !== null ? { path: PR_DIFF_PATH, text: input.diff } : null);
   const large = judged ? largeChangeNote(judged.path, judged.text) : null;

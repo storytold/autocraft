@@ -1,7 +1,8 @@
 // What a review task needs beyond the item session's inputs (design 3.1, 3.3): for a delta review, what the PR's own diff
 // gained and lost since the accepted head, so a merge of the default branch shows only where it touched the PR's own lines;
 // for a post-merge review, what the merge landed in place of the PR's diff at a head (only what it landed beyond the head a
-// pre-merge review covered, when one did); for the check of a fix-up, that fix's own diff. Every change is reviewed whatever its
+// review before it covered, when one did); for the check of AutoCraft's own changes, what they changed in the PR's own diff since the
+// last head a review read whole. Every change is reviewed whatever its
 // size: a diff GitHub does not serve is read from git, and one over a read's size gets a file index in the prompt
 // (src/task/review/prompts.ts). Commits that cannot be told apart from the rest of the PR are judged in the whole diff.
 import type { Db } from "../../db/index.ts";
@@ -12,7 +13,7 @@ import { investigationLines, latestInvestigation } from "../investigate.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
 import { mergedVia, splitDiff, type DiffFetcher, type DiffResult, type MergedFetcher } from "./diff.ts";
-import { changedHunks } from "./own-diff.ts";
+import { changedBinaries, changedHunks } from "./own-diff.ts";
 import { baseRefOf } from "./base-ref.ts";
 import { recordLiveBase } from "../../merge/base.ts";
 import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
@@ -47,8 +48,10 @@ export type ReviewContextDeps = {
   investigation?: (db: Db, task: Task) => Promise<string | null>;
   /** The PR's diff at `head` from GitHub or git (prDiffOrGit when absent): a post-merge review's reviewed head (TaskTrigger.reviewed). */
   prDiffAt?: DiffFetcher;
-  /** A task by id (loadTask when absent): the fix a fix-check reads (TaskTrigger.fixTask). */
+  /** A task by id (loadTask when absent): the fix a fix-check from before the batching reads (TaskTrigger.fixTask). */
   loadTask?: (db: Db, id: number) => Promise<Task | null>;
+  /** The item's tasks (tasksOf when absent): those whose work a batched fix-check reads (TaskTrigger.fixTasks). */
+  tasksOf?: (db: Db, item: Task["item"]) => Promise<Task[]>;
 };
 
 /**
@@ -94,7 +97,8 @@ const short = (sha: string): string => sha.slice(0, 8);
 const filesLine = (paths: string[]): string =>
   paths.length > INDEX_FILES_MAX ? `${paths.slice(0, INDEX_FILES_MAX).join(", ")} and ${paths.length - INDEX_FILES_MAX} more (\`grep '^diff --git' ${DELTA_PATH}\` lists them all)` : paths.join(", ");
 
-export type Delta = { from: string; to: string; base: string; delta: string };
+/** `binaries`: the binary files that changed too, whose content `delta` does not show; absent when none did. */
+export type Delta = { from: string; to: string; base: string; delta: string; binaries?: string[] };
 /** The commits after the accepted head could not be told apart from the PR's own diff (`error` says why). */
 export type Unseparated = { from: string; to: string; unseparated: string };
 
@@ -108,7 +112,8 @@ export async function ownDelta(db: Db, task: Task, from: string, to: string, dep
   if (!base) throw new InfraError("github", `the base branch of ${task.item.repo}#${task.item.number} is not known yet`);
   const own = await deps.ownDiffs(task.item.repo, task.item.number, base, from, to);
   if (!own.ok) return { from, to, unseparated: own.error };
-  return { from, to, base, delta: changedHunks(own.before, own.after) };
+  const binaries = changedBinaries(own.before, own.after);
+  return { from, to, base, delta: changedHunks(own.before, own.after), ...(binaries.length && { binaries }) };
 }
 
 /**
@@ -149,7 +154,8 @@ async function diffAtLiveBase(db: Db, task: Task, head: string, deps: ReviewCont
  * failure of layer github, which counts nothing toward the unread series and asks nobody. Nor is one of a PR GitHub shows on another base
  * branch than the mirror (diffAtLiveBase). For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
- * 11-26). Every other review runs, whatever the size of its change. The task it runs with carries the base branch its diff was read
+ * 11-26). So ends the check of AutoCraft's own changes that were read and leave it as it was, with no part to judge; one whose changes
+ * cannot be told apart ends unread where the final review can read the whole change in its place (ownCheckEnd). Every other review runs, whatever the size of its change. The task it runs with carries the base branch its diff was read
  * against (TaskTrigger.diffBase).
  */
 export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<{ task: Task } | { end: RunEnd }> {
@@ -174,11 +180,35 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
       return { end: { end: "outcome", outcome: "nothing-to-do", result: { summary } } };
     }
   }
+  if (task.scope === "fix-check") {
+    const end = await ownCheckEnd(db, read, deps);
+    return end ? { end } : { task: read };
+  }
   if (task.scope !== "delta") return { task: read };
   const d = await deltaOf(db, task, deps);
   if (!d || "unseparated" in d || d.delta) return { task: read };
   const summary = `The commits after ${short(d.from)} leave the pull request's own diff as it was (a merge of ${d.base} or a rebase); accepted without a review.`;
   return { end: { end: "outcome", outcome: "replied", result: { summary, accepted: true } } };
+}
+
+/**
+ * The end of a batched fix-check (TaskTrigger.checkFrom) that needs no model call, or null when it runs. What AutoCraft changed cannot
+ * be told apart from the rest of the PR: the check ends unread (TaskResult.rangeUnread) where the final review can read the whole change
+ * in its place (TaskTrigger.finalIfUnread). It was read, is empty, and no part waits to be judged: there is nothing to check.
+ */
+async function ownCheckEnd(db: Db, task: Task, deps: ReviewContextDeps): Promise<RunEnd | null> {
+  const from = task.trigger.checkFrom, head = task.headAtStart;
+  if (!from || !head || from === head) return null;
+  const d = await ownDelta(db, task, from, head, deps);
+  const what = `AutoCraft's changes from ${short(from)} to ${short(head)}`;
+  if ("unseparated" in d) {
+    if (rateLimited(d.unseparated)) throw new InfraError("github", `the own diff of ${task.item.repo}#${task.item.number} could not be read: ${d.unseparated}`);
+    if (!task.trigger.finalIfUnread) return null;
+    return { end: "outcome", outcome: "replied", result: { summary: `${what} could not be told apart from the rest of the pull request (${d.unseparated}), so nothing was checked: the final review reads the whole change instead.`, rangeUnread: true } };
+  }
+  if (d.delta || d.binaries || task.trigger.parts?.length) return null;
+  const base = task.trigger.diffBase;
+  return { end: "outcome", outcome: "nothing-to-do", result: { summary: `${what} leave the pull request's own diff as it was (a merge of ${d.base}, or nothing beyond it): nothing to check.`, ...(base && { base }) } };
 }
 
 /**
@@ -257,12 +287,57 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
   };
 }
 
+/** The pushes of a batched fix-check in words: what kind of change each is. */
+function ownChangeWord(t: Task): string {
+  if (t.kind === "fix") return "fix-up";
+  if (t.kind === "ci-fix") return "CI fix";
+  if (t.kind === "conflict") return "conflict resolution";
+  if (t.trigger.preset === "takeover") return "change for a reviewer's requested changes";
+  if (t.trigger.preset === "autorepin") return "dependency repin";
+  return t.kind === "do" ? "change a person's instruction asked for" : t.kind;
+}
+
 /**
- * A fix-check's diff: the own diff of the fix it checks (TaskTrigger.fixTask) from the head it started at to the head it pushed, at
+ * A batched fix-check's diff (TaskTrigger.checkFrom): what the PR's own diff changed from the last head a review read whole to the
+ * task's head, read once, at DELTA_PATH, with the tasks whose work it is. A fix that pushed nothing is checked from the tree, and so
+ * are the parts when the range is the head itself. An own diff that cannot be read is judged from the commits, but where the final
+ * review can read the whole change instead it ended the run before the seed (ownCheckEnd): here it is an infra failure, and the next
+ * run ends so.
+ */
+async function ownCheckContext(db: Db, task: Task, from: string, deps: ReviewContextDeps): Promise<KindContext> {
+  const head = task.headAtStart;
+  if (!head) throw new InfraError("github", `the check of AutoCraft's changes on ${task.item.repo}#${task.item.number} names no head`);
+  const ids = new Set(task.trigger.fixTasks ?? []);
+  const tasks = (await (deps.tasksOf ?? tasksOf)(db, task.item)).filter((t) => ids.has(t.id)).sort((a, b) => a.id - b.id);
+  const pushed = tasks.filter((t) => t.outcome === "pushed" && t.headAtStart && t.pushedHead);
+  const idle = tasks.filter((t) => t.outcome === "nothing-to-do");
+  const settled = idle.length
+    ? `Fix task${idle.length > 1 ? "s" : ""} ${idle.map((t) => `${t.id}${t.headAtStart ? ` (at ${short(t.headAtStart)})` : ""}`).join(", ")} changed nothing: each found parts below already made there (or, for an outside finding, gave the outcome shown with it). No diff shows those. Read the tree in /work/src and say for each such part whether it is made, and for an outside finding it did not change whether its reason holds; for one that is not made or whose reason does not hold, add "part": its number to the finding.`
+    : null;
+  if (from === head) return { text: [settled, settled ? null : "AutoCraft's fix-ups settled the parts below without a change to judge here. Read the tree in /work/src and say for each one whether it is made, or whether the outcome shown with it holds; for one that is not made or whose reason does not hold, add \"part\": its number to the finding."].filter(Boolean).join("\n\n"), files: [] };
+  const range = `from ${short(from)}, the last head a review of the whole change read, to ${short(head)}`;
+  const list = pushed.length ? ` AutoCraft's changes in it: ${pushed.map((t) => `${ownChangeWord(t)} (task ${t.id}, ${short(t.headAtStart!)} to ${short(t.pushedHead!)})`).join("; ")}.` : "";
+  const others = " Commits of others in between were accepted by a review of their own: they are context, not AutoCraft's change.";
+  const d = await ownDelta(db, task, from, head, deps);
+  if ("unseparated" in d) {
+    if (task.trigger.finalIfUnread) throw new InfraError("github", `AutoCraft's changes on ${task.item.repo}#${task.item.number} could not be read: ${d.unseparated}`);
+    return { text: [`What AutoCraft changed ${range} could not be told apart from the rest of the pull request (${d.unseparated}). Judge the commits between the two heads where /work/src has them; where it does not, judge the parts from the files at the head.${list}${others}`, settled].filter(Boolean).join("\n\n"), files: [] };
+  }
+  const binary = d.binaries ? ` These binary files changed too, and the diff does not show their content: ${d.binaries.slice(0, INDEX_FILES_MAX).join(", ")}.` : "";
+  if (!d.delta) return { text: [`AutoCraft's changes ${range} leave the text of the pull request's diff as it was: say whether the parts are made at this head.${binary}${list}`, settled].filter(Boolean).join("\n\n"), files: [] };
+  return {
+    text: [`${DELTA_PATH} holds everything AutoCraft changed ${range}: what the pull request's own diff gained and lost, in one go.${list}${others} Files: ${filesLine(splitDiff(d.delta).map((f) => f.path))}.${binary}`, settled].filter(Boolean).join("\n\n"),
+    files: [{ path: DELTA_PATH, text: d.delta }],
+  };
+}
+
+/**
+ * The diff of a fix-check from before the batching (no TaskTrigger.checkFrom): the own diff of the fix it checks (TaskTrigger.fixTask) from the head it started at to the head it pushed, at
  * DELTA_PATH. A fix whose task or push is unknown is an infra failure of layer github (the check is tried again); own diffs neither
  * git nor GitHub can give are judged in the commits between the two heads.
  */
 async function fixCheckContext(db: Db, task: Task, deps: ReviewContextDeps): Promise<KindContext> {
+  if (task.trigger.checkFrom) return await ownCheckContext(db, task, task.trigger.checkFrom, deps);
   const id = task.trigger.fixTask;
   const fix = id === undefined ? null : await (deps.loadTask ?? loadTask)(db, id);
   // A fix that pushed nothing claimed its parts made at its head, which an earlier check had found not made, or settled outside

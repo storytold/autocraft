@@ -44,6 +44,21 @@ function ownDiffKey(diff: string): string {
 /** True when the diff touches a binary file, whose content the added and removed lines do not show. */
 const hasBinary = (diff: string): boolean => /^(Binary files |GIT binary patch)/m.test(diff);
 
+/**
+ * The binary files whose content differs between two own diffs of one PR, which the added and removed lines do not show (changedHunks):
+ * their section's `index` line names another blob, or only one of the two has the file.
+ */
+export function changedBinaries(before: string, after: string): string[] {
+  const blobs = (diff: string): Map<string, string> => new Map(diff.split(/^(?=diff --git )/m).flatMap((section) => {
+    const path = /^diff --git a\/.+? b\/(.+)$/m.exec(section)?.[1];
+    return path !== undefined && hasBinary(section) ? [[path, /^index [0-9a-f]+\.\.([0-9a-f]+)/m.exec(section)?.[1] ?? ""] as const] : [];
+  }));
+  const was = blobs(before), now = blobs(after);
+  // Two reads may cut a blob's id at another length.
+  const same = (a: string | undefined, b: string | undefined): boolean => !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+  return [...new Set([...was.keys(), ...now.keys()])].filter((path) => !same(was.get(path), now.get(path)));
+}
+
 /** Two diffs of one PR make the same change: the same added and removed lines, and no binary file whose content they cannot show. */
 export const sameOwnDiff = (before: string, after: string): boolean => !hasBinary(before) && !hasBinary(after) && ownDiffKey(before) === ownDiffKey(after);
 

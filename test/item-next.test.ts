@@ -1850,11 +1850,11 @@ describe("next() on a pull request", () => {
     const asked = command([{ word: "do", instructions: "tidy", form: "push" }]).tasks;
     assert.ok(asked.length === 1 && asked[0]!.headAtStart === c1, "a command's task is seeded with our push");
 
-    // AutoCraft changed the code after the approval: the pre-merge review starts while CI runs, and the merge waits for it.
+    // AutoCraft changed the code after the approval: the check of its change starts while CI runs, and the merge waits for it.
     const reviewing = decide(at(c1, { state: "pending" }));
-    assert.ok(reviewing.type === "start-task" && reviewing.task.kind === "review" && reviewing.task.scope === "pre-merge", JSON.stringify(reviewing));
-    const pre = task("review", { id: 53, scope: "pre-merge", state: "done", outcome: "replied", headAtStart: c1, endedAt: NOW });
-    const reviewed = (ci: Partial<PrFacts["ci"]> = {}) => ({ ...at(c1, ci), review: reviewFacts(r, c1, [final, fix, pre], [{ from: c0, to: c1 }]) });
+    assert.ok(reviewing.type === "start-task" && reviewing.task.kind === "review" && reviewing.task.scope === "fix-check", JSON.stringify(reviewing));
+    const check = task("review", { id: 53, scope: "fix-check", state: "done", outcome: "replied", headAtStart: c1, trigger: reviewing.task.trigger, endedAt: NOW });
+    const reviewed = (ci: Partial<PrFacts["ci"]> = {}) => ({ ...at(c1, ci), review: reviewFacts(r, c1, [final, fix, check], [{ from: c0, to: c1 }]) });
     const pending = decide(reviewed({ state: "pending" }));
     assert.ok(pending.type === "wait" && pending.wait.kind === "ci");
     assert.equal(decide(reviewed()).type, "merge");
@@ -2445,9 +2445,12 @@ describe("a task whose toolchain image lacked packages the CI gate installs", ()
   });
 });
 
-describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () => {
+describe("next(): the pre-merge review and the check of AutoCraft's own changes", () => {
   const covered = { ...pr().review, finalCovered: true };
   const due = { ...covered, preMerge: { due: true, covered: false } };
+
+  const fixCheck = { fixTask: 50, fixTasks: [49, 50], checkFrom: "0000000", parts: [1, 2] };
+  const scopeOf = (n: Next) => (n.type === "start-task" ? n.task.scope ?? n.task.kind : n.type);
 
   test("the merge waits for the pre-merge review, which starts while CI runs", () => {
     // CI still runs at the head: the review starts now instead of a CI wait.
@@ -2465,11 +2468,39 @@ describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () 
     assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge");
   });
 
-  test("AutoCraft's fix-up is checked before the final check and the pre-merge review", () => {
-    const fixCheck = { fixTask: 50, parts: [1, 2] };
-    const n = decide(pr({ row: approved(), review: { ...pr().review, fixCheck, preMerge: { due: true, covered: false } } }));
+  test("AutoCraft's own changes are checked after the one full read and before the pre-merge review", () => {
+    const n = decide(pr({ row: approved(), review: { ...due, fixCheck } }));
     assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "fix-check" && !n.task.pushes, JSON.stringify(n));
     assert.deepEqual(n.task.trigger, fixCheck);
+    assert.equal(scopeOf(decide(pr({ row: approved(), review: { ...pr().review, fixCheck } }))), "final", "no review read the whole change yet");
+    // A range the check cannot read has the whole change read again, after a full review too.
+    assert.equal(scopeOf(decide(pr({ row: approved({ fullReview: true }), review: { ...covered, fullCovered: true, finalCovered: false, finalAgain: true } }))), "final");
+  });
+
+  test("the check of AutoCraft's own changes runs beside CI, once no fix is left to make, and the merge waits for it", () => {
+    const review = { ...covered, fixCheck };
+    const pending = { ...pr().ci, state: "pending" as const, running: 2 };
+    assert.equal(scopeOf(decide(pr({ row: approved(), review, ci: pending }))), "fix-check", "it does not wait for CI");
+    assert.equal(scopeOf(decide(pr({ row: approved(), review }))), "fix-check", "green CI does not merge without it");
+    // A fix that is planned, an outside finding's fix-up, an update and a CI fix that is due push first: one check reads them all.
+    const planned = [{ n: 3, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
+    assert.equal(scopeOf(decide(pr({ row: approved({ parts: planned }), review, ci: pending }))), "fix");
+    const fresh = [{ id: "T1", login: "bot", url: null, file: "a.ts", line: 1 }] as unknown as NonNullable<PrFacts["review"]["outside"]>["fresh"];
+    assert.equal(scopeOf(decide(pr({ row: approved(), review: { ...review, outside: { read: true, fresh, capped: false } }, ci: pending }))), "fix");
+    assert.equal(scopeOf(decide(pr({ row: approved(), review, merge: { ...pr().merge, mergeable: "conflicting" } }))), "update");
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::alpha", check: "test" }], failingChecks: ["test"], noNewFailures: false as const };
+    assert.equal(scopeOf(decide(pr({ row: approved(), review, ci: red }))), "ci-fix");
+    // Never beside a live task that pushes, and nothing merges while the check runs.
+    const pushing = decide(pr({ row: approved(), review, live: { pushing: { task: task("fix", { id: 60 }), claimed: true }, readOnly: [] } }));
+    assert.ok(pushing.type === "done" && pushing.state === "working", JSON.stringify(pushing));
+    const checking = decide(pr({ row: approved(), review, live: { pushing: null, readOnly: [{ task: task("review", { scope: "fix-check", trigger: fixCheck }), claimed: true }] } }));
+    assert.ok(checking.type === "done" && checking.state === "working", JSON.stringify(checking));
+  });
+
+  test("a part a push do was to make waits for that push's check instead of a second fix", () => {
+    const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
+    const review = { ...covered, fixCheck: { ...fixCheck, parts: [1], doParts: [{ head: "aaa1111", parts: [1] }] } };
+    assert.equal(scopeOf(decide(pr({ row: approved({ parts }), review }))), "fix-check");
   });
 
   test("a failed-twice question after a fix-up check found a part not made twice holds while the part is planned", () => {
@@ -2595,7 +2626,7 @@ describe("next(): AutoCraft's change for a person's answer to the review's recom
     const first = decide(at(r, [full, answered]));
     assert.ok(!(first.type === "ask" && first.ask.text === rec.text), "the review's recommendation is not asked again after the change it answered");
     assert.ok(first.type === "start-task" && first.task.kind === "review" && first.task.scope === "fix-check" && !first.task.pushes, JSON.stringify(first));
-    assert.deepEqual(first.task.trigger, { fixTask: 11, parts: [1, 3, 4], doHead: head });
+    assert.deepEqual(first.task.trigger, { fixTask: 11, fixTasks: [11], checkFrom: "aaa1111", parts: [1, 3, 4], doParts: [{ head, parts: [1, 3, 4] }] });
 
     // The check finds part 3 not made: 1 and 4 are fixed at the push, 3 stays as it was, and the question asks to fix only 3.
     const missed = checked(r, [{ title: "Still drops the last row", detail: "the guard is not there", blocking: true, part: 3 }]);
@@ -2624,8 +2655,7 @@ describe("next(): AutoCraft's change for a person's answer to the review's recom
     assert.ok(first.type === "start-task" && first.task.scope === "fix-check", JSON.stringify(first));
     const clean = checked(r, []);
     const after = decide(at(clean.row, [full, answered, clean.check]));
-    assert.notEqual(after.type, "ask", JSON.stringify(after));
-    assert.ok(after.type === "start-task" && after.task.kind === "review" && after.task.scope === "pre-merge", JSON.stringify(after));
+    assert.equal(after.type, "merge", `the check read the change, and no second review of the same head follows: ${JSON.stringify(after)}`);
   });
 });
 

@@ -1305,7 +1305,7 @@ Beside each `scale` reading the runner leader checks every resource for capacity
 
 One score orders the waiting work of every resource (`src/sched/score.ts`): band × 1,000,000 + tier × 100,000 + W × A ÷ C. A score orders only the next free unit; nothing running is stopped for a higher one.
 
-- **Band.** 2: a task of the red-main PR or a red merge car's fix; 1: the merge path (a pushing task or a pre-merge review of a PR approved for merge); 0: the rest. A higher band always goes first.
+- **Band.** 2: a task of the red-main PR or a red merge car's fix; 1: the merge path (a pushing task of a PR approved for merge, or a review of it before the merge); 0: the rest. A higher band always goes first.
 - **Tier**, the item's weight tier: 2 urgent (weight 10), 1 high (8 or 9), 0 the rest. In a band an urgent item's task goes before a high one's and that before the rest, however long the lighter one waited, as in the model-call queue.
 - **W**, the worth: item weight × the odds that work at its stage ends in a merge × the item's urgency (P0 1.5, P2 or unrated 1, P4 0.5). The odds start from a fixed table (a pushing task on an approved PR 0.9, its review 0.8, a started PR 0.5, an unstarted PR 0.3, an issue 0.2); the hourly `estimates` job measures them per stage over the last 7 days (table `merge_odds`), and a stage's measured value replaces the fixed one from 20 samples on.
 - **A**, the aging: 1 + time waited since the task became runnable (its creation, or the end of its retry backoff) ÷ τ (`sched_tau_minutes`, default 60). In a tier, a weight-2 task passes a fresh weight-6 one of the same stage and cost after 2 τ.

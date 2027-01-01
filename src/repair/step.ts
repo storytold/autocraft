@@ -1,5 +1,5 @@
 // Repair batches: `batch and fix` merges stuck pull requests together on a branch of AutoCraft's own (repairBranch) and opens one pull
-// request from it, which then goes through the ordinary pipeline approved for merge: conflict, CI fix, fix-up, pre-merge review and the
+// request from it, which then goes through the ordinary pipeline approved for merge: conflict, CI fix, fix-up, the check of those changes and the
 // merge train. It holds the default branch plus one merge commit per member, the member's head as second parent, so the authors' commits
 // stay as they are and GitHub shows each member merged when it lands. The repairs are made there, where AutoCraft can push.
 //

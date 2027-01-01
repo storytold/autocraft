@@ -18,8 +18,10 @@ export type TaskKind = (typeof TASK_KINDS)[number];
  * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
  * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
  * `pre-merge`: the post-merge review's prompt and model on an approved PR's diff at its head, run before the merge beside CI
- * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, or of a push `do` that answered a
- * review's recommendation (TaskTrigger.doHead), which reads only that push's diff and the parts it targeted (TaskTrigger.fixTask).
+ * (src/item/next.ts), for a PR the automatic rule approved and the red-main PR; the merge waits for it. `fix-check`: the one check of
+ * AutoCraft's own changes: everything it pushed since the last head a review read whole (TaskTrigger.checkFrom), or a push `do` that
+ * answered a review's recommendation, with the parts those pushes were to make. A task from before the batching names one fix-up
+ * (TaskTrigger.fixTask, no `checkFrom`) and reads that push's diff alone.
  */
 export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate", "pre-merge", "fix-check"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
@@ -125,7 +127,7 @@ export type TaskTrigger = {
   verify?: number[];
   /**
    * `fix`: the parts to make. A push `do` that answers a review's recommendation (src/commands/apply.ts): the open parts that
-   * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
+   * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts ownCheckOf); `questionId` is that question.
    */
   parts?: number[];
   /**
@@ -171,12 +173,12 @@ export type TaskTrigger = {
    */
   carFixes?: { car: number; tip: string; commit: string }[];
   /**
-   * `review` post-merge of a PR whose head a pre-merge review covered: that head. The review reads only what the merge landed beyond
+   * `review` post-merge of a PR whose head a pre-merge review or the check of AutoCraft's own changes covered: that head. The review reads only what the merge landed beyond
    * the PR's diff there (a conflict resolution), beside any `carFixes`.
    */
   reviewed?: string;
   /**
-   * With `reviewed`: the base branch that pre-merge review read its diff against (TaskResult.base), which the post-merge review reads
+   * With `reviewed`: the base branch that review read its diff against (TaskResult.base), which the post-merge review reads
    * the reviewed head's diff against too, so a PR moved to another base branch since reads no other change for the one the review
    * saw. Absent for a review that recorded none: the PR's base branch now.
    */
@@ -193,12 +195,27 @@ export type TaskTrigger = {
    */
   landed?: string;
   landedBase?: string;
-  /** `review` fix-check: the fix task whose own diff it reads; `parts` are the parts that fix targeted. */
-  fixTask?: number;
   /**
-   * `review` fix-check of a push `do` that answered a recommendation (not a fix-up): the head that `do` pushed, at which the check's
-   * end marks the parts it finds made fixed (src/item/reduce.ts fixCheckEnds).
+   * `review` fix-check: the head it reads on from: the last one a review read whole. It reads what the PR's own diff changed from there
+   * to the task's head, in one go; the task's head itself when there is no push to read, only what fixes said of their parts
+   * (src/item/facts.ts ownCheckOf). Absent on a task from before the batching, which reads the one push of `fixTask`.
    */
+  checkFrom?: string;
+  /** With `checkFrom`: the tasks whose work it checks, oldest first. `parts` are the parts and outside parts they were to make or settled. */
+  fixTasks?: number[];
+  /**
+   * With `checkFrom`: the parts of `parts` that a push `do` which answered a recommendation was to make, by the head it pushed, at which
+   * the check's end marks those it finds made fixed (src/item/reduce.ts fixCheckEnds).
+   */
+  doParts?: { head: string; parts: number[] }[];
+  /**
+   * With `checkFrom`, on a PR approved for merge that a final review may read: an own diff that cannot be read ends the check unread
+   * (TaskResult.rangeUnread), and the whole change is read instead. Elsewhere it is judged from the commits.
+   */
+  finalIfUnread?: true;
+  /** `review` fix-check: the newest task of `fixTasks` that pushed, which the failed-twice question asks about; without `checkFrom`, the one fix it reads. */
+  fixTask?: number;
+  /** `review` fix-check without `checkFrom`, of a push `do` that answered a recommendation: the head it pushed, as `doParts` has it now. */
   doHead?: string;
   /** `review` delta: the commits since the accepted head. */
   from?: string;
@@ -361,7 +378,7 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
  */
 /**
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
- * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
+ * `inPr`: a finding of a pre-merge review, or of the check of AutoCraft's own changes, in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
  * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
  * `fix`: how to fix it, in the review's words. `suggestion`: the exact replacement of lines `start` to `end` of `file` at the reviewed
  * head, for a small fix inside the diff; posted as a suggested change.
@@ -498,6 +515,11 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /**
+   * `review` fix-check (TaskTrigger.finalIfUnread): what AutoCraft changed could not be told apart from the rest of the PR, so nothing
+   * was checked. It counts as no reading of any change, and the final review is due again (src/item/facts.ts ownCheckOf).
+   */
+  rangeUnread?: true;
   /** Verification review: targeted parts explicitly found absent after checking the current source. */
   verifiedClear?: number[];
   /**

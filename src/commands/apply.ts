@@ -539,7 +539,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /**
    * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
    * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
-   * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
+   * fix-check of those parts (src/item/facts.ts ownCheckOf), whose end marks the ones it made fixed. Nothing when the answer runs a
    * `fix` of its own, or the question is a proposal of a person's own words.
    */
   const answeredParts = (): TaskTrigger => {

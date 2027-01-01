@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, loadItemRow, postMergeFindingOf, writeItemRow } from "../src/data/item/index.ts";
 import { FollowUpCapError, followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
-import type { ItemRow } from "../src/item/contract.ts";
+import type { ItemRow, MergeLanded } from "../src/item/contract.ts";
+import type { TaskResult, TaskTrigger } from "../src/task/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
 import { claimEffects, dueEffects, releaseEffects } from "../src/data/effects/index.ts";
@@ -126,6 +127,27 @@ test("no post-merge review runs when the merge landed the head the pre-merge rev
   // A finding the pre-merge review planned and no fix-up made yet is filed by nobody at a hand merge: the whole merge is reviewed.
   const planned = { ...row, parts: [{ n: 2, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const }] };
   assert.deepEqual(await postMergeReviewDue(db, planned, "m1", { reviewed: "bbb" }), {});
+  await tdb.close();
+});
+
+test("an approved version a car landed before the PR closed gets no post-merge review when a check of AutoCraft's own changes read it", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  const fix = await insertTask(db, { item: ITEM, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, fix.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
+  const landed = { head: "bbb", sha: "m1", at: "2026-11-29T12:00:00.000Z", approved: row.approved! } as MergeLanded;
+  const due = () => postMergeReviewDue(db, row, "m1", { landed });
+  const check = async (trigger: TaskTrigger, result: TaskResult) => {
+    const t = await insertTask(db, { item: ITEM, kind: "review", scope: "fix-check", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "bbb" }, "2026-11-29T11:01:00.000Z");
+    await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:05:00.000Z", outcome: "replied", result });
+  };
+  assert.deepEqual(await due(), {}, "merged before its check ended");
+  await check({ fixTask: fix.id, parts: [] }, { summary: "One push." });
+  await check({ checkFrom: "aaa", fixTask: fix.id, fixTasks: [fix.id], parts: [] }, { summary: "Not read.", rangeUnread: true });
+  assert.deepEqual(await due(), {}, "neither read the whole range");
+  await check({ checkFrom: "aaa", fixTask: fix.id, fixTasks: [fix.id], parts: [] }, { summary: "Fine." });
+  assert.equal(await due(), null);
   await tdb.close();
 });
 
