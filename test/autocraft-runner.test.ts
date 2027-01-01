@@ -169,16 +169,24 @@ test("codex runs without a shell or --sandbox, reads through the file tools, and
   assert.throws(() => helper.codexSandbox({ codexBin: "/bin/codex", codexHome: "/h", codexArgs: [], mounts: [{ host: "/x", path: "/codex-home" }] }), /unsafe mount path/);
 });
 
-test("Claude and Codex sandboxes mount the system CA bundle and its optional symlink target read-only", () => {
+test("Claude and Codex sandboxes mount the system CA bundle and its optional symlink targets read-only", () => {
   const sandboxes = {
     Claude: helper.claudeSandbox({ claudeBin: "/bin/claude", claudeArgs: [], mounts: [] }),
     Codex: helper.codexSandbox({ codexBin: "/bin/codex", codexArgs: [], mounts: [] }),
   };
   for (const [name, { args }] of Object.entries(sandboxes)) {
-    for (const [flag, path] of [["--ro-bind", "/etc/ssl"], ["--ro-bind-try", "/etc/ca-certificates"]]) {
-      assert.ok(args.some((arg, i) => arg === flag && args[i + 1] === path && args[i + 2] === path), `${name} must use ${flag} for ${path}`);
+    assert.ok(args.some((arg, i) => arg === "--ro-bind" && args[i + 1] === "/etc/ssl" && args[i + 2] === "/etc/ssl"), name);
+    const optionalBinds = args.flatMap((arg, i) => arg === "--ro-bind-try" ? [args.slice(i + 1, i + 3)] : []);
+    assert.deepEqual(optionalBinds, [
+      ["/etc/ca-certificates", "/etc/ca-certificates"],
+      ["/etc/pki/ca-trust/extracted", "/etc/pki/ca-trust/extracted"],
+      ["/var/lib/ca-certificates", "/var/lib/ca-certificates"],
+    ], name);
+    for (const path of ["/", "/etc", "/etc/pki", "/etc/pki/ca-trust", "/var", "/var/lib"]) {
+      assert.ok(!args.includes(path), `${name} must not mount ${path}`);
     }
   }
+  assert.throws(() => helper.checkMountPath("/var/lib/ca-certificates"), /unsafe mount path/);
 });
 
 test("the file tools read only inside the mounts: no path outside them, no symlink out of them", () => {

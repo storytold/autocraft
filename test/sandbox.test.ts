@@ -26,11 +26,15 @@ describe("sandbox command", () => {
   test("binds only claude, the system, the checkout read-only and one credentials file; nothing of the host home", () => {
     assert.equal(cmd, "/usr/bin/bwrap");
     assert.deepEqual(pairs(args, "--ro-bind"), ["/usr /usr", "/etc/ssl /etc/ssl", "/etc/resolv.conf /etc/resolv.conf", "/h/acct/.credentials.json /home/sandbox/.claude/.credentials.json", "/h/claude-bin /opt/claude/claude", `/h/checkout ${REPO_PATH}`]);
-    assert.deepEqual(pairs(args, "--ro-bind-try"), ["/etc/ca-certificates /etc/ca-certificates"]);
+    assert.deepEqual(pairs(args, "--ro-bind-try"), [
+      "/etc/ca-certificates /etc/ca-certificates",
+      "/etc/pki/ca-trust/extracted /etc/pki/ca-trust/extracted",
+      "/var/lib/ca-certificates /var/lib/ca-certificates",
+    ]);
     assert.deepEqual(pairs(args, "--bind"), [], "nothing is writable");
     assert.equal(REPO_PATH, "/repo");
     assert.deepEqual(pairs(args, "--tmpfs").map((t) => t.split(" ")[0]), ["/tmp", "/home/sandbox", "/home/sandbox/.claude", "/work"]);
-    assert.ok(!args.some((a) => a === "--dev-bind" || a === "--bind-try"));
+    assert.ok(!args.some((a) => a === "--dev-bind" || a === "--dev-bind-try" || a === "--bind-try"));
     // A bind's first argument is the host path; the others are the sandbox's own paths (its /tmp is a tmpfs even where HOME=/tmp).
     const hostPaths = ["--ro-bind", "--ro-bind-try", "--bind"].flatMap((f) => pairs(args, f).map((p) => p.split(" ")[0]!));
     assert.ok(!hostPaths.some((a) => a === homedir() || a.startsWith(`${homedir()}/`)), hostPaths.join(", "));

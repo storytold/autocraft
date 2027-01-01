@@ -710,7 +710,7 @@ export const LAST_TEXT_CAP = 4000;
 
 const MOUNT_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/;
 /** Paths the sandbox itself uses; a bundle mount may not sit on or under them. */
-const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
+const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/var", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
 
 /** Throws unless `p` is a safe absolute mount point inside the sandbox. @param {string} p */
 export function checkMountPath(p) {
@@ -723,6 +723,14 @@ const SANDBOX_CONFIG = `${SANDBOX_HOME}/.claude`;
 const SANDBOX_CLAUDE = "/opt/claude/claude";
 const WORK_PATH = "/work";
 export const BWRAP = "/usr/bin/bwrap";
+
+// System CA bundles can link outside /etc/ssl. Mount these known targets when present.
+const CA_BINDS = [
+  "--ro-bind", "/etc/ssl", "/etc/ssl",
+  "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+  "--ro-bind-try", "/etc/pki/ca-trust/extracted", "/etc/pki/ca-trust/extracted",
+  "--ro-bind-try", "/var/lib/ca-certificates", "/var/lib/ca-certificates",
+];
 
 /**
  * The bwrap command for `claude`, the same sandbox as src/sandbox/command.ts `sandboxCommand`: fixed
@@ -743,8 +751,7 @@ export function claudeSandbox(s) {
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
     "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-    // On Arch derivatives, /etc/ssl/certs/ca-certificates.crt links into /etc/ca-certificates/extracted.
-    "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+    ...CA_BINDS,
     "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--tmpfs", SANDBOX_HOME, "--tmpfs", SANDBOX_CONFIG,
@@ -1656,7 +1663,7 @@ export function codexSandbox(s) {
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
     "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-    "--ro-bind", "/etc/ssl", "/etc/ssl", "--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates",
+    ...CA_BINDS,
     "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--tmpfs", SANDBOX_HOME,
