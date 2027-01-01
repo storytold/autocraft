@@ -76,6 +76,18 @@ test("search_items lists the tracked items the Items page lists, the author as a
   assert.equal(second.items.some((x) => first.items.some((y) => y.item === x.item)), false);
 });
 
+test("search_items rejects an unclosed quote before adding structured filters", async () => {
+  const filters = { repo: "photocraft", label: "bug", since: "2026-11-02" };
+  for (const query of ['"Sepia looks wrong', 'label:"bug', '-label:"bug', 'label:other,"bug', 'label:other,"good first issue"']) {
+    const result = await call("search_items", { query, ...filters });
+    assert.equal(result.isError, true, result.text);
+    assert.match(result.text, /"query" has an unclosed double quote/);
+  }
+  for (const query of ['label:"bug"', 'label:"other,bug"']) {
+    assert.deepEqual(refs((await search({ query, repo: filters.repo, since: filters.since })).items), ["photocraft#2"], query);
+  }
+});
+
 test("a repo is written as owner/name, or bare for the home owner's; another owner's repo of the same name is refused", async () => {
   for (const repo of ["home-org/photocraft", "photocraft"]) {
     assert.deepEqual(refs((await search({ repo })).items), ["photocraft#1", "photocraft#2", "photocraft#3", "photocraft#5"], repo);
