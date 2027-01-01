@@ -4525,8 +4525,9 @@ export async function claimOnce(cfg, slot, fastLane = false, requestId = newClai
     reply = await claimRequest(server, agentToken, claim, signal);
     claimModelsSent.delete(requestId);
   } catch (e) {
-    // Another protocol version, or a helper older than the server accepts: nothing runs until the helper is updated.
-    if (e instanceof HttpError && e.status === 409) {
+    // Another protocol version, or a helper older than the server accepts: nothing runs until the helper is updated. A refusal
+    // that comes back after a new approval is the previous runner's: it marks nobody refused here.
+    if (e instanceof HttpError && e.status === 409 && runnerIdentity() === runner) {
       updateHelperStatus((s) => ({ ...s, refused: { version: HELPER_VERSION, at: Date.now(), reason: msg(e).slice(0, 300) } }));
       await checkReady(cfg);
     }
@@ -4554,6 +4555,12 @@ export async function claimOnce(cfg, slot, fastLane = false, requestId = newClai
     writePrivate(leaseFile(reply.lease.id), rec);
     if (raised) {
       const again = await checkReady(cfg);
+      // An approval during the recheck: the lease is the runner's the claim was sent for, so its record is dropped and nothing is
+      // released under the runner approved since (the server ends the lease at its expiry, as for one nobody runs).
+      if (runnerIdentity() !== runner) {
+        dropLease(reply.lease.id);
+        return { held: await checkReady(cfg) };
+      }
       if (again.readiness !== "ready") {
         /** @type {Release} */
         const body = { reason: `the user's usage reserve rose: ${heldLine(again)}`.slice(0, 300) };
