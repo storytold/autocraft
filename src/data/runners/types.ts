@@ -186,8 +186,8 @@ export type ClaimFacts = {
   role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings;
   /** The calling runner's Max calls at once, and its leases outside the own lane; the user's interactive-lane leases. */
   maxCalls: number; leased: number; interactive: number;
-  /** The tiers the owner set for the calling runner (ServedTiers): sent back in the claim reply. */
-  tiers: ServedTiers;
+  /** The tiers the owner set for the calling runner (ServedTiers): sent back in the claim reply, with their revision (tiersRev, 0 until changed). */
+  tiers: ServedTiers; tiersRev?: number;
   signature: string; orphan: { id: number; runId: number | null; leaseSecretHash: string | null } | null; liveness: { alive: boolean; since: number };
   lost: number[]; gone: number[];
 };

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadRunnerSnapshot } from "../src/data/runners/runner-snapshot.ts";
@@ -17,7 +17,7 @@ import { claimCall, claimTiers, type Caller } from "../src/remote/calls.ts";
 import * as runnersApi from "../src/dash/api/runners.ts";
 import { HttpError } from "../src/dash/server/util.ts";
 import { PROTOCOL_VERSION, type Claim, type ServedTiers } from "../src/remote/protocol.ts";
-import { setRunnerTiers } from "../src/remote/tiers.ts";
+import { setRunnerTiers, tiersOfRunner } from "../src/remote/tiers.ts";
 import { reportingTaskRunner } from "./fake-runner.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -161,9 +161,35 @@ test("a lease keeps the pins the server leased it with, whatever models a repeat
   assert.deepEqual(helper.leasePins(undefined, { top: "opus" }), { top: "opus" });
 });
 
-test("pins a lease cannot be checked against are refused, not kept", () => {
-  for (const bad of [{}, "opus", null, { large: "opus" }, { top: 7 }, { top: "x;rm" }, { top: "x".repeat(65) }, []])
+test("a lease keeps the pins in the grammar the server takes in a claim, and refuses what no claim carries", () => {
+  // The server takes any model name of 1 to 100 characters in a claim's tiers, so a pin in that grammar (opus[1m]) is kept as it is.
+  assert.deepEqual(helper.leasePins({ top: "opus[1m]" }, {}), { top: "opus[1m]" });
+  assert.deepEqual(helper.leasePins({ mid: "claude-sonnet-5-5", small: "x".repeat(100) }, {}), { mid: "claude-sonnet-5-5", small: "x".repeat(100) });
+  for (const bad of [{}, "opus", null, { large: "opus" }, { top: 7 }, { top: "" }, { top: "x".repeat(101) }, []])
     assert.throws(() => helper.leasePins(bad, { top: "opus" }), /pin|pins/, JSON.stringify(bad));
+});
+
+test("a reply older than the tiers kept changes nothing; another credential's revisions do not compare with these", () => {
+  const kept = helper.keepServedTiers({}, { tiers: { top: null }, tiersRev: 2 } as never, "acrun_a");
+  assert.deepEqual([kept.serverTiers, kept.serverTiersRev], [{ top: null }, 2]);
+  assert.equal(helper.keepServedTiers(kept, { tiers: { top: "claude-opus-5-5" }, tiersRev: 1 } as never, "acrun_a"), kept, "an older reply is dropped");
+  assert.deepEqual(helper.keepServedTiers(kept, { tiers: { mid: "claude-sonnet-5-5" }, tiersRev: 1 } as never, "acrun_b").serverTiers, { mid: "claude-sonnet-5-5" }, "another credential starts again");
+  assert.equal(helper.keepServedTiers(kept, {} as never, "acrun_a"), kept, "a reply without tiers (an older server) changes nothing");
+  assert.equal(helper.keepServedTiers({}, { tiers: {} } as never, "acrun_a").serverTiersRev, 0, "a reply without a revision is revision 0");
+});
+
+test("each change of the owner's tiers counts their revision up, and a change that changes nothing does not", async () => {
+  const id = await reportingTaskRunner(db, "lou", 4, "maintainer");
+  const lou = env("lou", "maintainer");
+  const rev = async () => (await tiersOfRunner(db, "lou", id)).tiersRev;
+  assert.equal(await rev(), 0, "no revision until the owner sets a tier");
+  await call(lou, "set_runner_tiers", { runner: String(id), small: null });
+  const first = await rev();
+  await call(lou, "set_runner_tiers", { runner: String(id), mid: null });
+  const second = await rev();
+  assert.ok(first >= 1 && second > first, `revisions ${first} then ${second}`);
+  await call(lou, "set_runner_tiers", { runner: String(id), mid: null });
+  assert.equal(await rev(), second, "a change that stores the same tiers is not a new revision");
 });
 
 test("each change is audited with its tiers, and a change that changes nothing is not", async () => {
@@ -316,6 +342,7 @@ test("a lease whose tier the owner moved since its claim is released by the runn
   // The runner's own state lives under XDG dirs of this test (and a HOME with no legacy directory), restored after.
   const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
   process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
   process.env.XDG_CONFIG_HOME = join(dir, "config");
   process.env.XDG_CACHE_HOME = join(dir, "cache");
   const leaseDir = join(dir, "config", "autocraft-runner", "leases");
@@ -372,6 +399,7 @@ test("a runner with no tier to take calls reports why, claims nothing, and resum
   chmodSync(bin, 0o755);
   const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
   process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
   process.env.XDG_CONFIG_HOME = join(dir, "config");
   process.env.XDG_CACHE_HOME = join(dir, "cache");
   // A paused runner reads no usage, so the check stops at readiness and never asks the provider.
@@ -434,6 +462,125 @@ test("a runner with no tier to take calls reports why, claims nothing, and resum
   }
 });
 
+test("a lease whose pins the runner cannot check goes back to the server at once, and no lease file is kept", async () => {
+  const dir = mkdtempSync(join(SCRATCH, "lease-refused-"));
+  const claims: string[] = [];
+  const releases: string[] = [];
+  const reserve = { fiveHour: 0, weekly: 0 };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/remote/status") res.end(JSON.stringify({ ok: true, reserve }));
+      else if (req.url === "/api/remote/claim") {
+        claims.push(body);
+        // A pin longer than any claim's model name: the runner cannot check the lease it would keep.
+        res.end(JSON.stringify({ lease: { id: 56, secret: "s56", title: "job 56", requiredHelper: "1.0.0", pins: { top: "x".repeat(101) } }, reserve }));
+      } else if (req.url === "/api/remote/release") { releases.push(body); res.end("{}"); }
+      else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_test" } as never;
+  try {
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    const models = helper.tierPlan(helper.claudeAdapter, {}, {}).models;
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: [...new Set(Object.values(models))], reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    await assert.rejects(helper.claimOnce(cfg, undefined, false, "lease-refused-0001"), /pin/);
+    assert.equal(claims.length, 1, "the claim reached the server");
+    assert.equal(releases.length, 1, "the lease went back to the server");
+    assert.match(JSON.parse(releases[0]!).reason, /cannot be checked/);
+    assert.equal(existsSync(join(dir, "config", "autocraft-runner", "leases", "56.json")), false, "no lease file is kept");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("a claim reply delayed past a newer status does not undo the owner's newer tiers", async () => {
+  // The claim is answered with the tiers of its own moment (revision 1). The owner then takes top away (revision 2), a status carries
+  // that to the runner, and only after it does the claim's reply arrive.
+  const dir = mkdtempSync(join(SCRATCH, "tier-order-"));
+  const claims: string[] = [];
+  let served: Record<string, unknown> = { top: "claude-opus-5-5" };
+  let rev = 1;
+  const held: { send?: () => void } = {};
+  // The runner's default reserve, so a reply raises nothing and the check after a claim reads no usage.
+  const reserve = { fiveHour: 20, weekly: 20 };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/remote/status") res.end(JSON.stringify({ ok: true, reserve, tiers: served, tiersRev: rev }));
+      else if (req.url === "/api/remote/claim") {
+        claims.push(body);
+        const reply = JSON.stringify({ lease: null, retryAfter: 15, reserve, tiers: served, tiersRev: rev });
+        // Held until the test lets it go: the reply of a claim the server answered before the owner's change.
+        held.send = () => res.end(reply);
+      } else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const control = join(dir, "config", "autocraft-runner", "control.json");
+  const statusFile = join(dir, "cache", "autocraft-runner", "status.json");
+  const readStatus = () => JSON.parse(readFileSync(statusFile, "utf8")) as { serverTiers?: unknown; serverTiersRev?: number };
+  const until = async (ok: () => boolean) => { for (let i = 0; i < 500 && !ok(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(ok(), "the condition came true"); };
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_test" } as never;
+  try {
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    // The first check runs before any status, so it reads the runner's own models: the usage cache names exactly those.
+    const own = [...new Set(Object.values(helper.tierPlan(helper.claudeAdapter, {}, {}).models))];
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: own, reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    const pending = helper.claimOnce(cfg, undefined, false, "tier-order-0001");
+    await until(() => claims.length === 1 && held.send !== undefined);
+    // The owner takes every tier away. The paused runner's status goes out now, and its reply carries revision 2.
+    served = { top: null, mid: null, small: null };
+    rev = 2;
+    mkdirSync(join(dir, "config", "autocraft-runner"), { recursive: true });
+    writeFileSync(control, JSON.stringify({ pause: { until: null, at: Date.now() } }));
+    await helper.checkReady(cfg);
+    assert.deepEqual(readStatus().serverTiers, { top: null, mid: null, small: null }, "the status carried the owner's change");
+    // Now the claim's reply, with the tiers it was answered with, arrives.
+    held.send!();
+    await pending;
+    assert.deepEqual(readStatus().serverTiers, { top: null, mid: null, small: null }, "the older claim reply does not undo the newer tiers");
+    assert.equal(readStatus().serverTiersRev, 2);
+    writeFileSync(control, "{}");
+    assert.equal((await helper.checkReady(cfg)).readiness, "unavailable", "the runner still takes the owner's newer nulls");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("the macOS sandbox profile is built for the home's real path, which a fixture HOME must have", () => {
+  const home = mkdtempSync(join(SCRATCH, "mac-home-"));
+  const profile = helper.macProfile({ deny: helper.macDenied(realpathSync(home)) }) as string;
+  for (const secret of [".ssh", ".aws", "Library/Keychains", ".codex"]) assert.ok(profile.includes(`${realpathSync(home)}/${secret}`), secret);
+});
+
 test("a claim whose reply carries the server's pins records them with the lease, whatever models this claim sent", async () => {
   // The server's reply (a repeat the client no longer remembers, or a reply it kept) leases the call with opus. This claim sent the
   // owner's moved model for top, so the lease must keep opus, not the model the claim sent.
@@ -460,6 +607,7 @@ test("a claim whose reply carries the server's pins records them with the lease,
   chmodSync(bin, 0o755);
   const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
   process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
   process.env.XDG_CONFIG_HOME = join(dir, "config");
   process.env.XDG_CACHE_HOME = join(dir, "cache");
   const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_test" } as never;

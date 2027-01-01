@@ -27,7 +27,7 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
       "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
-      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "h.tiers", "t.restricted", "t.task_runner"])
+      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "h.tiers", "h.tiers_rev", "t.restricted", "t.task_runner"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
 type Credential = Awaited<ReturnType<ReturnType<typeof runnerCredentials>["execute"]>>[number];
@@ -128,19 +128,22 @@ export async function addHelper(db: Db, a: { tokenId: number; login: string; mac
  * A live Task Runner credential of `login` as its row reads for set_runner_tiers: its harness (null until it has reported a status),
  * its helper version and the tiers the owner set. Null when `login` has no such credential.
  */
-export async function loadRunnerTiers(db: Db, login: string, tokenId: number, now: number): Promise<{ harness: string | null; helperVersion: string | null; tiers: ServedTiers } | null> {
+export async function loadRunnerTiers(db: Db, login: string, tokenId: number, now: number): Promise<{ harness: string | null; helperVersion: string | null; tiers: ServedTiers; tiersRev: number } | null> {
   const q = queryDb(db);
   const r = await q.get(runnerCredentials(db, now).where("t.id", "=", tokenId).where((eb) => kx.ciEq(db, "t.login", eb.val(login))));
   if (!r) return null;
   const row = runnerRowOf(r);
-  return { harness: row.harness, helperVersion: row.helperVersion, tiers: row.tiers ?? {} };
+  return { harness: row.harness, helperVersion: row.helperVersion, tiers: row.tiers ?? {}, tiersRev: tiersRevOf(r.tiers_rev) };
 }
 
-/** Stores a runner's tier setting (remote_helpers.tiers; no entries: NULL, its own setting). The credential's status row exists (loadRunnerTiers saw its harness). */
-export async function saveRunnerTiers(db: Db, a: { tokenId: number; tiers: ServedTiers }): Promise<void> {
+/** The revision of a stored tier setting (remote_helpers.tiers_rev): 0 while the owner never changed it. */
+export const tiersRevOf = (v: number | string | null | undefined): number => (v === null || v === undefined ? 0 : Number(v));
+
+/** Stores a runner's tier setting (remote_helpers.tiers; no entries: NULL, its own setting) and its revision (tiers_rev). The credential's status row exists (loadRunnerTiers saw its harness). */
+export async function saveRunnerTiers(db: Db, a: { tokenId: number; tiers: ServedTiers; rev: number }): Promise<void> {
   const q = queryDb(db);
   await db.write(async () => {
-    await q.run(q.k.updateTable("main.remote_helpers").set({ tiers: Object.keys(a.tiers).length ? JSON.stringify(a.tiers) : null }).where("token_id", "=", a.tokenId));
+    await q.run(q.k.updateTable("main.remote_helpers").set({ tiers: Object.keys(a.tiers).length ? JSON.stringify(a.tiers) : null, tiers_rev: a.rev }).where("token_id", "=", a.tokenId));
     // After the commit, not here: inside an outer write (setRunnerTiers) a read before the commit would cache the old tiers.
     db.afterCommit(() => dropSnapshotCache(db));
   });

@@ -1106,8 +1106,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const credential = (raw as { credentialUpgrade?: unknown } | null)?.credentialUpgrade === true && !req.headers["cf-access-jwt-assertion"]
           ? await upgradeRunner(db, caller).catch((e: unknown) => { console.error(`runner credential upgrade: ${(e as Error).message}`); return null; }) : null;
         // The owner's tiers ride along, as on a claim reply: a runner that takes no calls still applies a change on its next status.
-        const tiers = await tiersOfRunner(db, caller.login, caller.tokenId);
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), tiers, ...(credential && { credential }) } satisfies StatusReply);
+        const served = await tiersOfRunner(db, caller.login, caller.tokenId);
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), tiers: served.tiers, ...(served.tiersRev > 0 && { tiersRev: served.tiersRev }), ...(credential && { credential }) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {

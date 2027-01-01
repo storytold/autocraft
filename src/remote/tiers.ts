@@ -47,9 +47,10 @@ export function checkTierChange(change: TierChange, harness: HarnessId, accepted
   }
 }
 
-/** The tiers the owner set for `login`'s Task Runner `tokenId` as its status reply carries them: {} while none is set, or no live credential. */
-export async function tiersOfRunner(db: Db, login: string, tokenId: number, now: number = Date.now()): Promise<ServedTiers> {
-  return (await loadRunnerTiers(db, login, tokenId, now))?.tiers ?? {};
+/** The tiers the owner set for `login`'s Task Runner `tokenId` as its status or claim reply carries them, with their revision: {} and 0 while none is set, or no live credential. */
+export async function tiersOfRunner(db: Db, login: string, tokenId: number, now: number = Date.now()): Promise<{ tiers: ServedTiers; tiersRev: number }> {
+  const r = await loadRunnerTiers(db, login, tokenId, now);
+  return { tiers: r?.tiers ?? {}, tiersRev: r?.tiersRev ?? 0 };
 }
 
 /** The tiers after a change: a model or null sets the tier, "" takes its entry away. */
@@ -83,7 +84,8 @@ export async function setRunnerTiers(db: Db, login: string, tokenId: number, cha
     // Checked after the merge: a runner with no tier advertised takes no calls at all, whichever change would leave it so.
     if (TIER_NAMES.every((t) => tiers[t] === null)) throw new TierRefused("every tier would be not advertised, so this Task Runner would take no calls: keep one tier a model, or give one back with \"\"");
     if (JSON.stringify(tiers) === JSON.stringify(cur.tiers)) return { tiers, harness: cur.harness, changed: false };
-    await saveRunnerTiers(db, { tokenId, tiers });
+    // The revision counts up from the stored one: writes are serialized, so two changes in flight never share a revision.
+    await saveRunnerTiers(db, { tokenId, tiers, rev: cur.tiersRev + 1 });
     await addAudit(db, [{ login, action: "runner-tiers", target: login, details: { id: tokenId, change, tiers, was: cur.tiers } }]);
     return { tiers, harness: cur.harness, changed: true };
   });

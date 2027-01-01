@@ -170,6 +170,11 @@ export type ClaimReply = ({ lease: null; /** Seconds to wait before the next cla
    * its next claim, over its own setting, and reports the models it runs in its status. A server without the field leaves it out.
    */
   tiers?: ServedTiers;
+  /**
+   * The revision of `tiers`: one more with each change the owner makes to this Task Runner's tiers, so a runner keeps the newest it was
+   * sent and drops a reply that carries an older one. Left out while the owner has never changed them (revision 0).
+   */
+  tiersRev?: number;
 };
 
 /**
@@ -222,7 +227,7 @@ export type HelperStatus = {
   credentialUpgrade?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** As in ClaimReply: the tiers the owner set (ServedTiers), so a runner that takes no calls still applies a change. A server without the field leaves it out. */ tiers?: ServedTiers; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** As in ClaimReply: the tiers the owner set (ServedTiers), so a runner that takes no calls still applies a change. A server without the field leaves it out. */ tiers?: ServedTiers; /** As in ClaimReply: the revision of `tiers`; a runner drops a reply whose revision is older than the one it keeps. */ tiersRev?: number; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {

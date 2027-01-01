@@ -593,7 +593,7 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
   // The runner's owner's tiers ride along with its Max calls at once (set_runner_tiers): the runner applies them on its next claim.
   const answer = async (r: ClaimReply): Promise<ClaimReply> => {
     const served = await c.served(nowMs);
-    return Object.assign(r, { maxCalls: served.maxCalls, tiers: served.tiers }, claim.interactiveLane ? { interactiveSlots: c.slots() } : {});
+    return Object.assign(r, { maxCalls: served.maxCalls, tiers: served.tiers }, served.tiersRev > 0 ? { tiersRev: served.tiersRev } : {}, claim.interactiveLane ? { interactiveSlots: c.slots() } : {});
   };
   const first = await c.attempt(nowMs, { quick: false, live });
   if (first) return await answer(first);
@@ -610,7 +610,7 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
  * nothing to take and no reason to give.
  */
 async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (repo: string) => Promise<boolean>, nowMs: number):
-  Promise<{ reply: ClaimReply } | { attempt: ClaimTry; idle: (nowMs: number) => Promise<void>; empty: (nowMs: number, held: boolean) => Promise<EmptyReply>; slots: () => number; served: (nowMs: number) => Promise<{ maxCalls: number; tiers: ServedTiers }> }> {
+  Promise<{ reply: ClaimReply } | { attempt: ClaimTry; idle: (nowMs: number) => Promise<void>; empty: (nowMs: number, held: boolean) => Promise<EmptyReply>; slots: () => number; served: (nowMs: number) => Promise<{ maxCalls: number; tiers: ServedTiers; tiersRev: number }> }> {
   if (olderVersion(claim.helperVersion, REQUIRED_HELPER)) throw new HttpError(409, `helper ${claim.helperVersion} is older than ${REQUIRED_HELPER}, the oldest this server accepts; download the current helper from ${ROUTES.helper}`);
   // The first try's wave carries the repeat's orphan lease and the expiry's lost and gone calls. A repeat the dashboard no
   // longer remembers (it restarted in between): the lease the first claim took cannot be given out again, as only its secret's
@@ -632,7 +632,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   // What the latest full try took, for a quick try's look at the queue.
   let tiers = new Set<Tier>(), repos: ReadonlySet<string> | null = null, accepted: Record<Tier, string[]> | null = null, floors: Partial<Record<Tier, Effort>> = {};
   // The user's settings as the latest full try read them, and when.
-  let last: { at: number; reserve: Reserve; slots: number; maxCalls: number; tiers: ServedTiers } | null = null;
+  let last: { at: number; reserve: Reserve; slots: number; maxCalls: number; tiers: ServedTiers; tiersRev: number } | null = null;
   // Calls the latest try could have taken but for their time limit (Claim.maxTimeoutSeconds): the claim then counts as no
   // idle helper's, so other runners do not pass over those calls for it, and its empty reply says why.
   let tooLong = 0;
@@ -651,7 +651,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     pending = null;
     const f = x.facts, set = f.settings;
     const slots = lane ? slotsOf(set, caller.role) : 0;
-    last = { at: now, reserve: set.reserve, slots, maxCalls: f.maxCalls, tiers: f.tiers };
+    last = { at: now, reserve: set.reserve, slots, maxCalls: f.maxCalls, tiers: f.tiers, tiersRev: f.tiersRev ?? 0 };
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
     accepted = x.accepted;
@@ -740,9 +740,9 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
       ...(tooLong && { reason: `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than the ${Math.max(0, Math.floor((claim.maxTimeoutSeconds! * 1000 - (now - nowMs)) / 60_000))} min this Task Runner's harness login has before its refresh` }) }),
     slots: () => last?.slots ?? 0,
     served: async (now) => {
-      if (last) return { maxCalls: last.maxCalls, tiers: last.tiers };
+      if (last) return { maxCalls: last.maxCalls, tiers: last.tiers, tiersRev: last.tiersRev };
       const f = await runners.loadClaimFacts(db, caller, { now });
-      return { maxCalls: f.maxCalls, tiers: f.tiers };
+      return { maxCalls: f.maxCalls, tiers: f.tiers, tiersRev: f.tiersRev ?? 0 };
     },
   };
 }

@@ -12,7 +12,7 @@ import type { ItemRef } from "../../../web/src/api/types.ts";
 import { DEFAULT_MAX_CALLS, callRepos, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
-import { maxCallsOf, servedTiersOf } from "./helpers.ts";
+import { maxCallsOf, servedTiersOf, tiersRevOf } from "./helpers.ts";
 import type { ServedTiers } from "../../remote/protocol.ts";
 import { unlease } from "./calls-unlease.ts";
 import { holdsCredentialsExpr } from "../access/fragments.ts";
@@ -80,12 +80,12 @@ export function credentialLive(db: Db, eb: Eb, tokenIdRef: string, nowIso: strin
 }
 
 /** The role of a live Task Runner credential's user and whether its helper marked itself idle; null when the credential is gone or expired. */
-export async function loadRunnerRole(db: Db, tokenId: number, now: number): Promise<{ role: string; idleClaimAt: number | null; maxCalls: number; tiers: ServedTiers } | null> {
+export async function loadRunnerRole(db: Db, tokenId: number, now: number): Promise<{ role: string; idleClaimAt: number | null; maxCalls: number; tiers: ServedTiers; tiersRev: number } | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login").leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
-    .select(["a.role", "h.idle_claim_at", "h.max_calls", "h.tiers"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString())
+    .select(["a.role", "h.idle_claim_at", "h.max_calls", "h.tiers", "h.tiers_rev"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString())
     .where((eb) => holdsCredentialsExpr(db, eb, "t.login", now)));
-  return r ? { role: r.role, idleClaimAt: r.idle_claim_at, maxCalls: maxCallsOf(r.max_calls), tiers: servedTiersOf(r.tiers) } : null;
+  return r ? { role: r.role, idleClaimAt: r.idle_claim_at, maxCalls: maxCallsOf(r.max_calls), tiers: servedTiersOf(r.tiers), tiersRev: tiersRevOf(r.tiers_rev) } : null;
 }
 
 const LEASE_COLS = ["c.id", "c.job_id", "c.run_id", "c.user_login", "c.prompt_id", "c.items", "c.repo", "c.repos", "c.root", "c.lease_secret_hash", "c.token_id", "c.tier", "c.model", "c.asked_model", "c.step", "c.attempt", "c.max_attempts", "c.leased_at", "c.parent_id", "c.for_login", "c.refusals", "c.setup_retries", "c.lease_timeout_ms", "c.started_at", "c.timeout_ms"] as const;
