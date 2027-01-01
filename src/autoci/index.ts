@@ -97,9 +97,9 @@ export async function ciRepos(db: Db): Promise<Set<string>> {
  * Only a public repo can switch it on: a build pod fetches the source as an anonymous tarball.
  */
 export async function setCi(db: Db, by: string, repo: string, value: "autocraft" | "off"): Promise<boolean> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new CiError(`${shownRepo(repo)} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   if (value === "autocraft" && (await loadRepos(db, { names: [repo] })).get(repo)?.visibility !== "public") {
-    throw new CiError(`${repo} is not public: a build pod fetches the source as an anonymous tarball, so ${CI_CHECK_NAME} runs only for public repos`);
+    throw new Error(`${repo} is not public: a build pod fetches the source as an anonymous tarball, so ${CI_CHECK_NAME} runs only for public repos`);
   }
   const on = (await ciRepos(db)).has(repo);
   if (on === (value === "autocraft")) return false;
@@ -578,10 +578,10 @@ export async function rerunCi(db: Db, t: Target, by: string, now = new Date().to
       if (opts.acceptRecent) return { id: run.id };
       return { refused: `${where}'s ${CI_CHECK_NAME} run was just started; try again in a minute` };
     }
-    // Only while the run is as read: the pass may have ended it with that task meanwhile, and then the restart below applies next time.
+    // Only while the run is as read (state, task and start): a pass that ended it, or another rerun, meanwhile makes this one stale.
     if (!(await updateCiRun(db, run.id, { taskId: null, attempts: 0 }, run))) return { refused: `the ${CI_CHECK_NAME} run at ${short(t.head)} changed meanwhile; try again` };
     await cancelTasks(db, { ids: [run.taskId!] }, by, () => `Rerun: ${CI_CHECK_NAME} runs this head again.`);
-  } else await restartCiRun(db, run.id, now);
+  } else if (!(await restartCiRun(db, run.id, now, run))) return { refused: `the ${CI_CHECK_NAME} run at ${short(t.head)} changed meanwhile; try again` };
   await addAudit(db, [{ login: by, action: "ci-rerun", target: t.number > 0 ? `${t.repo}#${t.number}` : t.repo, details: { run: run.id, head: t.head, was: run.state === "active" ? "running" : run.conclusion }, at: now }]);
   return { id: run.id };
 }

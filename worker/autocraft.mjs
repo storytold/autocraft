@@ -6236,11 +6236,10 @@ export const CLI_COMMANDS = [
 
 /**
  * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, and create_token is
- * refused to a Task Runner credential, the one these commands use; find_related_items has no command yet. A repo's toolchain, CI on
- * or off, CI rerun and CI scripts have their commands on the server (`autocraft-server`), not here; the Discord spend caps have none yet.
- * `autocraft call <tool>` still reaches the task tools.
+ * refused to a Task Runner credential, the one these commands use; find_related_items has no command yet. The repo toolchain and CI
+ * rerun, and the Discord spend caps, have no command here yet. `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items", "set_discord_spend_caps", "set_repo_toolchain", "set_repo_ci", "rerun_ci", "set_repo_ci_scripts"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items", "set_discord_spend_caps", "set_repo_toolchain", "rerun_ci"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 

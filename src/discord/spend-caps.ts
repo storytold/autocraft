@@ -46,15 +46,18 @@ export function spendCapsPatch(v: { issueDailyUsd?: unknown; signalDailyUsd?: un
 
 /**
  * Sets the given caps and audits the change (`discord-spend-caps`, with the caps before and after and `via` when it is not the
- * dashboard). A cap already at the given value writes nothing. Returns the caps now.
+ * dashboard). The caps are read, compared and written in one write transaction, so two changes cannot both read the same
+ * "before". A cap already at the given value writes nothing. Returns the caps now.
  */
 export async function setSpendCaps(db: Db, patch: SpendCapsPatch, by: string, via?: string): Promise<SpendCaps> {
-  const was = await spendCaps(db);
-  const now: SpendCaps = { ...was, ...patch };
-  const rows: SettingPatch[] = [];
-  if (patch.issueDailyUsd !== undefined && patch.issueDailyUsd !== was.issueDailyUsd) rows.push({ key: SETTINGS.discordIssueDailyUsd.name, value: String(patch.issueDailyUsd) });
-  if (patch.signalDailyUsd !== undefined && patch.signalDailyUsd !== was.signalDailyUsd) rows.push({ key: SETTINGS.discordSignalDailyUsd.name, value: String(patch.signalDailyUsd) });
-  if (patch.reviewsPerDay !== undefined && patch.reviewsPerDay !== was.reviewsPerDay) rows.push({ key: SETTINGS.discordReviewsPerDay.name, value: String(patch.reviewsPerDay) });
-  if (rows.length) await saveSettings(db, rows, by, { action: "discord-spend-caps", target: "discord", details: { before: was, after: now, ...(via ? { via } : {}) } });
-  return now;
+  return await db.write(async () => {
+    const was = await spendCaps(db);
+    const now: SpendCaps = { ...was, ...patch };
+    const rows: SettingPatch[] = [];
+    if (patch.issueDailyUsd !== undefined && patch.issueDailyUsd !== was.issueDailyUsd) rows.push({ key: SETTINGS.discordIssueDailyUsd.name, value: String(patch.issueDailyUsd) });
+    if (patch.signalDailyUsd !== undefined && patch.signalDailyUsd !== was.signalDailyUsd) rows.push({ key: SETTINGS.discordSignalDailyUsd.name, value: String(patch.signalDailyUsd) });
+    if (patch.reviewsPerDay !== undefined && patch.reviewsPerDay !== was.reviewsPerDay) rows.push({ key: SETTINGS.discordReviewsPerDay.name, value: String(patch.reviewsPerDay) });
+    if (rows.length) await saveSettings(db, rows, by, { action: "discord-spend-caps", target: "discord", details: { before: was, after: now, ...(via ? { via } : {}) } });
+    return now;
+  });
 }

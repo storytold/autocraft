@@ -115,15 +115,15 @@ export async function insertCiRuns(db: Db, rows: readonly { repo: string; number
 export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" | "conclusion" | "summary" | "superseded" | "checkId" | "posted" | "postedBytes" | "postedTitle" | "postedAt" | "endedAt">>;
 
 /**
- * Changes one run; with `when`, only while its task and start are still those (a rerun that came in meanwhile is not undone).
- * Returns whether the run changed. 1 statement.
+ * Changes one run; with `when`, only while its state, task and start are still those it was read with (a rerun or a pass that
+ * ended the run meanwhile is not undone). Returns whether the run changed. 1 statement.
  */
-export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick<CiRunRow, "taskId" | "createdAt">): Promise<boolean> {
+export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick<CiRunRow, "state" | "taskId" | "createdAt">): Promise<boolean> {
   const set = columnsOf(p);
   if (!Object.keys(set).length) return true;
   const q = queryDb(db);
   let u = q.k.updateTable("ci_runs").set(set).where("id", "=", id);
-  if (when) u = u.where("task_id", when.taskId === null ? "is" : "=", when.taskId).where("created_at", "=", when.createdAt);
+  if (when) u = u.where("state", "=", when.state).where("task_id", when.taskId === null ? "is" : "=", when.taskId).where("created_at", "=", when.createdAt);
   return (await q.run(u)).changes > 0;
 }
 
@@ -186,19 +186,27 @@ export async function updateCiRuns(db: Db, patches: readonly { id: number; patch
   return out;
 }
 
-/** A run that ended at a head and is run again there (the head came back): a fresh start with no task and nothing posted. 1 statement. */
-export async function restartCiRun(db: Db, id: number, at: string): Promise<void> {
-  await restartCiRuns(db, [id], at);
+/** The columns a run restarted at `at` holds: a fresh start with no task and nothing posted. */
+const restarted = (at: string) => ({
+  task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_title: null, posted_at: null, created_at: at, ended_at: null,
+});
+
+/**
+ * A run that ended at a head and is run again there (the head came back): a fresh start with no task and nothing posted. With
+ * `when`, only while the run is still the ended one it was read as (same start and task); returns whether it restarted. 1 statement.
+ */
+export async function restartCiRun(db: Db, id: number, at: string, when?: Pick<CiRunRow, "state" | "taskId" | "createdAt">): Promise<boolean> {
+  if (!when) { await restartCiRuns(db, [id], at); return true; }
+  const q = queryDb(db);
+  const u = q.k.updateTable("ci_runs").set(restarted(at)).where("id", "=", id).where("state", "=", when.state)
+    .where("task_id", when.taskId === null ? "is" : "=", when.taskId).where("created_at", "=", when.createdAt);
+  return (await q.run(u)).changes > 0;
 }
 
 /** restartCiRun of many runs. 1 statement per 10,000 runs. */
 export async function restartCiRuns(db: Db, ids: readonly number[], at: string): Promise<void> {
   const q = queryDb(db);
-  for (const part of kx.chunks([...ids])) {
-    await q.run(q.k.updateTable("ci_runs").set({
-      task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_title: null, posted_at: null, created_at: at, ended_at: null,
-    }).where(kx.inList(db, "id", part, "bigint")));
-  }
+  for (const part of kx.chunks([...ids])) await q.run(q.k.updateTable("ci_runs").set(restarted(at)).where(kx.inList(db, "id", part, "bigint")));
 }
 
 /**

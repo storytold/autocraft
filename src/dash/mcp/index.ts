@@ -280,7 +280,7 @@ const FORMAT = { type: "string", enum: ["text", "json"], description: "text (def
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked repositories you can see, each with its six switches (enabled: off, AutoCraft starts and writes nothing there; train: the merge train, off, nothing lands there and merge commands are refused; review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, the toolchain each repository builds in and the toolchains set_repo_toolchain accepts, who switched the merge train off and why, and whether your user may change them.",
+    description: "The tracked repositories you can see, each with its six switches (enabled: off, AutoCraft starts and writes nothing there; train: the merge train, off, nothing lands there and merge commands are refused; review, fix, merge, mainfix: on means AutoCraft does that kind of work on items nobody started; off means only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, and for the repositories your user may change, the toolchain each builds in and the toolchains set_repo_toolchain accepts, who switched the merge train off and why, and whether your user may change them.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -570,14 +570,8 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_repo_toolchain",
-    description: "Sets a repository's toolchain override, the image its builds run in: a toolchain some enabled build environment has an image for (list_repos shows them for operators and maintainers with write access; a refusal lists them too), or auto to use the detected one again. Audited as repo-toolchain. Operators, and maintainers with write access to the repository.",
+    description: "Sets a repository's toolchain override, the image its builds run in: a toolchain some enabled build environment has an image for that fits the default branch's files (a rust-* name for a Rust repo, a node-* name for a Node repo with pnpm-lock.yaml; a refusal says why), or auto to use the detected one again. list_repos shows the toolchains for repos you may change; a refusal lists them too. Audited as repo-toolchain. Operators, and maintainers with write access to the repository.",
     inputSchema: { type: "object", additionalProperties: false, required: ["repo", "toolchain"], properties: { repo: { type: "string", description: REPO_HELP }, toolchain: { type: "string", description: "A registered toolchain name, e.g. node-24 or rust-stable, or auto." } } },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "set_repo_ci",
-    description: `Turns AutoCraft's CI on for a public repository's pull requests ("AutoCraft CI" check), or off, so the repository runs its own. Audited as ci-setting. Operators, and maintainers with write access to the repository.`,
-    inputSchema: { type: "object", additionalProperties: false, required: ["repo", "on"], properties: { repo: { type: "string", description: REPO_HELP }, on: { type: "boolean" } } },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -585,12 +579,6 @@ export const REPO_CONTROL_TOOLS = [
     description: "Runs AutoCraft CI again at a pull request's head (repo#n) or the default branch's head (repo@default), as the CI rerun does. Audited as ci-rerun. Operators, and maintainers with write access to the repository.",
     inputSchema: { type: "object", additionalProperties: false, required: ["target"], properties: { target: { type: "string", description: "repo#n for a pull request, or repo@default." } } },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: "set_repo_ci_scripts",
-    description: "Sets the package.json scripts AutoCraft CI runs after a Node repository's gate steps: a comma list of script names, each defined by the default branch's package.json, with name@postgres for a script that needs a Postgres server (only when a build environment has a postgres image); none clears them. Audited as ci-scripts-setting. Operators, and maintainers with write access to the repository.",
-    inputSchema: { type: "object", additionalProperties: false, required: ["repo", "scripts"], properties: { repo: { type: "string", description: REPO_HELP }, scripts: { type: "string", description: "e.g. e2e,smoke@postgres, or none." } } },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "resume_breaker",
@@ -1085,10 +1073,12 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   const [settings, trips, merge, have] = await Promise.all([adm.allRepos(env.db, req), loadTrips(env.db, { keys: repos.map((r) => `merge:${r}`) }), mergeSettingsOf(env.db, repos), availableToolchains(env.db)]);
   const chosen = await repoToolchains(env.db, repos, have);
   const byName = new Map(settings.map((r) => [r.name, r]));
+  const manageable = repos.some((repo) => byName.get(repo)?.canManage);
   const rows = repos.map((repo) => {
     const r = byName.get(repo);
-    const tc = { toolchain: chosen.get(repo)?.toolchain ?? null, toolchainSource: chosen.get(repo)?.source ?? null };
-    if (!r) return { repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), ...tc };
+    // The toolchain a repo builds in, and the toolchains set_repo_toolchain takes, are shown for the repos the user may change.
+    const tc = r?.canManage ? { toolchain: chosen.get(repo)?.toolchain ?? null, toolchainSource: chosen.get(repo)?.source ?? null } : {};
+    if (!r) return { repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)) };
     const trip = trips.get(`merge:${repo}`);
     return {
       repo: shownRepo(repo), on: on(repo), switches: adm.switchesOf(sw.get(repo)), mayManage: r.canManage,
@@ -1100,8 +1090,8 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
       ...(trip && { mergeTrainOff: { by: pulledBy(trip) ?? "AutoCraft", reason: trip.reason, since: trip.trippedAt, until: trip.expiresAt } }),
     };
   });
-  const toolchains = [...have].sort().join(", ") || "none";
-  return show(`${rows.length} repositories with their settings (merge: the merge train's settings, dry run and merge check; toolchain: the image its builds run in, toolchainSource: setting, detected or default). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker, set_repo_toolchain). Toolchains set_repo_toolchain accepts: ${toolchains}.`, "repositories", rows);
+  const toolchains = manageable ? ` Toolchains set_repo_toolchain accepts: ${[...have].sort().join(", ") || "none"}.` : "";
+  return show(`${rows.length} repositories with their settings (merge: the merge train's settings, dry run and merge check; toolchain: the image its builds run in, toolchainSource: setting, detected or default, for the repositories with mayManage). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_trusted_user, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker, set_repo_toolchain).${toolchains}`, "repositories", rows);
 }
 
 /** The refusal of the command tool, naming where the calling credential's switch is on the Connect page. */
@@ -2161,14 +2151,8 @@ async function setMergeDryRunTool(env: McpEnv, raw: unknown): Promise<ToolResult
 async function setRepoToolchainTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", toolchain: "text" }, ["repo", "toolchain"]);
   const r = await adm.setToolchainRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, toolchain: a.toolchain } }));
-  return { text: `${shownRepo(repo)} builds in ${r.toolchain} (${r.source === "setting" ? `the override ${r.override}` : "the detected toolchain"}).` };
-}
-
-/** set_repo_ci: POST /api/repos/ci. */
-async function setRepoCiTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", on: "flag" }, ["repo", "on"]);
-  const r = await adm.setCiRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, on: a.on } }));
-  return { text: `AutoCraft CI is ${r.on ? "on" : "off"} for ${shownRepo(repo)}${r.changed ? "" : " (unchanged)"}.` };
+  const how = r.source === "setting" ? `the override ${r.override}` : r.source === "detected" ? "the detected toolchain" : `the default, because ${r.why}`;
+  return { text: `${shownRepo(repo)} builds in ${r.toolchain} (${how}).` };
 }
 
 /** rerun_ci: POST /api/repos/ci-rerun. */
@@ -2178,13 +2162,6 @@ async function rerunCiTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const user = await env.user(true);
   const r = await adm.ciRerunRoute(env.db, reqOf(user, { method: "POST", json: { target: a.target } }));
   return { text: `${r.target}: AutoCraft CI run ${r.run} runs again.` };
-}
-
-/** set_repo_ci_scripts: POST /api/repos/ci-scripts. */
-async function setRepoCiScriptsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo, slug } = await settingsRepo(env, raw, { repo: "repo", scripts: "text" }, ["repo", "scripts"]);
-  const r = await adm.setCiScriptsRoute(env.db, reqOf(user, { method: "POST", json: { name: slug, scripts: a.scripts } }));
-  return { text: r.scripts.length ? `AutoCraft CI runs ${r.scripts.map((s) => (s.postgres ? `${s.script}@postgres` : s.script)).join(", ")} after the gate of ${shownRepo(repo)}.` : `AutoCraft CI runs no extra scripts for ${shownRepo(repo)}.` };
 }
 
 /** set_merge_check: POST /api/repos/merge-check. */
@@ -2580,9 +2557,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "set_merge_dry_run": return await setMergeDryRunTool(env, raw);
       case "set_merge_check": return await setMergeCheckTool(env, raw);
       case "set_repo_toolchain": return await setRepoToolchainTool(env, raw);
-      case "set_repo_ci": return await setRepoCiTool(env, raw);
       case "rerun_ci": return await rerunCiTool(env, raw);
-      case "set_repo_ci_scripts": return await setRepoCiScriptsTool(env, raw);
       case "get_merge_report": return await getMergeReport(env, raw);
       case "resume_breaker": return await resumeBreaker(env, raw);
       case "list_tokens": return await listTokensTool(env, raw);
@@ -2673,7 +2648,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles", "set_discord_spend_caps", "set_repo_toolchain", "set_repo_ci", "rerun_ci", "set_repo_ci_scripts"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "lower_access", "restore_access", "set_discord_channel", "set_discord_runner_roles", "set_discord_spend_caps", "set_repo_toolchain", "rerun_ci"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2727,9 +2702,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_merge_dry_run: ["POST /api/repos/merge-dry-run"],
   set_merge_check: ["POST /api/repos/merge-check"],
   set_repo_toolchain: ["POST /api/repos/toolchain"],
-  set_repo_ci: ["POST /api/repos/ci"],
   rerun_ci: ["POST /api/repos/ci-rerun"],
-  set_repo_ci_scripts: ["POST /api/repos/ci-scripts"],
   resume_breaker: ["POST /api/pipeline/trips/:stage/resume"],
   create_token: ["POST /api/mcp/tokens"],
   revoke_token: ["POST /api/mcp/tokens/revoke"],

@@ -64,3 +64,14 @@ test("the spend-cap routes are operator-only on the server, GET and PUT", async 
   assert.deepEqual(routes.map((r) => r.method).sort(), ["GET", "PUT"]);
   assert.ok(routes.every((r) => r.operator === true));
 });
+
+test("two changes of one cap at the same time: each reads the value the other replaced, so the audit rows chain", async () => {
+  const db = await connectDb(":memory:");
+  await Promise.all([putSpendCaps(db, as("operator", { issueDailyUsd: 3 }), { via: "mcp" }), putSpendCaps(db, as("operator", { issueDailyUsd: 5 }))]);
+  const rows = (await listAuditPage(db, { limit: 10, offset: 0 })).rows.filter((r) => r.action === "discord-spend-caps");
+  assert.equal(rows.length, 2);
+  const [first, second] = rows.map((r) => r.details as { before: { issueDailyUsd: number }; after: { issueDailyUsd: number } }).sort((a, b) => a.before.issueDailyUsd - b.before.issueDailyUsd);
+  assert.equal(first!.before.issueDailyUsd, 2, "the first change read the default");
+  assert.equal(second!.before.issueDailyUsd, first!.after.issueDailyUsd, "the second change read the value the first one set");
+  assert.equal((await getSpendCaps(db, as("operator"))).issueDailyUsd, second!.after.issueDailyUsd, "the stored cap is the last change's");
+});

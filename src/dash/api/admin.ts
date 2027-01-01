@@ -40,9 +40,7 @@ import { repoKeyOf } from "./item-ref.ts";
 import { repoToolchain, setRepoToolchain } from "../../build/toolchain-choice.ts";
 import { BuildError } from "../../build/envs.ts";
 import { CiError } from "../../autoci/errors.ts";
-import { rerunCi, rerunTargetOf, setCi } from "../../autoci/index.ts";
-import { defaultBranchScripts, setCiScripts } from "../../autoci/scripts.ts";
-import type { ExtraScript } from "../../worker/node.ts";
+import { rerunCi, rerunTargetOf } from "../../autoci/index.ts";
 import { hiddenInternals, internalRepos, isWriter, seesInternals } from "./visible.ts";
 
 const NOTE_MAX = 300;
@@ -657,7 +655,7 @@ export async function setMergeCheckRoute(db: Db, req: Req): Promise<{ repo: stri
   return { repo: name, on, changed };
 }
 
-// ---- the repo's CI and toolchain, for a maintainer with write access (an operator always) ----------------------------------------
+// ---- the repo's toolchain and CI rerun, for a maintainer with write access (an operator always) ----------------------------------------
 
 /** Runs a setter whose refusals are CiError or BuildError messages the person can act on: a 400 with the message. */
 async function settingRefused<T>(f: () => Promise<T>): Promise<T> {
@@ -669,23 +667,14 @@ async function settingRefused<T>(f: () => Promise<T>): Promise<T> {
   }
 }
 
-/** POST /api/repos/toolchain `{ name, toolchain }`: the repo's toolchain override, which must be one a build environment has an image for; "auto" uses the detected one again. Audited as repo-toolchain. */
-export async function setToolchainRoute(db: Db, req: Req): Promise<{ repo: string; override: string | null; toolchain: string; source: string }> {
+/** POST /api/repos/toolchain `{ name, toolchain }`: the repo's toolchain override, which must be one a build environment has an image for and fit the default branch's files; "auto" uses the detected one again. Audited as repo-toolchain. */
+export async function setToolchainRoute(db: Db, req: Req): Promise<{ repo: string; override: string | null; toolchain: string; source: string; why: string }> {
   const name = await mergeRepo(db, req);
   const toolchain = body(req).toolchain;
   if (typeof toolchain !== "string") throw new HttpError(400, "toolchain is a registered toolchain name, or auto");
   const override = await settingRefused(() => setRepoToolchain(db, name, toolchain, req.user.login));
   const c = await repoToolchain(db, name);
-  return { repo: name, override, toolchain: c.toolchain, source: c.source };
-}
-
-/** POST /api/repos/ci `{ name, on }`: AutoCraft runs CI on the repo's pull requests (`on`), or the repo runs its own (`off`). Only a public repo can switch it on. Audited as ci-setting. */
-export async function setCiRoute(db: Db, req: Req): Promise<{ repo: string; on: boolean; changed: boolean }> {
-  const name = await mergeRepo(db, req);
-  const on = body(req).on;
-  if (typeof on !== "boolean") throw new HttpError(400, "on must be true or false");
-  const changed = await settingRefused(() => setCi(db, req.user.login, name, on ? "autocraft" : "off"));
-  return { repo: name, on, changed };
+  return { repo: name, override, toolchain: c.toolchain, source: c.source, why: c.why };
 }
 
 /** POST /api/repos/ci-rerun `{ target }` (`repo#n` for a pull request, `repo@default` for the default branch): runs AutoCraft CI at that head again. Audited as ci-rerun. */
@@ -698,19 +687,6 @@ export async function ciRerunRoute(db: Db, req: Req): Promise<{ target: string; 
   const r = await rerunCi(db, t, req.user.login);
   if ("refused" in r) throw new HttpError(409, r.refused);
   return { target, run: r.id };
-}
-
-/**
- * POST /api/repos/ci-scripts `{ name, scripts }` (a comma list of `script` or `script@postgres`, or "none"): the package.json scripts
- * AutoCraft CI runs after a Node repo's gate. Each must be a script the default branch's package.json defines, and @postgres needs an
- * environment with a postgres image. Audited as ci-scripts-setting. `defined` is the default-branch read (a test passes its own).
- */
-export async function setCiScriptsRoute(db: Db, req: Req, defined: (repo: string) => Promise<ReadonlySet<string>> = defaultBranchScripts): Promise<{ repo: string; scripts: ExtraScript[]; changed: boolean }> {
-  const name = await mergeRepo(db, req);
-  const scripts = body(req).scripts;
-  if (typeof scripts !== "string") throw new HttpError(400, "scripts is a comma list of script names (name or name@postgres), or none");
-  const r = await settingRefused(() => setCiScripts(db, req.user.login, name, scripts, { defined }));
-  return { repo: name, scripts: r.scripts, changed: r.changed };
 }
 
 /** GET /api/repos/:repo/merge-report?days=N (1 to 90, default 14): the repo's merge report, for those who see its internals. */

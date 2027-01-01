@@ -11,9 +11,7 @@ import { loadEnvs, type EnvRecord } from "../data/build/index.ts";
 import { envSettings } from "../build/envs.ts";
 import { buildTestPlanOf, isNodeToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import { extraScriptSteps, extraScriptsText, parseExtraScripts, type ExtraScript } from "../worker/node.ts";
-import { shownRepo, slugOf } from "../owners.ts";
-import { CiError } from "./errors.ts";
-import { gh } from "../task/review/diff.ts";
+import { shownRepo } from "../owners.ts";
 
 /** Each repo's extra scripts. */
 export async function ciScriptsOf(db: Db, repos: readonly string[]): Promise<Map<string, ExtraScript[]>> {
@@ -47,37 +45,17 @@ export function ciPlanWith(tc: Pick<ToolchainChoice, "toolchain" | "scripts">, s
   return plan.map((s, i) => (i >= first ? { ...s, parallel: CI_PARALLEL } : s));
 }
 
-/** The script names a repo's package.json defines on its default branch (GitHub's default when no ref is given). Throws CiError when there is none or GitHub cannot be asked now. */
-export async function defaultBranchScripts(repo: string): Promise<ReadonlySet<string>> {
-  // A dashboard request waits for this, so it gives up after 15 s and says to try again (the default is 120 s).
-  const r = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${slugOf(repo)}/contents/package.json`], undefined, 15_000);
-  if (r.code !== 0) {
-    if (/\b404\b|Not Found/i.test(r.err)) throw new CiError(`${shownRepo(repo)} has no package.json on its default branch, so it has no scripts to run`);
-    throw new CiError(`${shownRepo(repo)}'s default-branch package.json could not be read now; try again`);
-  }
-  let parsed: unknown;
-  try { parsed = JSON.parse(r.out); } catch { throw new CiError(`${shownRepo(repo)}'s default-branch package.json is not JSON`); }
-  const scripts = (parsed as { scripts?: unknown } | null)?.scripts;
-  return new Set(scripts && typeof scripts === "object" && !Array.isArray(scripts) ? Object.keys(scripts) : []);
-}
-
 /**
  * Sets the repo's extra scripts from a comma list of `name` or `name@postgres` ("none" clears them). Audited as `ci-scripts-setting`.
  * Returns the stored list and whether it changed. `@postgres` is refused while no build environment has a postgres image: no
- * environment would take the run's task. With `defined` (the dashboard passes defaultBranchScripts), each name must be a script
- * the repo's default-branch package.json defines.
+ * environment would take the run's task.
  */
-export async function setCiScripts(db: Db, by: string, repo: string, input: string, o: { defined?: (repo: string) => Promise<ReadonlySet<string>> } = {}): Promise<{ scripts: ExtraScript[]; changed: boolean }> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new CiError(`${shownRepo(repo)} is not tracked`);
+export async function setCiScripts(db: Db, by: string, repo: string, input: string): Promise<{ scripts: ExtraScript[]; changed: boolean }> {
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   const parsed = parseExtraScripts(input.trim() === "none" ? "" : input);
-  if (!Array.isArray(parsed)) throw new CiError(parsed.problem);
+  if (!Array.isArray(parsed)) throw new Error(parsed.problem);
   if (parsed.some((x) => x.postgres) && !(await loadEnvs(db)).some(hasPostgres)) {
-    throw new CiError("no build environment has a postgres image, so no environment would take a run with @postgres scripts: set postgresImage on a build environment first");
-  }
-  if (o.defined && parsed.length) {
-    const have = await o.defined(repo);
-    const missing = parsed.map((x) => x.script).filter((n) => !have.has(n));
-    if (missing.length) throw new CiError(`${missing.join(", ")} ${missing.length > 1 ? "are not package.json scripts" : "is not a package.json script"} on the default branch of ${shownRepo(repo)}`);
+    throw new Error("no build environment has a postgres image, so no environment would take a run with @postgres scripts: set postgresImage on a build environment first");
   }
   const before = (await ciScriptsOf(db, [repo])).get(repo)!;
   const text = extraScriptsText(parsed);
