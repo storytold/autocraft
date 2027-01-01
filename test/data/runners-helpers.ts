@@ -27,7 +27,7 @@ export function both(name: string, fn: (o: Opened) => Promise<unknown>): void {
 }
 
 export const NOW = Date.parse("2026-06-01T12:00:00.000Z");
-const FUTURE = new Date(NOW + 365 * 24 * 60 * 60 * 1000).toISOString();
+const FUTURE = new Date(Math.max(NOW, Date.now()) + 365 * 24 * 60 * 60 * 1000).toISOString();
 
 /** `n` operator logins `u0..`, each with one live runner credential and a fresh ready status. Returns the token ids. */
 export async function seedRunners(db: Db, n: number, o: { role?: string; readiness?: string; reportedAt?: number } = {}): Promise<number[]> {
