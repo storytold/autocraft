@@ -4501,12 +4501,18 @@ export function claimModelsFor(sent, requestId, models, now) {
  */
 export async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false, stageUpdate = undefined) {
   const { server, agentToken } = needLogin(cfg);
+  // The runner and the login the claim starts with, taken before the first await: the claim goes out with this login, and its
+  // reply is kept for this runner only.
+  const runner = runnerIdentity();
+  const startedWith = () => runnerIdentity() === runner && credentialOf(cfg) === agentToken;
   const ready = await checkReady(cfg, { get: stageUpdate ? "start" : "wait" });
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
   if ((ready.readiness !== "ready" && !cooled) || !ready.adapter || !ready.detected) return { held: ready };
   // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
   const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
   if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
+  // A new approval or a credential upgrade while the check or the staging awaited: nothing is sent with the login it started with.
+  if (!startedWith()) return { held: await checkReady(cfg) };
   const adapter = ready.adapter, d = ready.detected;
   const tiers = claimModelsFor(claimModelsSent, requestId, ready.models, Date.now());
   const mac = process.platform === "darwin";
@@ -4515,8 +4521,6 @@ export async function claimOnce(cfg, slot, fastLane = false, requestId = newClai
   const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.entries(tiers).map(([t, m]) => [t, adapter.maxEffort(m)])), sessions: heldSessions(adapter.id, n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }), ...claimSteer(adapter) };
   /** @type {ClaimReply} */
   let reply;
-  // The runner this claim is for, taken before it goes out: the reply is kept for this identity, whatever it is on return.
-  const runner = runnerIdentity();
   try {
     reply = await claimRequest(server, agentToken, claim, signal);
     claimModelsSent.delete(requestId);

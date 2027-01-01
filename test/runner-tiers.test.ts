@@ -736,7 +736,7 @@ test("a claim reply that comes back after a new approval keeps no tiers and take
       if (req.url === "/api/remote/status") res.end(JSON.stringify({ ok: true, reserve }));
       else if (req.url === "/api/remote/claim") {
         claims.push(body);
-        held.send = () => res.end(JSON.stringify({ lease: null, retryAfter: 15, reserve, tiers: { top: null }, tiersRev: 5 }));
+        held.send = () => res.end(JSON.stringify({ lease: { id: 56, secret: "s56", title: "job 56", requiredHelper: "1.0.0" }, retryAfter: 15, reserve, tiers: { top: null }, tiersRev: 5 }));
       } else if (req.url === "/api/remote/release") res.end("{}");
       else { res.statusCode = 404; res.end("{}"); }
     });
@@ -769,6 +769,56 @@ test("a claim reply that comes back after a new approval keeps no tiers and take
     assert.ok("held" in out, "the superseded claim returns as held, not as a lease");
     assert.equal(readStatus().serverTiers, undefined, "the old owner's tiers are not kept for the new runner");
     assert.equal(existsSync(join(dir, "config", "autocraft-runner", "leases")), false, "no lease file is kept for the superseded reply");
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("a new approval while a claim is checked, before it is sent: the claim goes out with no login, and no lease of that runner is kept", async () => {
+  // The check before a claim reports its status to the server. That status request is where the new approval comes in, so the
+  // approval lands after the claim started with the first runner's login and before it is sent. The claim must not be sent with
+  // that login: it returns as held, and a lease the old runner would have been given (non-null here, if it were sent) is kept nowhere.
+  const dir = mkdtempSync(join(SCRATCH, "claim-predispatch-"));
+  const claims: string[] = [];
+  let approved = false;
+  const reserve = { fiveHour: 20, weekly: 20 };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    let body = "";
+    req.on("data", (d) => { body += d; });
+    req.on("end", () => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/remote/status") {
+        if (!approved) { approved = true; helper.approve({ server: base, credential: "acrun_second", label: "second", runner: true }); }
+        res.end(JSON.stringify({ ok: true, reserve }));
+      } else if (req.url === "/api/remote/claim") {
+        claims.push(body);
+        res.end(JSON.stringify({ lease: { id: 57, secret: "s57", title: "job 57", requiredHelper: "1.0.0" }, reserve, tiers: { top: null }, tiersRev: 5 }));
+      } else if (req.url === "/api/remote/release") res.end("{}");
+      else { res.statusCode = 404; res.end("{}"); }
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '2.1.323 (Claude Code)'\n");
+  chmodSync(bin, 0o755);
+  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.HOME = join(dir, "home");
+  mkdirSync(process.env.HOME, { recursive: true });
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  process.env.XDG_CACHE_HOME = join(dir, "cache");
+  const cfg = { claudeBin: bin, claudeToken: "test-token", server: base, agentToken: "acrun_first" } as never;
+  try {
+    mkdirSync(join(dir, "cache", "autocraft-runner"), { recursive: true });
+    helper.approve({ server: base, credential: "acrun_first", label: "first", runner: true });
+    const window = (kind: string) => ({ kind, usedPercent: 0, resetsAt: null });
+    const own = [...new Set(Object.values(helper.tierPlan(helper.claudeAdapter, {}, {}).models))];
+    writeFileSync(join(dir, "cache", "autocraft-runner", "usage.json"), JSON.stringify({ harness: "claude", models: own, reading: { at: Date.now(), windows: [window("five_hour"), window("weekly")] } }));
+    const out = await helper.claimOnce(cfg, undefined, false, "claim-predispatch-0001");
+    assert.ok("held" in out, "the claim returns as held, not as a lease");
+    assert.equal(claims.length, 0, "no claim goes out with the login the runner had when it started");
+    assert.equal(existsSync(join(dir, "config", "autocraft-runner", "leases")), false, "no lease is kept for the runner the claim was started with");
   } finally {
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
     await new Promise<void>((r) => server.close(() => r()));
