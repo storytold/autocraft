@@ -40,9 +40,9 @@ import { HttpError } from "../dash/server/util.ts";
 import { audit } from "../dash/audit.ts";
 import { PATCH_MAX_BYTES, patchProblem } from "../worker/patch.ts";
 import { shownRef, shownRepo } from "../owners.ts";
-import { loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, SETTINGS, settingKey, storedConfig } from "../data/control/index.ts";
+import { addAudit, loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, SETTINGS, settingKey, storedConfig } from "../data/control/index.ts";
 import { PERM_READ_TTL } from "../data/access/index.ts";
-import * as data from "../data/work/leases.ts";
+import * as data from "../data/work/index.ts";
 import { levelOfGithub } from "../permissions/github-words.ts";
 import { loweredBelow } from "../permissions/model.ts";
 
@@ -355,7 +355,7 @@ export async function submit(db: Db, who: Holder, lease: number, secret: string,
 /** Ends the active leases whose credential is gone. Run inside the write that removed the credential. */
 export async function endLeasesOfGoneTokens(db: Db, nowMs = Date.now()): Promise<number> {
   const ended = await data.endLeasesOfGoneTokens(db, nowMs);
-  for (const r of ended) await audit(db, r.login, "worker-revoke", unitName({ repo: r.repo, number: Number(r.number) }), { lease: r.id, tokenId: Number(r.token_id), via: "mcp-worker" });
+  await addAudit(db, ended.map((r) => ({ login: r.login, action: "worker-revoke", target: unitName({ repo: r.repo, number: Number(r.number) }), details: { lease: r.id, tokenId: Number(r.token_id), via: "mcp-worker" } })));
   return ended.length;
 }
 
