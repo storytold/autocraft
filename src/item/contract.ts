@@ -647,8 +647,8 @@ export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7, `content`), or `rule`
    * names a decision about the PR's dependency links. `rule` `content`: the sensitive-content check found reasons at a rule-approved
-   * head (PrFacts.sensitive); an answer of the check that names none, or the approval no longer being the rule's, ends it, and a check
-   * with no answer does not. One stored before the rule was written has none (next.ts isContentQuestion). `uncovered`: the newest review (`taskId`) of a rule-approved head
+   * head (PrFacts.sensitive); an answer of the check that names none, a goal other than merge or no approval at all ends it, and a check
+   * with no answer does not, nor does a person's approval that took the rule's over without answering (`take`, `batch and fix`). One stored before the rule was written has none (next.ts isContentQuestion). `uncovered`: the newest review (`taskId`) of a rule-approved head
    * did not read every changed file (ReviewFacts.uncovered); a later review ends it. `change-type`: a review (`taskId`) of a
    * rule-approved PR found a public API, a default change or a feature, or left the type unstated (ReviewFacts.changeType). `dropped-work`: work a person asked for did
    * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. When a push refused for good

@@ -1324,10 +1324,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   // pushed since it was asked (ReviewFacts.personPush): that push is a new head too, though AutoCraft made it.
   const personPushed = f.kind === "pr" && f.review.personPush !== undefined && f.review.personPush.at > question.askedAt;
   if (f.kind === "pr" && c.head && f.github.head !== c.head && (!f.review.headAccepted || personPushed)) return false;
-  // A content question, also one stored with no rule: until a person takes over the approval or it goes, or the check answers at the
-  // head with no reasons. No answer, not read yet or a failed read, ends nothing.
+  // A content question, also one stored with no rule: until the goal is no longer a merge, the approval goes, or the check answers at
+  // the head with no reasons. No answer, not read yet or a failed read, ends nothing; nor does a person's approval that took the rule's
+  // over without answering (`take`, `batch and fix`): the check is not read for it, and the question waits for someone's answer.
   if (isContentQuestion(question)) {
-    if (f.kind !== "pr" || f.row.goal !== "merge" || f.row.approved?.login !== AUTO_RULE) return false;
+    if (f.kind !== "pr" || f.row.goal !== "merge" || !f.row.approved) return false;
     const reasons = sensitiveNow(f);
     return !Array.isArray(reasons) || reasons.length > 0;
   }

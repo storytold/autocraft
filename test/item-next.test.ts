@@ -2087,7 +2087,7 @@ describe("next() on a pull request", () => {
     assert.ok(unread.type === "wait" && unread.wait.kind === "github");
   });
 
-  test("a content question holds until the check answers with no reasons or the approval is no longer the rule's; other decisions of its stored shape stay", () => {
+  test("a content question holds until the check answers with no reasons, the goal is no longer a merge or the approval goes, also after a person took it over; other decisions of its stored shape stay", () => {
     const rule = { login: AUTO_RULE, at: NOW, via: "auto" as const };
     const ruled = (over: Partial<PrFacts> = {}) => pr({ row: approved({ approved: rule, started: rule }), review: { ...pr().review, finalCovered: true }, ...over });
     const asks = decide(ruled({ sensitive: ["changes the README"] }));
@@ -2100,8 +2100,13 @@ describe("next() on a pull request", () => {
       for (const sensitive of [["changes the README"], "unread" as const, failed]) assert.ok(causeHolds(q, ruled({ sensitive })), JSON.stringify(sensitive));
       assert.ok(causeHolds(q, ruled({ sensitive: failed, sensitiveEarlier: [] })), "an earlier answer with no reasons does not stand in for a PR in no car");
       assert.ok(!causeHolds(q, ruled({ sensitive: [] })));
-      assert.ok(!causeHolds(q, ruled({ row: approved(), sensitive: undefined })), "a person's approval");
+      // A person who took the approval over without answering (take, batch and fix): the check is not read for it, and the question waits.
+      const taken = ruled({ row: approved(), sensitive: undefined });
+      assert.ok(causeHolds(q, taken), "a person's approval that did not answer");
+      const waits = decide({ ...taken, question: q });
+      assert.ok(waits.type === "done" && waits.state === "asking", "a person's approval goes on waiting for the answer");
       assert.ok(!causeHolds(q, ruled({ row: approved({ approved: null, started: rule }), sensitive: undefined })), "no approval");
+      assert.ok(!causeHolds(q, ruled({ row: approved({ goal: "review", approved: rule, started: rule }), sensitive: undefined })), "a goal other than merge");
       const same = decide(ruled({ sensitive: ["changes the README"], question: q }));
       assert.ok(same.type === "done" && same.state === "asking", "the same reasons ask nothing new");
     }
