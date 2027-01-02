@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, test } from "node:test";
 import { REPO_SETTINGS, saveSettings, setStageLimit } from "../src/data/control/index.ts";
+import { saveSensitive } from "../src/data/item/index.ts";
 import { getBatch, loadOwnIntegration, loadTrain, openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { admit, load, loadTrainHealth, setEngine, store, type Loaded } from "../src/data/train/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
@@ -601,6 +602,71 @@ test("the grant to land a repair batch's pull request reads its members: one tha
   await w.db.prepare("DELETE FROM item_event_inbox").run();
   await w.db.prepare("UPDATE item_state SET repair = NULL WHERE number = 2").run();
   assert.match((await refused())!, /2 left its repair batch/);
+});
+
+test("the grant to land refuses a rule-approved head that the content check has barred", async () => {
+  const w = await setup([1], "new");
+  await w.db.prepare("DELETE FROM item_event_inbox").run();
+  const H1 = "1".repeat(40), H2 = "2".repeat(40), T1 = "2026-01-01T01:00:00.000Z";
+  await w.db.prepare("UPDATE item_state SET approved_by = ?, approved_at = ?, accepted_head = ?, merge_head = ? WHERE number = 1").run(AUTO_RULE, T0, H1, H1);
+  const save = (head: string, reasons: string[], at = T0) => saveSensitive(w.db, [{ item: { repo: "app", number: 1 }, answer: { head, base: "main", mergeBase: "b".repeat(40), rules: "r", reasons, at } }]);
+  const at = Date.parse(T0);
+  const refused = async (member: { number: number; head: string; approvedAt: number; newer: string | null; automatic?: boolean }, auto = true) => {
+    const g = await guardTrain(w.db, "app", [member], auto);
+    return "refused" in g ? g.refused : null;
+  };
+  assert.equal(await refused({ number: 1, head: H1, approvedAt: at, newer: null, automatic: true }), null);
+
+  await save(H1, ["changes the README"]);
+  assert.match((await refused({ number: 1, head: H1, approvedAt: at, newer: null, automatic: true }))!, /1111111 changes what a person looks at first/);
+  // A clean check on newer commits keeps the barred head refused while allowing the newer head itself.
+  await save(H2, [], T1);
+  assert.match((await refused({ number: 1, head: H1, approvedAt: at, newer: null, automatic: true }))!, /1111111 changes what a person looks at first/);
+  await w.db.prepare("UPDATE item_state SET merge_head = ? WHERE number = 1").run(H2);
+  assert.equal(await refused({ number: 1, head: H2, approvedAt: at, newer: null, automatic: true }), null);
+
+  // A person later approving a different commit does not excuse the earlier rule-approved barred head,
+  // while a person approving that head itself (or originally approving it) does.
+  await w.db.prepare("UPDATE item_state SET approved_by = 'mira', approved_at = ?, approved_head = ?, merge_head = ? WHERE number = 1").run(T1, H2, H2);
+  assert.match((await refused({ number: 1, head: H1, approvedAt: at, newer: H2, automatic: true }, false))!, /1111111 changes what a person looks at first/);
+  assert.equal(await refused({ number: 1, head: H1, approvedAt: at, newer: H2, automatic: false }, false), null);
+  await w.db.prepare("UPDATE item_state SET approved_by = 'mira', approved_at = ?, approved_head = ?, merge_head = ? WHERE number = 1").run(T1, H1, H1);
+  assert.equal(await refused({ number: 1, head: H1, approvedAt: at, newer: null, automatic: true }, false), null);
+
+  // End-to-end through TrainWrites.merge: a car carrying a rule-approved barred head refuses before merging,
+  // also when a person later approved a newer commit on the same PR.
+  await setEngine(w.db, "app", "new", at);
+  await w.db.prepare("UPDATE item_state SET approved_by = ?, approved_at = ?, approved_head = NULL, merge_head = ? WHERE number = 1").run(AUTO_RULE, T0, H1);
+  const first = (await load(w.db, "app", at))!;
+  await admit(w.db, first, first.candidates, at);
+  await w.db.prepare("UPDATE item_state SET approved_by = 'mira', approved_at = ?, approved_head = ?, merge_head = ? WHERE number = 1").run(T1, H2, H2);
+  const loaded = (await load(w.db, "app", Date.parse(T1)))!;
+  const entry = loaded.entries[0]!;
+  const TIP = "c".repeat(40);
+  const car: Car = { id: "c1", kind: "train", parent: null, members: [entry.id], tip: { sha: TIP, tree: "t" }, createdAt: at, replaces: null, on: "base", sync: null, pin: null, base: { sha: "base", tree: "b" }, state: "landing", endCause: null };
+  let mergedCalls = 0;
+  const reach = {
+    db: w.db,
+    querier: { async query() { return { repository: { found0: { nodes: [{ number: 900, state: "OPEN", headRefOid: TIP, baseRefName: "main", isCrossRepository: false }] } } }; } },
+    exec: async (_cmd: string, args: string[]) => { if (args.some((a) => a.includes("/merge"))) mergedCalls++; return { code: 0, stdout: "{}", stderr: "" }; },
+    git: { repo: "app" },
+    log: () => {},
+  } as unknown as Reach;
+  const results = await actOf({ reach, writer: { mint: async () => "ghs_app" } }).perform(
+    [{ do: "merge", car: car.id, pull: 900, sha: TIP, over: [], onto: "base", wait: "merge:c1", why: "" }],
+    { ...loaded, cars: [car] },
+    Date.parse(T1),
+    () => {},
+  );
+  const wait = results.find((r) => r.is === "wait" && r.wait === "merge:c1");
+  assert.equal(mergedCalls, 0);
+  assert.equal(wait?.is === "wait" && wait.answer.is, "refused");
+  assert.match(wait?.is === "wait" && wait.answer.is === "refused" ? wait.answer.reason : "", /1111111 changes what a person looks at first/);
+
+  // Clearing the head's reasons lets the rule-approved head pass again.
+  await w.db.prepare("UPDATE item_state SET approved_by = ?, approved_at = ?, approved_head = NULL, merge_head = ? WHERE number = 1").run(AUTO_RULE, T0, H1);
+  await save(H1, [], "2026-01-01T02:00:00.000Z");
+  assert.equal(await refused({ number: 1, head: H1, approvedAt: at, newer: null, automatic: true }), null);
 });
 
 test("switched back while a car lands: what GitHub merged is recorded first, then the other cars end", async () => {
