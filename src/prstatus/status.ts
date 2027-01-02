@@ -10,6 +10,7 @@ import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
 import { outsideTitle } from "../task/contract.ts";
 import { fenceFor } from "../task/investigate.ts";
+import { notCheckedSection } from "../task/review/not-checked.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
 /** Places up to this one show as a number; the others show as "in the merge queue". */
@@ -316,6 +317,8 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   }
   if (v.outsideLeft) out.push(outsideLeftLines(v.outsideLeft));
   if (v.breaks?.length) out.push(breaksLine(v.breaks));
+  // The files reviews that posted nothing listed as not checked: in `main`, so a changed list edits the comment and an unchanged one does not.
+  if (v.notChecked?.length) out.push(notCheckedSection(v.notChecked));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {
     if (!p.suggested || p.state === "dropped") continue;

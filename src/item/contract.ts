@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type OutsideRef, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type OutsideRef, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type StopClass, type Task, type TaskKind, type TaskSpec, type TaskTrigger, type UnopenedFile } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { EjectSource, QueueWait } from "../merge/train/types.ts";
@@ -2142,6 +2142,11 @@ export type View = {
    * null or absent when it found none, the head has no full review or the item is an issue.
    */
   breaks?: Break[] | null;
+  /**
+   * A pull request's files that reviews which posted nothing listed as not checked (TaskResult.unopened), for the status comment: for
+   * each path the newest review's entry (src/data/task/index.ts latestReviewListsOf). Null or absent when there are none or the item is an issue.
+   */
+  notChecked?: UnopenedFile[] | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
 

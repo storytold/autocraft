@@ -518,6 +518,21 @@ export async function loadCallAccounting(db: Db, workspaceId: number, skipTools:
   }));
 }
 
+/**
+ * The paths (as the calls gave them) of the images the session calls opened in the workspace: `read` calls that ended done with an
+ * image in their result and no error, made by a call's run (`run_id`; the harness's own reads have none). An image whose bytes were
+ * pruned since still counts: its result keeps the image's stub. 1 statement.
+ */
+export async function loadOpenedImages(db: Db, workspaceId: number): Promise<string[]> {
+  const q = queryDb(db);
+  const res = kx.jsonReadable(db, "result");
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(kx.jsonText(db, kx.jsonReadable(db, "args"), "$.path").as("path"))
+    .where("workspace_id", "=", workspaceId).where("tool", "=", "read").where("state", "=", "done").where("run_id", "is not", null)
+    .where(kx.jsonType(db, res, "$.images[0]"), "=", "object")
+    .where((eb) => eb.or([eb(kx.jsonType(db, res, "$.isError"), "is", null), eb(kx.jsonType(db, res, "$.isError"), "=", "false")])).orderBy("id"), { label: "build.openedImages" });
+  return [...new Set(rows.flatMap((r) => (typeof r.path === "string" ? [r.path] : [])))];
+}
+
 /** Image calls of the run (`runId` null: calls with no run) before call `beforeId` that still keep their image bytes. */
 export async function countKeptImages(db: Db, workspaceId: number, runId: number | null, beforeId: number): Promise<number> {
   const q = queryDb(db);

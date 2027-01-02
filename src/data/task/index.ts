@@ -12,7 +12,7 @@ import {
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { countsAsTry, GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
+import { countsAsTry, GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraEnd, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type UnopenedFile, listedKey, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger, type TurnCounts, type TurnState } from "../../task/contract.ts";
 import { earlierTasksOf, earlierTasksQuery, earlierTriesOf, earlierTriesQuery, liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery, type EarlierTask, type EarlierTry } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -294,28 +294,68 @@ export async function reviewAtHead(db: Db, item: ItemKey, head: string | null): 
   return r ? taskOf(r as TaskDbRow) : null;
 }
 
+/** The review scopes whose results list files as not checked (TaskResult.unopened). */
+const UNOPENED_SCOPES = ["full", "final", "pre-merge", "delta"];
+
 /**
- * The consumers each pull request's newest full review that replied or asked a decision at the pull request's current head (the
- * mirror's) found the change breaks, by `repo#number`; a PR with no such review, or whose newest lists none, is absent, so a push
- * leaves no stale line. Only the newest review's result is read, and parsed only when it mentions `breaks`. 1 statement per chunk.
+ * The files earlier reviews of `item` listed as not checked (TaskResult.unopened), each as its path and blob (listedKey): a later
+ * review does not list the same content again. Only AutoCraft's own done reviews (not restricted) that replied or asked count. 1 statement.
  */
-export async function latestBreaksOf(db: Db, prs: readonly ItemKey[]): Promise<Map<string, Break[]>> {
-  const out = new Map<string, Break[]>();
-  if (!prs.length) return out;
+export async function listedUnopened(db: Db, item: ItemKey): Promise<Set<string>> {
   const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.tasks").select("result").where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("kind", "=", "review").where("state", "=", "done").where("restricted", "=", 0).where(() => kx.inList(db, "outcome", ["replied", "needs-decision"]))
+    .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "in", UNOPENED_SCOPES)])).where("result", "like", '%"unopened"%').orderBy("id"), { label: "task.listedUnopened" });
+  const out = new Set<string>();
+  for (const r of rows) for (const f of parse<TaskResult | null>(r.result, null)?.unopened ?? []) out.add(listedKey(f));
+  return out;
+}
+
+/**
+ * What each pull request's reviews say for its view, by `repo#number`, from AutoCraft's own done reviews (not restricted) that replied
+ * or asked a decision. `breaks`: the consumers the newest full review at the pull request's current head (the mirror's) found the
+ * change breaks; a PR with no such review, or whose newest lists none, is absent, so a push leaves no stale line, and only that
+ * review's result is parsed for it, when it mentions `breaks`. `notChecked`: the files reviews that posted nothing listed as not
+ * checked (TaskResult.unopened), for the status comment: for each path the newest listing, kept only when its review stored no reply
+ * (a review that posted shows the list in its own post); a PR with none is absent. 1 statement per chunk.
+ */
+export async function latestReviewListsOf(db: Db, prs: readonly ItemKey[]): Promise<{ breaks: Map<string, Break[]>; notChecked: Map<string, UnopenedFile[]> }> {
+  const breaks = new Map<string, Break[]>(), notChecked = new Map<string, UnopenedFile[]>();
+  if (!prs.length) return { breaks, notChecked };
+  const q = queryDb(db);
+  const fullAtHead = (eb: any) => eb.and([eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")]), eb("t.head_at_start", "=", eb.ref("i.head_oid"))]);
+  const newest = new Map<string, { id: number; result: string | null }>();
+  const listed = new Map<string, Map<string, { file: UnopenedFile; silent: boolean }>>();
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
-    const newest = q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
-      .select((eb) => eb.fn.max("t.id").as("id")).where(kx.refIn(db, "t", part))
-      .where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0).where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
-      .where((eb) => eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")])).whereRef("t.head_at_start", "=", "i.head_oid").groupBy(["t.repo", "t.number"]);
-    const rows = await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "result"]).where("id", "in", newest), { label: "task.latestBreaks" });
+    const reviews = (b: any) => b.where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0)
+      .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]));
+    const newestIds = reviews(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number")))
+      .select((eb: any) => eb.fn.max("t.id").as("id")).where(fullAtHead).groupBy(["t.repo", "t.number"]);
+    const rows = await q.all(reviews(q.k.selectFrom("main.tasks as t").leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number")))
+      .select(["t.id", "t.repo", "t.number", "t.scope", "t.head_at_start", "i.head_oid", "t.result"])
+      .where((eb: any) => eb.or([eb("t.id", "in", newestIds), eb.and([eb.or([eb("t.scope", "is", null), eb("t.scope", "in", UNOPENED_SCOPES)]), eb("t.result", "like", '%"unopened"%')])]))
+      .orderBy("t.id"), { label: "task.latestReviewLists" }) as { id: number; repo: string; number: number; scope: string | null; head_at_start: string | null; head_oid: string | null; result: string | null }[];
     for (const r of rows) {
-      if (!r.result?.includes('"breaks"')) continue;
-      const breaks = parse<TaskResult | null>(r.result, null)?.breaks;
-      if (breaks) out.set(keyOf({ repo: r.repo, number: Number(r.number) }), breaks);
+      const key = keyOf({ repo: r.repo, number: Number(r.number) });
+      // The rows come oldest first, and the newest full review at the head is always among them: the last such row is it.
+      if ((r.scope === null || r.scope === "full") && r.head_at_start !== null && r.head_at_start === r.head_oid) newest.set(key, { id: Number(r.id), result: r.result });
+      if (!r.result?.includes('"unopened"') || (r.scope !== null && !UNOPENED_SCOPES.includes(r.scope))) continue;
+      const result = parse<TaskResult | null>(r.result, null);
+      if (!result?.unopened?.length) continue;
+      const paths = listed.get(key) ?? listed.set(key, new Map()).get(key)!;
+      for (const file of result.unopened) paths.set(file.path, { file, silent: !result.reply });
     }
   }
-  return out;
+  for (const [key, r] of newest) {
+    if (!r.result?.includes('"breaks"')) continue;
+    const found = parse<TaskResult | null>(r.result, null)?.breaks;
+    if (found) breaks.set(key, found);
+  }
+  for (const [key, paths] of listed) {
+    const files = [...paths.values()].filter((x) => x.silent).map((x) => x.file);
+    if (files.length) notChecked.set(key, files);
+  }
+  return { breaks, notChecked };
 }
 
 /**

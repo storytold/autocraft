@@ -1,21 +1,35 @@
 // The PR's own change as the lines it adds and removes, without the context lines and line numbers that a merge of the base branch moves.
 import { createHash } from "node:crypto";
+import { BLOB_CHARS } from "../contract.ts";
 
-/** Per file: the header lines that say more than the text (mode, rename, binary) and each hunk's added and removed lines. */
+/** Per file: the header lines that say more than the text (mode, rename, binary and a binary file's blob) and each hunk's added and removed lines. */
 type Parsed = Map<string, string[]>;
 
 const META = /^(new file mode|deleted file mode|old mode|new mode|rename from|rename to|Binary files|GIT binary patch)/;
 
+/**
+ * Per file: its header lines that say more than the text, and each hunk's added and removed lines. A binary file's section also gets
+ * `# blob <id>`, the first BLOB_CHARS characters of its new blob (the `index` line), so a push that replaces its content changes the
+ * own diff: its added and removed lines cannot show it. GitHub and git abbreviate blob ids to different lengths.
+ */
 function parse(diff: string): Parsed {
   const out: Parsed = new Map();
-  let hunks: string[] | null = null, cur: string[] | null = null;
+  let hunks: string[] | null = null, cur: string[] | null = null, blob: string | null = null;
   const flush = () => { if (cur?.length && hunks) hunks.push(cur.join("\n")); cur = null; };
   for (const line of diff.split("\n")) {
     const m = /^diff --git a\/.+? b\/(.+)$/.exec(line);
-    if (m) { flush(); hunks = []; out.set(m[1]!, hunks); continue; }
+    if (m) { flush(); hunks = []; blob = null; out.set(m[1]!, hunks); continue; }
     if (!hunks) continue;
     if (line.startsWith("@@")) { flush(); cur = []; continue; }
-    if (!cur) { if (META.test(line)) hunks.push(`# ${line}`); continue; }
+    if (!cur) {
+      const index = /^index [0-9a-f]+\.\.([0-9a-f]+)/.exec(line);
+      if (index) blob = index[1]!.slice(0, BLOB_CHARS);
+      if (META.test(line)) {
+        hunks.push(`# ${line}`);
+        if (blob !== null && /^(Binary files|GIT binary patch)/.test(line)) hunks.push(`# blob ${blob}`);
+      }
+      continue;
+    }
     if ((line.startsWith("+") || line.startsWith("-")) && !line.startsWith("\\")) cur.push(line);
   }
   flush();
@@ -49,7 +63,7 @@ export const sameOwnDiff = (before: string, after: string): boolean => !hasBinar
 
 /**
  * What the PR's diff changed from `before` to `after`, as diff text: the hunks of `after` that are not in `before` (with their file headers, which also
- * shows a mode or rename change), then a section of the PR's earlier hunks that `after` no longer has. Empty when nothing changed.
+ * shows a mode or rename change, and a binary file whose content changed), then a section of the PR's earlier hunks that `after` no longer has. Empty when nothing changed.
  */
 export function changedHunks(before: string, after: string, touched: readonly string[] = []): string {
   const all = new Set(touched);

@@ -18,6 +18,7 @@ import { placeInputs, type InputFile, type WorkspaceRef } from "../workspace.ts"
 import type { SessionDeps, TurnRequest } from "../session.ts";
 import { ownDelta, type Delta, type Unseparated } from "./context.ts";
 import { NEW_COMMITS_PATH } from "./prompts.ts";
+import { binaryFilesOf } from "./not-checked.ts";
 
 /** The sender name of the messages, in the call's transcript and in remote_steers. */
 export const STEER_SENDER = "review-push";
@@ -99,7 +100,8 @@ export async function steerKeptReviews(db: Db, item: ItemKey, taskIds: readonly 
 /**
  * Steers the running review `taskId` to `to`. Its newest open run keeps the steer record. Commits that leave the PR's own diff as it
  * was (a merge of the base branch, a rebase) are covered with no message, as a delta review accepts them without a model call;
- * commits that cannot be told apart from the rest of the PR, a run with no workspace yet, or a workspace that is not ready (the
+ * commits that cannot be told apart from the rest of the PR, commits that add or change a binary file (the delta review that follows
+ * lists it as not checked, src/task/review/not-checked.ts), a run with no workspace yet, or a workspace that is not ready (the
  * launcher parks it while the run waits on a queued call, which the steer could not reach, and the push's step must not wait for it
  * to come back), record nothing. Otherwise the delta is placed in the workspace, the record is saved, and only then are the live calls listed and steered: a call queued after the
  * save carries the note in its prompt (steerTracker). A later push replaces the record. Returns the record, or null.
@@ -114,6 +116,12 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
   const d = await deps.delta(db, task, from, to);
   if ("unseparated" in d) {
     deps.log(`review task ${taskId} not steered to ${short(to)}: the commits after ${short(from)} cannot be told apart from the rest of the pull request (${d.unseparated})`);
+    return null;
+  }
+  // A review steered to them would list no file of theirs as not checked: it ends at its own head, and the delta review that
+  // follows lists them.
+  if (binaryFilesOf(d.delta).length) {
+    deps.log(`review task ${taskId} not steered to ${short(to)}: the commits after ${short(from)} change binary files, which their own delta review lists`);
     return null;
   }
   if (!d.delta) {

@@ -27,6 +27,8 @@ const PACKAGE_JSON = /(^|\/)package\.json$/;
 const BUILD_SCRIPT = /(^|\/)build\.rs$/i;
 /** Images are binary files a reader sees; any other binary (a library, a wasm module, an archive) is content no review reads. */
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|bmp|ico|tiff?)$/i;
+/** Whether the automatic merge rule reads a binary file at `path` as an image, which it does not leave to a person (oddKind). */
+export const isRuleImage = (path: string): boolean => IMAGE_FILE.test(path);
 
 /** A section that is not a text change of a regular file: a submodule or symlink on either side, a mode change, a binary other than an image. */
 function oddKind(f: FileDiff): boolean {

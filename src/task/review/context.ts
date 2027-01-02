@@ -7,12 +7,15 @@
 import type { Db } from "../../db/index.ts";
 import { HeadMovedError, isIssueReview, type KindContext, type RunEnd, type Task } from "../contract.ts";
 import { issueOfPr } from "../../data/item/index.ts";
-import { loadTask, tasksOf } from "../../data/task/index.ts";
+import { listedUnopened, loadTask, tasksOf } from "../../data/task/index.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
 import { mergedVia, splitDiff, type DiffFetcher, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
+import { binaryFilesOf, unlistedBinaries } from "./not-checked.ts";
+import { exec, fixupDir, Git } from "../../github/git.ts";
+import { sharedName } from "../../sandbox/command.ts";
 import { baseRefOf } from "./base-ref.ts";
 import { recordLiveBase } from "../../merge/base.ts";
 import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
@@ -23,7 +26,7 @@ import { loadTrackedRepos } from "../../data/control/index.ts";
 import { repoGuidance } from "../../prompts/index.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
-import { shownRef } from "../../owners.ts";
+import { ghRepo, shownRef } from "../../owners.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -49,6 +52,10 @@ export type ReviewContextDeps = {
   prDiffAt?: DiffFetcher;
   /** A task by id (loadTask when absent): the fix a fix-check reads (TaskTrigger.fixTask). */
   loadTask?: (db: Db, id: number) => Promise<Task | null>;
+  /** The sizes in bytes of `paths` at commit `head` (gitBlobSizes when absent); a path it cannot size is absent. */
+  blobSizes?: (repo: string, head: string, paths: readonly string[]) => Promise<Map<string, number>>;
+  /** The files earlier reviews of the item listed as not checked, by listedKey (listedUnopened when absent). */
+  listed?: (db: Db, item: Task["item"]) => Promise<Set<string>>;
 };
 
 /**
@@ -90,6 +97,52 @@ export const reviewContextDeps: ReviewContextDeps = {
 };
 
 const short = (sha: string): string => sha.slice(0, 8);
+
+/**
+ * The sizes of `paths` at commit `head` from AutoCraft's clone of the repo (`git ls-tree -l`), the commit fetched by its id when the
+ * clone lacks it. Any failure gives no sizes: the Not checked section then shows none.
+ */
+export async function gitBlobSizes(repo: string, head: string, paths: readonly string[], git = new Git(exec, fixupDir(), repo)): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!paths.length || !sharedName(repo) || !/^[0-9a-f]{40}$/.test(head)) return out;
+  try {
+    const { owner, name } = ghRepo(repo);
+    if (!(await git.fetchCommit(owner, name, head))) return out;
+    const r = await git.git(["ls-tree", "-l", "-z", head, "--", ...paths], { env: { GIT_LITERAL_PATHSPECS: "1" } });
+    if (r.code !== 0) return out;
+    for (const entry of r.stdout.split("\0")) {
+      const m = /^\d+ blob [0-9a-f]+ +(\d+)\t(.+)$/s.exec(entry);
+      if (m) out.set(m[2]!, Number(m[1]));
+    }
+  } catch { /* no sizes */ }
+  return out;
+}
+
+/**
+ * The binary files of a review's diff that it lists as not checked when its session does not open them (KindContext.binaries): those
+ * no earlier review of the item listed at the same blob, with their sizes at the reviewed head. The sizes and the earlier listings
+ * are read only when the diff has a binary file; an earlier listing that cannot be read counts as none, so the file is listed again.
+ */
+async function binariesOf(db: Db, task: Task, diff: string | null | undefined, deps: ReviewContextDeps): Promise<Pick<KindContext, "binaries">> {
+  const found = binaryFilesOf(diff);
+  if (!found.length) return {};
+  const [sizes, listed] = await Promise.all([
+    task.headAtStart ? (deps.blobSizes ?? gitBlobSizes)(task.item.repo, task.headAtStart, found.map((f) => f.path)).catch(() => new Map<string, number>()) : Promise.resolve(new Map<string, number>()),
+    (deps.listed ?? listedUnopened)(db, task.item).catch((e: unknown) => {
+      console.log(`${task.item.repo}#${task.item.number}: the files earlier reviews listed as not checked could not be read: ${e instanceof Error ? e.message : String(e)}`);
+      return new Set<string>();
+    }),
+  ]);
+  const binaries = unlistedBinaries(found, listed, sizes);
+  return binaries.length ? { binaries } : {};
+}
+
+/** The PR's diff at the task's head (ReviewContextDeps.prDiff, the cached read reviewBeforeRun made), or null when it cannot be read. */
+async function readPrDiff(db: Db, task: Task, deps: ReviewContextDeps): Promise<string | null> {
+  const r = await deps.prDiff(db, task).catch(() => null);
+  return r?.ok ? r.text : null;
+}
+
 /** The delta's changed files, at most INDEX_FILES_MAX of them, with how many more there are. */
 const filesLine = (paths: string[]): string =>
   paths.length > INDEX_FILES_MAX ? `${paths.slice(0, INDEX_FILES_MAX).join(", ")} and ${paths.length - INDEX_FILES_MAX} more (\`grep '^diff --git' ${DELTA_PATH}\` lists them all)` : paths.join(", ");
@@ -218,9 +271,12 @@ async function carFixesLanded(task: Task, deps: ReviewContextDeps): Promise<Pick
 /**
  * The review task's own inputs by scope. What a merge landed, read before the seed (reviewBeforeRun), that cannot be read again
  * here is an infra failure of layer github. A full review
- * and the final check list the upstreams a placement finding may name.
+ * and the final check list the upstreams a placement finding may name. A full, final, pre-merge or delta review lists the binary
+ * files of the diff it judges (binariesOf): the PR's diff (`given.prDiff`, the session's own read, else the cached one), or a delta's
+ * own diff; commits judged in the whole diff list the PR's.
  */
-export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<KindContext> {
+export async function reviewContext(db: Db, task: Task, given: Partial<ReviewContextDeps> = {}): Promise<KindContext> {
+  const deps: ReviewContextDeps = { ...reviewContextDeps, ...given };
   const ref = `${task.item.repo}#${task.item.number}`;
   if (task.scope === "post-merge") {
     const m = await mergedOf(task, deps);
@@ -239,14 +295,17 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
   }
   if (task.scope === "fix-check") return await fixCheckContext(db, task, deps);
   if (task.scope === "full" || task.scope === "final") {
-    const [upstreams, investigation] = await Promise.all([deps.upstreams(db, task.item.repo), (deps.investigation ?? bugInvestigation)(db, task)]);
-    return { text: null, files: [], ...(upstreams.length && { upstreams }), ...(investigation && { investigation }) };
+    const [upstreams, investigation, binaries] = await Promise.all([deps.upstreams(db, task.item.repo), (deps.investigation ?? bugInvestigation)(db, task), readPrDiff(db, task, deps).then((diff) => binariesOf(db, task, diff, deps))]);
+    return { text: null, files: [], ...(upstreams.length && { upstreams }), ...(investigation && { investigation }), ...binaries };
   }
+  if (task.scope === "pre-merge") return { text: null, files: [], ...(task.headAtStart && await binariesOf(db, task, await readPrDiff(db, task, deps), deps)) };
   if (task.scope !== "delta" || !task.headAtStart) return { text: null, files: [] };
   const d = await deltaOf(db, task, deps);
-  if (!d) return { text: "No head of this pull request was accepted before, so the commits to judge are all of it: the pull request's diff.", files: [] };
+  // Commits judged in the whole diff list the whole diff's binary files; others those of the delta.
+  const whole = async (): Promise<Pick<KindContext, "binaries">> => await binariesOf(db, task, await readPrDiff(db, task, deps), deps);
+  if (!d) return { text: "No head of this pull request was accepted before, so the commits to judge are all of it: the pull request's diff.", files: [], ...(await whole()) };
   if ("unseparated" in d) {
-    return { text: `What the commits after ${short(d.from)} up to ${short(d.to)} changed could not be told apart from the rest of the pull request (${d.unseparated}). Judge them in the whole diff at ${PR_DIFF_PATH} and in the commits between the two heads where /work/src has them: accept them only when everything in the diff stays within what the pull request set out to do.`, files: [] };
+    return { text: `What the commits after ${short(d.from)} up to ${short(d.to)} changed could not be told apart from the rest of the pull request (${d.unseparated}). Judge them in the whole diff at ${PR_DIFF_PATH} and in the commits between the two heads where /work/src has them: accept them only when everything in the diff stays within what the pull request set out to do.`, files: [], ...(await whole()) };
   }
   // An unchanged own diff ended the run before the seed (reviewBeforeRun); a delta read empty here says so rather than guess.
   if (!d.delta) return { text: `The commits after ${short(d.from)} leave the pull request's own diff as it was.`, files: [] };
@@ -254,6 +313,7 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
   return {
     text: `${DELTA_PATH} holds what the commits after ${short(d.from)} up to ${short(d.to)} changed in the pull request's own diff: each head's diff against its merge base with ${d.base}, so a merge of ${d.base} shows only where it changed the pull request's lines. Lines marked "(gone)" were in the pull request before and are no longer. Files: ${filesLine(paths)}. The pull request's whole diff is at ${PR_DIFF_PATH} for context.`,
     files: [{ path: DELTA_PATH, text: d.delta }],
+    ...(await binariesOf(db, task, d.delta, deps)),
   };
 }
 

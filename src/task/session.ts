@@ -584,7 +584,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   await o.rows?.refresh?.(session.id);
   // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one. An issue's task
   // starts at the default branch head, so a head alone does not make the item a PR.
-  const context = o.kind?.context ? await o.kind.context(db, task) : null;
+  const context = o.kind?.context ? await o.kind.context(db, task, { prDiff: d.prDiff }) : null;
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item, o.rows);
   // The inputs' reads go out together: each level of their awaits is one round trip, not one per read.
