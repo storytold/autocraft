@@ -4,6 +4,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { notAuthorPaused } from "../item/author-paused.ts";
 import { labelOf } from "../../item/view.ts";
 import type { ItemKey, ItemKind, ItemRow, ViewLabel } from "../../item/contract.ts";
 import type { Task, TaskRun } from "../../task/contract.ts";
@@ -200,7 +201,8 @@ export async function loadWaitingItems(db: Db, repos: readonly string[], limit: 
 export async function loadInboxItems(db: Db, repos: readonly string[], login: string, limit: number): Promise<ItemKey[]> {
   if (!repos.length) return [];
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("questions").select(["repo", "number", "inbox", "id"]).where("state", "=", "open").where(kx.inList(db, "repo", [...repos])).orderBy("id"));
+  const rows = await q.all(q.k.selectFrom("questions").select(["repo", "number", "inbox", "id"]).where("state", "=", "open").where(kx.inList(db, "repo", [...repos]))
+    .where((eb) => notAuthorPaused(eb, "questions.repo", "questions.number")).orderBy("id"));
   const out: ItemKey[] = [];
   for (const r of rows) {
     let inbox: unknown;

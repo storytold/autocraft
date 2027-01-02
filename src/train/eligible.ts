@@ -19,6 +19,8 @@ export function exitOf(entry: Entry, read: PrRead, branch: string): Exit | null 
   if (read.draft) return exit("draft", "converted to draft");
   const changes = read.changesRequested;
   if (changes && changes.at >= entry.approval.at) return exit("changes requested", `changes requested by ${changes.by} after the approval`);
+  // The automatic merge rule's approval that an operator's deny of the author holds back goes out like one withdrawn, and quietly.
+  if (read.approval === "not in force") return { ...exit("approval gone", `the approval by ${entry.approval.by}: ${read.approval}`), quiet: true };
   if (read.approval !== "stands") return exit("approval gone", `the approval by ${entry.approval.by}: ${read.approval}`);
   if (read.base !== branch) return exit("base changed", `it now targets ${read.base}`);
   const newer = read.newerApproval;

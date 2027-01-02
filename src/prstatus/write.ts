@@ -78,8 +78,9 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
     for (const { item, line } of part) {
       const v = shown.get(itemId(item));
       // Started: a person (or the automatic rule) gave it a goal, or it has a comment already. An item nobody started is
-      // posted only in a repo that is On, with the pipeline on (the candidates hold no other).
-      if (!v) continue;
+      // posted only in a repo that is On, with the pipeline on (the candidates hold no other). An item that waits on its author's deny
+      // keeps the comment as it was: the pause writes nothing to GitHub (View.authorPaused).
+      if (!v || v.authorPaused) continue;
       if (v.goal === null && line === null && !byPerson(v.people.startedBy) && !byPerson(v.people.approvedBy)) {
         const g = guards.get(v.item.repo);
         if (!g?.on || !g.pipelineOn) continue;

@@ -165,9 +165,9 @@ export function queueText(v: Pick<View, "public" | "label"> & { queue: View["que
  * a merge that did not go through) goes back in progress at the commit it was posted on, never straight to neutral: a later pass
  * goes on from there as from any other open check. It is not taken back while the mirror shows the PR merged (`merged`) and the
  * item has not caught up, nor on a commit the train landed (`landed`): there it stands, and a PR queued at a newer head goes on
- * with a new check at that head.
+ * with a new check at that head. An item that waits on its author's deny keeps its check as posted (View.authorPaused).
  */
-export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null; merged?: boolean; landed?: boolean }): WantedCheck | null {
+export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people" | "authorPaused"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null; merged?: boolean; landed?: boolean }): WantedCheck | null {
   const { view: v, row } = o;
   if (!v) return null;
   const open = row && !row.final ? row : null;
@@ -183,6 +183,12 @@ export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label
   }
   if (v.state === "closed") return done("neutral", t("Closed without merging"), true);
   if (!o.on) return done("neutral", t("The {name} check is off for this repository", { name: MERGE_CHECK_NAME }), true);
+  // Waiting on the author's deny (View.authorPaused), a decision inside AutoCraft: the check stays as posted, and none is posted. Only
+  // one open at an older head changes, for the push, and then shows the plain waiting form.
+  if (v.authorPaused) {
+    if (!open) return null;
+    return open.head === o.head ? { head: open.head, status: open.status, text: open.text, final: false } : { head: o.head, status: "in_progress", text: t("Waiting"), final: false };
+  }
   if (v.state === "parked") return done("neutral", v.label === "Backlog" ? t("In the backlog") : v.people.heldBy ? t("On hold by {login}", { login: v.people.heldBy }) : t("On hold"), false);
   if (v.goal !== "merge" || !v.people.approvedBy) return done("neutral", t("Not approved for merge"), false);
   return { head: o.head, status: "in_progress", text: queueText(v), final: false };

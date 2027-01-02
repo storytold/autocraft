@@ -22,10 +22,13 @@ import type { User } from "../types.ts";
 /** An item as the agent reads it and writes it back (shownRef: bare for the home owner's repo, else owner/name). */
 const refOf = (k: ItemKey): string => shownRef(k.repo, k.number);
 
+/** The state line a reader reads: an item waiting on its author's deny shows only its public form to one who is not staff (View.authorPaused). */
+const lineFor = (v: View, staff: boolean): string => (v.authorPaused && !staff ? v.public : v.line);
+
 /** A view as the data an agent reads: the fields every surface shows, with the open question and what a yes runs. */
 export function viewData(v: View, staff = false): Record<string, unknown> {
   return {
-    item: refOf(v.item), kind: v.kind, state: v.label, line: v.line, delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
+    item: refOf(v.item), kind: v.kind, state: v.label, line: lineFor(v, staff), delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
     people: v.people,
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
     parts: v.parts, task: v.task, queue: v.queue, wait: v.wait ? { resource: v.wait.resource, text: v.wait.text, ...(staff && { order: v.wait.order }) } : null, link: v.link ? refOf(v.link) : null,
@@ -70,7 +73,7 @@ export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (p
   const head = v.kind === "pr" ? (await loadItems(db, [item], "pr")).get(itemId(item))?.head_oid ?? null : null;
   const data = { ...viewData(v, staff), head, ...(runners.length && { runners }) };
   const wait = v.wait ? ` ${v.wait.text}${staff && v.wait.order ? ` ${v.wait.order}` : ""}` : "";
-  if (!staff || !v.task) return { header: `${ref}: ${v.line}${wait}${ask}`, data };
+  if (!staff || !v.task) return { header: `${ref}: ${lineFor(v, staff)}${wait}${ask}`, data };
   const tries = await triesOf(db, v.task.id, o.link);
   const live = tries.findLast((x) => x.endedAt === null && x.transcript !== null);
   const transcript = live ? `\n${t("Transcript of try {n} (live): {url}", { n: live.try, url: live.transcript! })}` : "";

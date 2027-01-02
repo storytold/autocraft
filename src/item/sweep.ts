@@ -423,8 +423,10 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
   // I4: asking exactly with one open question. A proposal (the router's reading of an unclear message) is an offer beside the
   // workflow, open in any state but parked, merged or closed, so it counts for neither. While a pushing task a person asked for
   // is live, or a repair batch takes the pull request, the item works or waits beside its one open question (src/item/next.ts besideQuestion, repairNext).
+  // An author's deny keeps it too while the item waits on it (next.ts authorHold).
   const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
-  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && (pushing.some(askedByPerson) || (row.repair?.kind === "member" && row.repair.pr === null));
+  const authorPaused = row.state === "waiting" && row.wait?.kind === "paused" && row.wait.detail.by === "author";
+  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && (pushing.some(askedByPerson) || (row.repair?.kind === "member" && row.repair.pr === null) || authorPaused);
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
   if (row.state !== "asking" && open.length && !beside) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 

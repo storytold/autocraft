@@ -104,6 +104,8 @@ function pacedHold(f: Facts, n: Next): Next {
 
 function common(f: Facts): Next | null {
   if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}${f.row.updateFirst?.why ? `: ${f.row.updateFirst.why}` : ""}` };
+  const denied = authorHold(f);
+  if (denied) return denied;
   // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing. Any other open
   // question whose cause holds stops AutoCraft's own work; a person's pushing work goes on beside it (besideQuestion).
   const asking = f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f) ? f.question : null;
@@ -155,6 +157,25 @@ function common(f: Facts): Next | null {
   }
   return null;
 }
+
+/** The reason next() gives for an author pause (authorHold); only operators and maintainers read it (View.authorPaused). */
+export const AUTHOR_PAUSED = "Automatic work is paused for this author";
+
+/**
+ * An operator's deny of the author of work only the automatic merge rule approved (PrFacts.authorPause): the PR waits on it, starts
+ * nothing and is not queued, so it leaves a car it is in. Its approval, parts and open question stay as they are (the reducer keeps the
+ * question, I4), and the wait ends when the deny does. A run already claimed and a merge call in flight go on to their end; a task or
+ * request a person asked for runs (queuedHold lets it pass the pause), and a person's approval makes the PR theirs.
+ */
+function authorHold(f: Facts): Next | null {
+  if (f.kind !== "pr" || !f.authorPause || runningWork(f)) return null;
+  const { pushing, readOnly } = f.live;
+  if ((pushing && askedByPerson(pushing.task)) || readOnly.some((t) => askedByPerson(t.task)) || f.row.requests.some(askedByPerson)) return null;
+  return wait(pausedWait(f, f.authorPause), [], AUTHOR_PAUSED);
+}
+
+/** Whether next() holds the PR on its author's deny (authorHold). */
+export const authorPausedNext = (n: Next): boolean => n.type === "wait" && n.wait.kind === "paused" && n.wait.detail.by === "author";
 
 /** Our push the mirror has not seen yet, or a head a run found past the mirror's (common): no new work starts. */
 const mirrorLags = (f: Facts): boolean => f.kind === "pr" && (aheadOfMirror(f) || (f.review.headLeft ?? null) !== null);
@@ -684,7 +705,7 @@ export function nextPr(f: PrFacts): Next {
     return { type: "ask", ask: cannotAsk(f, f.merge.humanRule, humanRuleText(f.merge.humanRule, f.merge.refused?.reason), again), why: `A rule only a person can satisfy: ${f.merge.humanRule}` };
   }
   const paused = f.paused.merge;
-  if (paused) return wait(pausedWait(f, paused), [], paused.by === "breaker" ? `${TRAIN_NAME} off` : `Merging is paused by ${paused.ref}`);
+  if (paused) return wait(pausedWait(f, paused), [], paused.by === "breaker" ? `${TRAIN_NAME} off` : paused.by === "author" ? AUTHOR_PAUSED : `Merging is paused by ${paused.ref}`);
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
@@ -1120,7 +1141,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // paused: the switches pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
-  if (pause && !(asked && pause.by === "switch")) return pausedWait(f, pause);
+  if (pause && !(asked && (pause.by === "switch" || pause.by === "author"))) return pausedWait(f, pause);
   // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since; an
   // incomplete clone: the last run found AutoCraft's clone lacks objects of the commit after a repair, and the head has not moved;
   // missing packages: the last run's toolchain image lacks packages the CI gate installs, and that image has not changed.
@@ -2524,6 +2545,7 @@ function packagesWait(f: Facts, p: { toolchain: string; image: string; packages:
 function pausedWait(f: Facts, p: Pause): PausedWait {
   const at = since(f, "paused", p.ref);
   if (p.by === "limit") return { kind: "paused", ref: p.ref, since: at, until: p.until, detail: { by: "limit", step: p.step } };
+  if (p.by === "author") return { kind: "paused", ref: p.ref, since: at, detail: { by: "author", ...(p.step !== undefined && { step: p.step }) } };
   return { kind: "paused", ref: p.ref, since: at, detail: { by: p.by, step: p.step } };
 }
 

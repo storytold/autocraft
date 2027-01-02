@@ -6,7 +6,7 @@
 import { githubUserId } from "./github/users.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
-import { saveSettings, settingRows } from "./data/control/index.ts";
+import { overrideChanged, saveSettings, settingRows } from "./data/control/index.ts";
 import { clearOverride, loadOverrides, saveOverride } from "./data/access/index.ts";
 import { loadAuthorHistory, loadAuthorIds } from "./data/mirror/index.ts";
 import type { Override } from "./data/access/index.ts";
@@ -176,13 +176,16 @@ export const OVERRIDE_LOGIN = /^[A-Za-z0-9-]{1,39}(\[bot\])?$/;
 
 /**
  * Sets or clears the override of a login. `githubId` is the account the login names now (looked up by the caller): an allow
- * counts only for that account, so it needs one; a deny holds for any account under the login.
+ * counts only for that account, so it needs one; a deny holds for any account under the login. A deny also pauses that author's PRs
+ * that only the automatic merge rule approved (PrFacts.authorPause); the change re-plans them at once (event `override-changed`).
  */
 export async function setOverride(db: Db, login: string, status: "allow" | "deny" | null, note: string | null, by: string, githubId: number | null = null): Promise<void> {
   if (!OVERRIDE_LOGIN.test(login)) throw new Error(`not a GitHub login: ${login}`);
   if (status === "allow" && githubId === null) throw new Error(`${login} is not a GitHub user`);
   if (status === null) await clearOverride(db, login, by);
   else await saveOverride(db, { login, status, note, githubId }, by);
+  // A deny pauses the author's PRs that only the automatic merge rule approved, and its end lets them go on, at once.
+  await overrideChanged(db, login);
 }
 
 function flag(args: string[], name: string): string | undefined {

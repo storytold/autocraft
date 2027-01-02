@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, tookOption, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, ruleWork, changedSinceApproval, startedByPerson, tookOption, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -30,7 +30,7 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadFlakes, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, loadMainCiViews, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import type { EjectSource } from "../merge/train/types.ts";
-import { HOLD_MAX, loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
+import { HOLD_MAX, loadDeniedLogins, loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
 import { answerOf, lastAnswer, refusedByOperator, type RepoLevel } from "../permissions/model.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
@@ -1452,19 +1452,31 @@ const MODEL_KINDS = TASK_KINDS.filter((k) => !HARNESS_KINDS.includes(k));
 export { automatic };
 
 /**
+ * The pause of a PR that is the automatic merge rule's work (ruleWork) whose author (prAuthor: the mirror's, or a carried PR's) is
+ * among the `denied` lower-cased logins (loadDeniedLogins), or undefined. PrFacts.authorPause.
+ */
+export function authorPauseOf(row: ItemRow, author: string | null, denied: ReadonlySet<string>): Pause | undefined {
+  if (!author || !denied.size || !ruleWork(row)) return undefined;
+  return denied.has(author.toLowerCase()) ? { ref: refs.author(author), by: "author" } : undefined;
+}
+
+/**
  * The pause covering each step (design 5.1 paused). The repo's AutoCraft Enabled switch off (`enabled` false) pauses every step of
  * every item, whoever started, approved or asked for it (`by: "disabled"`). The global pipeline switch and the repo's switches pause only automatic
  * work, each step by the repo's switch of its kind (src/core/scope.ts stepSwitch: Review, Fix or Merge, as gates); the repo's merge
  * breaker (its Merge train switched off) and the merge's daily limit pause any merge. A task a person asked for
  * passes the switch pauses of its kind (queuedHold). The global switch's ref is `switch:*`, every repo switch's `switch:<repo>`.
+ * `authorPause` (authorPauseOf): an operator's deny of the author of work only the automatic merge rule approved pauses every step
+ * that no switch pauses, before the breaker and the limit; a task a person asked for passes it too (queuedHold).
  */
-export function pausesOf(o: { row: ItemRow; repo: string; enabled?: boolean; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null }): Partial<Record<TaskKind | "merge", Pause>> {
+export function pausesOf(o: { row: ItemRow; repo: string; enabled?: boolean; gates: RepoGates; pipelineOn: boolean; trips: ReadonlySet<string>; mergeLimit: { until: string } | null; authorPause?: Pause }): Partial<Record<TaskKind | "merge", Pause>> {
   const out: Partial<Record<TaskKind | "merge", Pause>> = {};
   const auto = automatic(o.row);
   for (const step of [...TASK_KINDS, "merge"] as const) {
     if (o.enabled === false) out[step] = { ref: refs.switch(o.repo), by: "disabled", step };
     else if (auto && !o.pipelineOn) out[step] = { ref: refs.switch("*"), by: "switch", step };
     else if (auto && !o.gates[stepSwitch(step)]) out[step] = { ref: refs.switch(o.repo), by: "switch", step };
+    else if (o.authorPause) out[step] = { ...o.authorPause, step };
     // The repo's merge breaker, its Merge train switched off (src/data/control/switch.ts), pauses every merge of the repo.
     else if (step === "merge" && o.trips.has(mergeBreakerKey(o.repo))) out[step] = { ref: refs.breaker("merge", o.repo), by: "breaker", step };
     else if (step === "merge" && o.mergeLimit) out[step] = { ref: refs.limit("merge"), by: "limit", step, until: o.mergeLimit.until };
@@ -2167,7 +2179,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // routes by the row's approver and starter.
   // The outside readings of the PRs approved for merge (ReviewFacts.outside).
   const outsideKeys = prKeys.filter((k) => rowOf(k).goal === "merge" && rowOf(k).approved !== null);
-  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, round] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, outsideReads, round, denied] = await db.together(() => Promise.all([
     one ? pick(one.prs, prKeys) : loadPrMirror(db, prKeys), one ? pick(one.cards, issueKeys) : loadItems(db, issueKeys, "card"), one ? pick(one.impls, implKeys) : loadItems(db, implKeys, "ref"),
     asks ? Promise.resolve(null) : loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
@@ -2189,6 +2201,9 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
     one ? pick(one.outsideReads, outsideKeys) : outsideKeys.length ? loadOutsideReads(db, outsideKeys) : Promise.resolve(new Map<string, OutsideRead>()),
     asks && roundAsks(asks) ? loadFactsRound(db, asks) : Promise.resolve(null),
+    // The authors an operator denied: the automatic merge rule's work of theirs pauses (PrFacts.authorPause). The loaders read them
+    // only for a load that holds such work; the facts statement carries them always.
+    one ? Promise.resolve(one.denied) : prKeys.some((k) => ruleWork(rowOf(k))) ? loadDeniedLogins(db) : Promise.resolve(new Set<string>()),
   ]));
   const upstreams = upstreams0 ?? pick(round?.cards ?? new Map(), upKeys);
   const dependents = round ? pick(round.itemRows, dependentKeys) : dependents0, dependentFiles = round ? pick(round.files, manifestDependentKeys) : dependentFiles0;
@@ -2279,7 +2294,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   return {
     now, nowMs, present, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf,
     prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms: new Map([...perms, ...reviewerLevels]), ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects,
-    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads,
+    reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, denied,
     redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, triesRows, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
     /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
@@ -2485,7 +2500,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     now, nowMs, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf, prs, issues, impls, upstreams,
     checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles,
     dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, outsideReads, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
-    landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks,
+    landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks, denied,
   } = g;
   const out = new Map<string, Facts>();
   // Each toolchain's image now, which a hold on packages a toolchain image lacked compares with (next.ts packagesHeld).
@@ -2600,7 +2615,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const liveTasks = liveOf(liveList);
     const isRedMain = redHeads.has(key);
     const { runner, ownRunners } = itemRoutes(ahead, row, liveTasks, { quiet: quiet.has(key), redMain: isRedMain });
-    const paused = pausesOf({ row, repo: k.repo, enabled: tracked.get(k.repo)?.enabled, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit });
+    const authorPause = authorPauseOf(row, prAuthor(row, prs.get(key)?.item.author), denied);
+    const paused = pausesOf({ row, repo: k.repo, enabled: tracked.get(k.repo)?.enabled, gates: repoGates(tracked.get(k.repo)), pipelineOn: cfg.pipelineEnabled, trips: tripSet, mergeLimit: mergeLimitHit, authorPause });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};
@@ -2799,6 +2815,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, prs.get(key)?.sensitive, now) : {}),
       ...(prs.get(key)?.sensitive.barred.length ? { sensitiveBarred: prs.get(key)!.sensitive.barred } : {}),
+      ...(authorPause && { authorPause }),
       ci,
       review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),

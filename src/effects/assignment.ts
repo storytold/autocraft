@@ -11,8 +11,15 @@ export const worked = (r: Placed): boolean => r.goal !== null && (r.state === "w
 /** The item waits on a person: an open question, a hold or backlog, the author. */
 export const forPerson = (r: Placed): boolean => r.state === "asking" || r.state === "parked" || (r.state === "waiting" && r.wait?.kind === "author");
 
-/** The assignment effect of a reducer step that moved the item from `before` to `after`; null when it changes neither way. */
+/** The item waits on its author's deny (next.ts authorHold): a decision inside AutoCraft, which changes no assignee. */
+const authorPaused = (r: Placed): boolean => r.state === "waiting" && r.wait?.kind === "paused" && r.wait.detail.by === "author";
+
+/**
+ * The assignment effect of a reducer step that moved the item from `before` to `after`; null when it changes neither way, and when
+ * the step starts or ends a pause on the author's deny: the assignees stay as they were until the item's next move.
+ */
 export function assignmentEffect(item: ItemKey, before: Placed | null, after: Placed, at: string): Effect | null {
+  if (authorPaused(after) || (before && authorPaused(before))) return null;
   if (worked(after) && !(before && worked(before))) return { item, as: null, key: `assign:${itemId(item)}:${at}`, kind: "assignment", assign: true };
   if (forPerson(after) && before && worked(before)) return { item, as: null, key: `unassign:${itemId(item)}:${at}`, kind: "assignment", assign: false };
   return null;

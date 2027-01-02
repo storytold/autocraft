@@ -9,7 +9,7 @@ import { PERSON_ONLY } from "../../train/told.ts";
 import { optionalMatcher } from "../../core/optional-checks.ts";
 import type { Answer, Car, Check, Entry, Job, PrRead, Tip, Train, Verdict } from "../../train/types.ts";
 import { freshConfig, loadRepoGuards, loadStageLimits, REPO_SETTINGS, settingKey } from "../control/index.ts";
-import { trainItemRows } from "../item/index.ts";
+import { loadDeniedPrs, trainItemRows } from "../item/index.ts";
 import { countMerges } from "../merge/index.ts";
 
 /** The newest shape of the rows this code can read. */
@@ -99,7 +99,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   const entryAt = (eb: any) => eb.selectFrom("train_entries as e").select(eb.lit(1).as("one")).where("e.repo", "=", repo).whereRef("e.pr", "=", "merge_checks.number").whereRef("e.sha", "=", "merge_checks.head");
   const isOwnPr = (eb: any) => eb.and([eb.exists(entryAt(eb).innerJoin("train_cars as c", (j: any) => j.onRef("c.repo", "=", "e.repo").onRef("c.tip_sha", "=", "e.sha"))), eb.not(eb.exists(entryAt(eb).where("e.state", "=", "landed")))]);
   const all = (query: any, label: string): Promise<R[]> => q.all(query, { label: `train.${label}` });
-  const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, repos, told, successes] = await db.together(() => Promise.all([
+  const [state, entries, cars, numbers, tips, verdicts, jobs, waits, outbox, changed, ended, items, config, guards, limits, landed, repos, told, successes, denied] = await db.together(() => Promise.all([
     all(k.selectFrom("train_state").selectAll().where("repo", "=", repo), "state"),
     all(k.selectFrom("train_entries as e").selectAll().where("e.repo", "=", repo).where((eb: any) => eb.or([
       eb("e.state", "in", LIVE_ENTRY), eb("e.last_car", "in", liveCars().select("train_cars.id")),
@@ -138,6 +138,8 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     // Several cars may have had one PR: a car that is made anew keeps the PR of its commit.
     all(k.selectFrom("merge_checks").select(["number", "head"]).where("repo", "=", repo).where("status", "=", "success").where("final", "=", 0)
       .where((eb: any) => eb.or([eb.and([eb("number", "in", carPrs()), eb("number", "not in", carPrs().where("state", "=", "merged"))]), isOwnPr(eb)])), "successes"),
+    // The PRs whose author an operator denied: an approval of the automatic merge rule's of theirs is not in force (PrFacts.authorPause).
+    loadDeniedPrs(db, repo),
   ]));
   const st = state[0];
   if (st && Number(st.format) > FORMAT) return null;
@@ -166,7 +168,7 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
   for (const { sha, tree } of lines.flatMap((c) => [c.tip, c.base, ...(c.sync ? [c.sync] : [])]))
     if (!stored.has(sha)) stored.set(sha, { sha, tree, pull: NOT_READ, checks: NOT_READ, conflict: NOT_READ, behind: NOT_READ });
   const rowOf = new Map(items.map((r) => [r.item.number, r]));
-  const standing = Object.fromEntries(live.flatMap((e) => { const row = rowOf.get(e.pr); return row ? [[e.id, standingOf(e, row, automaticOff)] as const] : []; }));
+  const standing = Object.fromEntries(live.flatMap((e) => { const row = rowOf.get(e.pr); return row ? [[e.id, standingOf(e, row, automaticOff, denied.has(e.pr))] as const] : []; }));
   const liveTips = new Set(lines.map((c) => c.tip.sha));
   return {
     repo, train, engine: st?.engine ?? null, violation: st?.violation ?? null, seenHead: st?.seen_head ?? null,
@@ -182,19 +184,23 @@ export async function load(db: Db, repo: string, now: number): Promise<Loaded | 
     standing, expected, undelivered: told.length > 0, storedChecks: st?.checks ?? null,
     numbers: Object.fromEntries(numbers.filter((r) => r.train_car !== null).map((r) => [r.train_car, Number(r.id)])),
     notes: Object.fromEntries(numbers.filter((r) => r.train_car !== null).map((r) => [r.train_car, r.summary])),
-    oldCars: numbers.filter((r) => r.train_car === null).length, queue: items.filter((r) => r.mergeQueued), candidates: candidates(items, live, ended, automaticOff),
+    oldCars: numbers.filter((r) => r.train_car === null).length, queue: items.filter((r) => r.mergeQueued), candidates: candidates(items, live, ended, automaticOff, denied),
   };
 }
 
 /** The hold of a PR that only the automatic rule approved, while the repo's Merge switch is off. */
 export const MERGE_OFF = { by: "the Merge switch", note: "Merge is off" };
 
-/** What the item core says of the approval an entry stands for. */
-function standingOf(e: Entry, row: ItemRow, automaticOff: boolean): Rows["standing"][number] {
+/**
+ * What the item core says of the approval an entry stands for. `denied`: an operator denies the PR's author, so an approval of the
+ * automatic merge rule's is not in force: the entry goes out as one whose approval is gone, and quietly (eligible.ts exitOf).
+ */
+function standingOf(e: Entry, row: ItemRow, automaticOff: boolean, denied: boolean): Rows["standing"][number] {
   const { approved, parked } = row;
   // A switch that is off holds the PRs that only the automatic rule approved. The core queues them again once it is on.
   const off = automaticOff && e.approval.how === "rule" ? MERGE_OFF : null;
-  return { hold: off ?? (parked && { by: parked.by, note: parked.kind === "hold" ? "on hold" : "in the backlog" }), approval: row.goal === "merge" && approved ? "stands" : "withdrawn", newer: laterApproval(row, e.sha, e.approval.at) };
+  const approval = row.goal === "merge" && approved ? (denied && approved.login === AUTO_RULE ? "not in force" : "stands") : "withdrawn";
+  return { hold: off ?? (parked && { by: parked.by, note: parked.kind === "hold" ? "on hold" : "in the backlog" }), approval, newer: laterApproval(row, e.sha, e.approval.at) };
 }
 
 /** A stored read with what the item says now, which GitHub does not know. Null: a newer approval has to be compared first. */
@@ -208,14 +214,14 @@ function asItStands(read: PrRead, now: Rows["standing"][number] | undefined): Pr
  * Approved PRs in the core's merge queue, in the order they were queued. One that went out at this commit comes back only once the core
  * queued it again after that, so nothing returns that the core has not decided anew.
  */
-function candidates(items: readonly ItemRow[], live: readonly Entry[], ended: readonly R[], automaticOff: boolean): Candidate[] {
+function candidates(items: readonly ItemRow[], live: readonly Entry[], ended: readonly R[], automaticOff: boolean, denied: ReadonlySet<number>): Candidate[] {
   return items.filter((r) => r.kind === "pr" && !r.parked && r.goal === "merge" && r.approved && r.mergeQueued)
     .toSorted((a, b) => a.mergeQueued!.at.localeCompare(b.mergeQueued!.at) || a.item.number - b.item.number)
     .flatMap((r) => {
       const { head: sha, at: queuedAt } = r.mergeQueued!, approved = r.approved!;
       const pr = r.item.number;
       if (live.some((e) => e.pr === pr && e.sha === sha)) return [];
-      if (automaticOff && approved.login === AUTO_RULE) return [];
+      if ((automaticOff || denied.has(pr)) && approved.login === AUTO_RULE) return [];
       // A conflict that only a person may resolve is there again at the same commit, whatever the core did: it takes a new approval.
       const back = (e: R) => e.state === "out" && Date.parse(isPersonOnly(e) ? approved.at : queuedAt) > Number(e.ended_at);
       if (!ended.filter((e) => Number(e.pr) === pr && e.sha === sha).every(back)) return [];

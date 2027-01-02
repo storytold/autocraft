@@ -2,6 +2,7 @@
 // an open question's inbox) and per repo. Only counts, times and kinds come out: no question text, no item titles.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { notAuthorPaused } from "./author-paused.ts";
 
 export type DecisionLogin = { login: string; count: number; oldestAt: string; kinds: string[]; repos: string[] };
 export type DecisionRepo = { repo: string; count: number; oldestAt: string; kinds: string[] };
@@ -25,7 +26,7 @@ const withKind = (kinds: readonly string[], kind: string): string[] => (kinds.in
  */
 export async function openDecisions(db: Db): Promise<OpenDecisions> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("questions").select(["repo", "kind", "asked_at", "inbox"]).where("state", "=", "open"), { label: "discord.openDecisions" });
+  const rows = await q.all(q.k.selectFrom("questions").select(["repo", "kind", "asked_at", "inbox"]).where("state", "=", "open").where((eb) => notAuthorPaused(eb, "questions.repo", "questions.number")), { label: "discord.openDecisions" });
   const logins = new Map<string, DecisionLogin>();
   const repos = new Map<string, DecisionRepo>();
   for (const r of rows) {
@@ -50,6 +51,6 @@ export type OpenDecision = { id: number; number: number; kind: string; askedAt: 
 export async function openDecisionsOf(db: Db, repo: string): Promise<OpenDecision[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("questions").select(["id", "number", "kind", "asked_at", "inbox"])
-    .where("repo", "=", repo).where("state", "=", "open").orderBy("asked_at").orderBy("id"), { label: "discord.openDecisionsOf" });
+    .where("repo", "=", repo).where("state", "=", "open").where((eb) => notAuthorPaused(eb, "questions.repo", "questions.number")).orderBy("asked_at").orderBy("id"), { label: "discord.openDecisionsOf" });
   return rows.map((r) => ({ id: r.id, number: r.number, kind: r.kind, askedAt: r.asked_at, inbox: inboxOf(r.inbox) }));
 }

@@ -492,8 +492,10 @@ export function eventLine(event: ItemEvent, before: State | null, after: State):
 
 /** The sentence for a re-check or sweep that changed the item's state or wait. */
 export function recheckLine(kind: EventKind, before: State | null, after: State, wait: Wait | null): string {
-  const cause = kind === "sweep" ? "Re-checked by the sweep" : `Re-checked (${kind.replace(/-/g, " ")})`;
-  return `${cause}${wait ? `; now waiting (${wait.kind})` : transition(before, after)}`;
+  // The history names neither an author's override nor the pause it gives: the item's viewers read it too (View.authorPaused).
+  const cause = kind === "sweep" ? "Re-checked by the sweep" : kind === "override-changed" ? "Re-checked" : `Re-checked (${kind.replace(/-/g, " ")})`;
+  const authorPaused = wait?.kind === "paused" && wait.detail.by === "author";
+  return `${cause}${wait ? (authorPaused ? "; now waiting" : `; now waiting (${wait.kind})`) : transition(before, after)}`;
 }
 
 /** The event kinds that always write a history line, even without a state change. */

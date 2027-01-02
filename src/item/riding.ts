@@ -41,6 +41,8 @@ export function ridingOf(original: ItemRow, f: Facts, pushed: boolean, approval:
   if (merge.changesRequested || merge.reviewsUnread || !merge.approverCanWrite || merge.approverUnread) return null;
   if ((f.links?.waitsOn ?? []).some((l) => l.hold && l.state !== "merged")) return null;
   if (ride.approved?.login === AUTO_RULE && f.sensitiveBarred?.includes(ride.head)) return null;
+  // An operator's deny of the author takes the automatic merge rule's version out of its car, as a lost approval does (PrFacts.authorPause).
+  if (ride.approved?.login === AUTO_RULE && f.authorPause) return null;
   const newer = [gh.head, gh.checksHead, f.review.headLeft].filter((h): h is string => !!h && h !== ride.head && !ride.newer.includes(h));
   const asked = said?.parts.filter((n) => !ride.asked.includes(n)) ?? [];
   if (!newer.length && !asked.length && ride.fullReview === row.fullReview) return ride;

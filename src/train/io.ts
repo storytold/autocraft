@@ -18,7 +18,7 @@ export type Rows = Pick<Snapshot, "train" | "entries" | "weights" | "culprits" |
    * approval. GitHub is asked only whether the approver may still write, and whether `newer` contains the entry's commit. An entry
    * without one could not be compared, so its read is unknown.
    */
-  standing: Record<number, { hold: PrRead["hold"]; approval: "stands" | "withdrawn"; newer: string | null }>;
+  standing: Record<number, { hold: PrRead["hold"]; approval: "stands" | "withdrawn" | "not in force"; newer: string | null }>;
   /** The number that people and the item core know each live car by (merge_batches.id), by car id. */
   numbers: Record<string, number>;
   /** An invariant that did not hold: nothing lands until an operator sets the engine again. */
