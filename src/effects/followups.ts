@@ -237,9 +237,14 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   }
   // The files the newest review before the merge did not read, which a person's approval merged as they were.
   const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "fix-check" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
-  if (review?.result?.uncovered?.length) {
-    const u = uncoveredFollowUp(item, review.headAtStart, review.result.uncovered);
-    add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null, "medium");
+  // The batched checks of AutoCraft's own changes since that review (TaskTrigger.checkFrom) stand in for the review before the merge
+  // there, so the files they did not read are filed with it. One that could not read its range (rangeUnread) listed none.
+  const checks = tasks.filter((t) => t.kind === "review" && t.scope === "fix-check" && t.state === "done" && t.outcome !== "failed" && t.trigger.checkFrom !== undefined && !t.result?.rangeUnread && t.id > (review?.id ?? 0) && !!t.result?.uncovered?.length);
+  const unread = [...new Set([...(review?.result?.uncovered ?? []), ...checks.flatMap((t) => t.result?.uncovered ?? [])])];
+  const newest = [...(review ? [review] : []), ...checks].sort((a, b) => b.id - a.id)[0];
+  if (newest && unread.length) {
+    const u = uncoveredFollowUp(item, newest.headAtStart, unread);
+    add(`followup:${itemId(item)}:uncovered:${newest.id}`, u.title, u.body, null, null, "medium");
   }
   void at;
   lows.push(...await lowNotes(db, item, low, byFinding));

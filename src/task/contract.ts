@@ -144,10 +144,21 @@ export type TaskTrigger = {
   /**
    * `fix`: started once outside findings had their fix-ups since the approval (src/task/outside.ts outsideCapped): it changes no
    * file for outside findings, and gives each a reason or a follow-up, a blocking one with its class, which asks a person
-   * (src/item/reduce.ts outsideEnds). Its fix-check carries it too: a reason the check rejects becomes a follow-up, not a part to
-   * make (fixCheckEnds).
+   * (src/item/reduce.ts outsideEnds). Its fix-check carries it too (a fix-check from before the batching, or one queued before
+   * `outsideLastParts`): a reason the check rejects becomes a follow-up, not a part to make (fixCheckEnds).
    */
   outsideLast?: true;
+  /**
+   * With `checkFrom`: the outside parts, of `parts`, that a fix-up carrying `outsideLast` settled. A reason the check rejects for one of
+   * them becomes a follow-up, not a part to make; any other outside part it rejects is planned again (fixCheckEnds).
+   */
+  outsideLastParts?: number[];
+  /**
+   * With `checkFrom`: a push that is no fix-up of parts (a CI fix, a conflict resolution, a `do`, a takeover, a repin) is in the range it
+   * reads, so a finding that names no part may be that push's own and starts at one failed check, not one more than the parts'
+   * (src/item/reduce.ts fixCheckEnds).
+   */
+  otherPushes?: true;
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
   failingTests?: string[];

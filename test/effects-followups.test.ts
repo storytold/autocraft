@@ -361,6 +361,27 @@ async function doneTask(db: Db, followUps: unknown[]): Promise<number> {
   return t.id;
 }
 
+test("the files a batched check of AutoCraft's own changes did not read are filed with those of the review before it", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, []);
+  const done = async (kind: "review", scope: "final" | "fix-check", trigger: TaskTrigger, result: TaskResult): Promise<void> => {
+    const t = await insertTask(db, { item: ITEM, kind, scope, pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "aaa1111" }, AT);
+    await moveTask(db, t.id, ["queued"], { state: "done", at: AT, outcome: "replied", result });
+  };
+  await done("review", "fix-check", { checkFrom: "old" }, { summary: "s", uncovered: ["before.ts"] });
+  await done("review", "final", {}, { summary: "s", uncovered: ["a.ts"] });
+  await done("review", "fix-check", { checkFrom: "x" }, { summary: "s", uncovered: ["b.ts"] });
+  await done("review", "fix-check", { checkFrom: "y" }, { summary: "s", uncovered: ["c.ts"], rangeUnread: true });
+  await done("review", "fix-check", { fixTask: 3 }, { summary: "s", uncovered: ["d.ts"] });
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const body = effects[0]!.kind === "open-issue" ? effects[0]!.body : "";
+  assert.ok(body.includes("`a.ts`") && body.includes("`b.ts`"), body);
+  assert.ok(!body.includes("before.ts") && !body.includes("c.ts") && !body.includes("d.ts"), "a check before the review, one that read nothing, and one before the batching list none");
+  await tdb.close();
+});
+
 test("a low-severity part, task follow-up or post-merge finding is noted, not filed; a medium one is filed with its location", async () => {
   const tdb = await testDatabase();
   const db = await tdb.open({ app: true });

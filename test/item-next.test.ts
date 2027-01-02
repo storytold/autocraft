@@ -2503,6 +2503,23 @@ describe("next(): the pre-merge review and the check of AutoCraft's own changes"
     assert.equal(scopeOf(decide(pr({ row: approved({ parts }), review }))), "fix-check");
   });
 
+  test("a regression part a push do was to make asks nothing before that push's check, and the question of it holds only once it is left", () => {
+    const parts = [{ n: 1, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const, stop: "regression" as const }];
+    const review = { ...covered, fixCheck: { ...fixCheck, parts: [1], doParts: [{ head: "aaa1111", parts: [1] }] } };
+    assert.equal(scopeOf(decide(pr({ row: approved({ parts }), review }))), "fix-check");
+    // Another regression part, or this one once no check waits for it, is asked about before the merge.
+    const other = [...parts, { ...parts[0]!, n: 2, state: "listed" as const }];
+    const asked = decide(pr({ row: approved({ parts: other }), review }));
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "decision", JSON.stringify(asked));
+    const question: Question = {
+      id: 3, item: { repo: REPO, number: 7 }, kind: "decision", text: "Fix first?", recommendation: [], options: [], state: "open", askedAt: NOW,
+      cause: { kind: "decision", head: "aaa1111", taskId: 40, rule: "regression" }, taskId: 40, inbox: [],
+    };
+    assert.equal(causeHolds(question, pr({ row: approved({ parts }), review, question })), false, "a part that waits for the check does not hold the question");
+    assert.equal(causeHolds(question, pr({ row: approved({ parts: other }), review, question })), true);
+    assert.equal(causeHolds(question, pr({ row: approved({ parts }), review: covered, question })), true);
+  });
+
   test("a failed-twice question after a fix-up check found a part not made twice holds while the part is planned", () => {
     const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const, checkFailed: 2 }];
     const question: Question = {
@@ -2626,7 +2643,7 @@ describe("next(): AutoCraft's change for a person's answer to the review's recom
     const first = decide(at(r, [full, answered]));
     assert.ok(!(first.type === "ask" && first.ask.text === rec.text), "the review's recommendation is not asked again after the change it answered");
     assert.ok(first.type === "start-task" && first.task.kind === "review" && first.task.scope === "fix-check" && !first.task.pushes, JSON.stringify(first));
-    assert.deepEqual(first.task.trigger, { fixTask: 11, fixTasks: [11], checkFrom: "aaa1111", parts: [1, 3, 4], doParts: [{ head, parts: [1, 3, 4] }] });
+    assert.deepEqual(first.task.trigger, { fixTask: 11, fixTasks: [11], checkFrom: "aaa1111", parts: [1, 3, 4], doParts: [{ head, parts: [1, 3, 4] }], otherPushes: true });
 
     // The check finds part 3 not made: 1 and 4 are fixed at the push, 3 stays as it was, and the question asks to fix only 3.
     const missed = checked(r, [{ title: "Still drops the last row", detail: "the guard is not there", blocking: true, part: 3 }]);

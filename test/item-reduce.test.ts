@@ -1035,6 +1035,36 @@ test("the one check of several pushes judges each part by the push that was to m
   assert.equal(end({ ...row, goal: "review", approved: null }, [find({ blocking: false, file: "src/a.ts", inPr: true })]).row.parts.length, 4);
 });
 
+test("one check of several pushes plans an outside part again unless its own fix-up changed no file for it, and starts a defect of a non-fix push at one", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const check = (trigger: Task["trigger"]): Task => ({
+    id: 9, item: key(1), kind: "review", scope: "fix-check", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "h4",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const part = (n: number, o: Partial<Part> = {}): Part => ({ n, title: `Part ${n}`, source: "review", blocking: true, state: "fixed", fixedAt: "h2", ...o });
+  const outside = (n: number, taskId: number): Part => part(n, { source: "outside", taskId, state: "dropped", fixedAt: undefined, droppedWhy: "checked elsewhere", outside: { id: `T${n}`, login: "bot", url: null, at: T0, text: "x" } });
+  const find = (o: object): NonNullable<TaskResult["findings"]>[number] => ({ title: "Found", detail: "why", blocking: true, ...o });
+  const end = (r: ItemRow, trigger: Task["trigger"], findings: NonNullable<TaskResult["findings"]>) => applyIntent(r, ended, { facts: null, task: check(trigger), end: { end: "outcome", outcome: "replied", result: { summary: "s", findings } } });
+
+  // Fix-up 5 made its outside finding 1 in a normal round; fix-up 6, past the rounds, changed no file for finding 2.
+  const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h4", parts: [outside(1, 5), outside(2, 6)] });
+  const trigger = { checkFrom: "h1", fixTask: 6, fixTasks: [5, 6], parts: [1, 2], outsideLastParts: [2] };
+  const found = end(row, trigger, [find({ part: 1 }), find({ part: 2, title: "The reason is wrong" })]);
+  assert.deepEqual(found.row.parts.map((p) => [p.n, p.state, p.checkFailed]), [[1, "planned", 1], [2, "listed", undefined]]);
+  // A task queued before the per-part list carries the flag for every outside part.
+  const old = end(row, { checkFrom: "h1", fixTask: 6, fixTasks: [5, 6], parts: [1, 2], outsideLast: true }, [find({ part: 1 })]);
+  assert.equal(old.row.parts[0]?.state, "listed");
+
+  // Part 1 was found not made once and made again; a CI fix is in the same range: its new defect is the first one found, so it is planned.
+  const remade = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h4", parts: [part(1, { checkFailed: 1 })] });
+  const loose = [find({ title: "The CI fix breaks the build", file: "src/a.ts", line: 3 })];
+  const mixed = end(remade, { checkFrom: "h1", fixTask: 7, fixTasks: [6, 7], parts: [1], otherPushes: true }, loose);
+  assert.deepEqual([mixed.row.parts[1]?.state, mixed.row.parts[1]?.checkFailed, mixed.failedTwice], ["planned", 1, undefined]);
+  // Among fix-ups alone it is the next link of the chain and stops.
+  assert.equal(end(remade, { checkFrom: "h1", fixTask: 7, fixTasks: [6, 7], parts: [1] }, loose).failedTwice?.ask.kind, "failed-twice");
+});
+
 test("a final review of an approved PR whose findings AutoCraft fixes itself is not posted; one that leaves something to people is", () => {
   const by = { login: "mira", at: T0, via: "github" as const };
   const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };

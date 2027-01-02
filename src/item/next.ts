@@ -538,7 +538,9 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
   // go first, and the merge waits for the answer.
-  const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];
+  // A part that waits for the check of a push `do` (`judged`) is left out, as from the planned parts: the check below marks it fixed or
+  // says what it lacks, and only then does a regression it still has ask.
+  const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts).filter((p) => !judged.has(p.n)) : [];
   if (regressed.length) return { type: "ask", ask: regressionAsk(f, regressed), why: `The merge waits for a person: its review found ${stopList(regressed)}` };
   // A blocker a fresh check confirmed holds until a person's merge gives a written reason for it, or it is fixed (Part.verify). Only a
   // merge waits for it: goal review asks no merge question, its recommendation goes on below.
@@ -1358,7 +1360,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until a person's merge with a written reason accepts each blocker a fresh check confirmed (Part.verify), or it is fixed or dropped.
         case "verify": return f.row.goal === "merge" && confirmedParts(f.row.parts).length > 0;
         // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
-        case "regression": return personApproved(f.row) && regressionParts(f.row.parts).length > 0;
+        // A part that waits for the check of a push `do` (next() `judged`) does not hold it meanwhile.
+        case "regression": {
+          const judged = new Set(mergeApproved(f.row) && f.kind === "pr" ? f.review.fixCheck?.doParts?.flatMap((d) => d.parts) : []);
+          return personApproved(f.row) && regressionParts(f.row.parts).some((p) => !judged.has(p.n));
+        }
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         // One a refused push asked also ends once that refusal no longer holds, or a yes can carry the PR now and could not before.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null && (c.head === null || (refusedHere(f).some((r) => r.head === c.head) && (carryOffered(f) !== null) === (c.carry === true)));

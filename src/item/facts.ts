@@ -832,9 +832,15 @@ function ownCheckOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
   const batch = finalAgain ? [] : due;
   const inBatch = new Set(batch.map((t) => t.id));
 
+  // A push `do` that answered a recommendation, which no check read, and whose code a review read whole since (the head is read whole, or the
+  // `do`'s push lies under such a head): its check ended unread (rangeUnread), or it lies on no reviewed path to the head. Only its check marks
+  // its parts fixed (src/item/reduce.ts fixCheckEnds), so they are claimed made at its push and the check reads the tree for them.
+  const doClaim = (t: Task): number[] => (answerDo(row, t) && t.outcome === "pushed" && t.pushedHead !== null && (whole.has(head) || readUnder.has(t.pushedHead))
+    ? (t.trigger.parts ?? []).filter((n) => row.parts.some((p) => p.n === n && (p.state === "planned" || p.state === "listed")))
+    : []);
   const claims = tasks.flatMap((t) => {
     if (checked.has(t.id) || inBatch.has(t.id)) return [];
-    const parts = owesCheck(row, t) && t.outcome === "nothing-to-do" ? [...claimed(t), ...outside(t)] : unfixed(t);
+    const parts = t.kind === "do" ? doClaim(t) : owesCheck(row, t) && t.outcome === "nothing-to-do" ? [...claimed(t), ...outside(t)] : unfixed(t);
     return parts.length ? [{ t, parts }] : [];
   }).sort((a, b) => a.t.id - b.t.id);
   const fixCheck = ((): ReviewFacts["fixCheck"] => {
@@ -843,19 +849,26 @@ function ownCheckOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
     // `do` that a later fix-up made, or that a later `do` was to make, is the later push's.
     const made = batch.filter((t) => t.kind === "fix").flatMap((t) => [...(t.trigger.parts ?? []).filter((n) => { const p = row.parts.find((x) => x.n === n); return !p || p.state === "fixed"; }), ...outside(t)]);
     const taken = new Set(made);
-    const doParts = batch.filter((t) => answerDo(row, t)).reverse().flatMap((t) => {
-      const parts = t.trigger.parts!.filter((n) => !taken.has(n));
+    const all = [...batch, ...claims.map((c) => c.t)].sort((a, b) => a.id - b.id);
+    const lastFixes = new Set(all.filter((t) => t.kind === "fix" && t.trigger.outsideLast).map((t) => t.id));
+    const last = row.parts.filter((p) => p.outside !== undefined && p.taskId !== undefined && lastFixes.has(p.taskId)).map((p) => p.n);
+    const doParts = all.filter((t) => answerDo(row, t) && t.outcome === "pushed").reverse().flatMap((t) => {
+      const open = new Set(claims.find((c) => c.t === t)?.parts);
+      const parts = t.trigger.parts!.filter((n) => !taken.has(n) && (!open.size || open.has(n)));
       for (const n of parts) taken.add(n);
       return parts.length ? [{ head: t.pushedHead!, parts }] : [];
     }).reverse();
-    const all = [...batch, ...claims.map((c) => c.t)].sort((a, b) => a.id - b.id);
     return {
       fixTask: (batch.at(-1) ?? claims.at(-1)!.t).id, fixTasks: all.map((t) => t.id),
       checkFrom: batch.length ? newest ?? [...reached].at(-1)! : head,
       parts: [...new Set([...made, ...doParts.flatMap((d) => d.parts), ...claims.flatMap((c) => c.parts)])].sort((a, b) => a - b),
       ...(doParts.length && { doParts }),
-      // The check of a fix-up that changed no file for outside findings plans none of them again (src/item/reduce.ts fixCheckEnds).
-      ...(all.some((t) => t.kind === "fix" && t.trigger.outsideLast) && { outsideLast: true as const }),
+      // The check of a fix-up that changed no file for outside findings plans none of them again (src/item/reduce.ts fixCheckEnds): the
+      // outside parts of those fix-ups alone, so another fix-up's in the same batch are planned again when the check finds them not made.
+      ...(last.length && { outsideLastParts: last }),
+      // A push that is no fix-up of parts (a CI fix, a conflict resolution, a `do`, a takeover, a repin) is in the range: a finding that
+      // names no part may be its own, so it starts at one failed check (fixCheckEnds).
+      ...(batch.some((t) => !ofParts(t)) && { otherPushes: true as const }),
       ...(batch.length && merging && !o.redMain && { finalIfUnread: true as const }),
     };
   })();

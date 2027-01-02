@@ -56,7 +56,7 @@ test("everything AutoCraft pushed since the full read gets one check, which cove
   const r = row({ parts: [fixedPart(1, "b"), { ...fixedPart(2, "b"), state: "listed" }, outsideOf(7, 3, { fixedAt: "c" }), outsideOf(8, 3, { state: "dropped", fixedAt: undefined, droppedWhy: "checked elsewhere" })] });
   const tasks = [full, fix, outside, ci];
   const due = facts(r, "d", tasks);
-  assert.deepEqual(due.fixCheck, { fixTask: 4, fixTasks: [2, 3, 4], checkFrom: "a", parts: [1, 7, 8], finalIfUnread: true });
+  assert.deepEqual(due.fixCheck, { fixTask: 4, fixTasks: [2, 3, 4], checkFrom: "a", parts: [1, 7, 8], otherPushes: true, finalIfUnread: true });
   assert.deepEqual([due.preMerge, due.finalCovered, due.ownChecked], [undefined, true, undefined], "no second review, and no second full read");
 
   const check = task(5, { scope: "fix-check", headAtStart: "d", trigger: due.fixCheck! });
@@ -72,6 +72,28 @@ test("everything AutoCraft pushed since the full read gets one check, which cove
   // A full review after the pushes read them all: their check is no longer due, but for the reason the fix-up gave for part 8.
   const again = facts(r, "d", [...tasks, task(8, { scope: "final", headAtStart: "d" })]);
   assert.deepEqual([again.fixCheck?.parts, again.fixCheck?.checkFrom, again.finalCovered], [[8], "d", true]);
+});
+
+test("the check names the outside parts of the fix-ups that changed no file for them, and whether a push other than a fix-up of parts is in its range", () => {
+  const normal = pushed(2, "fix", "a", "b", { trigger: { parts: [], outsideOnly: true } });
+  const last = pushed(3, "fix", "b", "c", { trigger: { parts: [1], outsideLast: true } });
+  const r = row({ parts: [fixedPart(1, "c"), outsideOf(7, 2, { fixedAt: "b" }), outsideOf(8, 3, { fixedAt: "c" })] });
+  const due = facts(r, "c", [task(1, {}), normal, last]).fixCheck;
+  assert.deepEqual(due, { fixTask: 3, fixTasks: [2, 3], checkFrom: "a", parts: [1, 7, 8], outsideLastParts: [8], finalIfUnread: true });
+  const ci = facts(r, "d", [task(1, {}), normal, last, pushed(4, "ci-fix", "c", "d")]).fixCheck;
+  assert.deepEqual([ci?.outsideLastParts, ci?.otherPushes], [[8], true]);
+});
+
+test("a push do no check read, whose head a review then read whole, is claimed by a check of its parts, which keeps the fix-up back", () => {
+  const answer = pushed(2, "do", "a", "b", { scope: "push", trigger: { questionId: 9, parts: [1] } });
+  const unread = task(3, { scope: "fix-check", headAtStart: "b", trigger: { checkFrom: "a", fixTask: 2, fixTasks: [2], parts: [1], doParts: [{ head: "b", parts: [1] }] }, result: { summary: "", rangeUnread: true } });
+  const final = task(4, { scope: "final", headAtStart: "b" });
+  const r = row({ acceptedHead: "b", parts: [{ n: 1, title: "Part 1", source: "review", blocking: true, state: "planned" }] });
+  assert.deepEqual(facts(r, "b", [task(1, {}), answer, unread, final]).fixCheck, { fixTask: 2, fixTasks: [2], checkFrom: "b", parts: [1], doParts: [{ head: "b", parts: [1] }] });
+  // Its check read the tree: nothing is due any more, and a part it settled is not claimed.
+  const checked = task(5, { scope: "fix-check", headAtStart: "b", trigger: { checkFrom: "b", fixTask: 2, fixTasks: [2], parts: [1], doParts: [{ head: "b", parts: [1] }] } });
+  assert.equal(facts(r, "b", [task(1, {}), answer, unread, final, checked]).fixCheck, undefined);
+  assert.equal(facts({ ...r, parts: [{ ...r.parts[0]!, state: "fixed", fixedAt: "b" }] }, "b", [task(1, {}), answer, unread, final]).fixCheck, undefined);
 });
 
 test("a push that started before the approval and landed after it owes the check; one that landed before it does not, nor does the fix of a merge car", () => {
@@ -406,7 +428,7 @@ test("a push do that answered the review's recommendation owes a fix-check, and 
   const answer = task(2, { kind: "do", scope: "push", pushes: true, outcome: "pushed", headAtStart: "a", pushedHead: "b", trigger: { questionId: 9, parts: [1, 3] } });
   const edges = ownEdges([], [full, answer]);
   const owed = reviewFacts(goalReview, "b", [full, answer], edges);
-  assert.deepEqual(owed.fixCheck, { fixTask: 2, fixTasks: [2], checkFrom: "a", parts: [1, 3], doParts: [{ head: "b", parts: [1, 3] }] });
+  assert.deepEqual(owed.fixCheck, { fixTask: 2, fixTasks: [2], checkFrom: "a", parts: [1, 3], doParts: [{ head: "b", parts: [1, 3] }], otherPushes: true });
   assert.equal(owed.fixedSince, undefined);
   const check = task(3, { scope: "fix-check", headAtStart: "b", trigger: { fixTask: 2, parts: [1, 3], doHead: "b" } });
   const done = reviewFacts(goalReview, "b", [full, answer, check], edges);
@@ -438,7 +460,7 @@ test("a do's owed fix-check ends with a later full review or with its push taken
   // A delta review of the commits after the do's push judges only those commits: the do is still checked.
   const delta = task(3, { scope: "delta", headAtStart: "c", trigger: { from: "b" }, result: { summary: "", accepted: true } });
   const after = { ...goalReview, acceptedHead: "c" };
-  assert.deepEqual(reviewFacts(after, "c", [full, answer, delta], edges).fixCheck, { fixTask: 2, fixTasks: [2], checkFrom: "a", parts: [1, 3], doParts: [{ head: "b", parts: [1, 3] }] });
+  assert.deepEqual(reviewFacts(after, "c", [full, answer, delta], edges).fixCheck, { fixTask: 2, fixTasks: [2], checkFrom: "a", parts: [1, 3], doParts: [{ head: "b", parts: [1, 3] }], otherPushes: true });
   // A full review after it judged the whole head.
   const again = task(4, { scope: "full", headAtStart: "b" });
   assert.equal(reviewFacts(goalReview, "b", [full, answer, again], edges).fixCheck, undefined);

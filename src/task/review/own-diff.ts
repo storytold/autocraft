@@ -1,18 +1,25 @@
 // The PR's own change as the lines it adds and removes, without the context lines and line numbers that a merge of the base branch moves.
 import { createHash } from "node:crypto";
+import { headerPaths } from "./diff.ts";
 
 /** Per file: the header lines that say more than the text (mode, rename, binary) and each hunk's added and removed lines. */
 type Parsed = Map<string, string[]>;
 
 const META = /^(new file mode|deleted file mode|old mode|new mode|rename from|rename to|Binary files|GIT binary patch)/;
 
+/**
+ * The new name of a `diff --git` line, quoted names (non-ASCII paths) read as git writes them; null for any other line. A header whose
+ * names cannot be read gives the text after `diff --git`, so the file is compared under some name and never skipped.
+ */
+const pathOf = (line: string): string | null => (line.startsWith("diff --git ") ? headerPaths(line)?.[1] ?? line.slice("diff --git ".length) : null);
+
 function parse(diff: string): Parsed {
   const out: Parsed = new Map();
   let hunks: string[] | null = null, cur: string[] | null = null;
   const flush = () => { if (cur?.length && hunks) hunks.push(cur.join("\n")); cur = null; };
   for (const line of diff.split("\n")) {
-    const m = /^diff --git a\/.+? b\/(.+)$/.exec(line);
-    if (m) { flush(); hunks = []; out.set(m[1]!, hunks); continue; }
+    const path = pathOf(line);
+    if (path !== null) { flush(); hunks = []; out.set(path, hunks); continue; }
     if (!hunks) continue;
     if (line.startsWith("@@")) { flush(); cur = []; continue; }
     if (!cur) { if (META.test(line)) hunks.push(`# ${line}`); continue; }
@@ -50,8 +57,8 @@ const hasBinary = (diff: string): boolean => /^(Binary files |GIT binary patch)/
  */
 export function changedBinaries(before: string, after: string): string[] {
   const blobs = (diff: string): Map<string, string> => new Map(diff.split(/^(?=diff --git )/m).flatMap((section) => {
-    const path = /^diff --git a\/.+? b\/(.+)$/m.exec(section)?.[1];
-    return path !== undefined && hasBinary(section) ? [[path, /^index [0-9a-f]+\.\.([0-9a-f]+)/m.exec(section)?.[1] ?? ""] as const] : [];
+    const path = pathOf(section.split("\n", 1)[0]!);
+    return path !== null && hasBinary(section) ? [[path, /^index [0-9a-f]+\.\.([0-9a-f]+)/m.exec(section)?.[1] ?? ""] as const] : [];
   }));
   const was = blobs(before), now = blobs(after);
   // Two reads may cut a blob's id at another length.
@@ -63,8 +70,37 @@ export function changedBinaries(before: string, after: string): string[] {
 export const sameOwnDiff = (before: string, after: string): boolean => !hasBinary(before) && !hasBinary(after) && ownDiffKey(before) === ownDiffKey(after);
 
 /**
+ * The paths whose header lines or added and removed lines, in order, differ between two own diffs of one PR: a hunk that the file's earlier
+ * hunks repeat, hunks swapped within a file, and a file only one diff has (a section with only header lines included) are changes too. A
+ * merge of the base branch that leaves the lines as they were changes none (ownDiffKey).
+ */
+export function changedPaths(before: string, after: string): string[] {
+  const was = parse(before), now = parse(after);
+  const key = (hunks: string[] | undefined): string | null => {
+    if (!hunks) return null;
+    const f = fileOf(hunks);
+    return `${f.meta}\0${f.lines.join("\n")}`;
+  };
+  return [...new Set([...was.keys(), ...now.keys()])].filter((path) => key(was.get(path)) !== key(now.get(path)));
+}
+
+/**
+ * What the PR's own diff changed from `before` to `after`: changedHunks, and the files it leaves out although their lines differ
+ * (changedPaths) shown whole, so a change that repeats or moves the PR's own lines reaches the reader. Empty only when the two make the same change
+ * (sameOwnDiff, but for a binary file's content: changedBinaries).
+ */
+export function changedOwn(before: string, after: string): string {
+  const plain = changedHunks(before, after);
+  const shown = new Set(plain.split("\n").flatMap((line) => pathOf(line) ?? []));
+  const left = changedPaths(before, after).filter((path) => !shown.has(path));
+  return left.length ? changedHunks(before, after, left) : plain;
+}
+
+/**
  * What the PR's diff changed from `before` to `after`, as diff text: the hunks of `after` that are not in `before` (with their file headers, which also
- * shows a mode or rename change), then a section of the PR's earlier hunks that `after` no longer has. Empty when nothing changed.
+ * shows a mode or rename change), then a section of the PR's earlier hunks that `after` no longer has. A file in `touched` shows whole: all its
+ * hunks in `after`, and for one `after` no longer has, its header lines marked gone. Empty when no hunk is new and none is lost (changedOwn
+ * also names a repeated or moved one).
  */
 export function changedHunks(before: string, after: string, touched: readonly string[] = []): string {
   const all = new Set(touched);
@@ -85,8 +121,8 @@ export function changedHunks(before: string, after: string, touched: readonly st
     if (all.has(file) || metaOf(was.get(file) ?? []) !== metaOf(now.get(file) ?? [])) block(file, header);
   };
   for (const line of after.split("\n")) {
-    const m = /^diff --git a\/.+? b\/(.+)$/.exec(line);
-    if (m) { endFile(); file = m[1]!; header = [line]; continue; }
+    const path = pathOf(line);
+    if (path !== null) { endFile(); file = path; header = [line]; continue; }
     if (!file) continue;
     if (line.startsWith("@@")) { endHunk(); hunk = [line]; continue; }
     if (hunk.length) hunk.push(line);
@@ -97,7 +133,11 @@ export function changedHunks(before: string, after: string, touched: readonly st
   for (const [path, hunks] of was) {
     const kept = new Set(now.get(path) ?? []);
     const lost = hunks.filter((h) => !h.startsWith("# ") && !kept.has(h));
-    if (lost.length) block(path, [`diff --git a/${path} b/${path}`]).push(...lost.flatMap((h) => ["@@ PR change no longer in the diff @@", ...h.split("\n").map((l) => `(gone) ${l}`)]));
+    // A touched file whose section is gone from `after` is named, with its header lines, though it had no hunk to show.
+    const gone = all.has(path) && !now.has(path)
+      ? ["@@ PR change no longer in the diff @@", ...hunks.filter((h) => h.startsWith("# ")).map((h) => `(gone) ${h.slice(2)}`), ...(hunks.length ? [] : ["(gone) the file's section, with no added or removed line"])]
+      : [];
+    if (lost.length || gone.length) block(path, [`diff --git a/${path} b/${path}`]).push(...gone, ...lost.flatMap((h) => ["@@ PR change no longer in the diff @@", ...h.split("\n").map((l) => `(gone) ${l}`)]));
   }
   const out = [...blocks.values()].flat();
   return out.length ? `${out.join("\n")}\n` : "";

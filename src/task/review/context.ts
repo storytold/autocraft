@@ -13,7 +13,7 @@ import { investigationLines, latestInvestigation } from "../investigate.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { rateLimited } from "../../github/unsent.ts";
 import { mergedVia, splitDiff, type DiffFetcher, type DiffResult, type MergedFetcher } from "./diff.ts";
-import { changedBinaries, changedHunks } from "./own-diff.ts";
+import { changedBinaries, changedOwn } from "./own-diff.ts";
 import { baseRefOf } from "./base-ref.ts";
 import { recordLiveBase } from "../../merge/base.ts";
 import { carFixDiff, landedVersionDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
@@ -113,7 +113,7 @@ export async function ownDelta(db: Db, task: Task, from: string, to: string, dep
   const own = await deps.ownDiffs(task.item.repo, task.item.number, base, from, to);
   if (!own.ok) return { from, to, unseparated: own.error };
   const binaries = changedBinaries(own.before, own.after);
-  return { from, to, base, delta: changedHunks(own.before, own.after), ...(binaries.length && { binaries }) };
+  return { from, to, base, delta: changedOwn(own.before, own.after), ...(binaries.length && { binaries }) };
 }
 
 /**
@@ -194,7 +194,9 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
 /**
  * The end of a batched fix-check (TaskTrigger.checkFrom) that needs no model call, or null when it runs. What AutoCraft changed cannot
  * be told apart from the rest of the PR: the check ends unread (TaskResult.rangeUnread) where the final review can read the whole change
- * in its place (TaskTrigger.finalIfUnread). It was read, is empty, and no part waits to be judged: there is nothing to check.
+ * in its place (TaskTrigger.finalIfUnread). It was read, is empty (no file's lines or header lines differ, in order, and no binary file's
+ * content: a line the PR already had, added again elsewhere, or hunks moved within a file are changes), and no part waits to be judged:
+ * there is nothing to check.
  */
 async function ownCheckEnd(db: Db, task: Task, deps: ReviewContextDeps): Promise<RunEnd | null> {
   const from = task.trigger.checkFrom, head = task.headAtStart;
@@ -222,7 +224,7 @@ export async function landedBeyond(db: Db, task: Task, deps: ReviewContextDeps, 
   // Against the base branch that review read (TaskTrigger.reviewedBase), not the one the mirror holds now: a PR moved since has no
   // such diff, and the whole merged change is reviewed.
   const at = await (deps.prDiffAt ?? prDiffOrGit)(task.item.repo, task.item.number, reviewed, task.trigger.reviewedBase ?? await deps.baseRef(db, task) ?? undefined);
-  return at.ok ? changedHunks(at.text, merged) : null;
+  return at.ok ? changedOwn(at.text, merged) : null;
 }
 
 /**

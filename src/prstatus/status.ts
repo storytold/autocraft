@@ -21,7 +21,7 @@ export type StatusText = { line: string; body: string };
  * What the item does with its parts, for their labels: `fix`, the parts the open question's fix commands name (for a fix-up, every
  * planned part and every listed one without a placement: it leaves a part that belongs upstream to its follow-up); `merges`, a yes
  * to it merges; `approved`, the item is approved for merge (mergeApproved); `fixing`, AutoCraft works through its planned parts: it
- * is approved and open, and no question about a fix that stopped is asked. Plain data, so a Discord result carries it (one stored
+ * is approved and open, and no question that holds the work is open (a proposal holds none). Plain data, so a Discord result carries it (one stored
  * before has no `fixing`).
  */
 export type PartsShown = {
@@ -69,7 +69,10 @@ export function partsShown(v: Pick<View, "item" | "kind" | "state" | "goal" | "p
     }
   }
   const approved = v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null;
-  const stopped = v.question?.kind === "failed-twice" || v.question?.kind === "cannot";
+  // Any open question stops AutoCraft's own work (src/item/next.ts common), so nothing is being fixed while one is open: a decision
+  // that leaves the fix to the author (the Fix switch off), a failed fix, a blocker. Only a proposal, the router's reading of an unclear
+  // message, holds nothing.
+  const stopped = v.question !== null && v.question.proposal !== true;
   const fixing = approved && !stopped && v.state !== "merged" && v.state !== "closed" && v.state !== "parked";
   return { fix, approved, merges: runs.some((c) => c.word === "merge"), ...(fixing && { fixing: true as const }), unfiled };
 }

@@ -673,6 +673,27 @@ test("the check of AutoCraft's own changes ends with no model call only when its
   assert.deepEqual([it.row.parts, it.effects.length], [r.parts, 0]);
 });
 
+test("the check of AutoCraft's own changes runs when they only repeat or move the PR's lines, or touch a file of a quoted name", async () => {
+  const db = {} as Db;
+  const run = async (before: string, after: string) => {
+    const r = await reviewBeforeRun(db, batched({ parts: [] }), deps({ ownDiffs: async () => ({ ok: true, before, after }) }));
+    return "end" in r ? "ended" : r.task.scope;
+  };
+  const hunk = (at: number, ...lines: string[]) => `@@ -${at} +${at} @@\n${lines.join("\n")}\n`;
+  const sec = (path: string, ...hunks: string[]) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${hunks.join("")}`;
+  const flush = "+  await flush();";
+  assert.equal(await run(sec("src/a.ts", hunk(1, flush)), sec("src/a.ts", hunk(1, flush))), "ended", "the same change ends it");
+  assert.equal(await run(sec("src/a.ts", hunk(1, flush)), sec("src/a.ts", hunk(1, flush), hunk(20, flush))), "fix-check", "a line the PR already added, added again elsewhere");
+  assert.equal(await run(sec("src/a.ts", hunk(1, "+one"), hunk(9, "+two")), sec("src/a.ts", hunk(1, "+two"), hunk(9, "+one"))), "fix-check", "hunks swapped");
+  const empty = "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n";
+  assert.equal(await run(empty + sec("src/a.ts", hunk(1, flush)), sec("src/a.ts", hunk(1, flush))), "fix-check", "an empty file that is gone");
+  const quoted = (...hunks: string[]) => `diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n+++ "b/caf\\303\\251.txt"\n${hunks.join("")}`;
+  assert.equal(await run(quoted(hunk(1, flush)), quoted(hunk(1, flush))), "ended", "a quoted name alone changes nothing");
+  assert.equal(await run(quoted(hunk(1, flush)), quoted(hunk(1, flush), hunk(20, flush))), "fix-check", "the first file has a quoted name");
+  const read = await reviewKind.context(db, batched({ parts: [] }), deps({ ownDiffs: async () => ({ ok: true, before: sec("src/a.ts", hunk(1, flush)), after: sec("src/a.ts", hunk(1, flush), hunk(20, flush)) }), tasksOf: async () => batch }));
+  assert.ok(read.files[0]?.text.includes("src/a.ts") && read.files[0].text.split(flush).length === 3, "the model reads the file's hunks");
+});
+
 test("a batched check keeps a non-blocking finding in a file the PR changes, to fix before the merge", () => {
   const input: SessionInput = { task: batched(), item: { title: "Guard empty rows", body: "", comments: [] }, diff: small, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null };
   const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "s", findings: [

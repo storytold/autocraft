@@ -2105,12 +2105,15 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
  * listed again as a follow-up and the merge goes on; any other asks failed-twice about the fix, a question that holds while such a
  * part stays planned (next.ts causeHolds). A finding that restates a targeted part (its title, file and line) names it. A finding that
  * names no part is a defect of the changes' own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
- * than the parts the check targeted, so a chain of such parts stops at the second link. So is a non-blocking one in a file the PR changes
+ * than the parts the check targeted, so a chain of such parts stops at the second link; with a push that is no fix-up of parts in the
+ * range (TaskTrigger.otherPushes) it may be that push's own first defect, and starts at one. So is a non-blocking one in a file the PR changes
  * (`Finding.inPr`), planned as recommended, on a PR approved for merge only: elsewhere it is left out. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
  * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way; one a person dropped stays dropped.
  * The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none again: a finding that names one
- * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
+ * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link. One
+ * check reads several fix-ups: only the outside parts of those carrying the flag (TaskTrigger.outsideLastParts) go so, the others are
+ * planned again; a check queued before that field has the flag for all its outside parts.
  * The parts of a push `do` that answered a recommendation (TaskTrigger.doParts) go by a rule of their own: one no finding names is fixed
  * at that `do`'s push; one a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
@@ -2128,7 +2131,9 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   if (loose.length) {
     // A part a check added is itself checked once its fix-up is made: a chain of loose findings counts one more `checkFailed` at
     // each link, so the second link stops as a part found not made twice does.
-    const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
+    // When a push that is no fix-up of parts (a CI fix, a conflict resolution, a `do`) is in the range, the finding may be that push's
+    // own, found for the first time, whatever the targeted parts failed before (TaskTrigger.otherPushes).
+    const depth = task.trigger.otherPushes ? 1 : 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
     const had = new Set(row.parts.map((p) => p.n));
     addFindings(row, task, { ...result, findings: loose });
     row.parts = row.parts.map((p) => {
@@ -2163,7 +2168,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
     // The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none of them again: one it
     // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
-    if (p.outside && task.trigger.outsideLast) {
+    if (p.outside && (task.trigger.outsideLastParts ? task.trigger.outsideLastParts.includes(p.n) : task.trigger.outsideLast)) {
       if (p.state !== "dropped" && p.state !== "fixed") return p;
       return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
     }

@@ -50,7 +50,7 @@ An item merges when a maintainer approved it, its code is accepted, no blocking 
 
 ## Post-merge review
 
-When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, a model reviews the pull request before the merge, beside CI, and the merge waits for it. After the merge a review runs only when the merge landed more than the head that review read, or when no such review covered the head. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it, with no change by AutoCraft after, gets no such review.
+A pull request the automatic rule approved gets a review of its whole change before the merge, beside CI, and the merge waits for it. On one a person approved, the check of what AutoCraft changed after the approval reads those changes in its place, and the merge waits for that check. After the merge a review runs only when the merge landed more than the head that review or check covered, or when neither covered the head. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it, with no change by AutoCraft after, gets no such review.
 
 ## What needs a person
 

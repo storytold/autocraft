@@ -1384,9 +1384,10 @@ export type ReviewFacts = {
    * with: everything AutoCraft changed from `checkFrom`, the last head a review read whole, to the head, in one go. `fixTasks`: the
    * tasks whose work no check read yet, oldest first; `fixTask`, the newest that pushed; `parts`, every part and outside part they were
    * to make or settled; `doParts`, those of them a push `do` that answered a recommendation (TaskTrigger.questionId) was to make, by the
-   * head it pushed; `outsideLast`, one of the fix-ups carried it. `finalIfUnread`: TaskTrigger.finalIfUnread.
+   * head it pushed; `outsideLastParts`, of those the outside parts settled by a fix-up that carried TaskTrigger.outsideLast; `otherPushes`,
+   * a push that is no fix-up of parts (a CI fix, a conflict resolution, a `do`) is in the range. `finalIfUnread`: TaskTrigger.finalIfUnread.
    */
-  fixCheck?: { fixTask: number; fixTasks: number[]; checkFrom: string; parts: number[]; doParts?: { head: string; parts: number[] }[]; outsideLast?: true; finalIfUnread?: true };
+  fixCheck?: { fixTask: number; fixTasks: number[]; checkFrom: string; parts: number[]; doParts?: { head: string; parts: number[] }[]; outsideLastParts?: number[]; otherPushes?: true; finalIfUnread?: true };
   /**
    * A PR approved for merge holds a change of AutoCraft's that check cannot read: no head read whole lies under the head through own
    * pushes and accepted delta reviews, or its own diff could not be read. The final review is due again, whatever reviews are done.
@@ -2123,7 +2124,7 @@ export type View = {
    * `planFeedback`: the question of a planned issue's plan (`planned` and planQuestion): text that is no command changes the
    * plan at once, with no model reading it.
    */
-  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true; planFeedback?: true } | null;
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; proposal?: true; carries?: true; planFeedback?: true } | null;
   parts: Part[];
   /** Open outside findings at the head no fix-up works through before the merge (ItemRow.outsideLeft); absent for none. */
   outsideLeft?: NonNullable<ItemRow["outsideLeft"]>;

@@ -342,6 +342,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     question: question ? {
       id: question.id, askedAt: question.askedAt, kind: question.kind, text: question.text, yesRuns: yes, yesLine: yesText(question), options: question.options,
       ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
+      ...(proposalOf(question) ? { proposal: true as const } : {}),
       ...(question.cause.kind === "cannot" && question.cause.carry ? { carries: true as const } : {}),
       ...(planned && planQuestion(question) ? { planFeedback: true as const } : {}),
     } : null,

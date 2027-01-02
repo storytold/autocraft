@@ -189,9 +189,11 @@ test("on a PR approved for merge the comment says what became of each finding: b
   assert.match(text({}), /\*\*2\*\* Finding 2 \(fixed in abcdef1\)/);
   const unapproved = text({ goal: "review", people: { ...base.people, approvedBy: null } });
   assert.ok(!unapproved.includes("being fixed") && /Finding 2 \(fixed\)/.test(unapproved), unapproved);
-  // Nothing fixes it while a question names it or asks about the fix that stopped, or once the PR merged.
-  const question = (kind: "recommendation" | "failed-twice", yesRuns: Command[]): View["question"] => ({ id: 1, askedAt: "2026-12-01T00:00:00Z", kind, text: "?", yesRuns, yesLine: "", options: [] });
-  for (const stopped of [{ question: question("recommendation", [{ word: "fix", parts: [1] }]) }, { question: question("failed-twice", []) }, { state: "merged" as const }]) assert.ok(!text(stopped).includes("being fixed"));
+  // Nothing fixes it while a question names it or any other question holds the work (a decision that names no fix, such as the Fix switch
+  // being off), or once the PR merged; a proposal holds nothing.
+  const question = (kind: "recommendation" | "failed-twice" | "decision", yesRuns: Command[]): View["question"] => ({ id: 1, askedAt: "2026-12-01T00:00:00Z", kind, text: "?", yesRuns, yesLine: "", options: [] });
+  for (const stopped of [{ question: question("recommendation", [{ word: "fix", parts: [1] }]) }, { question: question("failed-twice", []) }, { question: question("decision", []) }, { state: "merged" as const }]) assert.ok(!text(stopped).includes("being fixed"));
+  assert.match(text({ question: { ...question("recommendation", [])!, proposal: true } }), /\*\*1\*\* Finding 1 \(being fixed\)/);
   const outside = part(3, { source: "outside", outside: { id: "T", login: "bot", url: null, at: "2026-12-01T00:00:00Z", text: "x" } });
   assert.match(text({ parts: [outside] }), /from bot; being fixed/);
 });
