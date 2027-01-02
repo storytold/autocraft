@@ -7,8 +7,11 @@ export type Answer<T> = { is: "known"; value: T } | { is: "refused"; reason: str
 
 /** The only nine reasons that take an entry out. */
 export type ExitReason = "held" | "closed" | "draft" | "changes requested" | "approval gone" | "base changed" | "superseded" | "conflict" | "culprit";
-/** `failure` is set for a culprit: the commit and the signature it went out for, and who named it. */
-export type Exit = { reason: ExitReason; evidence: string; failure: { sha: string; signature: string; source: Verdict["source"] } | null };
+/**
+ * `failure` is set for a culprit: the commit and the signature it went out for, and who named it. `quiet`: the PR is told nothing of it
+ * (an approval of the automatic merge rule's that an operator's deny of the author holds back: a decision inside AutoCraft).
+ */
+export type Exit = { reason: ExitReason; evidence: string; failure: { sha: string; signature: string; source: Verdict["source"] } | null; quiet?: true };
 
 /** One approval of one PR at one commit. Only state, carId, rode, out and cleared ever change; "landed" and "out" are final. */
 export type Entry = {
@@ -208,7 +211,8 @@ export type PrRead = {
   hold: { by: string; note: string } | null;
   /** The newest standing one by someone who may write to the repository. */
   changesRequested: { by: string; at: number } | null;
-  approval: "stands" | "withdrawn" | "dismissed" | "approver lost access";
+  /** `not in force`: the automatic merge rule's approval, whose author an operator denies on the Contributors page (PrFacts.authorPause). */
+  approval: "stands" | "withdrawn" | "dismissed" | "approver lost access" | "not in force";
   newerApproval: { sha: string; containsThis: Answer<boolean> } | null;
   commitExists: Answer<boolean>; inDefault: Answer<boolean>;
   /** The head of the default branch that `inDefault` speaks of, and the newest one that was read not to have the commit. */

@@ -486,6 +486,11 @@ function waitDraft(wait: Wait): Draft {
         return said(t("Paused: the {toolchain} build image ({image}) lacks packages the repo's CI gate installs ({packages}), and build pods cannot install packages; ends when the toolchain's image changes.", vars),
           t("Paused: the {toolchain} build image lacks {packages}", vars), t("Paused: the build image lacks packages the repo's CI gate installs ({packages})", vars));
       }
+      // An operator's deny of the author (PrFacts.authorPause): only operators and maintainers read the line and head (View.authorPaused);
+      // the public form is the plain waiting one, which names neither the author nor the deny.
+      if (wait.detail.by === "author") {
+        return said(t("Automatic work is paused for this author; ends when an operator clears the override or allows the author, or a person approves the merge."), t("Automatic work is paused for this author"), t("Waiting"));
+      }
       if (wait.detail.by === "dry-run") {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));

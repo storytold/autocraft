@@ -328,6 +328,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     headline: headline(said),
     public: publicLine(said),
     delayed: row.state === "waiting" && row.wait ? delayed(row.wait, o.now, o.ciMedianMs) : false,
+    ...(authorPausedRow(row) && { authorPaused: true as const }),
     goal: row.goal,
     fullReview: row.fullReview,
     weight: row.weight,
@@ -359,6 +360,9 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     history: history.map((h) => ({ at: h.at, kind: h.kind, actor: h.actor, line: h.line })),
   };
 }
+
+/** The row waits on its author's deny (PausedWait `by: "author"`, next.ts authorHold): View.authorPaused. */
+export const authorPausedRow = (row: Pick<ItemRow, "state" | "wait">): boolean => row.state === "waiting" && row.wait?.kind === "paused" && row.wait.detail.by === "author";
 
 export function labelOf(row: ItemRow): ViewLabel {
   switch (row.state) {

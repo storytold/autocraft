@@ -1,8 +1,8 @@
 // The item core's re-checks for control writes (design 2.6): a repo or the global switch, a breaker, a daily limit, a source
-// size limit. Each
+// size limit, an author's Contributors override. Each
 // re-runs the items paused on it (wait `paused`). The item core is loaded on first use: it reads these modules itself.
 import type { Db } from "../../db/index.ts";
-import type { RecheckEvent } from "../../item/contract.ts";
+import { refs, type RecheckEvent } from "../../item/contract.ts";
 import { wakeWaitingLanes } from "../merge/lanes.ts";
 
 async function send(db: Db, events: RecheckEvent[]): Promise<void> {
@@ -59,4 +59,13 @@ export async function sourceLimitChanged(db: Db, repos: string[]): Promise<void>
 export async function limitsChanged(db: Db, steps: string[]): Promise<void> {
   const at = new Date().toISOString();
   await send(db, [...new Set(steps)].map((step): RecheckEvent => ({ kind: "limit-changed", ref: `limit:${step}`, at, keys: [{ kind: "paused", ref: `limit:${step}` }] })));
+}
+
+/**
+ * The Contributors override of `login` was set, changed or cleared: the PRs of that author that are the automatic merge rule's work
+ * are planned again at once, so a deny pauses them (PrFacts.authorPause) and its end lets them go on, without waiting for each
+ * item's next wake.
+ */
+export async function overrideChanged(db: Db, login: string): Promise<void> {
+  await send(db, [{ kind: "override-changed", login, at: new Date().toISOString(), keys: [{ kind: "paused", ref: refs.author(login) }] }]);
 }

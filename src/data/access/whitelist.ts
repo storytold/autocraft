@@ -21,6 +21,21 @@ export async function loadOverrides(db: Db, logins: Login[] | "all"): Promise<Ma
   return out;
 }
 
+/**
+ * The logins an operator denied on the Contributors page, lower-cased: a deny holds for every account under the login, so no account
+ * id is read. The statement of loadDeniedLogins, for a statement that carries it as a column (src/data/item/facts-query.ts).
+ */
+export const deniedLoginsQuery = (db: Db) => queryDb(db).k.selectFrom("main.whitelist_overrides").select("login").where("status", "=", "deny");
+
+/** deniedLoginsQuery's rows as the set of lower-cased logins. */
+export const deniedLoginsFrom = (rows: readonly { login: string }[]): Set<string> => new Set(rows.map((r) => String(r.login).toLowerCase()));
+
+/** The lower-cased logins with a deny override (the automatic merge rule's work of theirs pauses: PrFacts.authorPause). 1 statement. */
+export async function loadDeniedLogins(db: Db): Promise<Set<string>> {
+  const q = queryDb(db);
+  return deniedLoginsFrom(await q.all(deniedLoginsQuery(db), { label: "access.deniedLogins" }));
+}
+
 /** Every override, for the Contributors page. */
 export async function listOverrides(db: Db): Promise<OverrideRow[]> {
   const q = queryDb(db);

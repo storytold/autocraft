@@ -17,6 +17,8 @@ import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
+import { notAuthorPaused } from "./author-paused.ts";
+export { loadDeniedItems, loadDeniedPrs, notAuthorPaused } from "./author-paused.ts";
 export { openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision, type OpenDecisions } from "./decisions.ts";
 export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type ExtraRead, type PartRead } from "./facts-context.ts";
 export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
@@ -675,6 +677,25 @@ export async function reviewedPrs(db: Db, prs: readonly ItemKey[]): Promise<Set<
   return out;
 }
 
+/**
+ * The open PRs of `logins` (the mirror's author or a carried PR's, in any letter case) that are the automatic merge rule's work
+ * (item/contract.ts ruleWork: approved by the rule, or with no approval started by it): what an override change of those logins re-plans
+ * (event `override-changed`), each with its author lower-cased. 1 statement, however many PRs.
+ */
+export async function ruleItemsOfAuthors(db: Db, logins: readonly string[]): Promise<{ item: ItemKey; login: string }[]> {
+  if (!logins.length) return [];
+  const q = queryDb(db);
+  const lower = [...new Set(logins.map((l) => l.toLowerCase()))];
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .select((eb) => ["s.repo", "s.number", eb.fn.coalesce(kx.jsonText(db, eb.ref("s.carried_from"), "$.author"), "i.author").as("author")]).where("s.kind", "=", "pr").where(kx.inList(db, "s.state", ["merged", "closed"], "text", true))
+    .where((eb) => eb.or([eb("s.approved_by", "=", AUTO_RULE), eb.and([eb("s.approved_by", "is", null), eb("s.started_by", "=", AUTO_RULE)])]))
+    .where((eb) => eb.or([
+      kx.inList(db, eb.fn("lower", [kx.jsonText(db, eb.ref("s.carried_from"), "$.author")]), lower),
+      eb.and([eb("s.carried_from", "is", null), kx.inList(db, eb.fn("lower", ["i.author"]), lower)]),
+    ])).orderBy("s.repo").orderBy("s.number"), { label: "item.ruleItemsOfAuthors" });
+  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, login: String(r.author ?? "").toLowerCase() }));
+}
+
 /** Which unstarted items may get a first status comment: those opened after `since` (the release) and the `backfill` set. */
 export type UnstartedScope = { since: string; backfill: readonly ItemKey[] };
 
@@ -1001,7 +1022,9 @@ export async function openQuestionsForMany(db: Db, logins: readonly string[]): P
   if (!logins.length) return out;
   const q = queryDb(db);
   const needles = [...new Set(logins)].map((l) => `%${kx.likeEscape(JSON.stringify(l))}%`);
-  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => eb.or(needles.map((n) => kx.like(db, "inbox", eb.val(n), "\\")))).orderBy("id"));
+  // An item that waits on its author's deny keeps its question, off the inbox until the pause ends.
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => eb.or(needles.map((n) => kx.like(db, "inbox", eb.val(n), "\\"))))
+    .where((eb) => notAuthorPaused(eb, "questions.repo", "questions.number")).orderBy("id"));
   for (const x of rows.map((r) => questionOf(r as QuestionDbRow))) for (const l of logins) if (x.inbox.includes(l)) out.get(l)!.push(x);
   return out;
 }

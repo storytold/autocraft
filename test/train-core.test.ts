@@ -217,6 +217,17 @@ test("each known reason takes the entry out, and the car is built again without 
   }
 });
 
+test("an approval of the automatic merge rule's that an author's deny holds back takes the entry out and tells its PR nothing", () => {
+  const told = (change: Partial<PrRead>) => {
+    const s = oneCar(3, ["runs"]);
+    s.prs[2] = known(read(2, change));
+    const acts = step(s);
+    return { out: outs(acts), told: pick(acts, "tell").filter((act) => act.row.pr === 102).length };
+  };
+  assert.deepEqual(told({ approval: "not in force" }), { out: [[2, "approval gone"]], told: 0 });
+  assert.deepEqual(told({ approval: "withdrawn" }), { out: [[2, "approval gone"]], told: 1 }, "a withdrawn approval is told");
+});
+
 test("a conflict takes an entry out only when nothing can resolve it", () => {
   const input = { on: "main0", sync: null, entries: [1, 2], probe: null, resolutions: [] };
   const met = (personOnly: boolean): Built => ({ tip: commit("x"), base: commit("main0"), sync: null, pin: null, placed: [], contained: [], conflicts: [{ entry: 2, key: "k", personOnly }] });

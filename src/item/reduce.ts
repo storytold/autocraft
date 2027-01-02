@@ -19,7 +19,7 @@ import { carFixesOf, loadEndedReads, resolutionBranches, type EndedReads } from 
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type LateRead, type PrefetchShare, type Preload } from "./facts.ts";
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, isChat, judgesOnly, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, authorPausedNext, causeHolds, failedTwiceAsk, isChat, judgesOnly, keptBeside, mergePauseOf, newOwnFailure, next, placeStands, outsideReadEffect } from "./next.ts";
 import { answersQuestion, applyCommands, approverOutOn, expandAnswer, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { askedOf, landedOf, ridesOn, ridingOf, type PersonAsk } from "./riding.ts";
@@ -65,6 +65,8 @@ export type ReduceDeps = {
   itemsInStates: typeof itemData.itemsInStates;
   /** Items with an open question of one kind: new code re-checks failed-twice questions, whose own-fault tries it releases. */
   itemsWithOpenQuestion: typeof itemData.itemsWithOpenQuestion;
+  /** The open PRs of some authors that are the automatic merge rule's work (an `override-changed` re-check plans them again). */
+  ruleItemsOfAuthors: typeof itemData.ruleItemsOfAuthors;
   waitsDue: typeof itemData.waitsDue;
   eventApplied: typeof itemData.eventApplied;
   insertEventLine: typeof itemData.insertEventLine;
@@ -147,7 +149,7 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, lockItemRowsApplied: itemData.lockItemRowsApplied, guardItemRows: itemData.guardItemRows, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow, loadItemRows: itemData.loadItemRows,
-  itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
+  itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, ruleItemsOfAuthors: itemData.ruleItemsOfAuthors, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
@@ -340,12 +342,18 @@ async function chooseItems(db: Db, parts: readonly RecheckPart[], mains: Readonl
   // A layer whose check passes again ends the infra-repeats questions on it, except one marked `retried`: the task gets one more try.
   const cannotOf = of((e) => e.kind === "health-changed" && ((e.layer === "harness" && e.healthy) || !!e.recovered));
   const keys = [...keyed.flatMap((p) => p.event.keys), ...(released.length ? INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })) : [])];
-  const [waiting, asking, failedTwice, cannot, due] = await db.together(() => Promise.all([
+  // An author's override changed: every open PR of theirs that is the automatic merge rule's work takes the full step, so a deny
+  // pauses them at once, whatever they wait on (next.ts authorHold), and its end lets those waiting on it go on.
+  const overrides = of((e) => e.kind === "override-changed");
+  const loginOf = (e: RecheckEvent): string | null => (e.kind === "override-changed" ? e.login.toLowerCase() : null);
+  const authors = [...new Set(overrides.flatMap((p) => loginOf(p.event) ?? []))];
+  const [waiting, asking, failedTwice, cannot, due, ruled] = await db.together(() => Promise.all([
     keys.length ? d.itemsWaitingOn(db, keys) : [],
     repos.length ? d.itemsInStates(db, ["asking"], { repos }) : [],
     released.length ? d.itemsWithOpenQuestion(db, "failed-twice") : [],
     cannotOf.length ? d.itemsWithOpenQuestion(db, "cannot") : [],
     Promise.all(timed.map(async (p) => ({ p, items: await d.waitsDue(db, o.dueBy ?? p.event.at, { ...(o.after !== undefined && { after: o.after }) }) }))),
+    authors.length ? d.ruleItemsOfAuthors(db, authors) : [],
   ]));
   const out = new Map<string, Chosen>();
   // An item re-checked for another reason than its wait's key (a question's cause, new code, the red-main PR) takes the full step.
@@ -370,6 +378,8 @@ async function chooseItems(db: Db, parts: readonly RecheckPart[], mains: Readonl
   for (const [p, item] of mains) add(item, p, null);
   for (const item of failedTwice) for (const p of released) add(item, p, null);
   for (const item of cannot) for (const p of cannotOf) add(item, p, null);
+  // Each event's own author's PRs, by the author the row names (the carried PR's, else the mirror's); one statement reads all of them.
+  for (const { item, login } of ruled) for (const p of overrides) if (loginOf(p.event) === login) add(item, p, null);
   return [...out.values()];
 }
 
@@ -3068,7 +3078,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
     // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
     const beside = keptBeside(facts, n);
-    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside && !askedBeside) {
+    // An author's deny pauses the PR where it was: its open question stays, off the lists of what waits on maintainers, and is asked
+    // again when the pause ends if its cause still holds (next.ts authorHold).
+    const authorPaused = authorPausedNext(n);
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside && !askedBeside && !authorPaused) {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
       // A person's push since it was asked moved the head it was asked at (ReviewFacts.personPush): a new head arrived.
       const q = facts.question;

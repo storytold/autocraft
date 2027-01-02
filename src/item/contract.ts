@@ -249,7 +249,7 @@ export type WaitRefs = {
   author: `login:${string}`;
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
-  paused: `switch:${string}` | `breaker:${string}` | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}` | `author:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
   infra: HealthLayer;
 };
@@ -283,6 +283,11 @@ export const refs = {
    * toolchain's image (src/build/envs.ts updateEnv) re-checks it.
    */
   packages: (repo: string) => `packages:${repo}` as const,
+  /**
+   * `author:<login>`, lower-cased: an operator's deny of the author on the Contributors page pauses the PRs only the automatic merge
+   * rule approved (PrFacts.authorPause); a change of the login's override re-checks it (event `override-changed`).
+   */
+  author: (login: string) => `author:${login.toLowerCase()}` as const,
   task: (id: number) => `task:${id}` as const,
 };
 
@@ -357,7 +362,13 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 /** `until` only for a limit, and always there (design I7): a switch or breaker pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "disabled"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "disabled"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}` | `author:${string}`>; until?: never })
+  /**
+   * Work only the automatic merge rule approved (or its automatic review), whose author an operator denied on the Contributors page
+   * (PrFacts.authorPause): no task starts, it joins no car and does not merge. Ends when the override is cleared or set to allow, or
+   * a person approves it; no time ends it. Only operators and maintainers see what it waits for (View.authorPaused).
+   */
+  | (WaitBase<"paused", { by: "author"; step?: string }> & { ref: `author:${string}`; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
@@ -417,7 +428,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
-  paused: { waitsFor: "A switch, breaker or limit that covers this work, a source over the repo's size limit, a commit AutoCraft's clone lacks objects of, or a toolchain image that lacks packages the repo's CI gate installs", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head; for an incomplete clone, a move of the head; for missing packages, a change of the toolchain's image", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit or of a toolchain image (event or the 10-minute sweep)", delayedAfter: "until" },
+  paused: { waitsFor: "A switch, breaker or limit that covers this work, a source over the repo's size limit, a commit AutoCraft's clone lacks objects of, a toolchain image that lacks packages the repo's CI gate installs, or an operator's deny of the author of work only the automatic merge rule approved", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head; for an incomplete clone, a move of the head; for missing packages, a change of the toolchain's image; for a denied author, the override cleared or set to allow, or a person's approval", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit, of a toolchain image or of the author's override (event or the 10-minute sweep)", delayedAfter: "until" },
   backoff: { waitsFor: "A failure backoff", endsOn: "The time", recheck: "The time coming due", delayedAfter: "until" },
   infra: { waitsFor: "A layer of AutoCraft that is unhealthy or misconfigured", endsOn: "Its health check passes after the task's last failure and its backoff has ended; for AutoCraft's own fault, a deploy", recheck: "A health check of the layer; the backoff's end; every 60 minutes", delayedAfter: 0 },
 };
@@ -1179,7 +1190,9 @@ export type PodFacts = {
  */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker" | "disabled"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}` | `author:${string}`>; by: "switch" | "breaker" | "disabled"; step?: string; until?: never }
+  /** The author's deny on the Contributors page, over work only the automatic merge rule approved (PrFacts.authorPause). */
+  | { ref: `author:${string}`; by: "author"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
@@ -1503,7 +1516,7 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
 }
 
 /** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
-export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "goal" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "goal" | "weight" | "approved" | "started" | "redMain"> & { wait: (Pick<Wait, "kind"> & { ref?: string }) | null };
 
 /** The other commit of a pull request that was approved or queued after the approval of `sha` at `approvedAt` (ms), or null. */
 export function laterApproval(row: Pick<ItemRow, "mergeQueued" | "approved">, sha: string, approvedAt: number): string | null {
@@ -1573,6 +1586,14 @@ export const automatic = (row: Pick<ItemRow, "approved" | "started">): boolean =
   const by = [row.started, row.approved].filter((b) => b !== null);
   return by.length > 0 && by.every((b) => b.login === AUTO_RULE);
 };
+
+/**
+ * Work whose merge approval is the automatic merge rule's or, with no approval, the rule's automatic review: what an operator's deny of
+ * the author pauses (PrFacts.authorPause). A person's approval (`merge`, `… and merge`, `take`, a yes to the merge question) makes it
+ * theirs; a person's `review` alone leaves the rule's approval in place, so only the work they asked for runs.
+ */
+export const ruleWork = (row: Pick<ItemRow, "kind" | "approved" | "started">): boolean =>
+  row.kind === "pr" && (row.approved !== null ? row.approved.login === AUTO_RULE : row.started?.login === AUTO_RULE);
 
 export function personOf(row: Pick<ItemRow, "approved" | "started">): string | null {
   return [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
@@ -1781,6 +1802,12 @@ export type PrFacts = FactsBase & {
   sensitiveSince?: string;
   /** The heads of the PR at which the check found reasons, also when the PR has another head now (sensitive_answers `barred`). */
   sensitiveBarred?: readonly string[];
+  /**
+   * The PR is the automatic merge rule's work (ruleWork) and an operator denied its author (the mirror's, or a carried PR's) on the
+   * Contributors page, in any letter case and for any account under the login: the pause every step of it gets (pausesOf). next()
+   * holds it there while no run is claimed and nothing live or requested is a person's. Absent for any other PR.
+   */
+  authorPause?: Pause;
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
   /** The person's work queued after their `update` (TaskTrigger.afterUpdate), by the update's key; absent: none waits. */
@@ -2031,6 +2058,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.
+ * - `override-changed`: `{ kind: "paused", ref: "author:<login>" }` (lower-cased); the reducer also re-plans every open PR of that
+ *   author (the mirror's or a carried PR's, in any letter case) that is the automatic merge rule's work (ruleWork), so a deny holds at once.
  * - `time-due`: the items `waitsDue` returns (backoff, paused with a limit, infra at its `until` and every INFRA_RECHECK_MS); no keys.
  */
 /** What re-checks the items that wait for a car or ride in it. */
@@ -2057,6 +2086,8 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }
   | { kind: "github-budget"; ref: Exclude<WaitRefs["github"], `item:${string}`> }
+  /** An operator set, changed or cleared the Contributors override of `login`: that author's PRs only the automatic merge rule approved are planned again. */
+  | { kind: "override-changed"; login: string }
   | { kind: "time-due" }
 );
 
@@ -2094,6 +2125,11 @@ export type View = {
   public: string;
   /** The wait is past its bound (WAIT_TABLE). */
   delayed: boolean;
+  /**
+   * The item waits on its author's deny (PausedWait `by: "author"`). Only operators and maintainers of the repo see `line` and `headline`
+   * for it; every public surface, and any other reader, shows `public`, the plain waiting form, and writes nothing to GitHub or Discord for it.
+   */
+  authorPaused?: true;
   goal: Goal | null;
   fullReview: boolean;
   weight: number;

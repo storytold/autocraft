@@ -9,7 +9,7 @@ import type { RepoGuard, TripRow } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botGhName, botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
-import { itemsWithPending, loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
+import { itemsWithPending, loadDeniedItems, loadItemRow, loadItemRows, loadSensitive } from "../data/item/index.ts";
 import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -196,6 +196,9 @@ type MemberRefused = Refused & { number?: number };
 /** The code of a refused push of a PR that still has its place in the merge queue: it leaves it once the item heard of the change. */
 export const STILL_QUEUED = "still-queued";
 
+/** The refusal of a merge only the automatic merge rule approved whose author an operator denies: it names neither. */
+const ruleApprovalText = (name: string): string => `${name}: the automatic merge rule's approval does not hold now`;
+
 /** The code of a refused merge of the automatic rule's that a switch pauses: it may land once the switch is on again. */
 export const SWITCH_OFF = "switch-off";
 
@@ -207,9 +210,9 @@ export const SWITCH_OFF = "switch-off";
  */
 async function storedMerges(db: Db, repo: string, members: readonly LandMember[]): Promise<{ as: Identity[]; passed: (LandMember & { rides: boolean })[]; refusal: MemberRefused | null; rows: ReadonlyMap<string, ItemRow> }> {
   const refs = members.map((m) => ({ repo, number: m.number }));
-  const [coreOn, off, rows, gate, ejections, released, sensitive] = await db.together(() => Promise.all([
+  const [coreOn, off, rows, gate, ejections, released, sensitive, denied] = await db.together(() => Promise.all([
     loadCoreOn(db), trainBreak(db, repo), loadItemRows(db, refs), loadRepoGuards(db, [repo]).then((g) => g.get(repo)),
-    loadEjectionsAt(db, members.map((m) => ({ repo, number: m.number, head: m.head }))), loadReleasedHeads(db, refs), loadSensitive(db, refs),
+    loadEjectionsAt(db, members.map((m) => ({ repo, number: m.number, head: m.head }))), loadReleasedHeads(db, refs), loadSensitive(db, refs), loadDeniedItems(db, refs),
   ]));
   const as: Identity[] = [];
   if (gate?.disabled) return { as, passed: [], refusal: { refused: `${repo}: ${repoDisabledText(repo)}`, code: "repo-disabled" }, rows };
@@ -228,6 +231,9 @@ async function storedMerges(db: Db, repo: string, members: readonly LandMember[]
     // Nor does it land a head whose content check found what a person looks at first, before the item's own step heard of it too, and
     // also when the head rides in its car after a push.
     if (row.approved?.login === AUTO_RULE && sensitive.get(itemId({ repo, number: m.number }))?.barred.includes(m.head)) return { refused: `${name}: ${short(m.head)} changes what a person looks at first` };
+    // Nor while an operator denies the author (PrFacts.authorPause), read now as the approver's access is: the PR leaves its car as
+    // one whose approval is gone. The words name neither the author's override nor the pause.
+    if (row.approved?.login === AUTO_RULE && denied.has(itemId({ repo, number: m.number }))) return { refused: ruleApprovalText(name) };
     // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
     // later ejection at the same head holds it again.
     const key = `${name}@${m.head}` as const;
@@ -360,7 +366,7 @@ export type TrainMember = { number: number; head: string; approvedAt: number; ne
  */
 export async function guardTrain(db: Db, repo: string, land: readonly TrainMember[], automatic: boolean): Promise<GuardedLand | Refused> {
   const items = land.map(({ number }) => ({ repo, number }));
-  const [gates, rows, pending] = await db.together(() => Promise.all([trainGates(db, repo), loadItemRows(db, items), itemsWithPending(db, repo)]));
+  const [gates, rows, pending, denied] = await db.together(() => Promise.all([trainGates(db, repo), loadItemRows(db, items), itemsWithPending(db, repo), loadDeniedItems(db, items)]));
   const refusal = trainRefusal(gates, repo, automatic);
   if (refusal) return refusal;
   for (const { number, head, approvedAt, newer } of land) {
@@ -368,6 +374,7 @@ export async function guardTrain(db: Db, repo: string, land: readonly TrainMembe
     const row = rows.get(itemId(item)), name = shownRef(repo, number);
     if (row?.parked) return { refused: `${name}: held by ${row.parked.by}` };
     if (row?.goal !== "merge" || !row.approved) return { refused: `${name}: not approved for merge` };
+    if (row.approved.login === AUTO_RULE && denied.has(itemId(item))) return { refused: ruleApprovalText(name) };
     if (pending.has(number)) return { refused: `${name}: an event of it is not handled yet` };
     const later = laterApproval(row, head, approvedAt);
     if (later !== null && later !== newer) return { refused: `${name}: approved at ${short(later)} since` };

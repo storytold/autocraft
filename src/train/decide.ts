@@ -86,6 +86,8 @@ function takeOut(v: View): boolean {
 function putOut(v: View, entry: Entry, exit: Exit): void {
   v.leaving.add(entry.id);
   v.acts.push({ do: "out", entry: entry.id, exit, why: exit.evidence });
+  // A quiet exit writes nothing on the PR: the item core queues it again when what held it ends.
+  if (exit.quiet) return;
   const back = ["held", "closed", "draft"].includes(exit.reason) ? "It comes back when that ends." : "A new approval brings it back.";
   tell(v, `out:${entry.id}`, entry.pr, `Taken out of the merge train (${exit.reason}): ${exit.evidence}\n${back}`, exit.evidence);
 }

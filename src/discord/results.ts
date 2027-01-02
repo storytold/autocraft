@@ -313,7 +313,10 @@ export class ThreadResults {
     const refs = [...new Map(follows.flatMap((f) => f.items).map((i) => [shortKey(i), i])).values()];
     const seen = await glances(db, refs);
     const fresh = (f: Follow, i: ItemRef): boolean => !posts.has(dc.followPostKey({ targetHash: f.targetHash, repo: i.repo, number: i.number }));
-    const due = new Set(refs.map(shortKey).filter((k) => this.#pending.has(k) || this.#sig.get(k) !== seen.get(k)?.sig));
+    // An item that waits on its author's deny is not due for that: the pause writes nothing to Discord (View.authorPaused), and the
+    // signature it had before stays, so its end posts only what changed since. A target built for another item shows it as waiting.
+    const paused = (k: string): boolean => !!seen.get(k)?.v?.authorPaused;
+    const due = new Set(refs.map(shortKey).filter((k) => this.#pending.has(k) || (!paused(k) && this.#sig.get(k) !== seen.get(k)?.sig)));
     for (const f of follows) for (const i of f.items) if (fresh(f, i)) due.add(shortKey(i));
     for (const k of [...this.#sig.keys()]) if (!seen.has(k)) this.#sig.delete(k);
     if (!due.size) return;
@@ -344,7 +347,7 @@ export class ThreadResults {
         for (const i of items) pending.add(shortKey(i));
       }
     }
-    for (const k of due) { const g = seen.get(k); if (g) this.#sig.set(k, g.sig); }
+    for (const k of due) { const g = seen.get(k); if (g && !g.v?.authorPaused) this.#sig.set(k, g.sig); }
     this.#pending = pending;
   }
 

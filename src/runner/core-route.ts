@@ -961,15 +961,21 @@ const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteC
 type SwitchedRepo = Pick<TrackedRepo, "on" | "fix" | "merge"> & Partial<Pick<TrackedRepo, "enabled">>;
 
 /**
- * Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for
+ * Of `queued`, those no switch or author's deny pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for
  * the task (besideAsk), heaviest item first, then the oldest task.
  */
 function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, SwitchedRepo>, pipelineEnabled: boolean): QueuedRouteCand[] {
+  const asked = (task: Task): boolean => !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   const switchedOff = (task: Task, row: RouteRow): boolean => tracked.get(task.item.repo)?.enabled === false ||
-    (automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !repoGates(tracked.get(task.item.repo))[stepSwitch(task.kind)]));
+    (automatic(row) && !asked(task) && (!pipelineEnabled || !repoGates(tracked.get(task.item.repo))[stepSwitch(task.kind)])) ||
+    // An item that waits on its author's deny (next.ts authorHold) runs only what a person asked for.
+    (authorPausedRow(row) && !asked(task));
   const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || routesNow(row) || besideAsk(task, row)));
   return cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
 }
+
+/** The item waits on its author's deny (PausedWait `by: "author"`) as last reduced. */
+const authorPausedRow = (row: RouteRow): boolean => row.state === "waiting" && row.wait?.kind === "paused" && !!row.wait.ref?.startsWith("author:");
 
 /** The item works or waits for a runner as last reduced: its queued pushing task routes. */
 const routesNow = (row: RouteRow): boolean => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner");
