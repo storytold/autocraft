@@ -73,7 +73,7 @@ export class TrainWrites {
     return "refused" in got ? refused(got.refused) : known(got);
   }
   private async landing(entries: readonly Entry[]): Promise<Answer<GuardedLand>> {
-    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha, approvedAt: entry.approval.at, newer: this.rows.standing[entry.id]?.newer ?? null })), entries.some(isAutomatic));
+    const got = await guardTrain(this.reach.db, this.rows.repo, entries.map((entry) => ({ number: entry.pr, head: entry.sha, approvedAt: entry.approval.at, newer: this.rows.standing[entry.id]?.newer ?? null, automatic: isAutomatic(entry) })), entries.some(isAutomatic));
     return "refused" in got ? refused(got.refused) : known(got);
   }
   /** What a person approved is told also in a repo whose automatic work is off. */
