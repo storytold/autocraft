@@ -189,7 +189,8 @@ function requestNext(f: Facts, request: TaskSpec): Next {
  * task goes on through the checks after it ("live": the mirror's lag, then liveDecision), and with no pushing task live their
  * first request starts now when nothing holds it (the mirror's lag, the items it waits for, the update it was asked after). After
  * a person's push the question is asked again at the new head when its cause still holds (pushedAgain); a cause keyed to the old
- * head no longer holds (causeHolds). Anything else, AutoCraft's own work above all, stays `asking` until the answer.
+ * head no longer holds (causeHolds). A content question whose reasons changed is asked again with the current ones (reasonsChanged).
+ * Anything else, AutoCraft's own work above all, stays `asking` until the answer.
  */
 function besideQuestion(f: Facts, q: Question): Next | "live" {
   const asking: Next = { type: "done", state: "asking", why: `Question ${q.id} (${q.kind}) is open and its cause holds` };
@@ -202,7 +203,7 @@ function besideQuestion(f: Facts, q: Question): Next | "live" {
     const n = request ? holdNext(f) ?? requestNext(f, request) : null;
     if (n?.type === "start-task") return { ...n, why: `${n.why}, beside question ${q.id}` };
   }
-  return (f.kind === "pr" ? pushedAgain(f, q) : null) ?? asking;
+  return (f.kind === "pr" ? reasonsChanged(f, q) ?? pushedAgain(f, q) : null) ?? asking;
 }
 
 /** The opening sentence pushedAgain gives a question it asks again; an earlier one is replaced, not stacked. */
@@ -219,6 +220,17 @@ function pushedAgain(f: PrFacts, q: Question): Next | null {
   const said = `Since this was asked, ${p.login}'s ${p.kind} task pushed ${short(p.to)}; the head is now ${short(f.github.head)}. `;
   const ask: Ask = { kind: q.kind, text: `${said}${q.text.replace(PUSHED_SINCE, "")}`, recommendation: q.recommendation, options: q.options, cause: q.cause, inbox: q.inbox };
   return { type: "ask", ask, why: `${p.login}'s ${p.kind} task (task ${p.taskId}) pushed ${short(p.to)} after question ${q.id} was asked, and its cause still holds` };
+}
+
+/**
+ * The open content question (isContentQuestion) asked again with the reasons the check gives now, when they are not the ones it names.
+ * Null while they are the same, also after AutoCraft's own update of the branch, and while the check has no answer.
+ */
+function reasonsChanged(f: PrFacts, q: Question): Next | null {
+  if (!isContentQuestion(q)) return null;
+  const reasons = sensitiveNow(f);
+  if (!Array.isArray(reasons) || !reasons.length || q.text.replace(PUSHED_SINCE, "") === sensitiveText(q.cause.head ?? f.github.head, reasons)) return null;
+  return sensitiveNext(f, reasons);
 }
 
 /**
@@ -482,10 +494,10 @@ export function nextPr(f: PrFacts): Next {
   // whose landing is refused until the answer is there, for SENSITIVE_HOLD_MS at most, since the cars above wait with it. Any other PR
   // waits here and does not join.
   const placed = queuedHead(f.row) === head;
-  const sensitive = sensitiveSays(f, placed && f.merge.batch?.head === head);
+  const sensitive = sensitiveNow(f);
   const sensitiveUnread = sensitive === undefined || Array.isArray(sensitive) ? null : sensitiveUnreadNext(f, sensitive, placed);
   if (sensitiveUnread && !mergePauseOf(sensitiveUnread)) return sensitiveUnread;
-  if (Array.isArray(sensitive) && sensitive.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
+  if (Array.isArray(sensitive) && sensitive.length) return sensitiveNext(f, sensitive);
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
     const undone = f.review.ownPushUndone;
@@ -719,6 +731,12 @@ export function nextPr(f: PrFacts): Next {
 export function sensitiveSays(f: PrFacts, inCar: boolean): PrFacts["sensitive"] {
   const earlier = f.sensitiveEarlier;
   return !Array.isArray(f.sensitive) && earlier && (earlier.length || inCar) ? earlier : f.sensitive;
+}
+
+/** What the check says of the PR's head now (sensitiveSays): in a car only while the PR is queued at the head its car holds. */
+function sensitiveNow(f: PrFacts): PrFacts["sensitive"] {
+  const head = f.github.head;
+  return sensitiveSays(f, queuedHead(f.row) === head && f.merge.batch?.head === head);
 }
 
 /**
@@ -1306,6 +1324,14 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   // pushed since it was asked (ReviewFacts.personPush): that push is a new head too, though AutoCraft made it.
   const personPushed = f.kind === "pr" && f.review.personPush !== undefined && f.review.personPush.at > question.askedAt;
   if (f.kind === "pr" && c.head && f.github.head !== c.head && (!f.review.headAccepted || personPushed)) return false;
+  // A content question, also one stored with no rule: until the goal is no longer a merge, the approval goes, or the check answers at
+  // the head with no reasons. No answer, not read yet or a failed read, ends nothing; nor does a person's approval that took the rule's
+  // over without answering (`take`, `batch and fix`): the check is not read for it, and the question waits for someone's answer.
+  if (isContentQuestion(question)) {
+    if (f.kind !== "pr" || f.row.goal !== "merge" || !f.row.approved) return false;
+    const reasons = sensitiveNow(f);
+    return !Array.isArray(reasons) || reasons.length > 0;
+  }
   switch (c.kind) {
     case "recommendation": {
       // The router's reading of an unclear message holds at the head it was read at, until the item ends or is held; a newer
@@ -2059,7 +2085,6 @@ function regressionAsk(f: PrFacts, parts: readonly Part[]): Ask {
   };
 }
 
-/** A write-maintainer decides a rule-approved PR whose head the rule may not merge: merge it in their name, release or close it. */
 /** The rule reason of changed files a review did not read, naming the first of them. */
 export const UNCOVERED_REASON = "has changed files its review did not read";
 const UNCOVERED_NAMED = 10;
@@ -2068,14 +2093,34 @@ function uncoveredReason(files: readonly string[]): string {
   return `${UNCOVERED_REASON} (${files.slice(0, UNCOVERED_NAMED).join(", ")}${more > 0 ? ` and ${more} more` : ""})`;
 }
 
+/** The fixed opening of sensitiveAsk's text, which also tells a content question stored with no rule (isContentQuestion). */
+const SENSITIVE_OPENING = "The automatic merge rule approved this pull request, but it does not merge its head ";
+const sensitiveText = (head: string, reasons: readonly string[]): string => `${SENSITIVE_OPENING}${short(head)}: ${reasons.join("; ")}. Merge it?`;
+
+/**
+ * Whether the question is the one the sensitive-content check's reasons ask (sensitiveNext): by its rule, or, stored before the rule was
+ * written, by a decision at a head with no task and no rule whose words are sensitiveAsk's.
+ */
+function isContentQuestion(q: Question): boolean {
+  const c = q.cause;
+  if (c.kind !== "decision") return false;
+  return c.rule === "content" || (c.rule === undefined && c.taskId === null && c.head !== null && q.text.replace(PUSHED_SINCE, "").startsWith(SENSITIVE_OPENING));
+}
+
+/** The question of a rule-approved head whose sensitive-content check found `reasons`. */
+function sensitiveNext(f: PrFacts, reasons: string[]): Next {
+  return { type: "ask", ask: sensitiveAsk(f, reasons), why: `The automatic rule does not merge this head: ${reasons.join("; ")}` };
+}
+
+/** A write-maintainer decides a rule-approved PR whose head the rule may not merge: merge it in their name, release or close it. */
 function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
   const merge: Command = { word: "merge", fullReview: false };
   return {
     kind: "decision",
-    text: `The automatic merge rule approved this pull request, but it does not merge its head ${short(f.github.head)}: ${reasons.join("; ")}. Merge it?`,
+    text: sensitiveText(f.github.head, reasons),
     recommendation: [merge],
     options: [{ label: "Merge", commands: [merge] }, { label: "Release", commands: [{ word: "release" }] }, { label: "Close", commands: [{ word: "close" }] }],
-    cause: { kind: "decision", head: f.github.head, taskId: null },
+    cause: { kind: "decision", head: f.github.head, taskId: null, rule: "content" },
   };
 }
 

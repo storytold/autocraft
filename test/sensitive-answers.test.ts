@@ -249,6 +249,48 @@ test("a check that fails beside the diff leaves the car like any other, and asks
   assert.deepEqual(await w.db.prepare("SELECT state FROM questions WHERE repo = 'app' AND number = 1").all(), [{ state: "withdrawn" }]);
 });
 
+const SIZE = ["changes 26,584 lines, ignoring whitespace and line endings, over the automatic rule's cap of 400"];
+type AskedRow = { id: number; state: string; text: string; cause: string };
+const questions = async (w: World): Promise<AskedRow[]> => await w.db.prepare("SELECT id, state, text, cause FROM questions WHERE repo = 'app' AND number = 1 ORDER BY id").all() as AskedRow[];
+
+for (const stored of ["with its rule", "without a rule, as before the rule was written"] as const) {
+  test(`a content question stored ${stored} ends once the check answers with no reasons, and the PR goes back to the queue`, async () => {
+    const { w, github, recheck } = await ruleCar();
+    github.says = found(SIZE);
+    assert.equal((await recheck(1)).state, "asking");
+    const [asked] = await questions(w);
+    const { rule, ...bare } = JSON.parse(asked!.cause) as { rule?: string };
+    assert.equal(rule, "content");
+    if (stored !== "with its rule") await w.db.prepare("UPDATE questions SET cause = ? WHERE id = ?").run(JSON.stringify(bare), asked!.id);
+    assert.equal((await recheck(2)).state, "asking", "it stands while the reasons do");
+
+    github.says = found([]);
+    assert.equal((await recheck(13)).mergeQueued?.head, HEAD);
+    assert.deepEqual((await questions(w)).map((q) => [q.id, q.state]), [[asked!.id, "withdrawn"]]);
+  });
+}
+
+test("a content question stays open while the head cannot be read again, and then names the reasons the check gives now, once", async () => {
+  const { w, github, recheck } = await ruleCar();
+  github.says = found(SIZE);
+  await recheck(1);
+  const [asked] = await questions(w);
+  github.says = LIMITED;
+  assert.equal((await recheck(13)).state, "asking");
+  assert.equal(github.reads, 2, "the answer expired and the head was read again");
+  assert.deepEqual((await questions(w)).map((q) => [q.id, q.state]), [[asked!.id, "open"]], "a failed read ends nothing");
+
+  github.says = found(README);
+  assert.equal((await recheck(14)).state, "asking");
+  const now = await questions(w);
+  assert.deepEqual(now.map((q) => q.state), ["withdrawn", "open"]);
+  assert.ok(now[1]!.text.includes(README[0]!) && !now[1]!.text.includes(SIZE[0]!), now[1]!.text);
+  await recheck(15);
+  await recheck(26);
+  assert.equal(github.reads, 4, "the same reasons were read once more");
+  assert.deepEqual(await questions(w), now, "the same reasons ask nothing new");
+});
+
 test("only failures of the diff itself count toward its question", async () => {
   const { github, recheck } = await ruleCar();
   for (const [min, says, state] of [[1, { error: "HTTP 502" }, "waiting"], [3, { error: "HTTP 502" }, "waiting"], [9, { diffError: "too large" }, "waiting"], [25, { diffError: "too large" }, "waiting"], [41, { diffError: "too large" }, "asking"]] as const) {
