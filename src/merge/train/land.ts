@@ -6,7 +6,9 @@
 // compare-and-swap. A car that does not merge cleanly lets the highest green car below it that does land first; it is rebuilt on the new
 // head once no car below it is left to land (outside.ts acceptOutside). A car whose base the default branch no longer holds (a rewind)
 // is rebuilt on it, and a tip the branch holds already is recorded as landed. A car still at the head fast-forwards as above. A lone PR whose green head, with the
-// train empty, descends from main's tip (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A PR does
+// train empty, has main's tip on its first-parent history (or, in a repo of the second kind, merges cleanly onto it) lands with no new run. A head
+// that merged main but has it only as a later parent (a back-merge) never fast-forwards main, which would put the branch's own history on main's first-parent
+// chain: in a repo of the second kind it lands through a merge commit with main first, in a repo of the first kind it goes into a car built on main's head. A PR does
 // not land when a writer's changes-requested review holds it or its approver has no write access to the repo, both read live right
 // before the push. A member pushed to while in its car lands at its car head, the version that was approved and tested; its PR stays
 // open with the newer commits (riding.ts). A member merged by hand at its car head (by-hand.ts, repos of the second kind) is on the default branch already: the
@@ -130,7 +132,10 @@ function lowerGreen(cars: readonly Car[], from: number, green: ReadonlySet<numbe
 
 /**
  * A car of one: the queue's first PR not in `gone` (`<n>@<head>`: ejected or landed in this pass), when the train is empty, its head
- * descends from `mainHead` (in a repo that does not require up-to-date branches: merges cleanly onto it) and its CI there is green.
+ * has `mainHead` on its first-parent history (in a repo that does not require up-to-date branches: merges cleanly onto it, and a head
+ * that has `mainHead` only as a later parent lands through a merge commit) and its CI there is green. In a repo that requires
+ * up-to-date branches a head that has `mainHead` only as a later parent (a back-merge) is no car of one (`none`): it goes into a car
+ * built on `mainHead`, with a new run.
  */
 export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string, gone: ReadonlySet<string> = new Set()): Promise<LandPlan> {
   const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
@@ -148,6 +153,14 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
     try {
       if (!(await ctx.git.hasCommit(mainHead))) await ctx.git.fetchMain(ownerOf(ctx.repo), ghNameOf(ctx.repo), await branchOf(ctx.db, ctx.repo));
       if ((await ctx.git.mergeTree(mainHead, head)) === null) return { kind: "none" };
+    } catch (e) {
+      ctx.log(`  ${ctx.repo}#${first.item.number}: could not be checked against the default branch: ${String((e as Error).message ?? e).slice(0, 160)}`);
+      return { kind: "none" };
+    }
+  } else if (strictOf(ctx)) {
+    // A strict landing fast-forwards directly to `head`; reject back-merges that would invert main's first-parent chain.
+    try {
+      if (!(await onFirstParent(ctx.git, mainHead, head))) return { kind: "none" };
     } catch (e) {
       ctx.log(`  ${ctx.repo}#${first.item.number}: could not be checked against the default branch: ${String((e as Error).message ?? e).slice(0, 160)}`);
       return { kind: "none" };
@@ -206,10 +219,18 @@ async function mergedInto(ctx: PassCtx, stack: readonly Car[], mainHead: string)
   return -1;
 }
 
+/** Whether `ancestor` lies on `tip`'s first-parent history (throws when git cannot tell). */
+async function onFirstParent(git: Pick<PassCtx["git"], "git">, ancestor: string, tip: string): Promise<boolean> {
+  if (ancestor === tip) return true;
+  const r = await git.git(["rev-list", "--first-parent", "--parents", `${ancestor}..${tip}`]);
+  if (r.code !== 0) throw new Error(r.stderr);
+  return r.stdout.trim().split("\n").some((line) => line.split(" ")[1] === ancestor);
+}
+
 /**
  * How `tip` lands on `expected` in a repo that does not require up-to-date branches, read after the default branch is fetched when
  * `expected` is not in the cache: `landed` when `expected` holds `tip` already; `rewound` when the landing's bottom base (`base`) is
- * not on the default branch any more (it was rewound); `ff` when `tip` descends from `expected`; `merge` with the merged tree when
+ * not on the default branch any more (it was rewound); `ff` when `tip` descends from `expected` along its first-parent history; `merge` with the merged tree when
  * `tip` merges cleanly onto `expected`; `conflict` when not, or when the merge would undo a later change to a PR of `byHand` (by-hand.ts
  * landingTree); `unknown` when git cannot tell (a fetch failed, a commit missing).
  */
@@ -225,7 +246,7 @@ async function landingKind(ctx: PassCtx, base: string, tip: string, expected: st
     };
     if (await holds(tip, expected)) return { kind: "landed" };
     if (!(await holds(base, expected))) return { kind: "rewound" };
-    const ff = await holds(expected, tip);
+    const ff = (await holds(expected, tip)) && (await onFirstParent(ctx.git, expected, tip));
     if (ff && !byHand.length) return { kind: "ff" };
     const tree = await landingTree(ctx.git, expected, tip, byHand);
     if (ff && tree !== null) return { kind: "ff" };

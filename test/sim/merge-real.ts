@@ -216,11 +216,23 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
         return { code: 1, stdout: "", stderr: "" };
       }
       // The simulated trees hold no files (a name-only diff lists none), so no path history either: only that form is answered.
-      case "rev-list": return a[1] === "-1" && a[2]?.includes("..") && a[3] === "--" ? ok("") : miss("git rev-list");
+      case "rev-list": {
+        if (a[1] === "-1" && a[2]?.includes("..") && a[3] === "--") return ok("");
+        // The first-parent walk of `ancestor..tip` with each commit's parents (land.ts onFirstParent): the commits along tip's first parents that `ancestor` does not reach.
+        const range = a[1] === "--first-parent" && a[2] === "--parents" && a.length === 4 ? /^([0-9a-f]{40})\.\.([0-9a-f]{40})$/.exec(a[3]!) : null;
+        if (!range) return miss("git rev-list");
+        const reached = new Set<string>();
+        for (const todo = [range[1]!]; todo.length;) { const c = todo.pop()!; if (reached.has(c)) continue; reached.add(c); todo.push(...(state.graph.get(c)?.parents ?? [])); }
+        const lines: string[] = [];
+        for (let c: string | undefined = range[2]; c && !reached.has(c); c = state.graph.get(c)?.parents[0]) lines.push([c, ...(state.graph.get(c)?.parents ?? [])].join(" "));
+        return ok(lines.length ? `${lines.join("\n")}\n` : "");
+      }
       case "merge-tree": {
         const [x, y] = a.slice(-2) as [string, string];
         const cx = contentOf(x), cy = contentOf(y);
-        if (conflicts(cx, cy, state.resolutions.get(y))) return { code: 1, stdout: "", stderr: "" };
+        // A commit that holds the other merges cleanly into it (its merge base is the other): a PR updated with the default branch, or with its conflict settled, is no conflict onto that branch.
+        const nested = reaches(state, y, x) || reaches(state, x, y);
+        if (!nested && conflicts(cx, cy, state.resolutions.get(y))) return { code: 1, stdout: "", stderr: "" };
         // The same two commits give the same tree, so a rebuild on the same base is the same commit (fixed dates, build.ts).
         const tree = hash("tree", x, y);
         trees.set(tree, new Set([...cx, ...cy]));
