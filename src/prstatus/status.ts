@@ -20,13 +20,15 @@ export type StatusText = { line: string; body: string };
 /**
  * What the item does with its parts, for their labels: `fix`, the parts the open question's fix commands name (for a fix-up, every
  * planned part and every listed one without a placement: it leaves a part that belongs upstream to its follow-up); `merges`, a yes
- * to it merges; `approved`, the item is approved for merge (mergeApproved). Plain data,
- * so a Discord result carries it.
+ * to it merges; `approved`, the item is approved for merge (mergeApproved); `fixing`, AutoCraft works through its planned parts: it
+ * is approved and open, and no question that holds the work is open (a proposal holds none). Plain data, so a Discord result carries it (one stored
+ * before has no `fixing`).
  */
 export type PartsShown = {
   fix: number[];
   approved: boolean;
   merges: boolean;
+  fixing?: true;
   /**
    * The listed parts the follow-up filing does not file: a low-severity one (never filed), or one it refuses (its text names the
    * product or the pipeline's account; only checked with `login`, as the filing checks it), or a duplicate title.
@@ -50,7 +52,7 @@ function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | 
   }).refused !== null);
 }
 
-export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "question" | "parts">, o: { login?: string } = {}): PartsShown {
+export function partsShown(v: Pick<View, "item" | "kind" | "state" | "goal" | "people" | "question" | "parts">, o: { login?: string } = {}): PartsShown {
   const runs = v.question?.yesRuns ?? [];
   const fixes = runs.filter((c) => c.word === "fix");
   const all = fixes.some((c) => c.parts === null);
@@ -66,17 +68,27 @@ export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "
       titles.add(key);
     }
   }
-  return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge"), unfiled };
+  const approved = v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null;
+  // Any open question stops AutoCraft's own work (src/item/next.ts common), so nothing is being fixed while one is open: a decision
+  // that leaves the fix to the author (the Fix switch off), a failed fix, a blocker. Only a proposal, the router's reading of an unclear
+  // message, holds nothing.
+  const stopped = v.question !== null && v.question.proposal !== true;
+  const fixing = approved && !stopped && v.state !== "merged" && v.state !== "closed" && v.state !== "parked";
+  return { fix, approved, merges: runs.some((c) => c.word === "merge"), ...(fixing && { fixing: true as const }), unfiled };
 }
 
 /**
  * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where the filing files
  * it: on an item approved for merge, which files it at the merge, or when a yes merges without it, and not one it does not file (PartsShown.unfiled).
+ * On an item approved for merge the line says what became of each finding, which no review posts there: a planned part the open
+ * question does not name is being fixed, and a fixed one names the commit it is fixed at.
  */
 export const partLine = (p: Pick<Part, "n" | "title" | "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, s: PartsShown): string => {
   const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
-  if (p.outside) return `- **${p.n}** ${outsideProse(p.title)} (${outsideTag(p, followUp)})`;
-  return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
+  const fixing = p.state === "planned" && s.fixing === true && !s.fix.includes(p.n);
+  if (p.outside) return `- **${p.n}** ${outsideProse(p.title)} (${outsideTag(p, followUp, fixing)})`;
+  const fixedIn = p.state === "fixed" && s.approved && p.fixedAt ? p.fixedAt.slice(0, 7) : null;
+  return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : fixedIn ? t("**{n}** {title} (fixed in {sha})", { n: p.n, title: p.title, sha: fixedIn }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : fixing ? t("**{n}** {title} (being fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 };
 
 /** The characters of a not-changed reason the status comment shows; the item page shows it whole. */
@@ -84,9 +96,9 @@ const OUTSIDE_REASON_SHOWN = 300;
 
 /**
  * An outside part's tag: who raised it, linked to the thread or review, and the outcome the fix-up gave it (fixed in its push, not
- * changed with the reason, a follow-up with its issue once filed). AutoCraft answers outside findings here, never in their threads.
+ * changed with the reason, a follow-up with its issue once filed), or that its fix is on the way. AutoCraft answers outside findings here, never in their threads.
  */
-function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean): string {
+function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean, fixing: boolean): string {
   const o = p.outside!;
   const login = outsideProse(o.login);
   const from = o.url && SAFE_URL.test(o.url) ? t("from [{login}]({url})", { login, url: o.url }) : t("from {login}", { login });
@@ -98,6 +110,7 @@ function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "dro
   }
   if (p.state === "listed" && p.filedAs !== undefined) return t("{from}; follow-up {ref}", { from, ref: p.filedIn ? `${p.filedIn}#${p.filedAs}` : `#${p.filedAs}` });
   if (followUp) return t("{from}; follow-up", { from });
+  if (fixing) return t("{from}; being fixed", { from });
   return from;
 }
 

@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, loadItemRow, postMergeFindingOf, writeItemRow } from "../src/data/item/index.ts";
 import { FollowUpCapError, followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
-import type { ItemRow } from "../src/item/contract.ts";
+import type { ItemRow, MergeLanded } from "../src/item/contract.ts";
+import type { TaskResult, TaskTrigger } from "../src/task/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
 import { claimEffects, dueEffects, releaseEffects } from "../src/data/effects/index.ts";
@@ -126,6 +127,27 @@ test("no post-merge review runs when the merge landed the head the pre-merge rev
   // A finding the pre-merge review planned and no fix-up made yet is filed by nobody at a hand merge: the whole merge is reviewed.
   const planned = { ...row, parts: [{ n: 2, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const }] };
   assert.deepEqual(await postMergeReviewDue(db, planned, "m1", { reviewed: "bbb" }), {});
+  await tdb.close();
+});
+
+test("an approved version a car landed before the PR closed gets no post-merge review when a check of AutoCraft's own changes read it", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  const fix = await insertTask(db, { item: ITEM, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, fix.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
+  const landed = { head: "bbb", sha: "m1", at: "2026-11-29T12:00:00.000Z", approved: row.approved! } as MergeLanded;
+  const due = () => postMergeReviewDue(db, row, "m1", { landed });
+  const check = async (trigger: TaskTrigger, result: TaskResult) => {
+    const t = await insertTask(db, { item: ITEM, kind: "review", scope: "fix-check", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "bbb" }, "2026-11-29T11:01:00.000Z");
+    await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:05:00.000Z", outcome: "replied", result });
+  };
+  assert.deepEqual(await due(), {}, "merged before its check ended");
+  await check({ fixTask: fix.id, parts: [] }, { summary: "One push." });
+  await check({ checkFrom: "aaa", fixTask: fix.id, fixTasks: [fix.id], parts: [] }, { summary: "Not read.", rangeUnread: true });
+  assert.deepEqual(await due(), {}, "neither read the whole range");
+  await check({ checkFrom: "aaa", fixTask: fix.id, fixTasks: [fix.id], parts: [] }, { summary: "Fine." });
+  assert.equal(await due(), null);
   await tdb.close();
 });
 
@@ -338,6 +360,27 @@ async function doneTask(db: Db, followUps: unknown[]): Promise<number> {
   await moveTask(db, t.id, ["queued"], { state: "done", at: AT, outcome: "pushed", result: { summary: "s", followUps: followUps as never } });
   return t.id;
 }
+
+test("the files a batched check of AutoCraft's own changes did not read are filed with those of the review before it", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, []);
+  const done = async (kind: "review", scope: "final" | "fix-check", trigger: TaskTrigger, result: TaskResult): Promise<void> => {
+    const t = await insertTask(db, { item: ITEM, kind, scope, pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "aaa1111" }, AT);
+    await moveTask(db, t.id, ["queued"], { state: "done", at: AT, outcome: "replied", result });
+  };
+  await done("review", "fix-check", { checkFrom: "old" }, { summary: "s", uncovered: ["before.ts"] });
+  await done("review", "final", {}, { summary: "s", uncovered: ["a.ts"] });
+  await done("review", "fix-check", { checkFrom: "x" }, { summary: "s", uncovered: ["b.ts"] });
+  await done("review", "fix-check", { checkFrom: "y" }, { summary: "s", uncovered: ["c.ts"], rangeUnread: true });
+  await done("review", "fix-check", { fixTask: 3 }, { summary: "s", uncovered: ["d.ts"] });
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const body = effects[0]!.kind === "open-issue" ? effects[0]!.body : "";
+  assert.ok(body.includes("`a.ts`") && body.includes("`b.ts`"), body);
+  assert.ok(!body.includes("before.ts") && !body.includes("c.ts") && !body.includes("d.ts"), "a check before the review, one that read nothing, and one before the batching list none");
+  await tdb.close();
+});
 
 test("a low-severity part, task follow-up or post-merge finding is noted, not filed; a medium one is filed with its location", async () => {
   const tdb = await testDatabase();

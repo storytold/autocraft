@@ -612,6 +612,100 @@ test("a pre-merge review marks its non-blocking findings in the PR's files and p
   assert.deepEqual(restated.result?.findings?.map((f) => f.title), ["Name unclear"]);
 });
 
+/** A batched check of a fix-up (task 12, making part 2) and a CI fix (task 13) since HEAD. */
+const batched = (o: Partial<Task["trigger"]> = {}): Task =>
+  task({ scope: "fix-check", trigger: { checkFrom: HEAD, fixTask: 13, fixTasks: [12, 13], parts: [2], finalIfUnread: true, ...o } });
+const MID = "ccc3333ccc3333ccc3333ccc3333ccc3333ccc33";
+const batch: Task[] = [
+  task({ id: 12, kind: "fix", scope: null, pushes: true, state: "done", outcome: "pushed", headAtStart: HEAD, pushedHead: MID, trigger: { parts: [2] } }),
+  task({ id: 13, kind: "ci-fix", scope: null, pushes: true, state: "done", outcome: "pushed", headAtStart: MID, pushedHead: LATER }),
+];
+
+test("the check of AutoCraft's own changes reads one diff, from the last head read whole to its head; one from before the batching reads its fix-up's", async () => {
+  const db = {} as Db;
+  const reads: string[] = [];
+  const reading = deps({
+    ownDiffs: async (_repo, _n, _base, from, to) => { reads.push(`${from}..${to}`); return { ok: true, before: small, after: small + fileDiff("src/more.rs", "fn more() {}") }; },
+    tasksOf: async () => batch, loadTask: async (_db, id) => batch.find((t) => t.id === id) ?? null,
+  });
+  const ctx = await reviewKind.context(db, batched(), reading);
+  assert.deepEqual(reads, [`${HEAD}..${LATER}`]);
+  assert.ok(ctx.files.length === 1 && ctx.files[0]!.text.includes("src/more.rs") && !ctx.files[0]!.text.includes("src/lib.rs"));
+  assert.ok(ctx.text?.includes("task 12") && ctx.text.includes("task 13"), ctx.text ?? "");
+  reads.length = 0;
+  await reviewKind.context(db, task({ scope: "fix-check", trigger: { fixTask: 12, parts: [2] } }), reading);
+  assert.deepEqual(reads, [`${HEAD}..${MID}`], "an old task reads the one push");
+  // Nothing was pushed: no diff is read, the tree decides.
+  reads.length = 0;
+  const claim = await reviewKind.context(db, batched({ checkFrom: LATER, fixTasks: [14] }), { ...reading, tasksOf: async () => [task({ id: 14, kind: "fix", scope: null, state: "done", outcome: "nothing-to-do" })] });
+  assert.deepEqual([reads, claim.files], [[], []]);
+  assert.ok(claim.text?.includes("Read the tree"));
+});
+
+test("the check of AutoCraft's own changes ends with no model call only when its range was read and is empty; one that cannot be read has the final review read all", async () => {
+  const db = {} as Db;
+  const end = async (t: Task, o: Partial<ReviewContextDeps>) => { const r = await reviewBeforeRun(db, t, deps(o)); return "end" in r && r.end.end === "outcome" ? r.end : null; };
+  const same: Partial<ReviewContextDeps> = { ownDiffs: async () => ({ ok: true, before: small, after: small }) };
+  const empty = await end(batched({ parts: [] }), same);
+  assert.equal(empty?.outcome, "nothing-to-do");
+  assert.equal(empty.result?.rangeUnread, undefined);
+  assert.equal(await end(batched(), same), null, "a part waits to be judged");
+  assert.equal(await end(batched({ parts: [] }), {}), null, "there is a change to read");
+  // A binary file's new content shows in no line of the diff.
+  const binary = (blob: string) => `${small}diff --git a/logo.png b/logo.png\nindex 1111111..${blob} 100644\nBinary files a/logo.png and b/logo.png differ\n`;
+  assert.equal(await end(batched({ parts: [] }), { ownDiffs: async () => ({ ok: true, before: binary("2222222"), after: binary("3333333") }) }), null);
+  assert.equal((await end(batched({ parts: [] }), { ownDiffs: async () => ({ ok: true, before: binary("2222222"), after: binary("2222222") }) }))?.outcome, "nothing-to-do");
+
+  const gone: Partial<ReviewContextDeps> = { ownDiffs: async () => ({ ok: false, error: "commit gone" }), tasksOf: async () => batch };
+  for (const parts of [[], [2]]) {
+    const unread = await end(batched({ parts }), gone);
+    assert.deepEqual([unread?.outcome, unread?.result?.rangeUnread], ["replied", true]);
+  }
+  await assert.rejects(end(batched(), { ownDiffs: async () => ({ ok: false, error: "API rate limit exceeded" }) }), InfraError, "a rate limit is waited out");
+  // Where no final review can stand in, the commits are judged.
+  assert.equal(await end(batched({ finalIfUnread: undefined }), gone), null);
+  assert.ok((await reviewKind.context(db, batched({ finalIfUnread: undefined }), deps(gone))).text?.includes("Judge the commits"));
+
+  // The unread end settles nothing of the parts it was to check.
+  const r = row({ goal: "merge", started: MIRA, approved: MIRA, acceptedHead: LATER, parts: [{ n: 2, title: "Null check", source: "review", blocking: true, state: "listed" }] });
+  const t = batched({ doParts: [{ head: LATER, parts: [2] }] });
+  const it = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: t.id, runId: 1 } as ItemEvent, { facts: pr({ row: r }), task: t, end: (await end(t, gone))! });
+  assert.deepEqual([it.row.parts, it.effects.length], [r.parts, 0]);
+});
+
+test("the check of AutoCraft's own changes runs when they only repeat or move the PR's lines, or touch a file of a quoted name", async () => {
+  const db = {} as Db;
+  const run = async (before: string, after: string) => {
+    const r = await reviewBeforeRun(db, batched({ parts: [] }), deps({ ownDiffs: async () => ({ ok: true, before, after }) }));
+    return "end" in r ? "ended" : r.task.scope;
+  };
+  const hunk = (at: number, ...lines: string[]) => `@@ -${at} +${at} @@\n${lines.join("\n")}\n`;
+  const sec = (path: string, ...hunks: string[]) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${hunks.join("")}`;
+  const flush = "+  await flush();";
+  assert.equal(await run(sec("src/a.ts", hunk(1, flush)), sec("src/a.ts", hunk(1, flush))), "ended", "the same change ends it");
+  assert.equal(await run(sec("src/a.ts", hunk(1, flush)), sec("src/a.ts", hunk(1, flush), hunk(20, flush))), "fix-check", "a line the PR already added, added again elsewhere");
+  assert.equal(await run(sec("src/a.ts", hunk(1, "+one"), hunk(9, "+two")), sec("src/a.ts", hunk(1, "+two"), hunk(9, "+one"))), "fix-check", "hunks swapped");
+  const empty = "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n";
+  assert.equal(await run(empty + sec("src/a.ts", hunk(1, flush)), sec("src/a.ts", hunk(1, flush))), "fix-check", "an empty file that is gone");
+  const quoted = (...hunks: string[]) => `diff --git "a/caf\\303\\251.txt" "b/caf\\303\\251.txt"\n--- "a/caf\\303\\251.txt"\n+++ "b/caf\\303\\251.txt"\n${hunks.join("")}`;
+  assert.equal(await run(quoted(hunk(1, flush)), quoted(hunk(1, flush))), "ended", "a quoted name alone changes nothing");
+  assert.equal(await run(quoted(hunk(1, flush)), quoted(hunk(1, flush), hunk(20, flush))), "fix-check", "the first file has a quoted name");
+  const read = await reviewKind.context(db, batched({ parts: [] }), deps({ ownDiffs: async () => ({ ok: true, before: sec("src/a.ts", hunk(1, flush)), after: sec("src/a.ts", hunk(1, flush), hunk(20, flush)) }), tasksOf: async () => batch }));
+  assert.ok(read.files[0]?.text.includes("src/a.ts") && read.files[0].text.split(flush).length === 3, "the model reads the file's hunks");
+});
+
+test("a batched check keeps a non-blocking finding in a file the PR changes, to fix before the merge", () => {
+  const input: SessionInput = { task: batched(), item: { title: "Guard empty rows", body: "", comments: [] }, diff: small, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null };
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "s", findings: [
+    { title: "Leaks a handle", detail: "d", class: null, file: "src/lib.rs", line: 1 },
+    { title: "Old helper", detail: "d", class: null, file: "src/other.rs", line: 1 },
+    { title: "Part 2 is open", detail: "d", class: null, file: "src/lib.rs", line: 1, part: 2 },
+  ] }));
+  const end = reviewKind.end(input.task, report, input);
+  assert.ok(end.end === "outcome" && end.outcome === "replied" && !end.result?.reply, "it posts nothing");
+  assert.deepEqual(end.result?.findings?.map((f) => [f.title, f.inPr === true, f.part]), [["Leaks a handle", true, undefined], ["Part 2 is open", false, 2]]);
+});
+
 test("a session other than a review gets the diff against the base branch GitHub shows when the mirror still holds the old one", async () => {
   const bin = mkdtempSync(join(SCRATCH, "gh-retarget-")), path = process.env.PATH;
   writeFileSync(join(bin, "gh"), `#!/bin/sh

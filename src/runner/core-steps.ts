@@ -814,7 +814,7 @@ async function finishRun(db: Db, task: Task, runId: number, given: RunEnd, at: s
  */
 async function noteOutside(db: Db, task: Task, end: RunEnd, at: string): Promise<void> {
   const failed = (e: unknown) => console.error(`core: outside findings of task ${task.id} not recorded: ${e instanceof Error ? e.message : String(e)}`);
-  if (task.kind === "review" && task.scope === "fix-check" && end.end === "outcome" && end.outcome !== "failed" && task.trigger.parts?.length) {
+  if (task.kind === "review" && task.scope === "fix-check" && end.end === "outcome" && end.outcome !== "failed" && !end.result?.rangeUnread && task.trigger.parts?.length) {
     const targeted = new Set(task.trigger.parts);
     await loadItemRow(db, task.item).then(async (row) => {
       const checks = (row?.parts ?? []).flatMap((p) => (p.outside && targeted.has(p.n) ? [{ id: p.outside.id, planned: p.state === "planned" }] : []));

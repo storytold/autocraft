@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { AUTO_RULE, infraRetryMs, itemId, triesKey } from "../src/item/contract.ts";
 import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, Part, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait, WaitLink } from "../src/item/contract.ts";
-import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
+import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -1009,6 +1009,107 @@ test("a pre-merge review plans its blocking and in-file findings, and a failed f
   assert.equal(applyIntent(madeAgain, ended, { facts: null, task: task("fix-check", { fixTask: 13, parts: [4] }), end: next }).failedTwice?.ask.kind, "failed-twice");
 });
 
+test("the one check of several pushes judges each part by the push that was to make it, and plans a small finding in the PR's files", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const check = (trigger: Task["trigger"]): Task => ({
+    id: 9, item: key(1), kind: "review", scope: "fix-check", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "h4",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const part = (n: number, o: Partial<Part> = {}): Part => ({ n, title: `Part ${n}`, source: "review", blocking: true, state: "fixed", fixedAt: "h2", ...o });
+  // A fix-up made 1 and 2 at h2, a push do was to make 3 and 4 at h3, and a CI fix pushed h4.
+  const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h4", parts: [part(1), part(2), part(3, { state: "listed", fixedAt: undefined }), part(4, { state: "listed", fixedAt: undefined })] });
+  const trigger = { checkFrom: "h1", fixTask: 7, fixTasks: [5, 6, 7], parts: [1, 2, 3, 4], doParts: [{ head: "h3", parts: [3, 4] }] };
+  const find = (o: object): NonNullable<TaskResult["findings"]>[number] => ({ title: "Found", detail: "why", blocking: true, ...o });
+  const end = (r: ItemRow, findings: NonNullable<TaskResult["findings"]>) => applyIntent(r, ended, { facts: null, task: check(trigger), end: { end: "outcome", outcome: "replied", result: { summary: "s", findings } } });
+  const first = end(row, [find({ title: "Part 1 is open", part: 1 }), find({ title: "Part 4 is open", part: 4 }), find({ title: "Leaks a handle", blocking: false, file: "src/a.ts", line: 3, inPr: true })]);
+  const state = (r: ItemRow, n: number) => { const p = r.parts.find((x) => x.n === n)!; return [p.state, p.fixedAt, p.checkFailed]; };
+  assert.deepEqual([1, 2, 3, 4, 5].map((n) => state(first.row, n)), [["planned", "h2", 1], ["fixed", "h2", undefined], ["fixed", "h3", undefined], ["listed", undefined, undefined], ["planned", undefined, 1]]);
+  assert.equal(first.row.parts[4]?.recommended, true, "the small finding blocks nothing once its fix fails");
+  assert.match(first.row.parts[3]?.notMade ?? "", /Part 4 is open/);
+  assert.ok(!first.failedTwice && !first.asks.length && !first.effects.some((e) => e.kind === "comment"), "AutoCraft fixes it and asks nobody");
+  // The second time the same part is not made, the fix stops.
+  const again = { ...first.row, parts: first.row.parts.map((p) => (p.state === "planned" ? { ...p, state: "fixed" as const } : p)) };
+  assert.equal(end(again, [find({ part: 1 })]).failedTwice?.ask.kind, "failed-twice");
+  // With no merge approval a check adds no small finding of its own.
+  assert.equal(end({ ...row, goal: "review", approved: null }, [find({ blocking: false, file: "src/a.ts", inPr: true })]).row.parts.length, 4);
+});
+
+test("one check of several pushes plans an outside part again unless its own fix-up changed no file for it, and starts a defect of a non-fix push at one", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const check = (trigger: Task["trigger"]): Task => ({
+    id: 9, item: key(1), kind: "review", scope: "fix-check", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "h4",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const part = (n: number, o: Partial<Part> = {}): Part => ({ n, title: `Part ${n}`, source: "review", blocking: true, state: "fixed", fixedAt: "h2", ...o });
+  const outside = (n: number, taskId: number): Part => part(n, { source: "outside", taskId, state: "dropped", fixedAt: undefined, droppedWhy: "checked elsewhere", outside: { id: `T${n}`, login: "bot", url: null, at: T0, text: "x" } });
+  const find = (o: object): NonNullable<TaskResult["findings"]>[number] => ({ title: "Found", detail: "why", blocking: true, ...o });
+  const end = (r: ItemRow, trigger: Task["trigger"], findings: NonNullable<TaskResult["findings"]>) => applyIntent(r, ended, { facts: null, task: check(trigger), end: { end: "outcome", outcome: "replied", result: { summary: "s", findings } } });
+
+  // Fix-up 5 made its outside finding 1 in a normal round; fix-up 6, past the rounds, changed no file for finding 2.
+  const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h4", parts: [outside(1, 5), outside(2, 6)] });
+  const trigger = { checkFrom: "h1", fixTask: 6, fixTasks: [5, 6], parts: [1, 2], outsideLastParts: [2] };
+  const found = end(row, trigger, [find({ part: 1 }), find({ part: 2, title: "The reason is wrong" })]);
+  assert.deepEqual(found.row.parts.map((p) => [p.n, p.state, p.checkFailed]), [[1, "planned", 1], [2, "listed", undefined]]);
+  // A task queued before the per-part list carries the flag for every outside part.
+  const old = end(row, { checkFrom: "h1", fixTask: 6, fixTasks: [5, 6], parts: [1, 2], outsideLast: true }, [find({ part: 1 })]);
+  assert.equal(old.row.parts[0]?.state, "listed");
+
+  // Part 1 was found not made once and made again; a CI fix is in the same range: its new defect is the first one found, so it is planned.
+  const remade = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h4", parts: [part(1, { checkFailed: 1 })] });
+  const loose = [find({ title: "The CI fix breaks the build", file: "src/a.ts", line: 3 })];
+  const mixed = end(remade, { checkFrom: "h1", fixTask: 7, fixTasks: [6, 7], parts: [1], otherPushes: true }, loose);
+  assert.deepEqual([mixed.row.parts[1]?.state, mixed.row.parts[1]?.checkFailed, mixed.failedTwice], ["planned", 1, undefined]);
+  // Among fix-ups alone it is the next link of the chain and stops.
+  assert.equal(end(remade, { checkFrom: "h1", fixTask: 7, fixTasks: [6, 7], parts: [1] }, loose).failedTwice?.ask.kind, "failed-twice");
+});
+
+test("a final review of an approved PR whose findings AutoCraft fixes itself is not posted; one that leaves something to people is", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const blocking = { n: 1, title: "Drops the last row", detail: "", blocking: true, class: "regression" as const, file: "src/table.rs", line: 3 };
+  const posts = (o: { scope?: "final" | "pre-merge" | "full"; task?: Partial<Task>; result?: Partial<TaskResult>; row?: Partial<ItemRow>; asks?: boolean } = {}): boolean => {
+    const task: Task = {
+      id: 9, item: key(1), kind: "review", scope: o.scope ?? "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1",
+      state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null, ...o.task,
+    };
+    const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h1", ...o.row });
+    const end: RunEnd = { end: "outcome", outcome: o.asks ? "needs-decision" : "replied", result: { summary: "s", reply: "The review.", findings: [blocking], ...o.result } };
+    return applyIntent(row, ended, { facts: null, task, end }).effects.some((e) => e.kind === "comment" && e.key === `task-reply:${itemId(key(1))}:9`);
+  };
+  assert.equal(posts(), false);
+  assert.equal(posts({ scope: "pre-merge", result: { findings: [blocking, { ...blocking, n: 2, title: "Unclear name", blocking: false, class: undefined, inPr: true }] } }), false);
+  assert.equal(posts({ result: { findings: [blocking, { ...blocking, n: 2, title: "Old helper", blocking: false, class: undefined }] } }), true, "a follow-up AutoCraft does not fix");
+  assert.equal(posts({ task: { requestedBy: by } }), true, "a person asked for it");
+  assert.equal(posts({ asks: true, result: { question: { kind: "decision", text: "Keep it?", recommendation: [], options: [] } } }), true, "a question");
+  assert.equal(posts({ result: { suggestions: true } }), true, "automatic fixes are off");
+  assert.equal(posts({ scope: "full" }), true, "the full review");
+  assert.equal(posts({ row: { goal: "review", approved: null } }), true, "not approved for merge");
+});
+
+test("the post-merge review is told of a head the check of AutoCraft's own changes covered", async () => {
+  const mira = { login: "mira", at: T0, via: "github" as const };
+  const asked: (string | null | undefined)[] = [];
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    for (const review of [{ ownChecked: true as const, ownCheckedBase: "main" }, {}]) {
+      const row = rowOf(1, { state: "waiting", goal: "merge", approved: mira, started: mira, acceptedHead: "h1" });
+      const { s, deps } = world([row], next);
+      const load = deps.loadFacts!;
+      deps.loadFacts = async (...args) => { const f = await load(...args); return f?.kind === "pr" ? { ...f, github: { ...f.github, head: "h1", state: "merged" }, review: { ...f.review, ...review } } : f; };
+      deps.postMergeReviewDue = async (_db, _row, _sha, o) => { asked.push(o?.reviewed); return o?.reviewed ? { reviewed: o.reviewed } : null; };
+      await reduceItem(db, { item: key(1), at: at(1), key: `merged:${asked.length}`, kind: "merged", by: null, sha: "m1" }, deps);
+      const queued = [...s.tasks.values()].find((t) => t.scope === "post-merge");
+      if (review.ownChecked) assert.deepEqual(queued?.trigger, { reviewed: "h1", reviewedBase: "main" });
+    }
+    assert.deepEqual(asked, ["h1", null]);
+  } finally {
+    await t.close();
+  }
+});
+
 test("a fix that finds made a part its check found not made is no failure: a check of the claim at the head settles it", () => {
   const by = { login: "mira", at: T0, via: "github" as const };
   const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
@@ -1027,7 +1128,7 @@ test("a fix that finds made a part its check found not made is no failure: a che
   // The claim owes a check of the contested part, at the head; a check that read it settles it.
   const done = { ...fix, state: "done" as const, outcome: "nothing-to-do" as const, result: claim.result };
   const owed = reviewFacts(claimed.row, "h3", [done], ownEdges([], [done])).fixCheck;
-  assert.deepEqual(owed, { fixTask: 9, parts: [1] });
+  assert.deepEqual(owed, { fixTask: 9, fixTasks: [9], checkFrom: "h3", parts: [1] }, "no push to read: the check reads the tree at the head");
   const check: Task = { ...base, id: 10, kind: "review", scope: "fix-check", pushes: false, trigger: owed!, headAtStart: "h3" };
   assert.equal(reviewFacts(claimed.row, "h3", [done, { ...check, state: "done", outcome: "replied", result: { summary: "made" } }], ownEdges([], [done])).fixCheck, undefined);
   const checkEnd = { ...ended, taskId: 10 };

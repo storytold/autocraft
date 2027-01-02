@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, repairMember, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, SENSITIVE_HOLD_MS, askedByPerson, isTrustedActor, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, mergeApproved, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, repairMember, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type DroppedWork, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -442,6 +442,11 @@ function repairNext(f: PrFacts): Next | null {
   return githubWait(f, { what: "repair", head: m.head, ...(m.pr !== null ? { pr: m.pr } : {}) }, m.pr !== null ? `Repair batch ${m.batch} holds it in #${m.pr}` : "It is being put into a repair batch");
 }
 
+/** Why the check of AutoCraft's own changes starts: the head it reads on from and the tasks whose work it reads. */
+function ownCheckWhy(c: NonNullable<PrFacts["review"]["fixCheck"]>): string {
+  return `AutoCraft's changes since ${short(c.checkFrom)} (task${c.fixTasks.length > 1 ? "s" : ""} ${c.fixTasks.join(", ")}) are not checked yet`;
+}
+
 /** Design 2.7: the first check that applies decides. */
 export function nextPr(f: PrFacts): Next {
   const gh = f.github;
@@ -495,29 +500,30 @@ export function nextPr(f: PrFacts): Next {
   // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
   const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
   if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
-  // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
-  // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review). So is
-  // a `do` that answered the review's recommendation, on goal review too, before check 10 asks: its check marks the parts it made
-  // fixed, so the question asks from their state instead of the review's words. So are the outside parts any fix-up did not change
-  // or made follow-ups, whatever the approval (src/item/facts.ts fixCheckOf).
+  // 10a. With no merge approval, the check of AutoCraft's own changes (ReviewFacts.fixCheck) comes before check 10 asks: of a `do`
+  // that answered the review's recommendation, whose check marks the parts it made fixed, so the question asks from their state
+  // instead of the review's words, and of the outside parts a fix-up did not change or made follow-ups (src/item/facts.ts ownCheckOf).
+  // On a PR approved for merge it runs beside CI, once no fix is left to make (below).
   const fixCheck = goal === "merge" || goal === "review" ? f.review.fixCheck : undefined;
-  if (fixCheck) {
-    const { fixTask, parts, doHead, outsideLast } = fixCheck;
-    const what = doHead ? `AutoCraft's change for the answer to the review (task ${fixTask})` : `AutoCraft's fix-up (task ${fixTask})`;
-    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }), ...(outsideLast && { outsideLast }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
-  }
+  const beside = mergeApproved(f.row);
+  if (fixCheck && !beside) return start(f, "review", "fix-check", fixCheck, ownCheckWhy(fixCheck));
   // A classed blocker a person asked to merge as is or to drop is checked afresh at the head before anything else is decided about it
   // (Part.verify): a final review that names it (TaskTrigger.verify) confirms it or drops it (src/item/reduce.ts verifyEnds).
   const verifying = f.row.parts.filter((p) => p.verify !== undefined && p.verify.verdict === undefined && (p.state === "listed" || p.state === "planned")).map((p) => p.n);
   if (verifying.length) return start(f, "review", "final", { verify: verifying }, `A fresh check reads the head for part${verifying.length > 1 ? "s" : ""} ${verifying.join(", ")}`);
   // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
-  const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
+  // A part that a push `do` was to make waits for that push's check, which marks it fixed or says what it lacks.
+  const judged = new Set(beside ? fixCheck?.doParts?.flatMap((d) => d.parts) : []);
+  const planned = f.row.parts.filter((p) => p.state === "planned" && !judged.has(p.n)).map((p) => p.n);
   // An `ask author` that others' commits followed describes the code before them: a full review judges the new head.
   if (goal === "review" && !planned.length && f.review.pushedSince && f.review.recommendation?.commands.some((c) => c.word === "ask-author")) {
     return start(f, "review", "full", {}, "Commits followed the review that asked the author: the pull request is reviewed again");
   }
   if (goal === "review" && f.review.reviewDone && !planned.length) return authorRoute(f) ?? { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
-  // 11
+  // 11. A change of AutoCraft's own whose range its check cannot determine or read is read whole, after a full review too.
+  if (goal === "merge" && f.review.finalAgain && !f.redMain) {
+    return start(f, "review", "final", {}, "What AutoCraft changed since the last review of the whole change cannot be told apart: the final review reads it all");
+  }
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
   }
@@ -532,7 +538,9 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned, ...outsideLast }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // A person's approval merges no known regression a person has not answered (Part.stop, Part.accepted): the planned fixes above
   // go first, and the merge waits for the answer.
-  const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts) : [];
+  // A part that waits for the check of a push `do` (`judged`) is left out, as from the planned parts: the check below marks it fixed or
+  // says what it lacks, and only then does a regression it still has ask.
+  const regressed = goal === "merge" && personApproved(f.row) ? regressionParts(f.row.parts).filter((p) => !judged.has(p.n)) : [];
   if (regressed.length) return { type: "ask", ask: regressionAsk(f, regressed), why: `The merge waits for a person: its review found ${stopList(regressed)}` };
   // A blocker a fresh check confirmed holds until a person's merge gives a written reason for it, or it is fixed (Part.verify). Only a
   // merge waits for it: goal review asks no merge question, its recommendation goes on below.
@@ -600,19 +608,30 @@ export function nextPr(f: PrFacts): Next {
   const late = settledLate(f);
   if (late) f = late.facts;
   const ci = f.ci;
-  // The pre-merge review (ReviewFacts.preMerge): the post-merge review's check of an approved PR whose code AutoCraft changed after
-  // the approval, at its head, before the merge. It starts before the CI wait, so it runs while CI does; a live review holds the
-  // item (liveDecision), and no path below reaches the merge until a done one covers the head.
-  const pre = f.review.preMerge;
-  if (pre?.due && !pre.covered && !(f.redMain && f.redMainChange?.change === "none")) {
-    return start(f, "review", "pre-merge", {}, `The merge waits for the pre-merge review of ${short(head)}; it runs while CI runs`);
-  }
   // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so its car tests the PR on
   // the current one instead (19). Its own red CI starts no CI fix; a failure in the car does (18a). A resolved PR's own CI still
   // has to pass, except a fork's with no CI at its head (GitHub runs none on a conflicting PR): its car's own run tests the exact
   // commit that lands.
   const forkUnrun = resolved && f.github.fork && noCheckReported(ci);
   const own = forkUnrun ? null : ownCi(f, ownSide);
+  // The check of AutoCraft's own changes since the last head a review read whole (ReviewFacts.fixCheck). It starts before the CI wait,
+  // so it runs while CI does, and only once no fix of AutoCraft's is queued, running or due: the planned and outside fix-ups, the
+  // update and the conflict merge went first above, and so does a CI fix that is due now, so several pushes in a row get one check. A
+  // live review holds the item (liveDecision), and no path below reaches the merge while a check is due. A red-main PR with no change
+  // has nothing to check.
+  const noChange = !!f.redMain && f.redMainChange?.change === "none";
+  if (fixCheck && !noChange) {
+    const fixes = own?.next.type === "start-task" && own.next.task.pushes;
+    const n = fixes ? own.next : start(f, "review", "fix-check", fixCheck, `${ownCheckWhy(fixCheck)}; the check runs while CI runs`);
+    return late ? { ...n, why: `${late.why}; ${n.why}` } : n;
+  }
+  // The pre-merge review (ReviewFacts.preMerge) of a PR the automatic rule approved, and of the red-main PR once AutoCraft changed its
+  // code after the approval: the post-merge review's check at its head, before the merge. It starts before the CI wait too, after the
+  // check above, and no path below reaches the merge until a done one covers the head.
+  const pre = f.review.preMerge;
+  if (pre?.due && !pre.covered && !noChange) {
+    return start(f, "review", "pre-merge", {}, `The merge waits for the pre-merge review of ${short(head)}; it runs while CI runs`);
+  }
   // In a car at this head, a CI of its own that shows no new failure of the PR's (OwnCi `open`) does not take the PR out: the car
   // tests the head on the current default branch, and its run decides. The reruns that CI needs are sent all the same. Checks read at a
   // newer head than the mirror's say the PR was pushed to: its approved version then rides (src/item/riding.ts), and is queued no more.
@@ -1341,7 +1360,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // Until a person's merge with a written reason accepts each blocker a fresh check confirmed (Part.verify), or it is fixed or dropped.
         case "verify": return f.row.goal === "merge" && confirmedParts(f.row.parts).length > 0;
         // Until each regression it names, or found since, is fixed, dropped or accepted (src/commands/apply.ts), or a person's approval goes.
-        case "regression": return personApproved(f.row) && regressionParts(f.row.parts).length > 0;
+        // A part that waits for the check of a push `do` (next() `judged`) does not hold it meanwhile.
+        case "regression": {
+          const judged = new Set(mergeApproved(f.row) && f.kind === "pr" ? f.review.fixCheck?.doParts?.flatMap((d) => d.parts) : []);
+          return personApproved(f.row) && regressionParts(f.row.parts).some((p) => !judged.has(p.n));
+        }
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         // One a refused push asked also ends once that refusal no longer holds, or a yes can carry the PR now and could not before.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null && (c.head === null || (refusedHere(f).some((r) => r.head === c.head) && (carryOffered(f) !== null) === (c.carry === true)));

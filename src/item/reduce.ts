@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { approverConfirmed, AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, holdsMerge, itemId, JUDGING_HOLD_MS, proposalOf, repairBranch, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { approverConfirmed, AUTO_RULE, askedByPerson, askedWork, automatic, droppedOf, holdsMerge, itemId, JUDGING_HOLD_MS, mergeApproved, proposalOf, repairBranch, sameApproval, startedByPerson, TERMINAL_STATES, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Command } from "../commands/contract.ts";
 import { acceptedOnYes, carries, carriesOnYes, carryCtx, carryOffered, refusalLasts, refusedHere, type CarryCtx } from "./carry-accept.ts";
@@ -1196,7 +1196,8 @@ const endsTry = (task: Task, runId: number, newest: { id: number } | null | unde
  * (`kept`, read by the reducer before its transaction: `reviewStartsUnder`).
  */
 function keptReview(f: Facts | null, t: Task, kept: ReadonlySet<string> | undefined): boolean {
-  // A fix-check reads one fix-up's own diff: someone else's push leaves nothing for it to judge, so it is cancelled.
+  // A fix-check reads only AutoCraft's own changes, never someone else's: their push is reviewed first, and the check then starts again
+  // at the new head, so a running one is cancelled.
   if (!kept?.size || t.pushes || t.kind !== "review" || t.scope === "post-merge" || t.scope === "fix-check" || t.headAtStart === null) return false;
   return kept.has(t.headAtStart) && !!f?.live.readOnly.some((l) => l.task.id === t.id && l.claimed);
 }
@@ -1290,9 +1291,9 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
     case "replied": {
       done("replied", result);
       // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row. A fix-check's
-      // findings judge the fix-up it read (fixCheckEnds).
+      // findings judge the pushes it read (fixCheckEnds); one that could not read them (TaskResult.rangeUnread) says nothing of them.
       let partOf: PartOf | undefined;
-      if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
+      if (task.kind === "review" && task.scope === "fix-check") { if (!result.rangeUnread) fixCheckEnds(it, task, result); }
       else if (!(task.kind === "review" && task.scope === "post-merge")) {
         if (task.kind === "review" && task.trigger.verify?.length) verifyEnds(row, task, result, at, liveHead);
         partOf = addFindings(row, task, result, result.recommendation);
@@ -1311,7 +1312,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
           });
         }
       }
-      if (result.reply) postReply(it, task, result, result.reply, partOf);
+      if (result.reply && !fixesAll(row, task, result, partOf)) postReply(it, task, result, result.reply, partOf);
       break;
     }
     case "nothing-to-do": {
@@ -1323,7 +1324,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
       // A fix that found its parts already made at this head marks them fixed there, as a push would. A part the check of an
       // earlier fix-up found not made (checkFailed) is fixed on that claim too, and owes a fix-check of the claim at the head
-      // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
+      // (src/item/facts.ts ownCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
       outsideEnds(it, task, result, task.headAtStart, at);
@@ -1908,7 +1909,7 @@ const nextFree = (row: ItemRow, taken: Iterable<number>): number => Math.max(0, 
  * listed them (or after the item's parts, when a part added since holds that number): one it fixed is fixed at the head the run
  * ended at (its push, or the head it found it made at); a follow-up is listed, under the title and body the session wrote for its
  * issue, and filed at the merge as AutoCraft's own listed parts are; one it did not change is dropped with its reason. The other
- * parts' titles name who raised the finding and where (outsideTitle); the part keeps the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts fixCheckOf). A finding the
+ * parts' titles name who raised the finding and where (outsideTitle); the part keeps the finding's own text apart (OutsideSource.text). Its fix-check checks each one (src/item/facts.ts ownCheckOf). A finding the
  * item already has at the same newest comment is not added again. The highest number the run listed is kept (ItemRow.outsideN), so
  * no later part takes the number of a finding the run left unsettled. A fix-up for outside findings alone, or one that changed no file
  * for them (TaskTrigger.outsideOnly, outsideLast), plans a blocking follow-up instead: a blocking part with its class that counts as
@@ -1959,7 +1960,7 @@ function outsideBlockers(it: Intent, task: Task, result: TaskResult | undefined,
  * or after the item's parts for a finding without one, or when a part added since the prompt holds that number (the commands
  * then name it by the number the prompt gave). On an item approved for merge the blocking ones are planned, and so is what a
  * full review's recommendation (`rec`) names for fixing (`fix <n…>`, or `fix-up` for every finding and listed part), and a
- * pre-merge review's non-blocking findings in files the PR changes (`Finding.inPr`, not placement findings), which check 12 makes
+ * non-blocking finding of a pre-merge review or of the check of AutoCraft's own changes in a file the PR changes (`Finding.inPr`, not a placement finding), which check 12 makes
  * in one fix-up before the merge: those that do not block are `recommended`. The rest are listed, and filed at the merge.
  * On an item the automatic merge rule approved, a part with a stop (Part.stop) is only listed, whatever blocks or recommends it:
  * nothing is fixed before a person answers the question next() asks about it.
@@ -2011,7 +2012,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     // The review's fix goes with the detail: the fix-up and a follow-up issue read it.
     const part: Part = { n, title: f.title, detail: f.fix ? `${f.detail}\n\n${t("Fix: {text}", { text: f.fix })}` : f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), ...(f.stop && { stop: f.stop }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
-    const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
+    const inPr = approved && task.kind === "review" && (task.scope === "pre-merge" || (task.scope === "fix-check" && task.trigger.checkFrom !== undefined)) && f.inPr === true;
     added.push(!held(part) && ((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement)) ? plan(part) : part);
   });
   // Before an approval the part only takes on what the blocking finding says (blocking, class, stop); approval plans it (planBlockersAtApproval).
@@ -2022,6 +2023,20 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
   });
   if (added.length) row.parts = [...row.parts, ...added];
   return partOf;
+}
+
+/**
+ * Whether AutoCraft fixes everything a review it started itself found: a final or pre-merge review of a PR approved for merge that asks
+ * nothing, each of whose findings is a planned part now. Such a review is not posted: nobody is asked for anything, and the status
+ * comment lists each part and what became of it (src/prstatus/status.ts). A review a person asked for, one with a finding AutoCraft
+ * does not fix itself, and one of a repo whose Fix switch is off (TaskResult.suggestions) are posted.
+ */
+function fixesAll(row: ItemRow, task: Task, result: TaskResult, partOf: PartOf | undefined): boolean {
+  if (!mergeApproved(row) || task.kind !== "review" || (task.scope !== "final" && task.scope !== "pre-merge")) return false;
+  if (task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE) return false;
+  if (result.question || result.suggestions || !result.findings?.length) return false;
+  const planned = new Set(row.parts.filter((p) => p.state === "planned").map((p) => p.n));
+  return result.findings.every((_f, i) => { const n = partOf?.get(i); return n !== undefined && planned.has(n); });
 }
 
 /** The part each finding of a review became or names, by the finding's place in TaskResult.findings (addFindings). */
@@ -2083,20 +2098,24 @@ function verifyEnds(row: ItemRow, task: Task, result: TaskResult, at: string, li
 }
 
 /**
- * The end of a fix-check (the review of AutoCraft's own fix-up, TaskTrigger.fixTask) that replied. With no finding nothing changes:
- * the fix-up's push now keeps the cover it reached (src/item/facts.ts checkedOwnPath). A finding that names a part the fix targeted
+ * The end of a fix-check (the review of AutoCraft's own changes, TaskTrigger.checkFrom) that replied. With no finding nothing changes:
+ * the pushes it read now keep an earlier review's cover (src/item/facts.ts ownCheckOf). A finding that names a part they targeted
  * (`Finding.part`) plans that part again: the first time with `checkFailed` 1, so check 12 sends one more fix-up. A part whose check
  * failed before has failed twice, and its fix stops as one that failed twice does (fixStops): a part planned only as recommended is
  * listed again as a follow-up and the merge goes on; any other asks failed-twice about the fix, a question that holds while such a
  * part stays planned (next.ts causeHolds). A finding that restates a targeted part (its title, file and line) names it. A finding that
- * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
- * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
+ * names no part is a defect of the changes' own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
+ * than the parts the check targeted, so a chain of such parts stops at the second link; with a push that is no fix-up of parts in the
+ * range (TaskTrigger.otherPushes) it may be that push's own first defect, and starts at one. So is a non-blocking one in a file the PR changes
+ * (`Finding.inPr`), planned as recommended, on a PR approved for merge only: elsewhere it is left out. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again. The targeted parts include the outside parts the fix-up settled (outsideEnds):
  * a finding that names one it did not change (dropped with its reason) or made a follow-up plans it the same way; one a person dropped stays dropped.
  * The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none again: a finding that names one
- * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link.
- * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
- * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
+ * it did not change makes it a follow-up in the check's words (its title and detail), filed at the merge with the finding's link. One
+ * check reads several fix-ups: only the outside parts of those carrying the flag (TaskTrigger.outsideLastParts) go so, the others are
+ * planned again; a check queued before that field has the flag for all its outside parts.
+ * The parts of a push `do` that answered a recommendation (TaskTrigger.doParts) go by a rule of their own: one no finding names is fixed
+ * at that `do`'s push; one a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
@@ -2108,11 +2127,13 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const restated = new Map(row.parts.filter((p) => targeted.has(p.n)).map((p) => [partKey(p), p.n] as const));
   const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
   const twice: number[] = [];
-  const loose = findings.filter((f) => f.part === undefined);
+  const loose = findings.filter((f) => f.part === undefined && (f.blocking || mergeApproved(row)));
   if (loose.length) {
     // A part a check added is itself checked once its fix-up is made: a chain of loose findings counts one more `checkFailed` at
     // each link, so the second link stops as a part found not made twice does.
-    const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
+    // When a push that is no fix-up of parts (a CI fix, a conflict resolution, a `do`) is in the range, the finding may be that push's
+    // own, found for the first time, whatever the targeted parts failed before (TaskTrigger.otherPushes).
+    const depth = task.trigger.otherPushes ? 1 : 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
     const had = new Set(row.parts.map((p) => p.n));
     addFindings(row, task, { ...result, findings: loose });
     row.parts = row.parts.map((p) => {
@@ -2129,32 +2150,32 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
     reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
     if (!titles.has(f.part) && f.title.trim()) titles.set(f.part, f.title.trim());
   }
-  const doHead = task.trigger.doHead;
-  if (doHead !== undefined) {
-    // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
-    // state, with what the check found: the person's instruction may have left it out on purpose, so it is not made again unasked.
-    row.parts = row.parts.map((p) => {
-      if (!targeted.has(p.n) || p.state === "dropped" || p.state === "fixed") return p;
+  // The parts of a `do` that answered a recommendation, by the head it pushed. A task from before the batching names one such push.
+  const doParts = task.trigger.doParts ?? (task.trigger.doHead !== undefined ? [{ head: task.trigger.doHead, parts: task.trigger.parts ?? [] }] : []);
+  const madeAt = new Map(doParts.flatMap((d) => d.parts.map((n) => [n, d.head] as const)));
+  row.parts = row.parts.map((p) => {
+    const doHead = madeAt.get(p.n);
+    if (doHead !== undefined) {
+      // The parts a `do` made are fixed at its push. One it did not make keeps its state, with what the check found: the person's
+      // instruction may have left it out on purpose, so it is not made again unasked.
+      if (p.state === "dropped" || p.state === "fixed") return p;
       const notMade = reasons.get(p.n);
       return notMade !== undefined ? { ...p, notMade } : { ...p, state: "fixed", fixedAt: doHead };
-    });
-  } else {
-    row.parts = row.parts.map((p) => {
-      // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it. A part
-      // a person dropped stays dropped, an outside one too.
-      if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n) || p.droppedBy !== undefined))) return p;
-      const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
-      // The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none of them again: one it
-      // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
-      if (p.outside && task.trigger.outsideLast) {
-        if (p.state !== "dropped" && p.state !== "fixed") return p;
-        return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
-      }
-      const failed = (p.checkFailed ?? 0) + 1;
-      if (failed >= 2) twice.push(p.n);
-      return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
-    });
-  }
+    }
+    // An outside part the fix-up did not change is dropped with its reason; a check that finds the reason wrong plans it. A part
+    // a person dropped stays dropped, an outside one too.
+    if (!reasons.has(p.n) || (p.state === "dropped" && (p.outside === undefined || !targeted.has(p.n) || p.droppedBy !== undefined))) return p;
+    const { droppedAt: _a, droppedWhy: _w, ...rest } = p;
+    // The check of a fix-up that changed no file for outside findings (TaskTrigger.outsideLast) plans none of them again: one it
+    // names becomes a follow-up in the check's own words, linked to the finding, and no fix-up starts for it.
+    if (p.outside && (task.trigger.outsideLastParts ? task.trigger.outsideLastParts.includes(p.n) : task.trigger.outsideLast)) {
+      if (p.state !== "dropped" && p.state !== "fixed") return p;
+      return { ...rest, title: titles.get(p.n) ?? p.title, detail: reasons.get(p.n), state: "listed", outside: { ...p.outside, check: true } };
+    }
+    const failed = (p.checkFailed ?? 0) + 1;
+    if (failed >= 2) twice.push(p.n);
+    return { ...rest, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+  });
   threadsFixed(it, task, result, new Set([...targeted].filter((n) => !reasons.has(n))));
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
 }
@@ -3115,11 +3136,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces, unfiled, { row: stored })));
       const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
       const sha = it.merged ?? (mergedEvent?.kind === "merged" ? mergedEvent.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
-      // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
-      // landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none runs when it landed nothing more.
-      const reviewed = facts.kind === "pr" && facts.review.preMerge?.covered ? facts.github.head : null;
+      // The head a pre-merge review or the check of AutoCraft's own changes covered, when it is the head that merged: the post-merge
+      // review then reads only what the merge landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none
+      // runs when it landed nothing more.
+      const read = facts.kind === "pr" ? facts.review : undefined;
+      const reviewed = facts.kind === "pr" && (read?.preMerge?.covered || read?.ownChecked) ? facts.github.head : null;
       // The base branch that review read its diff against: the post-merge review reads the reviewed head's diff against it too.
-      const reviewedBase = reviewed !== null && facts.kind === "pr" ? facts.review.preMerge?.base : undefined;
+      const reviewedBase = reviewed === null ? undefined : read?.ownChecked ? read.ownCheckedBase : read?.preMerge?.base;
       const combined = facts.kind === "pr" && !!facts.landing.resolution?.commit;
       const due = sha ? await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0, reviewed, combined }) : null;
       if (sha && due) {

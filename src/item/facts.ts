@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, tookOption, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, SENSITIVE_ASK_MS, askedByPerson, automatic, changedSinceApproval, startedByPerson, tookOption, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, mergeApproved, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type By, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, OUTSIDE_READ_PREFIX, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -666,9 +666,9 @@ function pusherOf(tasks: readonly Task[], e: OwnEdge): Task | undefined {
 
 /**
  * AutoCraft's own fix-up that a fix-check reads before the merge (the issue's change to the 11-26 rule): a fix of parts, or of
- * outside findings alone (TaskTrigger.outsideOnly), started after the item's approval. Its push keeps an earlier review's cover only once a fix-check of it ended with a reading.
- * So does a push `do` that answered a review's recommendation in its place (answerDo), on goal review as on goal merge: its check
- * marks the parts it made fixed, so the next question asks from them instead of the review's words.
+ * outside findings alone (TaskTrigger.outsideOnly), started after the item's approval. So does a push `do` that answered a review's
+ * recommendation in its place (answerDo), on goal review as on goal merge: its check marks the parts it made fixed, so the next
+ * question asks from them instead of the review's words.
  */
 const owesCheck = (row: ItemRow, t: Task): boolean =>
   (t.kind === "fix" && (!!t.trigger.parts?.length || t.trigger.outsideOnly === true) && row.approved !== null && Date.parse(t.createdAt) >= Date.parse(row.approved.at)) || answerDo(row, t);
@@ -678,31 +678,39 @@ const answerDo = (row: ItemRow, t: Task): boolean =>
   t.kind === "do" && t.scope === "push" && t.trigger.questionId !== undefined && !!t.trigger.parts?.length && (row.goal === "review" || row.goal === "merge")
   && (row.started === null || Date.parse(t.createdAt) >= Date.parse(row.started.at));
 
-/** The fix tasks a fix-check read (one that ended with a reading: its findings, if any, are parts now). */
+/**
+ * A push of AutoCraft's that landed on the branch at or after the approval, other than an `update` (a clean merge of the default
+ * branch) and the fix of a merge car, which is kept on AutoCraft's side: a fix-up, a CI fix, a push `do` (a takeover and a repin
+ * too) or a conflict resolution. A task that started before the approval and pushed after it counts: the person approved the head under it.
+ */
+const pushedSinceApproval = (row: ItemRow, t: Task): boolean =>
+  row.approved !== null && t.pushes && t.kind !== "update" && !t.trigger.carFix && t.outcome === "pushed" && t.pushedHead !== null
+  && Date.parse(t.endedAt ?? t.createdAt) >= Date.parse(row.approved.at);
+
+/** A fix-check that ended without reading its range (TaskResult.rangeUnread): it checked nothing. */
+const rangeUnread = (t: Task): boolean => t.scope === "fix-check" && t.result?.rangeUnread === true;
+
+/** The tasks a fix-check names: the batched one's (TaskTrigger.fixTasks), or the one fix-up of a check from before the batching. */
+const checkedBy = (t: Task): number[] => t.trigger.fixTasks ?? (t.trigger.fixTask !== undefined ? [t.trigger.fixTask] : []);
+
+/** The tasks a fix-check read (one that ended with a reading: its findings, if any, are parts now). */
 const fixesChecked = (tasks: readonly Task[]): Set<number> =>
-  new Set(tasks.flatMap((t) => (readCode(t) && t.scope === "fix-check" && t.trigger.fixTask !== undefined ? [t.trigger.fixTask] : [])));
+  new Set(tasks.flatMap((t) => (readCode(t) && t.scope === "fix-check" && !rangeUnread(t) ? checkedBy(t) : [])));
 
 /**
- * Whether `head` is reached from `from` through AutoCraft's own pushes, each push that owes a check (owesCheck: a fix-up after the
- * approval, or a `do` that answered a recommendation) among them checked by a fix-check; other own pushes pass as they are.
+ * ReviewFacts.preMerge: due on a PR approved for merge that is not quiet and whose own pushes the check does not read in its place
+ * (`checked`: one a person approved, other than the red-main PR), once the automatic rule approved it or AutoCraft changed its code
+ * after the approval (changedSinceApproval); covered once a done pre-merge review read a head the current head is reached from
+ * through AutoCraft's updates, conflict merges and checked pushes alone. A CI fix no check read, a person's change, or a conflict
+ * merge that ran on an option AutoCraft took for itself (changedSinceApproval) after it owes a new one. A done one still covers a PR
+ * it is no longer due on.
  */
-export function checkedOwnPath(row: ItemRow, edges: readonly OwnEdge[], tasks: readonly Task[], from: string, head: string): boolean {
-  const checked = fixesChecked(tasks);
-  return reachedThrough(edges, from, head, (e) => { const t = pusherOf(tasks, e); return !t || !owesCheck(row, t) || checked.has(t.id); });
-}
-
-/**
- * ReviewFacts.preMerge: due on a PR approved for merge that is not quiet once the automatic rule approved it or AutoCraft changed its
- * code after the approval (changedSinceApproval); covered once a done pre-merge review read a head the current head is reached from
- * through AutoCraft's updates, conflict merges and checked fix-ups alone. A CI fix, a person's change, or a conflict merge that ran on an
- * option AutoCraft took for itself (changedSinceApproval) after it owes a new one.
- */
-function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], quiet: boolean): ReviewFacts["preMerge"] {
-  const due = row.goal === "merge" && row.approved !== null && !quiet && changedSinceApproval(row, tasks);
+function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], o: { quiet: boolean; checked: boolean }): ReviewFacts["preMerge"] {
+  const due = row.goal === "merge" && row.approved !== null && !o.quiet && !o.checked && changedSinceApproval(row, tasks);
   const checked = fixesChecked(tasks);
   const keeps = (e: OwnEdge): boolean => {
     const t = pusherOf(tasks, e);
-    return !!t && (t.kind === "update" || (t.kind === "conflict" && !tookOption(t)) || (owesCheck(row, t) && checked.has(t.id)));
+    return !!t && (t.kind === "update" || (t.kind === "conflict" && !tookOption(t)) || checked.has(t.id));
   };
   const covering = tasks.filter((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
   const covered = covering.length > 0, base = covering.reduce<Task | null>((a, t) => (a === null || t.id > a.id ? t : a), null)?.result?.base;
@@ -710,27 +718,68 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
 }
 
 /**
- * ReviewFacts.fixCheck: the oldest of AutoCraft's pushes that owes a check (owesCheck) that no fix-check read yet, while its push
- * still holds. A fix-up, on a PR approved for merge: one of its parts is still fixed at the head it pushed. Someone else's push on
- * top of it leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts
- * droppedPushes). A `do` that answered a recommendation (answerDo), on goal review or merge: its push is not taken away (the
- * accepted head is not under it: the branch went back, and the accepted head with it; nor did a delta review start from a head under
- * it, which only a branch gone back leaves behind once the accepted head has moved on from there), and no full or final review that read code
- * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
- * the commits after the `do`, so it does not). `doHead` is its push.
- * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head, and
- * so does one that settled outside findings (src/item/reduce.ts outsideEnds); a fix-up's check also checks the outside parts it settled.
- * Whatever the approval, a fix that settled outside parts as not changed or as follow-ups owes a check of those parts (`unfixed`), on
- * goal review as on goal merge: a wrong reason would otherwise go unread. A part a person dropped since is final and not checked.
+ * The heads whose code is read whole, with the newest review that read each: one a full, final or pre-merge review since the item was
+ * started read, and one a done batched check covered (TaskTrigger.checkFrom), when it read on from such a head. A check that read on
+ * from any other head, or could not read its range, makes none.
  */
-function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
+function wholeReads(row: ItemRow, tasks: readonly Task[]): Map<string, Task> {
+  const since = row.started?.at ?? null;
+  const out = new Map<string, Task>();
+  for (const t of [...tasks].sort((a, b) => a.id - b.id)) {
+    if (!readCode(t) || (since !== null && t.createdAt < since)) continue;
+    const h = coveredHead(t);
+    if (h === null) continue;
+    if (t.scope === "full" || t.scope === "final" || t.scope === "pre-merge" || (t.scope === "fix-check" && !rangeUnread(t) && t.trigger.checkFrom !== undefined && out.has(t.trigger.checkFrom))) out.set(h, t);
+  }
+  return out;
+}
+
+/** The heads `froms` and every head under them through our own pushes and the given delta acceptances. */
+function headsUnder(edges: readonly OwnEdge[], deltas: readonly Task[], froms: Iterable<string>): Set<string> {
+  const reached = new Set(froms);
+  for (const h of reached) {
+    for (const e of edges) if (e.to === h) reached.add(e.from);
+    for (const t of deltas) if (coveredHead(t) === h && t.trigger.from) reached.add(t.trigger.from);
+  }
+  return reached;
+}
+
+/** What the check of AutoCraft's own pushes says at a head (ownCheckOf). */
+type OwnCheck = Pick<ReviewFacts, "fixCheck" | "finalAgain" | "ownChecked" | "ownCheckedBase"> & {
+  /** Whether own push `e` leaves an earlier review's cover as it is: it owes no check, a review read it, or the check due reads it. */
+  settled: (e: OwnEdge) => boolean;
+};
+
+/**
+ * The one check of AutoCraft's own changes before the merge (ReviewFacts.fixCheck), from `head` back to the last head a review read
+ * whole.
+ *
+ * Which pushes owe it: with `wide` (goal merge, approved by a person, not quiet and not the red-main PR) every push since the approval
+ * (pushedSinceApproval); elsewhere the fix-ups since the approval and a `do` that answered a recommendation (owesCheck).
+ *
+ * What it reads: the walk goes back from `head` through own pushes and the commits of others a delta review accepted, and stops at the
+ * first head read whole (wholeReads). That is `checkFrom`; with several, the one of the newest review. Every push on the way that owes
+ * the check, that none read yet and that still holds is in the one batch (`fixTasks`), with the parts and outside parts it was to make.
+ * A fix-up holds while one of its parts is fixed at the head it pushed; a push taken away is on no way back from the head. Commits of
+ * others nobody accepted are not passed: check 8 has them reviewed first, and they never count as read through this check.
+ *
+ * Fixes that pushed nothing owe it too, for what they said: parts an earlier check found not made, which a fix claims are made at its
+ * head, and outside parts it settled there. Whatever the approval, so do the outside parts any fix did not change or made follow-ups
+ * (`unfixed`), since a wrong reason would otherwise go unread. A part a person dropped since is final and not checked. With no push to
+ * read, `checkFrom` is the head itself.
+ *
+ * When that range cannot be determined (`finalAgain`), on a PR approved for merge no other review reads whole: a push that owes the
+ * check is on no path to a head read whole, or it cannot be in the batch (it no longer holds, its range could not be read, or no task
+ * is known for it). The final review is then due again. With no such review (goal review, the red-main PR) the walk's deepest head is `checkFrom`.
+ */
+function ownCheckOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], o: { wide: boolean; quiet: boolean; redMain: boolean }): OwnCheck {
   const checked = fixesChecked(tasks);
   const merging = row.goal === "merge" && row.approved !== null;
-  const holds = (t: Task): boolean => t.kind === "do"
-    ? !(row.acceptedHead !== null && row.acceptedHead !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, row.acceptedHead, t.pushedHead))
-      && !tasks.some((r) => r.id > t.id && r.scope === "delta" && readCode(r) && !!r.trigger.from && r.trigger.from !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, r.trigger.from, t.pushedHead))
-      && !tasks.some((r) => r.id > t.id && readCode(r) && (r.scope === "full" || r.scope === "final"))
-    : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && (!!t.trigger.parts?.includes(p.n) || (p.outside !== undefined && p.taskId === t.id)));
+  const unreadRange = new Set(tasks.flatMap((t) => (readCode(t) && rangeUnread(t) ? checkedBy(t) : [])));
+  const owes = (t: Task): boolean => owesCheck(row, t) || (o.wide && pushedSinceApproval(row, t));
+  const ofParts = (t: Task): boolean => t.kind === "fix" && (!!t.trigger.parts?.length || t.trigger.outsideOnly === true);
+  const fixedThere = (t: Task): number[] => row.parts.filter((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && (!!t.trigger.parts?.includes(p.n) || (p.outside !== undefined && p.taskId === t.id))).map((p) => p.n);
+  const holds = (t: Task): boolean => !ofParts(t) || fixedThere(t).length > 0;
   // A fix that found made at its head, with no push, parts an earlier check had found not made: those parts are fixed at that head
   // on its claim (src/item/reduce.ts), and the claim is checked like a push.
   const claimed = (t: Task): number[] => (t.kind === "fix" && t.outcome === "nothing-to-do" && t.headAtStart !== null
@@ -745,22 +794,100 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
   const unfixed = (t: Task): number[] => (t.kind === "fix" && (t.outcome === "pushed" || t.outcome === "nothing-to-do")
     ? row.parts.filter((p) => p.outside !== undefined && p.taskId === t.id && (p.state === "listed" || (p.state === "dropped" && p.droppedBy === undefined))).map((p) => p.n)
     : []);
-  const owed = (t: Task): boolean => owesCheck(row, t) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0 || (t.outcome === "nothing-to-do" && outside(t).length > 0));
-  const due = tasks.filter((t) => !checked.has(t.id) && (owed(t) || unfixed(t).length > 0)).sort((a, b) => a.id - b.id)[0];
-  if (!due) return undefined;
-  // The check of a fix-up that changed no file for outside findings plans none of them again (src/item/reduce.ts fixCheckEnds).
-  const last = due.kind === "fix" && due.trigger.outsideLast ? { outsideLast: true as const } : {};
-  if (!owed(due)) return { fixTask: due.id, parts: unfixed(due), ...last };
-  if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: [...claimed(due), ...outside(due)], ...last };
-  return { fixTask: due.id, parts: [...(due.trigger.parts ?? []), ...outside(due)], ...last, ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
+
+  // The walk back from the head, which stops at a head read whole.
+  const whole = wholeReads(row, tasks);
+  const deltas = tasks.filter((t) => readCode(t) && t.scope === "delta" && t.result?.accepted === true);
+  const reached = new Set([head]), walked = new Set<OwnEdge>(), found: string[] = [];
+  for (const h of reached) {
+    if (whole.has(h)) { found.push(h); continue; }
+    for (const e of edges) if (e.to === h && e.from !== h) { walked.add(e); reached.add(e.from); }
+    for (const t of deltas) if (coveredHead(t) === h && t.trigger.from) reached.add(t.trigger.from);
+  }
+  const newest = found.reduce<string | null>((a, h) => (a === null || whole.get(h)!.id > whole.get(a)!.id ? h : a), null);
+  const pushers = new Set([...walked].flatMap((e) => { const t = pusherOf(tasks, e); return t ? [t] : []; }));
+  const due = [...pushers].filter((t) => t.outcome === "pushed" && owes(t) && (merging || answerDo(row, t)) && !checked.has(t.id) && !unreadRange.has(t.id) && holds(t)).sort((a, b) => a.id - b.id);
+
+  // The final review stands in for a check whose range cannot be determined, where no pre-merge review reads the whole head anyway.
+  const standsIn = merging && !o.redMain && (o.wide || o.quiet);
+  const changed = tasks.some((t) => t.outcome === "pushed" && owes(t));
+  const readUnder = headsUnder(edges, deltas, whole.keys());
+  // Every push on the walk is in the range the batch reads, whether or not it is one that makes the check due.
+  const settledIf = (e: OwnEdge, unknown: boolean): boolean => {
+    if (readUnder.has(e.to) || (due.length > 0 && walked.has(e))) return true;
+    const t = pusherOf(tasks, e);
+    return t ? !owes(t) || checked.has(t.id) : unknown;
+  };
+  const readReached = ((): boolean => {
+    if (!found.length || due.length) return found.length > 0;
+    const back = new Set([head]);
+    for (const h of back) {
+      if (whole.has(h)) return true;
+      for (const e of edges) if (e.to === h && e.from !== h && settledIf(e, !o.wide)) back.add(e.from);
+      for (const t of deltas) if (coveredHead(t) === h && t.trigger.from) back.add(t.trigger.from);
+    }
+    return false;
+  })();
+  const finalAgain = standsIn && changed && !readReached;
+  const batch = finalAgain ? [] : due;
+  const inBatch = new Set(batch.map((t) => t.id));
+
+  // A push `do` that answered a recommendation, which no check read, and whose code a review read whole since (the head is read whole, or the
+  // `do`'s push lies under such a head): its check ended unread (rangeUnread), or it lies on no reviewed path to the head. Only its check marks
+  // its parts fixed (src/item/reduce.ts fixCheckEnds), so they are claimed made at its push and the check reads the tree for them.
+  const doClaim = (t: Task): number[] => (answerDo(row, t) && t.outcome === "pushed" && t.pushedHead !== null && (whole.has(head) || readUnder.has(t.pushedHead))
+    ? (t.trigger.parts ?? []).filter((n) => row.parts.some((p) => p.n === n && (p.state === "planned" || p.state === "listed")))
+    : []);
+  const claims = tasks.flatMap((t) => {
+    if (checked.has(t.id) || inBatch.has(t.id)) return [];
+    const parts = t.kind === "do" ? doClaim(t) : owesCheck(row, t) && t.outcome === "nothing-to-do" ? [...claimed(t), ...outside(t)] : unfixed(t);
+    return parts.length ? [{ t, parts }] : [];
+  }).sort((a, b) => a.t.id - b.t.id);
+  const fixCheck = ((): ReviewFacts["fixCheck"] => {
+    if (!batch.length && !claims.length) return undefined;
+    // A fix-up answers for the parts that are still fixed; a `do` for those the recommendation named, which its check marks. A part of a
+    // `do` that a later fix-up made, or that a later `do` was to make, is the later push's.
+    const made = batch.filter((t) => t.kind === "fix").flatMap((t) => [...(t.trigger.parts ?? []).filter((n) => { const p = row.parts.find((x) => x.n === n); return !p || p.state === "fixed"; }), ...outside(t)]);
+    const taken = new Set(made);
+    const all = [...batch, ...claims.map((c) => c.t)].sort((a, b) => a.id - b.id);
+    const lastFixes = new Set(all.filter((t) => t.kind === "fix" && t.trigger.outsideLast).map((t) => t.id));
+    const last = row.parts.filter((p) => p.outside !== undefined && p.taskId !== undefined && lastFixes.has(p.taskId)).map((p) => p.n);
+    const doParts = all.filter((t) => answerDo(row, t) && t.outcome === "pushed").reverse().flatMap((t) => {
+      const open = new Set(claims.find((c) => c.t === t)?.parts);
+      const parts = t.trigger.parts!.filter((n) => !taken.has(n) && (!open.size || open.has(n)));
+      for (const n of parts) taken.add(n);
+      return parts.length ? [{ head: t.pushedHead!, parts }] : [];
+    }).reverse();
+    return {
+      fixTask: (batch.at(-1) ?? claims.at(-1)!.t).id, fixTasks: all.map((t) => t.id),
+      checkFrom: batch.length ? newest ?? [...reached].at(-1)! : head,
+      parts: [...new Set([...made, ...doParts.flatMap((d) => d.parts), ...claims.flatMap((c) => c.parts)])].sort((a, b) => a - b),
+      ...(doParts.length && { doParts }),
+      // The check of a fix-up that changed no file for outside findings plans none of them again (src/item/reduce.ts fixCheckEnds): the
+      // outside parts of those fix-ups alone, so another fix-up's in the same batch are planned again when the check finds them not made.
+      ...(last.length && { outsideLastParts: last }),
+      // A push that is no fix-up of parts (a CI fix, a conflict resolution, a `do`, a takeover, a repin) is in the range: a finding that
+      // names no part may be its own, so it starts at one failed check (fixCheckEnds).
+      ...(batch.some((t) => !ofParts(t)) && { otherPushes: true as const }),
+      ...(batch.length && merging && !o.redMain && { finalIfUnread: true as const }),
+    };
+  })();
+  const ownChecked = o.wide && changed && !batch.length && readReached;
+  const base = ownChecked && newest !== null ? whole.get(newest)!.result?.base : undefined;
+  return {
+    settled: (e) => settledIf(e, true),
+    ...(fixCheck && { fixCheck }), ...(finalAgain && { finalAgain: true as const }),
+    ...(ownChecked && { ownChecked: true as const, ...(base && { ownCheckedBase: base }) }),
+  };
 }
 
 /**
  * Checks 8–11 from the item's tasks. `fullCovered`: a full review done since the goal started; every later head is either
  * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
- * accepted delta review at a head the current head is reached from by our own pushes alone, where each of our fix-ups since
- * the approval had a fix-check that finished reading, pass or fail (fixesChecked; checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
- * the merge waits for (preMergeOf; `quiet`: a quiet PR gets none). `reviewDone`: goal review, a full review done since the goal
+ * accepted delta review at a head the current head is reached from by our own pushes alone, where each push that owes the check of
+ * AutoCraft's own changes was read, pass or fail, or is in the check now due (ownCheckOf); false while that check's range cannot be
+ * determined (`finalAgain`). `fixCheck`: that check. `preMerge`: the pre-merge review the merge waits for (preMergeOf; `quiet`: a
+ * quiet PR gets none). `redMain`: the repo's red-main PR, which no full or final review reads. `reviewDone`: goal review, a full review done since the goal
  * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review.
  * `recommendation` comes from the newest full review that replied or gave one, since a delta review gives none; `lastReviewTaskId`
  * is the newest review of any scope, so a newer delta review still replaces the question it asked.
@@ -768,25 +895,26 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
  * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
  */
-export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null, quiet = false): ReviewFacts {
+export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null, quiet = false, redMain = false): ReviewFacts {
   const since = row.started?.at ?? null;
   const reviews = tasks.filter((t) => readCode(t) && t.scope !== "fix-check" && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
-  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && checkedOwnPath(row, edges, tasks, h, head); };
+  const wide = mergeApproved(row) && row.approved?.login !== AUTO_RULE && !quiet && !redMain;
+  const { settled, ...own } = ownCheckOf(row, head, tasks, edges, { wide, quiet, redMain });
+  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, settled); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   // A reply without a recommendation supersedes an older review's.
   const answered = full.find((t) => t.outcome === "replied" || t.result?.recommendation);
   const recommended = answered?.result?.recommendation ? answered : undefined;
-  // A `do` that answered the recommendation counts once its fix-check judged its parts (fixCheckOf; src/item/reduce.ts fixCheckEnds).
+  // A `do` that answered the recommendation counts once its fix-check judged its parts (ownCheckOf; src/item/reduce.ts fixCheckEnds).
   const doChecked = fixesChecked(tasks);
   const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length)
     || (t.outcome === "pushed" && answerDo(row, t) && doChecked.has(t.id));
-  const preMerge = preMergeOf(row, head, tasks, edges, quiet);
-  const fixCheck = fixCheckOf(row, tasks, edges);
+  const preMerge = preMergeOf(row, head, tasks, edges, { quiet, checked: wide });
   const personPush = personPushOf(tasks, edges, head);
   return {
     ...(preMerge && { preMerge }),
-    ...(fixCheck && { fixCheck }),
+    ...own,
     ...(personPush && { personPush }),
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
@@ -795,7 +923,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     fullCovered: full.length > 0,
     ...(row.approved?.head && row.approved.login !== AUTO_RULE && row.approved.head !== head && reachedByOwn(edges, row.approved.head, head) && { approvedThrough: { from: row.approved.head, to: head } }),
     fullHeads: full.flatMap((t) => { const h = coveredHead(t); return h ? [h] : []; }),
-    finalCovered: final.length > 0,
+    finalCovered: final.length > 0 && !own.finalAgain,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
     recommendation: recommended?.result?.recommendation ?? null,
@@ -2800,7 +2928,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       ...(ruleApprovedMerge(row) ? sensitiveOf(k, head, it.base_ref ?? "", row.triesSince, prs.get(key)?.sensitive, now) : {}),
       ...(prs.get(key)?.sensitive.barred.length ? { sensitiveBarred: prs.get(key)!.sensitive.barred } : {}),
       ci,
-      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
+      review: { ...reviewFacts(row, head, tasks, edges, readAt, quiet.has(key), isRedMain), ...outsideReadingOf(outsideReads.get(key)), ...(row.goal === "merge" && row.approved && { outside: outsideOf(outsideReads.get(key) ?? null, row, row.approved, head, tasks, effects, {
         fixesOff: outsideFixesPaused({ automatic: automatic(row), enabled: tracked.get(k.repo)?.enabled !== false, pipelineOn: cfg.pipelineEnabled, fixOn: repoGates(tracked.get(k.repo)).fix }),
         pushDenied: pushDenied(github), own: (login) => ours.has(plainLogin(login)), now,
       }) }) },

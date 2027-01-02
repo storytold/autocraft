@@ -238,7 +238,7 @@ function sidePath(v: string, prefix: string): string | null {
 }
 
 /** Both names of a `diff --git` header: quoted names, or the halves of `a/X b/X` (for a rename without other lines, the only " b/" split). */
-function headerPaths(line: string): [string, string] | null {
+export function headerPaths(line: string): [string, string] | null {
   const rest = line.slice("diff --git ".length);
   const q = /^("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*")$/.exec(rest) ?? /^("(?:[^"\\]|\\.)*") (.+)$/.exec(rest);
   if (q && (q[1]!.startsWith('"') || q[2]!.startsWith('"'))) {

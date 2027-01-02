@@ -1,5 +1,5 @@
 // After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger (what the merge landed beyond the
-// head the pre-merge review covered, or all of it where none did), and the automatic fix of
+// head the pre-merge review or the check of AutoCraft's own changes covered, or all of it where neither did), and the automatic fix of
 // a classed blocking post-merge finding on the original approver's runner. Follow-ups never hold a merge, nor pause the
 // repo's merges: they are effects of a merged item, and nothing in next() reads them. T2.12.
 import { createHash } from "node:crypto";
@@ -237,9 +237,14 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   }
   // The files the newest review before the merge did not read, which a person's approval merged as they were.
   const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "fix-check" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
-  if (review?.result?.uncovered?.length) {
-    const u = uncoveredFollowUp(item, review.headAtStart, review.result.uncovered);
-    add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null, "medium");
+  // The batched checks of AutoCraft's own changes since that review (TaskTrigger.checkFrom) stand in for the review before the merge
+  // there, so the files they did not read are filed with it. One that could not read its range (rangeUnread) listed none.
+  const checks = tasks.filter((t) => t.kind === "review" && t.scope === "fix-check" && t.state === "done" && t.outcome !== "failed" && t.trigger.checkFrom !== undefined && !t.result?.rangeUnread && t.id > (review?.id ?? 0) && !!t.result?.uncovered?.length);
+  const unread = [...new Set([...(review?.result?.uncovered ?? []), ...checks.flatMap((t) => t.result?.uncovered ?? [])])];
+  const newest = [...(review ? [review] : []), ...checks].sort((a, b) => b.id - a.id)[0];
+  if (newest && unread.length) {
+    const u = uncoveredFollowUp(item, newest.headAtStart, unread);
+    add(`followup:${itemId(item)}:uncovered:${newest.id}`, u.title, u.body, null, null, "medium");
   }
   void at;
   lows.push(...await lowNotes(db, item, low, byFinding));
@@ -355,14 +360,14 @@ export async function followUpCapHold(db: Db, row: EffectRow, now: string): Prom
 
 /**
  * Whether a post-merge review is due for `row` merged at `mergedSha`, and what it reads. Never for an item that was never approved,
- * a quiet one, or one whose post-merge review was already started. When a pre-merge review covered the head that merged
- * (`reviewed`), it is due only when the merge landed more than that head: AutoCraft's CI fix of the merge car (`carFixed`) or a
+ * a quiet one, or one whose post-merge review was already started. When a pre-merge review, or the check of AutoCraft's own changes
+ * on a PR a person approved (ReviewFacts.ownChecked), covered the head that merged (`reviewed`), it is due only when the merge landed more than that head: AutoCraft's CI fix of the merge car (`carFixed`) or a
  * conflict resolution made on AutoCraft's side (`combined`); it then carries `reviewed` and reads only that difference. Without
- * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
+ * one (a merge by hand before they ended, or a head neither covered) the rule from before the pre-merge review holds: AutoCraft changed
  * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
  * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
  * `landed`: only this version of the PR landed, exactly as it was, and the PR closed with newer commits: its own approval and tasks
- * count (ofLanded), and none is due when a pre-merge review read that head. Null: not due. `given`: the item's reads, when the caller made them.
+ * count (ofLanded), and none is due when a pre-merge review or a batched check (TaskTrigger.checkFrom) read that head. Null: not due. `given`: the item's reads, when the caller made them.
  */
 export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean; landed?: MergeLanded } = {}, given?: MergedReads): Promise<{ reviewed?: string } | null> {
   void mergedSha;
@@ -372,8 +377,11 @@ export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string
   const [hush, tasks] = given ? [given.quiet, given.tasks] : await Promise.all([quiet(db, row.item), tasksOf(db, row.item)]);
   if (hush) return null;
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
-  if (landed && tasks.some((t) => t.kind === "review" && t.scope === "pre-merge" && t.state === "done" && t.outcome === "replied" && (t.result?.steeredTo ?? t.headAtStart) === landed.head)) return null;
-  // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
+  const readBefore = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.result?.steeredTo ?? t.headAtStart) === landed?.head
+    && ((t.scope === "pre-merge" && t.outcome === "replied")
+      || (t.scope === "fix-check" && t.trigger.checkFrom !== undefined && (t.outcome === "replied" || t.outcome === "nothing-to-do") && !t.result?.rangeUnread));
+  if (landed && tasks.some(readBefore)) return null;
+  // A review part still planned at the merge (a finding of such a review no fix-up made yet) is not filed by followUpEffects: the
   // post-merge review reads the whole change then, so that finding is filed or fixed from its result.
   const unfixed = !!o.reviewed && row.parts.some((p) => p.state === "planned" && p.source === "review");
   if (o.reviewed && !unfixed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
