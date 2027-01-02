@@ -2,9 +2,9 @@
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Part, Question, View, ViewLabel } from "./contract.ts";
 import { itemId, planQuestion, proposalOf } from "./contract.ts";
-import type { Break, Task, TaskRun } from "../task/contract.ts";
+import type { Break, Task, TaskRun, UnopenedFile } from "../task/contract.ts";
 import { ciMedianMsOf, eventLinesMany, fullReviewedAtHeads, issuesOfPrs, loadItemRow, loadItemRows, openQuestionsOf } from "../data/item/index.ts";
-import { latestBreaksOf, liveTasksMany, planTasksMany, runsOfTasks } from "../data/task/index.ts";
+import { latestReviewListsOf, liveTasksMany, planTasksMany, runsOfTasks } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
 import { newestInvestigation } from "../task/investigate.ts";
 import { loadCalls } from "../data/runners/index.ts";
@@ -139,6 +139,7 @@ const readsReviewed = (row: ItemRow): boolean => row.kind === "pr" && row.state 
 /** The view inputs of one chunk of items, each read once for all of them; an input no item of the chunk needs is not read. */
 type ChunkInputs = {
   questions: Map<string, Question>; tasks: Map<string, Task[]>; history: Map<string, EventLine[]>; planned: Map<string, Task[]>; breaks: Map<string, Break[]>;
+  notChecked: Map<string, UnopenedFile[]>;
   issues: Map<string, ItemKey>; reviewed: Set<string>; descriptions: Map<string, Description>; runs: Map<number, TaskRun[]>;
   workspaces: Map<number, WorkspaceRow>; bound: Map<number, BoundCall[]>;
   /** The open build tasks of the items with a running task, and the open runs' own calls bound to no workspace, read only with ViewOptions.waits. */
@@ -148,7 +149,7 @@ type ChunkInputs = {
 /**
  * Reads the view inputs of `rows` in four waves whose loaders take a fixed number of statements per chunk of keys (one each, but
  * two for the live calls), and none when no item needs them: the items' own rows in one `together` scope (questions, live tasks,
- * history, plans, breaks, linked issues, reviews at head, descriptions), then the runs of the running tasks shown (with waits, also
+ * history, plans, breaks, files not checked, linked issues, reviews at head, descriptions), then the runs of the running tasks shown (with waits, also
  * their items' open build tasks), then the workspaces their open runs hold (with waits, also the runs' own calls bound to no
  * workspace), then those workspaces' live calls.
  */
@@ -156,9 +157,9 @@ async function loadChunk(db: Db, rows: readonly ItemRow[], o: ViewOptions): Prom
   const items = rows.map((r) => r.item);
   const issues = rows.filter((r) => r.kind === "issue").map((r) => r.item), prs = rows.filter((r) => r.kind === "pr").map((r) => r.item);
   const described = rows.filter(readsDescription).map((r) => r.item);
-  const [questions, tasks, history, planned, breaks, issueOf, reviewed, text] = await db.together(() => Promise.all([
+  const [questions, tasks, history, planned, { breaks, notChecked }, issueOf, reviewed, text] = await db.together(() => Promise.all([
     openQuestionsOf(db, items), liveTasksMany(db, items), o.history === false ? new Map<string, EventLine[]>() : eventLinesMany(db, items),
-    planTasksMany(db, issues), latestBreaksOf(db, prs), issuesOfPrs(db, prs), fullReviewedAtHeads(db, rows.filter(readsReviewed).map((r) => r.item)),
+    planTasksMany(db, issues), latestReviewListsOf(db, prs), issuesOfPrs(db, prs), fullReviewedAtHeads(db, rows.filter(readsReviewed).map((r) => r.item)),
     described.length ? loadItems(db, described, "text") : Promise.resolve(new Map<string, ItemOf<"text">>()),
   ]));
   const descriptions = new Map<string, Description>();
@@ -181,7 +182,7 @@ async function loadChunk(db: Db, rows: readonly ItemRow[], o: ViewOptions): Prom
   ]));
   const held = new Set(open.flatMap((r) => (r?.workspaceId ? [Number(r.workspaceId)] : [])));
   const bound = await liveBoundCalls(db, [...workspaces.values()].filter((w) => held.has(Number(w.id))));
-  return { questions, tasks, history, planned, breaks, issues: issueOf, reviewed, descriptions, runs, workspaces, bound, builds, calls };
+  return { questions, tasks, history, planned, breaks, notChecked, issues: issueOf, reviewed, descriptions, runs, workspaces, bound, builds, calls };
 }
 
 /**
@@ -203,6 +204,7 @@ function gather(row: ItemRow, o: ViewOptions, c: ChunkInputs, queues: ReadonlyMa
       history: c.history.get(id) ?? [],
       planTasks: row.kind === "issue" ? c.planned.get(id) ?? [] : [],
       breaks: row.kind === "pr" ? c.breaks.get(id) ?? null : null,
+      notChecked: row.kind === "pr" ? c.notChecked.get(id) ?? null : null,
       now: o.now ?? new Date().toISOString(),
       ciMedianMs: o.ciMedianMs !== undefined ? o.ciMedianMs : waitsOnCi(row) ? medians.get(row.item.repo) ?? null : null,
       reviewed: readsReviewed(row) && c.reviewed.has(id),
@@ -305,10 +307,11 @@ export function shownParts(parts: readonly Part[], open: boolean, description: D
 
 /**
  * The view from loaded rows. Pure. `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksMany), for its plan and
- * its investigation. `breaks`: the consumers a PR's newest full review at its current head found the change breaks (latestBreaksOf).
+ * its investigation. `breaks`: the consumers a PR's newest full review at its current head found the change breaks (latestReviewListsOf).
+ * `notChecked`: the files a PR's reviews that posted nothing listed as not checked (latestReviewListsOf).
  * `description`: the PR's mirrored title and body, read when a part has a suggestion (shownParts).
  */
-export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; breaks?: Break[] | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"]; description?: Description | null }): View {
+export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; breaks?: Break[] | null; notChecked?: UnopenedFile[] | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"]; description?: Description | null }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
@@ -356,6 +359,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     planned,
     investigation: inv ? { taskId: inv.taskId, head: o.planTasks?.find((x) => x.id === inv.taskId)?.headAtStart ?? null, investigation: inv.investigation } : null,
     breaks: row.kind === "pr" && o.breaks?.length ? o.breaks : null,
+    notChecked: row.kind === "pr" && o.notChecked?.length ? o.notChecked : null,
     history: history.map((h) => ({ at: h.at, kind: h.kind, actor: h.actor, line: h.line })),
   };
 }

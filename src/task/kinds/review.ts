@@ -27,6 +27,10 @@ import { steerTracker } from "../review/steer.ts";
 import { RunRows } from "../run-rows.ts";
 import { carriedReview, reviewPasses } from "../review/variant.ts";
 import { investigationOf, investigationRecommendation } from "../investigate.ts";
+import { notCheckedSection, openedPaths, unopenedOf } from "../review/not-checked.ts";
+import { isRuleImage } from "../../core/sensitive.ts";
+import { loadOpenedImages } from "../../data/build/index.ts";
+import type { SessionDeps } from "../session.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -471,7 +475,8 @@ type Layout = { body: string; comments: PrReview["comments"] };
  * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product (but the
  * label line of a review run on its author's own Task Runner, restrictedLabel). Layout: the verdict; the summary; for an
  * investigation, the root cause; the findings, blocking first and then by severity, each under a heading line
- * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; what the reviewer checked,
+ * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; the files the session did not
+ * open (TaskResult.unopened, the Not checked section); what the reviewer checked,
  * folded; the reviewed head; and the recommendation, always last. With `hunks` (a pull request's diff), a finding a hunk holds
  * becomes an inline comment on its line and the body keeps its heading and a pointer to it; any other finding stays in the body,
  * as a review's comments take only lines of the diff. A finding in the body shows its heading and place; its explanation, fix and
@@ -534,6 +539,9 @@ function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemS
     parts.push(whole(run), fold(t("Details"), e.folded));
     run = [];
   }
+  // The files the session did not open (TaskResult.unopened): our own text, after the findings and before what was checked.
+  const notChecked = notCheckedSection(r.unopened);
+  if (notChecked) run.push(notChecked);
   const checked = r.checked ? block(r.checked) : "";
   // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply, commentPieces), fenced and
   // folded blocks closed and reopened.
@@ -606,13 +614,18 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined, input?.context?.upstreams ?? []), input?.diff, input?.parts);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
-  const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
+  const unopened = scope === "full" || scope === "final" || scope === "pre-merge" || scope === "delta" ? unopenedOf(input?.context?.binaries ?? [], openedPaths(raw.opened)) : [];
+  // A binary file the automatic merge rule leaves to a person anyway (src/core/sensitive.ts) is listed as not checked, never as a file
+  // the review did not read: the list asks nothing and files no follow-up.
+  const unread = new Set(unopened.filter((f) => !isRuleImage(f.path)).map((f) => f.path));
+  const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered).filter((p) => !unread.has(p));
   const breaks = scope === "full" ? breaksOf(raw.breaks, input?.consumers ?? []) : [];
   const clear = scope === "final" && Array.isArray(raw.verified_clear) ? new Set(raw.verified_clear) : new Set();
   const verifiedClear = (task.trigger.verify ?? []).filter((n) => clear.has(n));
   const checked = prose(raw.checked, PROSE_CHARS);
   const result: TaskResult = {
     summary, ...(checked && { checked }), ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
+    ...(unopened.length && { unopened }),
     ...(breaks.length && { breaks }), ...(verifiedClear.length && { verifiedClear }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
     ...(input?.standing?.fixesOff && !ofIssue && { suggestions: true as const }),
     ...(task.trigger.diffBase && !ofIssue && { base: task.trigger.diffBase }),
@@ -665,7 +678,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   return { end: "outcome", outcome: "replied", result };
 }
 
-export const reviewKind: KindModule & { context: typeof reviewContext } = {
+export const reviewKind: Omit<KindModule, "context"> & { context: typeof reviewContext } = {
   kind: "review",
   seed: (task) => (scopeOf(task) === "issue" || scopeOf(task) === "investigate" ? { at: "default-head", ref: null } : { at: "head", ref: task.headAtStart }),
   prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
@@ -685,9 +698,26 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
     // The steering reads the run's steer record through the rows the run keeps: one look for each read.
     const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
     const steer = steerTracker(db, task, run.id, () => rows.steerRecord());
-    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn), lintFixLost: steer.lintFixLost }), await steer.steeredTo().catch(() => null));
+    const turn = withOpenedImages((id) => loadOpenedImages(db, id), steer.wrap(deps.session.turn));
+    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn, lintFixLost: steer.lintFixLost }), await steer.steeredTo().catch(() => null));
   },
 };
+
+/**
+ * A review's turn with the images its session opened in its workspace on the report it returns (`opened`, which reviewEnd reads for
+ * the Not checked section): the paths `load` gives for the workspace (loadOpenedImages), read when the turn returns, so a report the
+ * run keeps (its journal, the lint fix turn, a variant's integrator) carries them. An `opened` the model wrote is dropped first: only
+ * the harness says what was opened. A load that fails sets none, so every image counts as not opened.
+ */
+export function withOpenedImages(load: (workspaceId: number) => Promise<string[]>, inner: SessionDeps["turn"]): SessionDeps["turn"] {
+  return async (o) => {
+    const reply = await inner(o);
+    if (!reply.report) return reply;
+    const { opened: _, ...report } = reply.report as SessionReport & { opened?: unknown };
+    const opened = await load(Number(o.workspace.id)).catch(() => null);
+    return { ...reply, report: (opened ? { ...report, opened } : report) as SessionReport };
+  };
+}
 
 /**
  * A review's end with the newer head its steered calls took (TaskResult.steeredTo), its posted text saying so. It is posted as one

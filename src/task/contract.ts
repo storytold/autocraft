@@ -481,6 +481,19 @@ export type ChangeType = { publicApi: boolean; defaultChange: boolean; feature: 
 export type Break = { consumer: string; uses: number };
 
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
+/**
+ * A binary file a review's diff adds, changes or renames with a change (TaskResult.unopened, KindContext.binaries): its path, how the
+ * diff changes it, its size at the reviewed head when known, whether it is an image the session's read tool can show, and the first
+ * characters of its new blob id (BLOB_CHARS), by which a later review knows it was listed.
+ */
+export type UnopenedFile = { path: string; status: "added" | "modified" | "renamed"; bytes?: number; image?: true; blob?: string };
+
+/** Blob ids are compared on this many characters: GitHub and git abbreviate them to different lengths. */
+export const BLOB_CHARS = 7;
+
+/** A listed file's key among those earlier reviews listed (TaskResult.unopened): its path and blob. */
+export const listedKey = (f: Pick<UnopenedFile, "path" | "blob">): string => `${f.path}\u0000${(f.blob ?? "").slice(0, BLOB_CHARS)}`;
+
 export type TaskResult = {
   summary: string;
   /** `replied`: the reply text, posted on the item's conversation and on the surface that asked. */
@@ -498,6 +511,13 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /**
+   * Reviews of a pull request's own code (full, final, pre-merge, delta): the binary files the reviewed diff adds or changes whose
+   * content the session did not open, worked out by the harness (src/task/review/not-checked.ts), and posted in the review's Not
+   * checked section, or the status comment when the review posts nothing. Information only: no finding, it blocks nothing and asks
+   * nothing. A file an earlier review of the item listed at the same blob is not listed again.
+   */
+  unopened?: UnopenedFile[];
   /** Verification review: targeted parts explicitly found absent after checking the current source. */
   verifiedClear?: number[];
   /**
@@ -1183,6 +1203,11 @@ export type KindContext = {
   whole?: true;
   /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
   upstreams?: string[];
+  /**
+   * A full, final, pre-merge or delta review's: the binary files its diff adds or changes that no earlier review of the item listed at
+   * the same blob, with their sizes where known. The review lists those its session did not open (TaskResult.unopened).
+   */
+  binaries?: UnopenedFile[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
   planApprovedBy?: string | null;
   /**
@@ -1218,8 +1243,8 @@ export type KindModule = {
     /** The item's session was given a finding whose author may no longer direct changes: neither it nor the run's call is gone on with. */
     revoked?: true;
   }>;
-  /** The kind's context for its prompt (sessionInput calls it). */
-  context?(db: Db, task: Task): Promise<KindContext>;
+  /** The kind's context for its prompt (sessionInput calls it, with its own read of the PR's diff). */
+  context?(db: Db, task: Task, inputs?: Pick<InputDeps, "prDiff">): Promise<KindContext>;
   /**
    * The lint of the texts a report would post: problems go back to the session as one fix turn (`stage` first), and what the fix
    * turn left (`stage` fix) is removed with `strip`.

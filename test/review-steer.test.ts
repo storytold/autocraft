@@ -161,6 +161,18 @@ test("commits that leave the own diff as it was are covered with no message; com
   for (const c of mixed.calls) await end(c.secret);
 });
 
+test("commits that replace a binary file are not steered into a running review: the delta review that follows lists the file", async () => {
+  const r = await review();
+  const binary = `diff --git a/docs/spec.docx b/docs/spec.docx\nindex 1111111..3333333 100644\nBinary files a/docs/spec.docx and b/docs/spec.docx differ\n`;
+  const { d, placed } = deps(DELTA + binary);
+  assert.equal(await steerReview(db, r.task.id, B, d), null);
+  assert.deepEqual(placed, [], "nothing is placed in its workspace");
+  assert.equal(await loadSteerRecord(db, r.run.id), null);
+  for (const c of r.calls) assert.deepEqual(await steerState(db, c.id), [], "no call is sent a message");
+  assert.equal(await steerTracker(db, r.task, r.run.id).steeredTo(), null, "the review ends at its own head");
+  for (const c of r.calls) await end(c.secret);
+});
+
 test("with no live call, the review covers the new head only through a call that took the note; one queued while the steer was written does not", async () => {
   const idle = await review({ calls: false });
   await steerReview(db, idle.task.id, B, deps().d);
